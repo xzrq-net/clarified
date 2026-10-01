@@ -181,8 +181,8 @@ refuse it with `EDQUOT`. The status block warns when qgroups are enabled.
   fast checksum, and both can be forged. On them, every candidate range is read
   on both sides to confirm equality before planning. That is the "520 MiB
   read" above.
-- **Later runs.** Fingerprints and range confirmations are cached, so later
-  runs reread only files that changed.
+- **Later runs.** Fingerprints, range confirmations and the checksums of
+  compressed data are cached, so later runs reread only files that changed.
 
 ## Requirements
 
@@ -348,6 +348,9 @@ destination; only read-only subvolumes are protected.
 
 - per-file content markers: identity, size, mtime, ctime;
 - block-hash fingerprints;
+- the native checksums of blocks that can only be hashed by reading them
+  (compressed, nodatasum, the partial last block), so an unchanged compressed
+  file is not decompressed again;
 - confirmation digests for whole files and for ranges, and their key;
 - the pinned sampling policy;
 - ranges the kernel rejected as different.

@@ -701,6 +701,18 @@ skipped retry.
     (identity, marker, offset, length). These are used only under the same
     marker and key, and dropped when a file is seen with a new marker or named
     in a rejection.
+  - Format v4 adds per-file block hashes: the native csums of blocks that can
+    only be hashed by reading them (compressed, nodatasum, missing stored
+    csum, partial EOF), keyed by identity, content marker and nodatasum.
+    - They are content hashes, so they don't depend on the sampling policy
+      or `--min-size`.
+    - They replace reads only. Each run still asks `GET_CSUMS` for the file's
+      structure and still brackets with the marker, so the matcher sees the
+      same stream.
+    - Strong-csum confirmation never uses them; weak-csum confirmation reads
+      the bytes anyway.
+    - In-run memory for them is capped at 256 MiB; files past the cap are read
+      again.
   - Older formats are read and migrated.
   - An older pinned policy, or this version with other caps, is superseded and
     re-pinned with a notice. Only a *newer* policy write-protects the cache,
