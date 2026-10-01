@@ -343,11 +343,10 @@ same stream.
 
 Nomination hands the planner equal content as `EqualRun` classes: members at
 given offsets, all equal over a given length. An N-file whole-file group is a
-single class. The planner treats each class as a star around the member with
-the most written data, so edges stay linear. A member that the hub can't serve
-(because the hub is sparse there, or references the allocation being retired)
-gets no source from that class. The planner does not close equality across
-separate classes.
+single class. The planner links classes of up to 16 members all-pairs, and
+larger classes as two stars whose hubs are chosen independently of walk order
+(see "Runs handed to the planner" below), so edges stay linear. The planner
+does not close equality across separate classes.
 
 - **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
   then by the sequence of block hashes.
