@@ -11,7 +11,8 @@ Status: 0.1.0. The design and its reasoning are in
 
 ## A first run
 
-The example `/data` has three things in it:
+The example `/data` is a subvolume mount on a filesystem with about 41 GiB in
+use. It holds three things:
 
 - a `home` subvolume;
 - `snap-before`, a read-only snapshot of `home`. The two `notes*.bin` copies
@@ -24,15 +25,17 @@ Report first:
 ```
 # clarified /data
 clarified 0.1.0 — REPORT ONLY: no dedupe will be applied (pass --apply to dedupe)
-filesystem  1a295120-0719-40b8-a6c3-691a830d2802 (crc32c)
+filesystem  ddacb290-4ebe-4503-ac6f-82d7473fb661 (crc32c)
 mode        root: exact reference census; whole-file and partial matching
-matching    equal ranges of 128 KiB or more, at any offset; 1 in 2 blocks indexed (extent-v4, newly pinned)
+matching    equal ranges of 128 KiB or more, at any offset
+sampling    1 in 8 blocks indexed (extent-v5): a 128 KiB match of distinct blocks is found with ≥ 98.6% probability
+            chosen for this machine's memory; pinned when the cache is saved
 scope       /data
-cache       /var/cache/clarified/1a295120-0719-40b8-a6c3-691a830d2802.cache (0 entries)
-subvolume   5      /data
-subvolume   256    /data/home
-subvolume   257    /data/snap-before  read-only: source only
-subvolume   258    /data/images
+cache       /var/cache/clarified/ddacb290-4ebe-4503-ac6f-82d7473fb661.cache (0 entries)
+subvolume   256    /data
+subvolume   257    /data/home
+subvolume   258    /data/snap-before  read-only: source only
+subvolume   259    /data/images
 
 scanned 14 files, 896 MiB (520 MiB read)
 plan: 3 groups would retire an estimated 264 MiB (260 MiB of file data)
@@ -43,15 +46,16 @@ plan: 3 groups would retire an estimated 264 MiB (260 MiB of file data)
 not retired; checksums match, but nothing could be retired, so contents were not compared:
   128 MiB in 4 allocations: also referenced by source-only files (read-only subvolume)
 already shared: 1 set of equal files (40 MiB of copies that take no extra space)
-exit=0
 ```
 
 How to read it:
 
 - `A ← B   252 MiB` means 252 MiB of A's data would be shared from B.
 - The indented lines are byte ranges: destination ← source.
-- `1 in 2 blocks indexed` is the sampling rate of partial matching (see
-  [Usage](#usage)).
+- The `sampling` line describes partial matching. One block checksum in 8 is
+  indexed, so a 128 KiB match (32 blocks) is found with at least 98.6%
+  probability, on ordinary data. The second line says the rate was chosen now
+  and is pinned in the cache for later runs. See [Usage](#usage).
 - The 128 MiB of duplicates in `home` is left alone because the read-only
   snapshot also references it. Snapshots are never modified by default, so
   remapping only the live copies would free nothing.
@@ -62,7 +66,7 @@ Then apply:
 # clarified --apply /data
 clarified 0.1.0 — APPLYING
 ...
-scanned 14 files, 896 MiB (504 MiB read, 12 cache hits)
+scanned 14 files, 896 MiB (16 cache hits)
 plan: 3 groups to retire an estimated 264 MiB (260 MiB of file data)
 ...
 done: 3 groups applied, 260 MiB deduped, 264 MiB retired
@@ -70,8 +74,8 @@ done: 3 groups applied, 260 MiB deduped, 264 MiB retired
 
 `--apply` scans and plans again from scratch, because plans are not saved.
 What it applies is what that scan finds, which can differ from an earlier
-report. A second run plans nothing and reads almost nothing, because the
-fingerprints come from the cache:
+report. Here it read nothing: the report's fingerprints and range
+confirmations came from the cache. A second run plans nothing:
 
 ```
 # clarified /data
@@ -170,13 +174,15 @@ refuse it with `EDQUOT`. The status block warns when qgroups are enabled.
 
 **Resources.**
 
-- **Memory.** Partial matching sizes its index from 1/8 of RAM (256 MiB to
-  8 GiB). It does not yet account for cgroup memory limits.
+- **Memory.** Partial matching sizes its index and extent layouts from a
+  budget: a quarter of the smaller of RAM and the cgroup's `memory.max`,
+  clamped to 256 MiB–16 GiB.
 - **Reads on crc32c and xxhash64.** These are the btrfs default and the other
   fast checksum, and both can be forged. On them, every candidate range is read
   on both sides to confirm equality before planning. That is the "520 MiB
   read" above.
-- **Later runs** reread only files that changed.
+- **Later runs.** Fingerprints and range confirmations are cached, so later
+  runs reread only files that changed.
 
 ## Requirements
 
@@ -290,6 +296,18 @@ deterministic sample of block checksums, one in M. The first run picks M from
 the memory budget and the filesystem's used space, then pins it in the cache,
 so later runs sample the same way and converge.
 
+The `sampling` status line states M and the chance that a match of
+`--min-size` is found, `1 − (1 − 1/M)^(min-size / block size)`, for ordinary
+data. Its second line says where M came from:
+
+| wording | `sampling.pin` | meaning |
+|---|---|---|
+| pinned for this filesystem in the cache | `cached` | an earlier run chose it |
+| chosen for this machine's memory; pinned when the cache is saved | `new` | chosen now, kept for later runs |
+| chosen for this run only (no cache) | `none` | `--no-cache`, or the cache is unavailable; later runs may choose differently |
+
+To choose M again, for example after adding memory, delete the cache file.
+
 **`--filesystem`** walks every subvolume, including unmounted ones and
 directories hidden under other mounts. It does this through a private copy of
 PATH's mount, so paths are shown from the top-level subvolume as `fs:/…`:
@@ -305,10 +323,14 @@ subvolume   256    fs:/@home
 subvolume   257    fs:/@srv
 subvolume   258    fs:/@scratch
 ...
-plan: 2 groups would retire an estimated 32 MiB (32 MiB of file data)
-  fs:/@scratch/a ← fs:/@home/a   16 MiB, estimated retirement 16 MiB (whole file)
-  fs:/@srv/a ← fs:/@home/a   16 MiB, estimated retirement 16 MiB (whole file)
+plan: 3 groups would retire an estimated 48 MiB (48 MiB of file data)
+  fs:/@home/a ← fs:/@home/locked   16 MiB, estimated retirement 16 MiB (whole file)
+  fs:/@scratch/a ← fs:/@home/locked   16 MiB, estimated retirement 16 MiB (whole file)
+  fs:/@srv/a ← fs:/@home/locked   16 MiB, estimated retirement 16 MiB (whole file)
 ```
+
+Here `locked` is an immutable copy. It can only be a source, and it stays
+allocated whatever happens, so the other three copies are shared from it.
 
 This option grants authority over the whole filesystem, which is why a plain
 PATH never expands to it. The read-only check uses the flags PATH's mount had
@@ -326,7 +348,7 @@ destination; only read-only subvolumes are protected.
 
 - per-file content markers: identity, size, mtime, ctime;
 - block-hash fingerprints;
-- confirmation digests and their key;
+- confirmation digests for whole files and for ranges, and their key;
 - the pinned sampling policy;
 - ranges the kernel rejected as different.
 
@@ -342,14 +364,17 @@ expires.
 directory chain, modes and ownership are checked before every read and write.
 On failure the run warns and continues without the cache.
 
+**Upgrades.** Caches in older formats are read and migrated. A cache whose
+pinned sampling policy is older, or has different caps, is superseded: the
+run chooses M again (with a notice) and pins it on save. A convergence
+promise only holds within one policy.
+
 **When it is skipped.** The run warns, continues without the cache, and leaves
 the file untouched when:
 
 - the file lacks the tool's header;
-- the file is from another format version;
-- the file pins a different sampling policy, for example after an upgrade
-  changed the policy. Until you delete the file, every run goes uncached and
-  M is not pinned.
+- the file was written by a *newer* clarified (format or sampling policy). The
+  fix is to use that version, or to delete the file.
 
 A second run by the same user while the cache is in use also runs uncached
 (`cache_locked`), so it may also pick a different M.
@@ -367,29 +392,36 @@ delete the file shown in the status block.
 | 2 | usage error, e.g. a bad flag, a PATH that doesn't exist or isn't on btrfs, PATHs on two filesystems, `--filesystem` without root |
 | 3 | completed, but some groups failed or were skipped, or coverage was incomplete |
 
-**Coverage is incomplete** when any warning-level diagnostic occurs before
-apply. Common causes:
+Coverage is one of three states:
 
-- `changed`: a file was modified while it was scanned. Expect this on a live
-  filesystem with active writers. A rerun usually clears it.
-- `permission_denied`, `unreadable`, `too_deep`, `unreached_subvolume`.
-- `census_unknown`: the extent's references couldn't be listed completely.
-- the partial-matching caps: `bucket_capped`, `memory_limit`, `work_limit`.
+- **complete**: everything in scope was examined under the declared policy.
+- **limited** (exit 0): partial matching hit one of its fixed limits. These
+  are stable consequences of the pinned policy, and rerunning won't change
+  them. The limits are `bucket_capped` (very common content), `work_limit`
+  and `class_size_limit` (see [Known limitations](#known-limitations)).
+- **incomplete** (exit 3): there was any warning-level diagnostic before
+  apply. Common causes:
+  - `changed`: a file was modified while it was scanned. Expect this on a live
+    filesystem with active writers; a rerun usually clears it.
+  - `permission_denied`, `unreadable`, `too_deep`, `unreached_subvolume`.
+  - `census_unknown`: an extent's references couldn't be listed completely.
+  - `memory_limit`: the index or the extent layouts didn't fit the memory
+    budget. Give the run more memory, or delete the cache to choose M again.
+  - an interrupted scan (the run then exits 1).
 
 `exclude_unreached` and info-level skips (symlinks, mount points, NOCOW,
-excluded paths) don't count. `run_finished.coverage.reasons` names the causes.
-
-<!-- TODO(user): pending deeds issue "Coverage: distinguish policy limits…"
-     will make cap-only coverage loss `limited` (exit 0). Update this section. -->
-> **TODO:** exit-code change pending. Today a file full of one repeated block,
-> such as an 0xFF-filled image, trips the matcher's caps on every run:
+excluded paths) don't count. `run_finished.coverage.reasons` names the causes,
+and the human output prints them. Here is a file full of one repeated block
+(an 0xFF-filled image), which runs into two limits on every run and exits 0:
 
 ```
 # clarified /data/disks          # one 256 MiB file of 0xFF bytes
 ...
-coverage incomplete: partial matching skipped very common content
-knowledge incomplete: coverage incomplete
-exit=3
+plan: 1 group would retire an estimated 128 MiB (128 MiB of file data)
+  /data/disks/ff.img ← /data/disks/ff.img   128 MiB, estimated retirement 128 MiB
+      128 MiB–128.1 MiB ← 0 B–128 KiB
+      ...
+coverage limited by policy: partial matching skipped very common content; partial matching modelled some classes as stars
 ```
 
 **Signals.** SIGINT or SIGTERM finishes the current kernel call, verifies what
@@ -405,7 +437,7 @@ each other, which is still content-safe.
 ## JSONL for scripts and agents
 
 `--json` writes one JSON object per line to stdout, and nothing else goes to
-stdout. Each object has a `type`. The schema version is in
+stdout. Each object has a `type`. The schema version (currently 4) is in
 `run_started.schema_version`.
 
 **Record order:**
@@ -448,8 +480,11 @@ Save the stream and the exit code first:
 clarified --json /data > run.jsonl; echo $?
 ```
 
-The outputs below come from two runs: the report in [A first run](#a-first-run),
-and an apply on a subvolume whose qgroup limit refuses every dedupe.
+The outputs below come from three runs:
+
+- the report in [A first run](#a-first-run);
+- an apply on a subvolume whose qgroup limit refuses every dedupe;
+- the 0xFF image from [Exit codes](#exit-codes).
 
 **Did the run complete, and is its report complete?**
 
@@ -461,10 +496,14 @@ jq -nR '[inputs | fromjson? | select(.type == "run_finished")]
     end' run.jsonl
 ```
 ```json
+{"completion":"completed","coverage":"complete","knowledge":"complete","why":[]}
 {"completion":"completed","coverage":"complete","knowledge":"incomplete","why":["quota"]}
+{"completion":"completed","coverage":"limited","knowledge":"complete","why":["bucket_capped","class_size_limit"]}
 ```
 
 - `completion` is `completed`, `interrupted` or `fatal_error`.
+- `coverage` is `complete`, `limited` or `incomplete` (see
+  [Exit codes](#exit-codes)). `knowledge` is never `limited`.
 - An interrupted scan plans nothing, so check `completion` before trusting any
   total.
 - `knowledge: incomplete` with `why: ["unprivileged"]` is the normal result of
@@ -480,8 +519,8 @@ jq -n '[inputs | select(.type == "candidate") | .predicted_retired_bytes]
 {"bytes": 276824064, "basis": ["allocation"]}
 ```
 
-With incomplete coverage, this is a lower bound on what a complete run would
-find.
+If coverage is limited or incomplete, this is a lower bound on what is there
+to find.
 
 **How much was deduped and freed?** (apply)
 
@@ -550,6 +589,10 @@ jq -c 'select(.type == "diagnostic" and .severity != "info")
 jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authoritative counts
 ```
 
+Policy limits (`bucket_capped`, `work_limit`, `class_size_limit`) are info
+notices, so the first command doesn't list them. They show up in
+`reason_counts` and in `coverage.reasons`.
+
 **What would be shared from where?**
 
 ```sh
@@ -578,19 +621,26 @@ jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
 
 - **Unprivileged mode is whole-file only.** It skips any destination that
   shows `SHARED` or preallocated ranges, and it can't observe freed space.
-- **Partial matching is probabilistic.** One block hash in M is sampled. For
-  ordinary data, a match goes unnoticed roughly when none of its distinct
-  blocks was sampled. Crafted content gets no such guarantee. Three limits
-  also bound the work, and each one is reported as a warning (exit 3):
-  - very common content (more than 4096 places, or more than 8 in one file);
-  - the memory budget;
-  - a work budget.
+- **Partial matching is probabilistic.** One block hash in M is sampled. The
+  status line gives the chance that a `--min-size` match of distinct blocks is
+  found. Longer matches are likelier to be found. Crafted content gets no such
+  guarantee.
+- **Fixed limits make coverage `limited` (exit 0).** Each is listed in the
+  output:
+  - very common content (`bucket_capped`): a block found in more than 4096
+    places, or more than 8 times in one file, isn't indexed beyond that;
+  - a work budget (`work_limit`), proportional to the written data;
+  - very large sets of equal ranges (`class_size_limit`). Sets with more than
+    32 groups of copies are planned as one star around a single source, and a
+    later run may find more to share among them.
+- **The memory budget makes coverage `incomplete` (exit 3).** This happens when
+  the pinned M needs more index than this run's memory holds, or when extent
+  layouts don't fit (`memory_limit`).
 - **Convergence is conditional.** A second run plans nothing only when the
   options, the pinned sampling policy and the tree are all unchanged. Even
-  then it is not promised when:
-  - a run lost coverage to the memory budget;
-  - a set of equal ranges is very large (more than 32 copies);
-  - `--no-cache` is set, which retries each known mismatch once per run.
+  then it is not promised:
+  - after `class_size_limit` or `memory_limit`;
+  - with `--no-cache`, which retries each known mismatch once per run.
 - **Source choice is greedy, not optimal.** Some retirable allocations can be
   missed. Some blocks are remapped twice.
 - **Paths are not a security boundary.** Scope is decided when the walk
