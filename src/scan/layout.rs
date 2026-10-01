@@ -74,8 +74,8 @@ pub(super) struct Layout {
 
 impl Layout {
     /// Root mode: the file extent items of inode `ino` of subvolume
-    /// `subvol`, open as `fd`, after waiting for its writes to reach them,
-    /// with the identity of each allocation they reference.
+    /// `subvol`, open as `fd`, after waiting for its writes to reach them
+    /// (if `wait`), with the identity of each allocation they reference.
     ///
     /// The wait takes the inode lock shared and uninterruptibly
     /// (`btrfs_fiemap`), like FIEMAP in unprivileged mode: a writer holding
@@ -86,8 +86,9 @@ impl Layout {
         subvol: u64,
         ino: u64,
         block: u64,
+        wait: bool,
     ) -> Result<Layout, Problem> {
-        Layout::read_items(fd, subvol, ino, block, true)
+        Layout::read_items(fd, subvol, ino, block, wait, true)
     }
 
     /// [`Layout::from_items`] without looking up allocation generations:
@@ -99,8 +100,9 @@ impl Layout {
         subvol: u64,
         ino: u64,
         block: u64,
+        wait: bool,
     ) -> Result<Layout, Problem> {
-        Layout::read_items(fd, subvol, ino, block, false)
+        Layout::read_items(fd, subvol, ino, block, wait, false)
     }
 
     fn read_items(
@@ -108,9 +110,12 @@ impl Layout {
         subvol: u64,
         ino: u64,
         block: u64,
+        wait: bool,
         identify: bool,
     ) -> Result<Layout, Problem> {
-        sys::sync_extents(fd)?;
+        if wait {
+            sys::sync_extents(fd)?;
+        }
         let min = Key {
             objectid: ino,
             item_type: BTRFS_EXTENT_DATA_KEY,

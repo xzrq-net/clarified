@@ -1255,13 +1255,13 @@ fn inventory_path_ends(inventory: &Inventory, id: walk::FileId, suffix: &[u8]) -
     inventory.path(id).ends_with(suffix)
 }
 
-/// A file left out by partial matching (changed while it was surveyed for
-/// it) takes no part in its whole-file class either, though that class was
+/// A file left out by partial matching (changed while it was streamed)
+/// takes no part in its whole-file class either, though that class was
 /// established first: the plan never rests on equality known to be stale.
 #[test]
 fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    static SURVEYS: AtomicUsize = AtomicUsize::new(0);
+    static HASHED: AtomicUsize = AtomicUsize::new(0);
     let fs = Btrfs::with(Config {
         csum: "sha256",
         ..Config::default()
@@ -1270,18 +1270,19 @@ fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
     fs.write("victim", &data);
     fs.write("twin", &data);
     fs.sync();
-    // Each file is surveyed twice: for whole files, then for partial
-    // matching. The victim changes before its second survey.
+    // Each file's block hashes are read twice: for whole files, then
+    // streamed for partial matching (whose survey is the whole-file one's).
+    // The victim changes as it is streamed.
     let hook = |stage, inventory: &Inventory, id| {
-        if stage == Stage::Survey
+        if stage == Stage::Fingerprint
             && inventory_path_ends(inventory, id, b"/victim")
-            && SURVEYS.fetch_add(1, Ordering::SeqCst) == 1
+            && HASHED.fetch_add(1, Ordering::SeqCst) == 1
         {
             touch(&inventory.path(id));
         }
     };
     let s = scan_with(&fs, &["."], with_extents(Some(hook)));
-    assert_eq!(SURVEYS.load(Ordering::SeqCst), 2);
+    assert_eq!(HASHED.load(Ordering::SeqCst), 2);
     assert_eq!(
         s.file_diagnostics(),
         [("victim".to_string(), Code::Changed)]

@@ -119,6 +119,8 @@ pub struct Config {
     pub uuid: Option<&'static str>,
     /// The sparse image's size (the guest's tmpfs holds what is written).
     pub image_bytes: u64,
+    /// `mkfs.btrfs --nodesize` (default 16 KiB).
+    pub nodesize: Option<u32>,
 }
 
 impl Default for Config {
@@ -129,6 +131,7 @@ impl Default for Config {
             mount_options: Vec::new(),
             uuid: None,
             image_bytes: 1 << 30,
+            nodesize: None,
         }
     }
 }
@@ -185,6 +188,10 @@ impl Btrfs {
         }
         if let Some(uuid) = config.uuid {
             mkfs.extend(["-U", uuid]);
+        }
+        let nodesize = config.nodesize.map(|n| n.to_string());
+        if let Some(n) = &nodesize {
+            mkfs.extend(["--nodesize", n]);
         }
         mkfs.push(image.to_str().unwrap());
         let loop_guard = lock_loop_devices();

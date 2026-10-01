@@ -3,7 +3,7 @@
 use std::os::fd::BorrowedFd;
 
 use super::uapi::{self, BtrfsIoctlSearchArgsV2, BtrfsIoctlSearchHeader, BtrfsIoctlSearchKey};
-use super::{HeaderBuf, Result, Tree, ioctl};
+use super::{Errno, HeaderBuf, Result, Tree, ioctl};
 
 /// A btrfs key. Keys order by `(objectid, item_type, offset)`, which is the
 /// derived `Ord`.
@@ -60,6 +60,10 @@ pub struct SearchItem<'a> {
 /// (BTRFS_MAX_METADATA_BLOCKSIZE), so the kernel's per-item `EOVERFLOW`
 /// (ioctl.c:1450-1462) can't happen with this buffer.
 const BUFFER_LEN: usize = 256 << 10;
+/// What a search starts with: most searches are a file's few items, and a
+/// buffer is allocated (and zeroed) per search. A first item larger than
+/// this (`EOVERFLOW`, with nothing copied) grows it to [`BUFFER_LEN`].
+const INITIAL_LEN: usize = 16 << 10;
 
 /// Iterates over every item of `tree` whose key lies in `[min, max]`, in key
 /// order.
@@ -81,7 +85,7 @@ pub fn tree_search(fd: BorrowedFd<'_>, tree: Tree, min: Key, max: Key) -> TreeSe
         tree_id: tree.raw(),
         next_min: Some(min),
         max,
-        buf: HeaderBuf::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN),
+        buf: HeaderBuf::new(BtrfsIoctlSearchArgsV2::default(), INITIAL_LEN),
         batch_pos: 0,
         batch_left: 0,
     }
@@ -134,12 +138,21 @@ impl TreeSearch<'_> {
             buf_size: payload_len,
         };
         // SAFETY: buf holds the v2 args followed by buf_size bytes.
-        unsafe {
+        let called = unsafe {
             ioctl(
                 self.fd,
                 uapi::BTRFS_IOC_TREE_SEARCH_V2,
                 self.buf.as_mut_ptr(),
-            )?
+            )
+        };
+        match called {
+            // The first item didn't fit, and nothing was copied: again with
+            // room for any item.
+            Err(Errno::OVERFLOW) if self.buf.payload().len() < BUFFER_LEN => {
+                self.buf = HeaderBuf::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN);
+                return self.call(min);
+            }
+            called => called?,
         };
 
         // nr_items is the number of items written. Zero means none are left

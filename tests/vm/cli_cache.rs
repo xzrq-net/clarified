@@ -115,7 +115,9 @@ fn a_second_run_reads_nothing_again_and_converges_after_apply() {
 
 /// Copies pinned by a read-only snapshot can't be retired: the census says
 /// so before confirmation, so not even the first run reads them, and a
-/// second run reuses every fingerprint.
+/// second run reads nothing either: it reuses the three files' cached
+/// fingerprints, and the snapshot's copies (laid out exactly like them)
+/// derive theirs from those, with no cache records of their own.
 #[test]
 fn snapshot_pinned_copies_are_never_read() {
     let fs = Btrfs::new();
@@ -126,7 +128,7 @@ fn snapshot_pinned_copies_are_never_read() {
     }
     fs.snapshot("vol", "snap", true);
     fs.sync();
-    for (run, hits) in [(1, 0), (2, 6)] {
+    for (run, hits) in [(1, 0), (2, 3)] {
         let stream = json(&fs, &[], 0);
         assert_eq!(reads(&stream), (0, hits), "run {run}");
         assert!(stream.candidates().is_empty());

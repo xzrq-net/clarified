@@ -312,7 +312,8 @@ impl Walk {
     }
 
     /// The inventory so far. After `next` returns `None`, it is complete.
-    pub fn into_inventory(self) -> Inventory {
+    pub fn into_inventory(mut self) -> Inventory {
+        self.inventory.seal();
         self.inventory
     }
 

@@ -12,7 +12,9 @@
 //!    allocation identities need it).
 //! 2. **Survey** each file of such a *candidate set*: reopened through the
 //!    inventory, its content marker ([`ContentMarker`]), extent layout and
-//!    `NODATASUM` flag. A group of one compatibility ([`Compat`]) goes on
+//!    `NODATASUM` flag, with the marker unchanged after them. (In a
+//!    read-only subvolume, the layout is read without waiting for writes:
+//!    `Scanner::waits_for_writes`.) A group of one compatibility ([`Compat`]) goes on
 //!    only if it has two members, one a possible destination, and they
 //!    don't all reference the same bytes already. Sets and groups that stop
 //!    here unread are reported ([`Unmodelled`], compared by size only).
@@ -22,7 +24,9 @@
 //!    fingerprint ([`Cached`]) of the same identity, marker and `NODATASUM`
 //!    flag is used instead of reading; so is the digest of a file laid out
 //!    exactly like one already fingerprinted, where `Layout::reuse_key`
-//!    allows.
+//!    allows. Neither opens the file again: the survey's layout is the
+//!    file's as of that marker. A file of the latter kind gets no cache
+//!    record of its own ([`Scan::fingerprints`]).
 //! 4. **Nominate** classes: equal compatibility and block hash digest.
 //!    In root mode, unless [`Options::extent`] is `None`, also extent-level
 //!    classes: equal ranges of any files at least `min_size` long, whatever
@@ -166,7 +170,8 @@ pub struct BridgeStop {
 pub enum Stage {
     /// Before the file is reopened to survey it.
     Survey,
-    /// After its layout and hashes are read, before the closing marker.
+    /// After its hashes are read (not for a fingerprint taken from the
+    /// cache or a file laid out the same way), before the closing marker.
     Fingerprint,
     /// Before it is reopened to confirm it.
     Confirm,
@@ -218,12 +223,13 @@ pub struct Scan {
     pub sampling: Option<SamplingReport>,
     /// How the model's equal runs were established.
     pub evidence: Evidence,
-    /// Every file fingerprinted (or whose cached fingerprint was used),
-    /// whether or not it ended up in a class: the records a cache keeps.
+    /// Every file fingerprinted by reading, or whose cached fingerprint was
+    /// used, whether or not it ended up in a class: the records a cache
+    /// keeps. Files laid out exactly like one of these (snapshot copies,
+    /// reflinks) are left out: their fingerprint is derived from its.
     pub fingerprints: Vec<(walk::FileId, Fingerprint)>,
     /// The files of `fingerprints` whose fingerprint came from a cached
-    /// hint (directly, or from a file laid out the same way) rather than
-    /// from what this run read.
+    /// hint rather than from what this run read.
     pub hinted: HashSet<walk::FileId>,
     /// Confirmation digests this run derived by reading (directly, or from
     /// a file laid out the same way) under [`Cached::confirm_key`], each for
@@ -672,11 +678,12 @@ pub fn scan_with(
     // can be identified and their census taken (otherwise LOGICAL_INO_V2
     // sees delayed refs as nothing). This writes back all of the
     // filesystem's dirty data, like `sync`.
-    if !cancelled
-        && root
-        && let Err(errno) = rustix::fs::syncfs(inventory.scope().fs_fd())
-    {
-        diagnostics.push(Diagnostic::Sync { errno });
+    let mut synced = false;
+    if !cancelled && root {
+        match rustix::fs::syncfs(inventory.scope().fs_fd()) {
+            Ok(()) => synced = true,
+            Err(errno) => diagnostics.push(Diagnostic::Sync { errno }),
+        }
     }
     let confirm_key = (confirm::needed(fs.csum_type))
         .then(|| cached.confirm_key.unwrap_or_else(ConfirmKey::random));
@@ -698,6 +705,8 @@ pub fn scan_with(
         unmodelled: Vec::new(),
         left: HashSet::new(),
         changed: HashMap::new(),
+        synced,
+        long_surveys: HashMap::new(),
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
@@ -1006,6 +1015,17 @@ struct Scanned {
 /// way, and whether each came from a cached hint.
 type ByLayout = HashMap<Vec<layout::Extent>, (Digest, bool)>;
 
+/// Where a file's fingerprint came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Its cached fingerprint, for its marker.
+    Cache,
+    /// A file laid out the same way, fingerprinted before it this run.
+    Layout,
+    /// Its block hashes, read this run.
+    Read,
+}
+
 /// What [`Scanner::keep`] looks at in a member of a group or class.
 struct Member<'a> {
     id: walk::FileId,
@@ -1096,6 +1116,12 @@ struct Scanner<'a> {
     /// Files left out as changed, with their marker just after (`None` if
     /// they couldn't be reopened).
     changed: HashMap<walk::FileId, Option<ContentMarker>>,
+    /// Root mode: the filesystem was synced after the walk (see
+    /// [`Scanner::waits_for_writes`]).
+    synced: bool,
+    /// Files at least `--min-size` long that a whole-file survey has looked
+    /// at already: extent-level matching takes them from here.
+    long_surveys: HashMap<walk::FileId, partial::LongSurvey>,
     stats: Stats,
 }
 
@@ -1110,6 +1136,20 @@ impl Scanner<'_> {
         if let Some(hook) = self.options.hook {
             hook(stage, self.inventory, id);
         }
+    }
+
+    /// Whether reading file `id`'s extent items should first wait for its
+    /// writes to reach them. Not for a file of a read-only subvolume (as
+    /// the walk found it) once the filesystem was synced after the walk:
+    /// the sync waited for every write made before it, and a write after it
+    /// changes the file's marker, which every use of its layout checks.
+    /// btrfs stamps mtime and ctime as a write starts (`btrfs_write_check`,
+    /// fs/btrfs/file.c:1062), even through a descriptor opened before the
+    /// subvolume became read-only, and refuses mmap writes while it is
+    /// (`btrfs_update_time`). Snapshots make most files such files.
+    fn waits_for_writes(&self, id: walk::FileId) -> bool {
+        let readonly = (self.inventory.file(id).reasons).contains(walk::Reason::ReadonlySubvolume);
+        !(self.synced && readonly)
     }
 
     /// Polls the observer before a file; once cancelled, stays cancelled.
@@ -1263,7 +1303,14 @@ impl Scanner<'_> {
                 return Vec::new();
             }
             match self.survey_one(&seen) {
-                Ok(s) => groups.entry(s.compat).or_default().push(s),
+                Ok(s) => {
+                    if (self.options.extent)
+                        .is_some_and(|x| self.root && s.marker.size >= x.min_size)
+                    {
+                        self.long_surveys.insert(s.id, partial::LongSurvey::of(&s));
+                    }
+                    groups.entry(s.compat).or_default().push(s)
+                }
                 Err(problem) => self.leave_out(seen.id, problem),
             }
             self.observer.progress(Phase::Fingerprint, &self.stats);
@@ -1287,7 +1334,8 @@ impl Scanner<'_> {
         let block = self.block();
         let layout = if self.root {
             let identity = self.inventory.file(seen.id).identity;
-            Layout::from_items(fd, identity.subvol, identity.ino, block)?
+            let wait = self.waits_for_writes(seen.id);
+            Layout::from_items(fd, identity.subvol, identity.ino, block, wait)?
         } else {
             Layout::from_fiemap(fd, block)?
         };
@@ -1295,6 +1343,11 @@ impl Scanner<'_> {
             return Err(Code::Amplified.into());
         }
         let nodatasum = fingerprint::is_nodatasum(fd, block)?;
+        // Unchanged after, too: the layout and flag are the file's as of
+        // this marker (a fingerprint that needs no reading rests on that).
+        if ContentMarker::of(&sys::statx(fd)?) != marker {
+            return Err(Code::Changed.into());
+        }
         let unshared = self.root || !(layout.shared || layout.has_prealloc());
         Ok(Surveyed {
             id: seen.id,
@@ -1320,10 +1373,15 @@ impl Scanner<'_> {
             let fingerprinted = self.fingerprint_one(&s, &mut by_layout);
             self.observer.progress(Phase::Fingerprint, &self.stats);
             match fingerprinted {
-                Ok((fingerprint, hinted)) => {
+                Ok((fingerprint, from)) => {
                     self.stats.fingerprinted += 1;
-                    self.fingerprints.push((s.id, fingerprint));
-                    if hinted {
+                    // A copy laid out like another derives its fingerprint
+                    // from that one's every run: not worth a cache record
+                    // (snapshots make most files such copies).
+                    if from != Source::Layout {
+                        self.fingerprints.push((s.id, fingerprint));
+                    }
+                    if from == Source::Cache {
                         self.hinted.insert(s.id);
                     }
                     scanned.push(Scanned {
@@ -1341,30 +1399,29 @@ impl Scanner<'_> {
         scanned
     }
 
-    /// The fingerprint of `s`, whose marker must not have changed since the
-    /// survey (which read its layout) until after its hashes are read, and
-    /// whether it came from a hint. A cached fingerprint for this marker is
-    /// the file's fingerprint as of the same content, so it is used without
-    /// reading.
+    /// The fingerprint of `s` and where it came from. The survey read its
+    /// layout and `NODATASUM` flag with its marker unchanged before and
+    /// after, so a cached fingerprint for this marker, or the digest of a
+    /// file laid out the same way, is its fingerprint as of the same content
+    /// without opening it again. Otherwise its hashes are read, with its
+    /// marker still the survey's until after.
     fn fingerprint_one(
         &mut self,
         s: &Surveyed,
         by_layout: &mut ByLayout,
-    ) -> Result<(Fingerprint, bool), Problem> {
+    ) -> Result<(Fingerprint, Source), Problem> {
         let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
-        // Opened, and the marker checked, after the survey read the layout:
-        // the layout is the file's as of this marker, cached digest or not.
-        let fd = self.reopen_unchanged(s.id, s.marker)?;
-        let fd = fd.as_fd();
         let hit = (self.cached(s.id).map(|c| c.fingerprint))
             .filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum));
-        let (digest, hinted) = if let Some(hit) = hit {
+        let (digest, hinted, from) = if let Some(hit) = hit {
             self.stats.fingerprint_cache_hits += 1;
-            (hit.digest, true)
-        } else if let Some(&derived) = reuse_key.and_then(|key| by_layout.get(key)) {
+            (hit.digest, true, Source::Cache)
+        } else if let Some(&(digest, hinted)) = reuse_key.and_then(|key| by_layout.get(key)) {
             self.stats.layout_shortcuts += 1;
-            derived
+            (digest, hinted, Source::Layout)
         } else {
+            let fd = self.reopen_unchanged(s.id, s.marker)?;
+            let fd = fd.as_fd();
             // Discovery reads shouldn't push useful pages out of the cache.
             rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
             let mut sequence = fingerprint::SequenceHasher::new();
@@ -1377,12 +1434,12 @@ impl Scanner<'_> {
                 &mut self.stats.fingerprint_bytes_read,
                 |hash| sequence.push(&hash),
             )?;
-            (sequence.finish(), false)
+            self.hook(Stage::Fingerprint, s.id);
+            if ContentMarker::of(&sys::statx(fd)?) != s.marker {
+                return Err(Code::Changed.into());
+            }
+            (sequence.finish(), false, Source::Read)
         };
-        self.hook(Stage::Fingerprint, s.id);
-        if ContentMarker::of(&sys::statx(fd)?) != s.marker {
-            return Err(Code::Changed.into());
-        }
         if let Some(key) = reuse_key {
             by_layout.entry(key.to_vec()).or_insert((digest, hinted));
         }
@@ -1391,7 +1448,7 @@ impl Scanner<'_> {
             nodatasum: s.compat.nodatasum,
             digest,
         };
-        Ok((fingerprint, hinted))
+        Ok((fingerprint, from))
     }
 
     /// Splits a nominated class by its members' content. The planner treats

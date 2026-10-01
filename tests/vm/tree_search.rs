@@ -75,7 +75,7 @@ fn reads_file_extent_items() {
 #[test]
 fn resumes_when_the_buffer_fills() {
     let fs = Btrfs::new();
-    // ~85 bytes per item: 4000 items need more than one 256 KiB call.
+    // ~85 bytes per item: 4000 items need several calls.
     let count = 4000;
     for i in 0..count {
         fs.write_at("f", 2 * i * BLOCK, &i.to_le_bytes());
@@ -87,6 +87,37 @@ fn resumes_when_the_buffer_fills() {
         offsets,
         (0..count).map(|i| 2 * i * BLOCK).collect::<Vec<_>>()
     );
+}
+
+/// A search starts with a small buffer; an item larger than it (here a
+/// 48 KiB xattr in a 64 KiB leaf) grows it rather than failing.
+#[test]
+fn grows_the_buffer_for_a_large_item() {
+    let fs = Btrfs::with(Config {
+        nodesize: Some(64 << 10),
+        ..Config::default()
+    });
+    let file = fs.write("f", b"x");
+    let value = random_bytes(5, 48 << 10);
+    rustix::fs::setxattr(&file, "user.big", &value, rustix::fs::XattrFlags::empty()).unwrap();
+    fs.sync();
+    let fd = fs.open("f");
+    let ino = statx(fd.as_fd()).unwrap().ino;
+    let min = Key {
+        objectid: ino,
+        item_type: 24, // XATTR_ITEM
+        offset: 0,
+    };
+    let max = Key {
+        offset: u64::MAX,
+        ..min
+    };
+    let mut search = tree_search(fd.as_fd(), Tree::OfFd, min, max);
+    let item = search.next().unwrap().expect("the xattr item");
+    // A dir item (30 bytes), the name, then the value.
+    assert_eq!(item.data.len(), 30 + "user.big".len() + value.len());
+    assert!(item.data.ends_with(&value));
+    assert!(search.next().unwrap().is_none());
 }
 
 #[test]

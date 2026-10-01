@@ -34,11 +34,21 @@ impl FileId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirId(u32);
 
-/// A name stored in the inventory's arena (one allocation for all names).
+/// A name stored in the inventory's arena (one allocation for all names):
+/// its start, shifted left 8 bits, and its length (a directory entry's
+/// name has at most `NAME_MAX` = 255 bytes). One word, as there is one per
+/// file.
 #[derive(Clone, Copy, Debug)]
-struct Name {
-    start: usize,
-    len: u32,
+struct Name(u64);
+
+impl Name {
+    fn start(self) -> usize {
+        (self.0 >> 8) as usize
+    }
+
+    fn len(self) -> usize {
+        (self.0 & 0xff) as usize
+    }
 }
 
 /// An admitted regular file. Hardlinks share one record, under the first
@@ -100,12 +110,64 @@ pub struct Inventory {
     /// The role opt-ins the walk classified with.
     policy: Policy,
     dirs: Vec<DirNode>,
-    files: Vec<FileRecord>,
+    files: Chunked<FileRecord>,
     names: Vec<u8>,
     subvolumes: Vec<Subvolume>,
     /// `(subvol, ino)` → record, for hardlink collapse and for looking up
     /// backrefs, which carry no generation.
-    index: HashMap<(u64, u64), FileId>,
+    index: Index,
+}
+
+/// A vector grown a chunk at a time: one record per file, and doubling
+/// a vector of millions would leave up to as many slots unused.
+struct Chunked<T> {
+    chunks: Vec<Vec<T>>,
+}
+
+impl<T> Chunked<T> {
+    const CHUNK: usize = 1 << 14;
+
+    fn len(&self) -> usize {
+        self.chunks
+            .last()
+            .map_or(0, |last| (self.chunks.len() - 1) * Self::CHUNK + last.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn get(&self, i: usize) -> &T {
+        &self.chunks[i / Self::CHUNK][i % Self::CHUNK]
+    }
+
+    fn push(&mut self, value: T) {
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < Self::CHUNK => last.push(value),
+            _ => {
+                let mut chunk = Vec::with_capacity(Self::CHUNK);
+                chunk.push(value);
+                self.chunks.push(chunk);
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.chunks.iter().flatten()
+    }
+}
+
+impl<T> Default for Chunked<T> {
+    fn default() -> Self {
+        Chunked { chunks: Vec::new() }
+    }
+}
+
+/// [`Inventory::find`]'s index: a map while the walk adds files, then
+/// (one word per file instead of four) the ids in `(subvol, ino)` order.
+enum Index {
+    Walking(HashMap<(u64, u64), FileId>),
+    Sorted(Vec<FileId>),
 }
 
 impl Inventory {
@@ -114,11 +176,24 @@ impl Inventory {
             scope,
             policy,
             dirs: Vec::new(),
-            files: Vec::new(),
+            files: Chunked::default(),
             names: Vec::new(),
             subvolumes: Vec::new(),
-            index: HashMap::new(),
+            index: Index::Walking(HashMap::new()),
         }
+    }
+
+    /// The walk is done: no files are added from now on. Trims what was
+    /// sized for growth.
+    pub(super) fn seal(&mut self) {
+        let mut sorted: Vec<FileId> = (0..self.files.len() as u32).map(FileId).collect();
+        sorted.sort_unstable_by_key(|&id| {
+            let identity = self.file(id).identity;
+            (identity.subvol, identity.ino)
+        });
+        self.index = Index::Sorted(sorted);
+        self.names.shrink_to_fit();
+        self.dirs.shrink_to_fit();
     }
 
     /// The scope, including the [`crate::mode::Mode`] the walk ran in.
@@ -154,17 +229,27 @@ impl Inventory {
     }
 
     pub fn file(&self, id: FileId) -> &FileRecord {
-        &self.files[id.index()]
+        self.files.get(id.index())
     }
 
     pub fn files(&self) -> impl Iterator<Item = (FileId, &FileRecord)> {
-        (0..).map(FileId).zip(&self.files)
+        (0..).map(FileId).zip(self.files.iter())
     }
 
     /// The record for inode `ino` of subvolume `subvol`, if admitted. Callers
     /// holding a generation compare it with the record's identity.
     pub fn find(&self, subvol: u64, ino: u64) -> Option<FileId> {
-        self.index.get(&(subvol, ino)).copied()
+        match &self.index {
+            Index::Walking(map) => map.get(&(subvol, ino)).copied(),
+            Index::Sorted(ids) => {
+                let key = |id: &FileId| {
+                    let identity = self.file(*id).identity;
+                    (identity.subvol, identity.ino)
+                };
+                let i = ids.binary_search_by_key(&(subvol, ino), key).ok()?;
+                Some(ids[i])
+            }
+        }
     }
 
     /// The full display path the file was admitted under.
@@ -196,14 +281,12 @@ impl Inventory {
     }
 
     fn name(&self, name: Name) -> &[u8] {
-        &self.names[name.start..name.start + name.len as usize]
+        &self.names[name.start()..name.start() + name.len()]
     }
 
     fn store_name(&mut self, name: &[u8]) -> Name {
-        let stored = Name {
-            start: self.names.len(),
-            len: u32::try_from(name.len()).expect("a file name fits in u32"),
-        };
+        let len = u8::try_from(name.len()).expect("a file name has at most NAME_MAX bytes");
+        let stored = Name((self.names.len() as u64) << 8 | u64::from(len));
         self.names.extend_from_slice(name);
         stored
     }
@@ -221,7 +304,7 @@ impl Inventory {
 
     /// Whether `identity`'s `(subvol, ino)` has a record already.
     pub(super) fn contains(&self, identity: Identity) -> bool {
-        self.index.contains_key(&(identity.subvol, identity.ino))
+        self.find(identity.subvol, identity.ino).is_some()
     }
 
     pub(super) fn push_file(
@@ -234,7 +317,10 @@ impl Inventory {
         name: &[u8],
     ) -> FileId {
         let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
-        let previous = self.index.insert((identity.subvol, identity.ino), id);
+        let Index::Walking(map) = &mut self.index else {
+            panic!("a file added after the walk");
+        };
+        let previous = map.insert((identity.subvol, identity.ino), id);
         assert!(previous.is_none(), "{identity:?} recorded twice");
         let name = self.store_name(name);
         self.files.push(FileRecord {

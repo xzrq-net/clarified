@@ -97,6 +97,27 @@ struct Entry {
     marker: ContentMarker,
 }
 
+/// What a whole-file survey of a file at least `--min-size` long already
+/// tells extent-level matching, besides what the walk saw: its
+/// `NODATASUM` flag and its identified layout's key, if it has one
+/// ([`Scanner::identified_key`]). Its marker was the walk's.
+pub(super) struct LongSurvey {
+    nodatasum: bool,
+    identified: Option<[u8; 32]>,
+}
+
+impl LongSurvey {
+    /// From a survey, which reads identified layouts.
+    pub(super) fn of(s: &super::Surveyed) -> LongSurvey {
+        let nodatasum = s.compat.nodatasum;
+        let identified = s.layout.reuse_key(nodatasum);
+        LongSurvey {
+            nodatasum,
+            identified: identified.map(|e| layout_key(s.marker.size, e)),
+        }
+    }
+}
+
 /// A member of a class, with what the model and confirmation need: its
 /// layout read after matching, with allocation generations.
 pub(super) struct PartialFile {
@@ -343,11 +364,35 @@ impl Scanner<'_> {
     /// Step 1: the files to match, in walk order, and the mirrors of each.
     fn survey_partial(&mut self, seen: &[Seen]) -> (Vec<Entry>, HashMap<walk::FileId, Vec<Entry>>) {
         let mut surveyed: Vec<(Entry, Option<[u8; 32]>)> = Vec::new();
+        // Files a whole-file survey looked at, as (index into `surveyed`,
+        // identified key): their mirrors are among them, if anywhere. A
+        // mirror has the same size and compatibility, so it was in the same
+        // candidate set, which was surveyed whole or not at all.
+        let mut known: Vec<(usize, [u8; 32])> = Vec::new();
+        let long_surveys = std::mem::take(&mut self.long_surveys);
         for s in seen {
             if self.cancel_now() {
                 return (Vec::new(), HashMap::new());
             }
             if self.left.contains(&s.id) {
+                continue;
+            }
+            // Surveyed already (with its marker the walk's): any change
+            // since shows when it is read again.
+            if let Some(l) = long_surveys.get(&s.id) {
+                let entry = Entry {
+                    id: s.id,
+                    role: s.role,
+                    compat: Compat {
+                        owner: (!self.options.cross_owner).then_some(s.uid),
+                        nodatasum: l.nodatasum,
+                    },
+                    marker: s.marker,
+                };
+                if let Some(key) = l.identified {
+                    known.push((surveyed.len(), key));
+                }
+                surveyed.push((entry, None));
                 continue;
             }
             match self.survey_extent(s) {
@@ -356,22 +401,34 @@ impl Scanner<'_> {
             }
             self.observer.progress(Phase::Fingerprint, &self.stats);
         }
+        drop(long_surveys);
         // Only compatibilities with a possible destination take part.
         let useful: HashSet<Compat> = (surveyed.iter())
             .filter(|(e, _)| e.role == Role::Both)
             .map(|(e, _)| e.compat)
             .collect();
-        surveyed.retain(|(e, _)| useful.contains(&e.compat));
+        let kept: Vec<bool> = surveyed
+            .iter()
+            .map(|(e, _)| useful.contains(&e.compat))
+            .collect();
 
         // Same extent items (unidentified): perhaps mirrors. Telling needs
-        // the allocations' generations, read only for these.
+        // the allocations' generations, read only for these (unless a
+        // whole-file survey read them).
         let mut alike: HashMap<(Compat, [u8; 32]), Vec<usize>> = HashMap::new();
         for (i, (e, key)) in surveyed.iter().enumerate() {
-            if let Some(key) = key {
-                alike.entry((e.compat, *key)).or_default().push(i);
+            if let Some(key) = key.filter(|_| kept[i]) {
+                alike.entry((e.compat, key)).or_default().push(i);
             }
         }
         let mut mirror_of: HashMap<usize, usize> = HashMap::new();
+        let mut first_of: HashMap<(Compat, [u8; 32]), usize> = HashMap::new();
+        for (i, key) in known.into_iter().filter(|&(i, _)| kept[i]) {
+            let first = *first_of.entry((surveyed[i].0.compat, key)).or_insert(i);
+            if first != i {
+                mirror_of.insert(i, first);
+            }
+        }
         let mut sets: Vec<Vec<usize>> = alike.into_values().filter(|s| s.len() > 1).collect();
         sets.sort();
         for set in sets {
@@ -398,7 +455,7 @@ impl Scanner<'_> {
         }
         let mut entries = Vec::new();
         let mut mirrors: HashMap<walk::FileId, Vec<Entry>> = HashMap::new();
-        for (i, (entry, _)) in surveyed.iter().enumerate() {
+        for (i, (entry, _)) in surveyed.iter().enumerate().filter(|&(i, _)| kept[i]) {
             match mirror_of.get(&i) {
                 None => entries.push(*entry),
                 Some(&usize::MAX) => {}
@@ -424,7 +481,9 @@ impl Scanner<'_> {
         }
         let identity = self.inventory.file(seen.id).identity;
         let block = self.block();
-        let layout = Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block)?;
+        let wait = self.waits_for_writes(seen.id);
+        let layout =
+            Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block, wait)?;
         if super::amplified(&layout, marker.size, block) {
             return Err(Code::Amplified.into());
         }
@@ -460,7 +519,14 @@ impl Scanner<'_> {
     ) -> Result<Layout, Problem> {
         let fd = self.reopen_unchanged(id, marker)?;
         let identity = self.inventory.file(id).identity;
-        let layout = Layout::from_items(fd.as_fd(), identity.subvol, identity.ino, self.block())?;
+        let wait = self.waits_for_writes(id);
+        let layout = Layout::from_items(
+            fd.as_fd(),
+            identity.subvol,
+            identity.ino,
+            self.block(),
+            wait,
+        )?;
         if ContentMarker::of(&sys::statx(fd.as_fd())?) != marker {
             return Err(Code::Changed.into());
         }
@@ -1533,7 +1599,9 @@ impl<'a> Source<'_, 'a> {
         rustix::fs::fadvise(fd, 0, None, Advice::NoReuse).map_err(Problem::from)?;
         let block = u64::from(self.scanner.fs.sectorsize);
         let identity = self.scanner.inventory.file(entry.id).identity;
-        let layout = Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block)?;
+        let wait = self.scanner.waits_for_writes(entry.id);
+        let layout =
+            Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block, wait)?;
         let end = entry.marker.size.next_multiple_of(block);
         let mut spans = Spans { each, span: None };
         let mut out = Vec::new();
