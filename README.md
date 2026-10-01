@@ -1,0 +1,645 @@
+# clarified
+
+Deduplicates identical files, and identical ranges inside files, on one btrfs
+filesystem. It only reports unless you pass `--apply`. Data is shared only
+through the kernel's `FIDEDUPERANGE`, which compares the bytes before it shares
+them, so file contents cannot change.
+
+Status: 0.1.0. The design and its reasoning are in
+[docs/design.md](docs/design.md). The JSONL contract is in
+[src/events/schema.md](src/events/schema.md).
+
+## A first run
+
+The example `/data` has three things in it:
+
+- a `home` subvolume;
+- `snap-before`, a read-only snapshot of `home`. The two `notes*.bin` copies
+  were written after the snapshot was taken;
+- `images`, holding two VM images. `vm2.img` is mostly `vm1.img` shifted by
+  32 MiB.
+
+Report first:
+
+```
+# clarified /data
+clarified 0.1.0 — REPORT ONLY: no dedupe will be applied (pass --apply to dedupe)
+filesystem  1a295120-0719-40b8-a6c3-691a830d2802 (crc32c)
+mode        root: exact reference census; whole-file and partial matching
+matching    equal ranges of 128 KiB or more, at any offset; 1 in 2 blocks indexed (extent-v4, newly pinned)
+scope       /data
+cache       /var/cache/clarified/1a295120-0719-40b8-a6c3-691a830d2802.cache (0 entries)
+subvolume   5      /data
+subvolume   256    /data/home
+subvolume   257    /data/snap-before  read-only: source only
+subvolume   258    /data/images
+
+scanned 14 files, 896 MiB (520 MiB read)
+plan: 3 groups would retire an estimated 264 MiB (260 MiB of file data)
+  /data/images/vm2.img ← /data/images/vm1.img   252 MiB, estimated retirement 256 MiB
+      32 MiB–100 MiB ← 0 B–68 MiB
+      104 MiB–288 MiB ← 72 MiB–256 MiB
+  /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
+not retired; checksums match, but nothing could be retired, so contents were not compared:
+  128 MiB in 4 allocations: also referenced by source-only files (read-only subvolume)
+already shared: 1 set of equal files (40 MiB of copies that take no extra space)
+exit=0
+```
+
+How to read it:
+
+- `A ← B   252 MiB` means 252 MiB of A's data would be shared from B.
+- The indented lines are byte ranges: destination ← source.
+- `1 in 2 blocks indexed` is the sampling rate of partial matching (see
+  [Usage](#usage)).
+- The 128 MiB of duplicates in `home` is left alone because the read-only
+  snapshot also references it. Snapshots are never modified by default, so
+  remapping only the live copies would free nothing.
+
+Then apply:
+
+```
+# clarified --apply /data
+clarified 0.1.0 — APPLYING
+...
+scanned 14 files, 896 MiB (504 MiB read, 12 cache hits)
+plan: 3 groups to retire an estimated 264 MiB (260 MiB of file data)
+...
+done: 3 groups applied, 260 MiB deduped, 264 MiB retired
+```
+
+`--apply` scans and plans again from scratch, because plans are not saved.
+What it applies is what that scan finds, which can differ from an earlier
+report. A second run plans nothing and reads almost nothing, because the
+fingerprints come from the cache:
+
+```
+# clarified /data
+...
+scanned 14 files, 896 MiB (8 cache hits)
+plan: nothing to dedupe
+...
+already shared: 2 sets of equal files (48 MiB of copies that take no extra space)
+```
+
+The plan and results go to stdout. Progress and per-file diagnostics go to
+stderr. `-v` lists every group, every skipped file with its reason, and the
+files behind each summary line.
+
+## Safety model
+
+**File contents never change.** clarified writes no file data. Its only
+modifying operation is `FIDEDUPERANGE`. That call locks both files, compares
+the bytes, and remaps the destination range only if they are equal. Otherwise
+it fails and nothing changes. A bug in hashing, caching or planning can
+therefore cost savings but cannot corrupt data. The same holds if the run is
+interrupted or the machine crashes during apply: every range ends up pointing
+at either its old copy or the new one, and both hold identical bytes.
+
+**Report-only is the default.** Without `--apply`, the only file the tool
+writes is its own cache. Scanning still has side effects, listed below.
+
+**What can be modified.** A *destination* is a file whose data is replaced by
+a reference to equal data elsewhere. A *source* is only read.
+
+| | role | override |
+|---|---|---|
+| file reached by walking your PATHs, on the same mount | source and destination | |
+| file in a read-only subvolume (snapshot) | source only | `--modify-readonly` |
+| file on a read-only mount | source only | |
+| immutable, append-only or fs-verity file | source only | |
+| unprivileged mode: file you neither own nor can write | source only | |
+| two files with different owners | never paired | `--cross-owner` |
+| file whose owner is unmapped (idmapped mount, user namespace) | neither | |
+| NOCOW file (`chattr +C`) | neither | `--include-nocow` |
+| `--exclude`d file or subtree | neither, and never read | |
+| swapfile, file with inline data | neither | |
+| symlink, FIFO, device, socket | never opened or followed | |
+| anything below another mount point | not crossed | |
+
+More rules:
+
+- Subvolume boundaries are crossed.
+- Files bind-mounted into the tree are not admitted.
+- Hardlinks count as one file, so excluding one path excludes all of its
+  links.
+- The tool's own cache and lock files are left out of the walk, but only while
+  the run holds the cache. With `--no-cache`, or while another run holds it,
+  they are ordinary files. Deduping them is still content-safe.
+
+**Owners.** By default a source and its destination always have the same owner.
+Shared extents are visible to each owner (FIEMAP reports them as `SHARED`),
+which would tell a user that someone else holds identical content.
+`--cross-owner` allows such pairs.
+
+**What it never does.** It never deletes or hardlinks files, defragments,
+recompresses, or turns zero-filled data into holes. It never turns holes or
+preallocated space into shared references.
+
+### Side effects worth knowing
+
+These apply to every run, including report-only:
+
+- **Root mode starts with `syncfs`.** This writes back all dirty data on the
+  filesystem, like `sync`, so that recent writes appear in the reference
+  census.
+- **Checksum lookups flush the file.** `BTRFS_IOC_GET_CSUMS` and FIEMAP
+  write back the file's dirty pages first.
+- **Opening a file breaks a write lease on it.** The tool doesn't wait
+  (`O_NONBLOCK`), but the lease holder is notified and must downgrade.
+- **atime.** It is not updated on files the process owns, and root counts as
+  owning everything. An unprivileged run can update atime on other users'
+  files, depending on mount options.
+- **Page cache.** Discovery reads use `POSIX_FADV_NOREUSE`, so they don't
+  evict your working set.
+
+Each successfully deduped destination changes like this:
+
+- mtime and ctime are preserved;
+- `i_version` (the NFS change attribute) is bumped;
+- the inode item is rewritten, so its transid changes, and incremental
+  `btrfs send` and `btrfs subvolume find-new` see the file as changed;
+- writers to either file block on the inode locks while each call (at most
+  16 MiB) is compared;
+- a `btrfs send` running on the destination's subvolume at the same time
+  makes that group fail with `EAGAIN`.
+
+After apply, root mode runs `syncfs` again to observe what was freed. With
+qgroups enabled, each dedupe has an accounting cost, and a qgroup limit can
+refuse it with `EDQUOT`. The status block warns when qgroups are enabled.
+
+**Resources.**
+
+- **Memory.** Partial matching sizes its index from 1/8 of RAM (256 MiB to
+  8 GiB). It does not yet account for cgroup memory limits.
+- **Reads on crc32c and xxhash64.** These are the btrfs default and the other
+  fast checksum, and both can be forged. On them, every candidate range is read
+  on both sides to confirm equality before planning. That is the "520 MiB
+  read" above.
+- **Later runs** reread only files that changed.
+
+## Requirements
+
+- **Linux 7.2 or later**, for `BTRFS_IOC_GET_CSUMS`. The tool checks for it at
+  startup and refuses to run without it.
+- **Root for full features.** In practice the process must be able to use
+  both `CAP_SYS_ADMIN` (tree search, `LOGICAL_INO_V2`) and
+  `CAP_DAC_READ_SEARCH` (`open_by_handle_at`).
+  - Mode is chosen by probing those operations, not by reading the capability
+    set. Root inside a user namespace therefore usually gets unprivileged mode.
+  - The chosen mode is printed first.
+- **Unprivileged `--apply`** needs `XDG_RUNTIME_DIR` set, for its run lock.
+
+Build with `cargo build --release` (the binary lands in
+`target/release/clarified`) or with `nix build`.
+
+## Root and unprivileged modes
+
+| | root | unprivileged |
+|---|---|---|
+| matching | whole files, and equal ranges at any offset | whole files only |
+| knows who references an extent | yes: exact census (`LOGICAL_INO_V2`) | only FIEMAP's `SHARED` flag |
+| destinations | admitted, same owner as the source | same, plus owned or writable by you, with no `SHARED` or preallocated range anywhere in the file |
+| savings | predicted from allocation sizes, then observed | file bytes; freed space unknown |
+| `--filesystem` | yes | no |
+
+Without root, the tool can't see extent boundaries or who else references an
+extent. It dedupes a file only when nothing else shares any of its data. So
+files that are in a snapshot or have been reflinked can't be destinations:
+
+```
+$ clarified /data/home      # as alice, after deduping her own files
+mode        unprivileged: whole-file matching
+            destinations must be owned or writable, with no shared or unwritten ranges
+            (partial matching needs root: allocations can't be observed)
+...
+plan: nothing to dedupe
+already shared: 1 set of equal files (8 MiB of copies that take no extra space)
+not compared: 1 set of same-size files (6 files): every one that may be a destination shares data with other files, so unprivileged mode can't tell what deduping would free
+```
+
+An unprivileged apply ends with `knowledge incomplete: unprivileged mode` and
+exits 0. That is expected: the space it freed can't be observed without root.
+
+## Candidate, deduped, retired
+
+The tool keeps three byte counts apart:
+
+- **candidate**: ranges found equal (by checksum, or read and compared), not
+  yet acted on.
+- **deduped**: ranges the kernel compared and remapped. The tool counts these
+  from its own requests, not from the kernel's `bytes_deduped`, which can
+  overstate.
+- **retired**: disk allocations observed to be gone after apply. This is the
+  space actually freed, and it is known only in root mode.
+
+The tool plans for retirement, not for remapping. It acts on an allocation only
+if it can redirect every reference to that allocation. Remapping one of three
+references to an extent frees nothing and only fragments files, which is why
+the snapshot copies above were left alone.
+
+Retired can exceed deduped. In the example, an earlier 4 MiB overwrite inside
+`vm2.img` had left part of an extent unreferenced but still allocated.
+Retiring that extent freed the dead part too.
+
+Something can still change between plan and apply: a file is rewritten,
+reflinked or snapshotted. So every group is rechecked just before it runs,
+skipped if anything moved, and never counted as savings unless observed.
+
+## Usage
+
+```
+clarified [OPTIONS] PATH...
+```
+
+| option | effect |
+|---|---|
+| `--apply` | perform the dedupe (default: report only) |
+| `--json` | JSONL events on stdout instead of human output |
+| `-v` | list every group and skipped file (human output) |
+| `--exclude PATH` | leave a file or subtree out entirely (repeatable) |
+| `--whole-files` | only whole identical files; no partial matching |
+| `--min-size SIZE` | shortest partial match looked for (default `128K`; a multiple of the block size) |
+| `--filesystem` | the whole filesystem containing the one PATH (root only) |
+| `--modify-readonly` | allow files in read-only subvolumes as destinations |
+| `--cross-owner` | allow pairing files of different owners |
+| `--include-nocow` | include NOCOW files |
+| `--no-cache` | neither read nor write the cache |
+
+Notes on the less obvious flags:
+
+- **`--whole-files`** is the conservative choice where fragmentation matters,
+  such as database or VM image files you rewrite in place. Partial matching
+  remaps ranges inside files. The planner bounds the fragmentation that
+  causes, but doesn't avoid it.
+- **`--min-size`.** A smaller value finds shorter matches, at the cost of more
+  memory and time.
+- **`--include-nocow`.** NOCOW files are left out by default because sharing
+  their data makes later in-place writes copy-on-write, which fragments the
+  file and defeats the point of NOCOW.
+- **`--modify-readonly`** leaves snapshot contents as they are but changes
+  their extents and inode items.
+
+All PATHs must be on one btrfs filesystem. Symlinks in the PATHs you type are
+resolved once. The walk itself never follows symlinks and never crosses mounts.
+
+**Partial matching** runs in root mode unless you pass `--whole-files`. It finds
+equal ranges of at least `--min-size`, at any offset: VM images, container
+layers, appended logs, data repeated within one file. It indexes a
+deterministic sample of block checksums, one in M. The first run picks M from
+the memory budget and the filesystem's used space, then pins it in the cache,
+so later runs sample the same way and converge.
+
+**`--filesystem`** walks every subvolume, including unmounted ones and
+directories hidden under other mounts. It does this through a private copy of
+PATH's mount, so paths are shown from the top-level subvolume as `fs:/…`:
+
+```
+# clarified --filesystem --exclude /mnt/home/db /mnt/home
+scope       entire filesystem of /mnt/home, including unmounted subvolumes
+            (paths start at its top-level subvolume, fs:/)
+            excluded /mnt/home/db
+...
+subvolume   5      fs:/
+subvolume   256    fs:/@home
+subvolume   257    fs:/@srv
+subvolume   258    fs:/@scratch
+...
+plan: 2 groups would retire an estimated 32 MiB (32 MiB of file data)
+  fs:/@scratch/a ← fs:/@home/a   16 MiB, estimated retirement 16 MiB (whole file)
+  fs:/@srv/a ← fs:/@home/a   16 MiB, estimated retirement 16 MiB (whole file)
+```
+
+This option grants authority over the whole filesystem, which is why a plain
+PATH never expands to it. The read-only check uses the flags PATH's mount had
+at startup. A subvolume that is mounted read-only somewhere else is still a
+destination; only read-only subvolumes are protected.
+
+## The cache
+
+| user | file |
+|---|---|
+| root | `/var/cache/clarified/<fs-uuid>.cache` (`/var/cache` must exist) |
+| others | `$XDG_CACHE_HOME/clarified/<fs-uuid>.cache` (default `~/.cache/clarified/`) |
+
+**What it stores:**
+
+- per-file content markers: identity, size, mtime, ctime;
+- block-hash fingerprints;
+- confirmation digests and their key;
+- the pinned sampling policy;
+- ranges the kernel rejected as different.
+
+This saves rereading unchanged files and retrying known mismatches.
+
+**It holds hints only.** It never authorizes anything, and the kernel compare
+makes a wrong entry harmless to data. A wrong entry costs at most a wasted
+compare, a skipped retry, or a missed match. Using a record does not renew
+it. A record that hasn't been derived from the file again within 30 days
+expires.
+
+**Trust check.** The cache contains hashes of other users' files, so its
+directory chain, modes and ownership are checked before every read and write.
+On failure the run warns and continues without the cache.
+
+**When it is skipped.** The run warns, continues without the cache, and leaves
+the file untouched when:
+
+- the file lacks the tool's header;
+- the file is from another format version;
+- the file pins a different sampling policy, for example after an upgrade
+  changed the policy. Until you delete the file, every run goes uncached and
+  M is not pinned.
+
+A second run by the same user while the cache is in use also runs uncached
+(`cache_locked`), so it may also pick a different M.
+
+There is no flag to choose the cache path, so the tool can't be pointed at an
+arbitrary file to overwrite. `--no-cache` disables the cache. To reset it,
+delete the file shown in the status block.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success, including nothing to do |
+| 1 | fatal error, or interrupted |
+| 2 | usage error, e.g. a bad flag, a PATH that doesn't exist or isn't on btrfs, PATHs on two filesystems, `--filesystem` without root |
+| 3 | completed, but some groups failed or were skipped, or coverage was incomplete |
+
+**Coverage is incomplete** when any warning-level diagnostic occurs before
+apply. Common causes:
+
+- `changed`: a file was modified while it was scanned. Expect this on a live
+  filesystem with active writers. A rerun usually clears it.
+- `permission_denied`, `unreadable`, `too_deep`, `unreached_subvolume`.
+- `census_unknown`: the extent's references couldn't be listed completely.
+- the partial-matching caps: `bucket_capped`, `memory_limit`, `work_limit`.
+
+`exclude_unreached` and info-level skips (symlinks, mount points, NOCOW,
+excluded paths) don't count. `run_finished.coverage.reasons` names the causes.
+
+<!-- TODO(user): pending deeds issue "Coverage: distinguish policy limits…"
+     will make cap-only coverage loss `limited` (exit 0). Update this section. -->
+> **TODO:** exit-code change pending. Today a file full of one repeated block,
+> such as an 0xFF-filled image, trips the matcher's caps on every run:
+
+```
+# clarified /data/disks          # one 256 MiB file of 0xFF bytes
+...
+coverage incomplete: partial matching skipped very common content
+knowledge incomplete: coverage incomplete
+exit=3
+```
+
+**Signals.** SIGINT or SIGTERM finishes the current kernel call, verifies what
+was done, saves the cache, reports, and exits 1. A second signal kills the
+process at once. Both are content-safe.
+
+**Concurrent runs.** Two `--apply` runs by the same user on the same
+filesystem exclude each other (`/run/clarified/<uuid>.lock` for root, under
+`$XDG_RUNTIME_DIR` for anyone else): the second fails at once with exit 1.
+Report-only runs take no run lock. Root's and a user's runs don't exclude
+each other, which is still content-safe.
+
+## JSONL for scripts and agents
+
+`--json` writes one JSON object per line to stdout, and nothing else goes to
+stdout. Each object has a `type`. The schema version is in
+`run_started.schema_version`.
+
+**Record order:**
+
+1. `run_started`;
+2. `subvolume` and `progress` records while scanning;
+3. `diagnostic` records for the scan and plan;
+4. every `candidate` (a planned group) and `unretired` (duplicate data the
+   plan leaves alone);
+5. apply only: a `progress` record, perhaps a `run_stopped` diagnostic, then
+   one `operation` per candidate group;
+6. `run_finished`.
+
+**Rules for consumers:**
+
+- **No `run_finished` means the outcome is unknown**, whatever came before.
+  The first recipe below checks for this. The others assume a complete
+  stream.
+- **Errors before the stream starts produce no JSON.** Usage errors, missing
+  kernel support and a held run lock print `clarified: …` on stderr. Always
+  check the exit code. Stderr can also carry a startup warning in `--json`
+  mode.
+- **Branch on `reason` codes, never on `message` text.** The codes are listed
+  in `ReasonCode` in [src/events/mod.rs](src/events/mod.rs). New codes and
+  fields may appear within a schema version.
+- **Paths** are `{"path": …}`, or `{"path_b64": …}` for names that are not
+  valid UTF-8. Use `.path // .path_b64`.
+- **Integers are exact u64.** jq 1.7 or later and Python keep them exact when
+  passing them through. Sums in jq are exact below 2^53 bytes (8 PiB).
+- **Units differ by mode.** `predicted_retired_bytes.basis` is `allocation` in
+  root mode and `logical` (file bytes) in unprivileged mode.
+- **Don't combine the totals.** Never add or subtract candidate, deduped and
+  retired bytes to infer savings.
+
+### Recipes
+
+Save the stream and the exit code first:
+
+```sh
+clarified --json /data > run.jsonl; echo $?
+```
+
+The outputs below come from two runs: the report in [A first run](#a-first-run),
+and an apply on a subvolume whose qgroup limit refuses every dedupe.
+
+**Did the run complete, and is its report complete?**
+
+```sh
+jq -nR '[inputs | fromjson? | select(.type == "run_finished")]
+  | if length == 0 then {completion: "unknown (no run_finished)"}
+    else .[0] | {completion, coverage: .coverage.status, knowledge: .knowledge.status,
+                 why: ((.coverage.reasons // []) + (.knowledge.reasons // []) | unique)}
+    end' run.jsonl
+```
+```json
+{"completion":"completed","coverage":"complete","knowledge":"incomplete","why":["quota"]}
+```
+
+- `completion` is `completed`, `interrupted` or `fatal_error`.
+- An interrupted scan plans nothing, so check `completion` before trusting any
+  total.
+- `knowledge: incomplete` with `why: ["unprivileged"]` is the normal result of
+  an unprivileged apply.
+
+**How much would be freed?** (report-only)
+
+```sh
+jq -n '[inputs | select(.type == "candidate") | .predicted_retired_bytes]
+  | {bytes: (map(.bytes) | add // 0), basis: (map(.basis) | unique)}' run.jsonl
+```
+```json
+{"bytes": 276824064, "basis": ["allocation"]}
+```
+
+With incomplete coverage, this is a lower bound on what a complete run would
+find.
+
+**How much was deduped and freed?** (apply)
+
+```sh
+jq -c 'select(.type == "run_finished") | .totals' run.jsonl
+```
+```json
+{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"groups_failed":3}
+```
+
+- `retired_bytes.status` is `known`; `unknown` (unprivileged, or verification
+  cut short), where `known_bytes` is a lower bound; or `not_applicable`
+  (report-only).
+- `unknown_bytes` counts bytes whose remap is unresolved. A failed call may
+  have remapped part of its range, so these bytes are not zero.
+- `pending_retired_bytes` is freed once the btrfs cleaner finishes dropping
+  deleted subvolumes.
+
+**What failed, and why?**
+
+```sh
+jq -n '[inputs] as $ev
+  | ($ev | map(select(.type == "candidate") | {key: (.group_id | tostring), value: .}) | from_entries) as $cand
+  | $ev[] | select(.type == "operation") | .group_id as $g
+  | .actions[] | select(.outcome != "ok") | .action_id as $a
+  | {group: $g, outcome, reason, errno,
+     destination: ($cand[$g | tostring].actions[] | select(.action_id == $a)
+                   | .destination.file | .path // .path_b64)}' run.jsonl
+```
+```json
+{"group": 1, "outcome": "error", "reason": "quota", "errno": 122, "destination": "/data/q/f3"}
+```
+
+Action outcomes:
+
+| outcome | meaning | example reasons |
+|---|---|---|
+| `different` | the kernel found the bytes unequal (the cause is unknown) | |
+| `skipped` | not attempted | `changed` (the file changed since the scan), `interrupted`, `run_stopped` |
+| `error` | the call failed | `quota`, `send_in_progress`, `no_space`, `io_error` |
+| `partial` | this action remapped some bytes, then stopped | |
+
+On the first non-ok action, the rest of its group is not attempted. Earlier
+actions in the group stay `ok`.
+
+Apply can also stop the whole run, after `ENOSPC`, `EIO` or `EROFS`. You then
+get a `run_stopped` diagnostic and `completion: fatal_error`.
+
+**Which groups succeeded but freed less than predicted?** (root) The usual
+cause is a concurrent reflink or snapshot. This doesn't affect the exit code.
+
+```sh
+jq -n '[inputs] as $ev
+  | ($ev | map(select(.type == "candidate") | {key: (.group_id | tostring), value: .predicted_retired_bytes.bytes}) | from_entries) as $pred
+  | $ev[] | select(.type == "operation" and all(.actions[]; .outcome == "ok"))
+  | select(.retirement.retired_bytes.status == "known"
+           and .retirement.retired_bytes.bytes < $pred[.group_id | tostring])
+  | {group: .group_id, predicted: $pred[.group_id | tostring], retired: .retirement.retired_bytes.bytes}' run.jsonl
+```
+
+**What did the scan skip or warn about?**
+
+```sh
+jq -c 'select(.type == "diagnostic" and .severity != "info")
+  | {reason, severity, count, path: (.file | if . then .path // .path_b64 else null end), message}' run.jsonl
+jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authoritative counts
+```
+
+**What would be shared from where?**
+
+```sh
+jq -r 'select(.type == "candidate") | .actions[]
+  | "\(.destination.file | .path // .path_b64) \(.destination.offset)+\(.destination.length) <- \(.source.file | .path // .path_b64) \(.source.offset)"' run.jsonl
+```
+```
+/data/images/vm2.img 33554432+71303168 <- /data/images/vm1.img 0
+/data/images/vm2.img 109051904+58720256 <- /data/images/vm1.img 75497472
+/data/images/vm2.img 167772160+134217728 <- /data/images/vm1.img 134217728
+/data/home/alice/notes-backup.bin 0+8388608 <- /data/home/alice/notes.bin 0
+```
+
+**Why is duplicate data left alone?**
+
+```sh
+jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
+  | map({reason: .[0].reason, records: length, bytes: (map(.bytes.bytes) | add)})' run.jsonl
+```
+```json
+[{"reason": "already_shared", "records": 1, "bytes": 41943040},
+ {"reason": "source_only", "records": 4, "bytes": 134217728}]
+```
+
+## Known limitations
+
+- **Unprivileged mode is whole-file only.** It skips any destination that
+  shows `SHARED` or preallocated ranges, and it can't observe freed space.
+- **Partial matching is probabilistic.** One block hash in M is sampled. For
+  ordinary data, a match goes unnoticed roughly when none of its distinct
+  blocks was sampled. Crafted content gets no such guarantee. Three limits
+  also bound the work, and each one is reported as a warning (exit 3):
+  - very common content (more than 4096 places, or more than 8 in one file);
+  - the memory budget;
+  - a work budget.
+- **Convergence is conditional.** A second run plans nothing only when the
+  options, the pinned sampling policy and the tree are all unchanged. Even
+  then it is not promised when:
+  - a run lost coverage to the memory budget;
+  - a set of equal ranges is very large (more than 32 copies);
+  - `--no-cache` is set, which retries each known mismatch once per run.
+- **Source choice is greedy, not optimal.** Some retirable allocations can be
+  missed. Some blocks are remapped twice.
+- **Paths are not a security boundary.** Scope is decided when the walk
+  reaches an entry. A file renamed out of scope afterwards stays a candidate.
+  An entry moved into a walked directory, even from an excluded one, can be
+  admitted.
+- **Preflight is not atomic with the ioctl.** Attributes are rechecked just
+  before each group, but can change before the call itself.
+- **Direct-IO writers** can make the tool keep a stale fingerprint.
+
+Concurrent activity costs at most a failed compare or a missed retirement; the
+kernel compare still protects the data. docs/design.md explains each case.
+
+The tool handles one filesystem per run. It has no daemon, watch mode or
+scheduler.
+
+## How it works
+
+```
+walk → classify → fingerprint → nominate → confirm → plan ⟲ → [apply → verify] → report
+```
+
+1. **Walk and classify.** Each entry is pinned with
+   `openat2(O_PATH | O_NOFOLLOW)` and classified with `statx` before anything
+   opens it for I/O.
+2. **Fingerprint.** Each block gets its native btrfs checksum, read from
+   `GET_CSUMS` or computed by reading the data (compressed data, for example).
+3. **Nominate.** Whole files are grouped by block-hash sequence. Partial
+   matches grow from the sampled index.
+4. **Confirm.** Weak-checksum candidates, and every partial match, are read
+   and compared before planning.
+5. **Plan.** This works over a model of allocations and all their references.
+   It replans until nothing changes, and bounds fragmentation.
+6. **Apply.** One group at a time: reopen and recheck every file, then call
+   `FIDEDUPERANGE` in chunks of at most 16 MiB.
+7. **Verify.** Run `syncfs`, then check which allocations are gone.
+
+[docs/design.md](docs/design.md) has the properties, the kernel facts they rest
+on (with source references), and the reasoning behind each rule.
+
+## Development
+
+```
+scripts/check              # fmt, clippy -D warnings, docs, host tests, then VM tests
+scripts/check csums        # extra arguments filter the VM tests
+vm -- CMD ARGS...          # run CMD as root in a disposable KVM guest
+```
+
+The devshell (`nix develop`, or direnv) provides the toolchain and `vm`. The
+guest sees `/nix/store` and the project directory, so host-built binaries run
+unchanged. See the header of [nix/vm/run.sh](nix/vm/run.sh) and
+[AGENTS.md](AGENTS.md).
