@@ -601,8 +601,19 @@ skipped retry.
     overwritten, so a newer tool's pinned policy survives an older one.
   - M4 sections (pinned sampling policy, sampled hashes) require a version bump
     with an explicit migration from v1.
-- **Expiry.** Entries not re-established by a run for 30 days are dropped on
-  save. Loading an entry doesn't refresh it.
+- **Expiry and hint lifetime.**
+  - `last_seen` is the time a run last *derived* a record: it read the file to
+    fingerprint it, or recorded a kernel verdict.
+  - Using a record as a hint never renews it. Records 30 days old or more stop
+    being used as hints at load and are dropped on save, so a wrong hint
+    (including one that wrongly keeps equal files apart, which no kernel
+    verdict would ever correct) lives at most 30 days.
+  - Confirm digests live and die with their fingerprint entry.
+  - Rejections are dated when recorded and never renewed, so a rejected
+    pairing is retried after 30 days.
+- **Save timing.** The cache is saved before any reporting, planning or apply
+  error propagates. A broken output pipe therefore doesn't discard a scan's
+  fingerprints or an apply's rejections.
 - **Own files.** This filesystem's cache file and cache lock take neither
   role, but only when this run holds the cache. Caches of other filesystems in
   the same directory are not excluded. Under `--no-cache`, or when another run holds
