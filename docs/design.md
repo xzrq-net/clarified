@@ -603,8 +603,9 @@ skipped retry.
     with an explicit migration from v1.
 - **Expiry.** Entries not re-established by a run for 30 days are dropped on
   save. Loading an entry doesn't refresh it.
-- **Own files.** The cache's files (and its lock) take neither role, but only
-  when this run holds the cache. Under `--no-cache`, or when another run holds
+- **Own files.** This filesystem's cache file and cache lock take neither
+  role, but only when this run holds the cache. Caches of other filesystems in
+  the same directory are not excluded. Under `--no-cache`, or when another run holds
   the lock, they can't be identified reliably. Deduping them is content-safe.
 
 ## CLI
