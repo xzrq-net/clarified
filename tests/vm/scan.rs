@@ -1356,5 +1356,15 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     let sampling = s.scan.sampling.as_ref().unwrap();
     assert_eq!(sampling.star_classes, 1);
     assert_eq!(s.scan.model.equal.len(), 1);
-    s.plan();
+    // The reflinked copies' allocation is retired onto one of the others.
+    let mut reflinks: Vec<String> = (0..32).map(|i| format!("hub{i}")).collect();
+    reflinks.push("hub".into());
+    reflinks.sort();
+    let planned = s.planned();
+    let retires_reflinks = |g: &Vec<(String, String)>| {
+        let mut dsts: Vec<String> = g.iter().map(|(d, _)| d.clone()).collect();
+        dsts.sort();
+        dsts == reflinks && g.iter().all(|(_, src)| src.starts_with('f'))
+    };
+    assert!(planned.iter().any(retires_reflinks), "{planned:?}");
 }

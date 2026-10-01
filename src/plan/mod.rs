@@ -78,9 +78,9 @@ mod round;
 mod state;
 
 pub use model::{
-    Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun, Extent,
-    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role, Shortfall,
-    Unretired,
+    ALL_PAIRS_MAX, Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun,
+    Extent, ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role,
+    Shortfall, Unretired,
 };
 pub use state::ModelError;
 

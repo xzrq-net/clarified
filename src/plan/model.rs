@@ -147,15 +147,22 @@ pub struct FilePos {
 /// a run in which every member ends at its file's EOF may have any length.
 /// Every range lies within EOF. Members are distinct; ranges of one file may
 /// overlap. Every two members are planned as equal, except that a run of
-/// more than 16 members is planned as a star around one hub member, so the
-/// planner's work stays linear in the run's size: the member most likely to
-/// stay (holding data no round can retire, then the most written data, then
-/// the most efficient allocation), independent of member and file order.
+/// more than [`ALL_PAIRS_MAX`] members is planned as two stars, so the
+/// planner's work stays linear in the run's size. Their hubs are the member
+/// most likely to stay (usable as a source, holding data no round can
+/// retire, then the most written data, then the most efficient allocation)
+/// and the best member sharing no allocation with it, so that copies of the
+/// first hub's allocation have a source too. Both choices are independent
+/// of member and file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqualRun {
     pub members: Vec<FilePos>,
     pub len: u64,
 }
+
+/// Runs of at most this many members are planned all-pairs; larger ones as
+/// stars ([`EqualRun`]).
+pub const ALL_PAIRS_MAX: usize = 16;
 
 /// Two equally long file ranges `a` and `b` found different, with the same
 /// shape rules as [`EqualRun`].

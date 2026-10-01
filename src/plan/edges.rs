@@ -8,8 +8,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fragmentation;
-use super::model::{Diagnostic, ExtentKind, FilePos, Model};
-use super::state::FileState;
+use super::model::{ALL_PAIRS_MAX, Diagnostic, ExtentKind, FilePos, Model};
+use super::state::{FileState, Seg};
 
 /// Blocks `start..end` of the file this edge belongs to have the same content
 /// as blocks `src_start..` of file `src`.
@@ -92,10 +92,6 @@ impl EdgeIndex {
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
-/// Runs with at most this many members relate every pair of members; larger
-/// ones are planned as a star around one hub, so edges stay linear.
-const CLIQUE_MAX: usize = 16;
-
 /// Builds every file's edges. `dropped` files take part in nothing; malformed
 /// runs and rejections are reported in `diags`. `keep` ranks allocations for
 /// choosing a star's hub (see `build::keep_rank`).
@@ -121,7 +117,7 @@ pub(super) fn build(
             .map(|m| (m.file.0, m.offset / bs))
             .collect();
         members.sort();
-        if members.len() <= CLIQUE_MAX {
+        if members.len() <= ALL_PAIRS_MAX {
             for (i, &a) in members.iter().enumerate() {
                 for &b in &members[i + 1..] {
                     add_both_directions(&mut equal, a, b, n);
@@ -129,11 +125,23 @@ pub(super) fn build(
             }
             continue;
         }
-        let hub = (members.iter().copied())
-            .max_by_key(|&m| hub_key(bs, files, keep, m, n))
-            .expect("more than CLIQUE_MAX members");
-        for &m in members.iter().filter(|&&m| m != hub) {
-            add_both_directions(&mut equal, hub, m, n);
+        // A star around the best hub, plus a second star around the best
+        // member sharing no allocation with it: copies of the hub's own
+        // allocation (reflinks of it) can't take the hub as a source, and
+        // this gives them one.
+        let best = |candidates: &mut dyn Iterator<Item = (usize, u64)>| {
+            candidates.max_by_key(|&m| hub_key(bs, files, keep, m, n))
+        };
+        let hub = best(&mut members.iter().copied()).expect("more than ALL_PAIRS_MAX members");
+        let hub_allocs: BTreeSet<usize> = written(files, hub, n).map(|s| s.alloc).collect();
+        let disjoint =
+            |&m: &(usize, u64)| written(files, m, n).all(|s| !hub_allocs.contains(&s.alloc));
+        let second = best(&mut members.iter().copied().filter(disjoint));
+        // (The hub-second pair is added twice; edges are merged anyway.)
+        for h in std::iter::once(hub).chain(second) {
+            for &m in members.iter().filter(|&&m| m != h) {
+                add_both_directions(&mut equal, h, m, n);
+            }
         }
     }
 
@@ -224,8 +232,8 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
 }
 
 /// How good a star's hub member `(file, start)` of an `n`-block run is,
-/// larger is better. Every other member can only take sources from the hub,
-/// so the hub should be a usable copy that stays: first one in few enough
+/// larger is better. Other members can only take sources from the hubs, so
+/// a hub should be a usable copy that stays: first one in few enough
 /// pieces that the fragmentation bound accepts it as a source for a
 /// contiguous destination, then the most written blocks in allocations no
 /// round can retire (source-only, census-pinned), then the most written
@@ -240,13 +248,8 @@ fn hub_key(
     n: u64,
 ) -> (bool, u64, u64, usize, Reverse<(usize, u64)>) {
     let end = start + n;
-    let segs = &files[f].segs;
-    let first = segs.partition_point(|s| s.end() <= start);
-    let written = (segs[first..].iter())
-        .take_while(|s| s.start < end)
-        .filter(|s| s.kind == ExtentKind::Data);
     let (mut pieces, mut pinned, mut data, mut rank) = (0, 0, 0, None);
-    for s in written {
+    for s in written(files, (f, start), n) {
         let blocks = s.end().min(end) - s.start.max(start);
         pieces += 1;
         data += blocks;
@@ -257,6 +260,15 @@ fn hub_key(
     }
     let usable = fragmentation::acceptable(bs, n, 1, pieces);
     (usable, pinned, data, rank.unwrap_or(0), Reverse((f, start)))
+}
+
+/// The written-data segments over blocks `start..start + n` of file `f`.
+fn written(files: &[FileState], (f, start): (usize, u64), n: u64) -> impl Iterator<Item = &Seg> {
+    let segs = &files[f].segs;
+    let first = segs.partition_point(|s| s.end() <= start);
+    (segs[first..].iter())
+        .take_while(move |s| s.start < start + n)
+        .filter(|s| s.kind == ExtentKind::Data)
 }
 
 /// Merges overlapping and touching half-open intervals.

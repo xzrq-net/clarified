@@ -1039,3 +1039,27 @@ fn large_class_hub_is_a_usable_copy_that_stays() {
             .all(|g| g.actions.iter().all(|a| a.src_alloc == source))
     );
 }
+
+#[test]
+fn reflinks_of_the_hub_still_get_a_source() {
+    // One range in 33 reflinked copies (allocation `a`, which serves them all
+    // and so is the best hub) and in 72 files that each hold it in their own
+    // allocation followed by data of their own: one run of 105 members.
+    // Copies of `a` can't take the hub as a source; the second hub, which
+    // shares no allocation with it, serves them, and `a` is retired.
+    let mut w = World::default();
+    let a = w.plain(&[5, 6]);
+    let mut starts = Vec::new();
+    for _ in 0..33 {
+        starts.push((w.rw(2, &[data(0, 2, a, 0)]), 0));
+    }
+    for i in 0..72 {
+        let own = w.plain(&[5, 6, 100 + i]);
+        starts.push((w.rw(3, &[data(0, 3, own, 0)]), 0));
+    }
+    w.run(&starts, 2);
+    let p = plan(&w.model()).unwrap();
+    crate::sim::simulate(&w, &p).unwrap();
+    assert_eq!(retired(&p), [(0, a.0)], "{:#?}", p.unretired);
+    assert_eq!(p.groups[0].actions.len(), 33);
+}

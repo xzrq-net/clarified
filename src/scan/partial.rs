@@ -70,8 +70,8 @@ const WINDOWS: usize = 4096;
 /// Blocks hashed per step while streaming a file.
 const STREAM_CHUNK: u64 = 4096;
 /// Runs of up to this many members the planner plans all-pairs; larger ones
-/// as a star (`CLIQUE_MAX` in src/plan/edges.rs, which isn't public).
-const PLANNER_ALL_PAIRS: usize = 16;
+/// as stars.
+const PLANNER_ALL_PAIRS: usize = crate::plan::ALL_PAIRS_MAX;
 /// Classes of up to this many groups of copies referencing distinct bytes
 /// get pairwise runs, beyond it one run, a star ([`runs_of`]).
 const PAIRWISE_GROUPS: usize = 32;
