@@ -951,7 +951,13 @@ impl<O: Write, E: Write> Human<O, E> {
                 location,
                 reason: code,
             } => {
-                write!(self.stdout, "cache       unavailable ({})", reason(*code))?;
+                // A bare "io error" says nothing; the warning below names the
+                // path and errno.
+                let why = match code {
+                    ReasonCode::IoError => "see the warning below".to_owned(),
+                    _ => reason(*code),
+                };
+                write!(self.stdout, "cache       unavailable ({why})")?;
                 if let Some(path) = location {
                     write!(self.stdout, ": {path}")?;
                 }
