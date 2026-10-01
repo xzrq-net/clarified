@@ -17,3 +17,5 @@ From the walker (32ake7):
   `strace -e openat,openat2,open_by_handle_at` in the VM and check the flags
   used on special paths, or a BPF LSM `file_open` probe.
 - Write-lease scenario is covered (`write_leases_do_not_stall_the_walk`).
+
+Closed: Hardening tests, README, acceptance passes done.

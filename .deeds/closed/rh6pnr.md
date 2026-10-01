@@ -25,3 +25,5 @@ User's words and decisions (2026-09-30 design round):
   it borderline; get GPT's second opinion on it and on the overall feature set.
 
 Design: docs/design.md.
+
+Closed: M1–M5 complete; see README.md and docs/design.md. Reopen for follow-ups.
