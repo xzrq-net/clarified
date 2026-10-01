@@ -1,13 +1,15 @@
-//! Wire format v3. All integers are little endian, with no implicit padding.
+//! Wire format v4. All integers are little endian, with no implicit padding.
 //!
 //! Header (80 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, confirm_key[32]. Exactly four sections follow, in
+//! total_file_bytes:u64, confirm_key[32]. Exactly seven sections follow, in
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
 //! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
 //! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
-//! rev 1: the pinned sampling policy, zero or one 24-byte record. Section 5
-//! rev 1: range confirmation digests, 108 bytes/record. Trailer: BLAKE3 of
-//! every preceding byte.
+//! rev 1: the pinned sampling policy, zero or one 24-byte record. Section 4
+//! rev 1: per-file block hash entries, 78 bytes/record. Section 5 rev 1:
+//! range confirmation digests, 108 bytes/record. Section 6 rev 1: block
+//! hash spans, 16 bytes/record. Section 7 rev 1: block hash csums, one byte
+//! per record. Trailer: BLAKE3 of every preceding byte.
 //!
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
 //! mtime:(sec:i64,nsec:u32), ctime:(sec:i64,nsec:u32). Fingerprint record:
@@ -23,13 +25,21 @@
 //! identity, marker, offset:u64, len:u64, digest[32]: scan's confirmation
 //! digest of that range (keyed under confirm_key on a weak csum, of its
 //! native block hashes on a strong one; the cache's filesystem fixes which).
+//! Block hash entry: last_seen:u64, identity, marker, nodatasum:u8 (0/1),
+//! width:u8 (csum bytes: 4, 8 or 32), span_count:u64, block_count:u64.
+//! Its spans (first_block:u64, count:u64; sorted, disjoint, nonempty) and
+//! then its csums (width bytes per block, in span order) follow those of
+//! the entries before it in sections 6 and 7, which hold exactly all of
+//! them: [`crate::scan::BlockHashes`], the native csums of the blocks scan
+//! could only hash by reading.
 //!
-//! Older versions are read explicitly. Version 1 is version 3 without
-//! sections 3 and 5, version 2 without section 5: no policy pinned yet, no
-//! range digests. Every save writes version 3; that is the migration.
-//! Section ID 4 (per-file samples) stays reserved. Adding it, changing a
-//! field/domain/expiry semantics, or changing scan's fingerprint or
-//! confirmation domain requires a file-version bump.
+//! Older versions are read explicitly. Version 1 is version 2 without
+//! section 3, version 2 version 3 without section 5, version 3 version 4
+//! without sections 4, 6 and 7: no policy pinned yet, no range digests, no
+//! block hashes. Every save writes version 4; that is the migration.
+//! Changing a field/domain/expiry semantics, or changing scan's
+//! fingerprint, confirmation or block hash domain, requires a file-version
+//! bump.
 //!
 //! A pinned policy of an older algorithm version (or of this version with
 //! other caps, which a build that forgot to bump the version wrote) is read
@@ -42,16 +52,17 @@
 //! Validate the byte budget and exact section lengths before allocating.
 
 use super::{
-    Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport, Seen,
+    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport,
+    Seen,
 };
 use crate::apply::Rejection;
 use crate::extent::{self, SamplingPolicy};
-use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
+use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::Timestamp;
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
@@ -59,7 +70,9 @@ const FINGERPRINT: usize = 126;
 const REJECTION: usize = 136;
 const SAMPLING: usize = 24;
 const RANGE: usize = 108;
-const OVERHEAD: usize = HEADER + 4 * SECTION + TRAILER;
+const HASHES: usize = 78;
+const SPAN: usize = 16;
+const OVERHEAD: usize = HEADER + 7 * SECTION + TRAILER;
 
 /// The section kinds of each version this build reads, in order.
 fn sections_of(version: u32) -> Option<&'static [u32]> {
@@ -67,6 +80,7 @@ fn sections_of(version: u32) -> Option<&'static [u32]> {
         1 => Some(&[1, 2]),
         2 => Some(&[1, 2, 3]),
         3 => Some(&[1, 2, 3, 5]),
+        4 => Some(&[1, 2, 3, 4, 5, 6, 7]),
         _ => None,
     }
 }
@@ -228,6 +242,30 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
             _ => return Err(corrupt("sampling policy count")),
         }
     }
+    // Versions 1 to 3 had no block hashes: read their entries now, their
+    // spans and csums after the range digests.
+    let mut entries = Vec::new();
+    if version >= 4 {
+        let (mut records, count) = r.section(4, HASHES)?;
+        entries.reserve_exact(count);
+        for _ in 0..count {
+            let last_seen = records.u64()?;
+            let identity = records.identity()?;
+            let marker = records.marker()?;
+            let nodatasum = match records.array::<1>()?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt("nodatasum boolean")),
+            };
+            let width = records.array::<1>()?[0];
+            let spans = records.u64()?;
+            let blocks = records.u64()?;
+            if !valid_marker(marker) {
+                return Err(corrupt("block hashes marker"));
+            }
+            entries.push((last_seen, identity, marker, nodatasum, width, spans, blocks));
+        }
+    }
     // Versions 1 and 2 had no range digests.
     let mut ranges = Vec::new();
     if version >= 3 {
@@ -246,6 +284,40 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
             ranges.push(Seen { last_seen, value });
         }
     }
+    let mut hashes = Vec::new();
+    if version >= 4 {
+        let (mut spans, span_count) = r.section(6, SPAN)?;
+        let (mut csums, csum_bytes) = r.section(7, 1)?;
+        let (mut spans_left, mut bytes_left) = (span_count as u64, csum_bytes as u64);
+        hashes.reserve_exact(entries.len());
+        for (last_seen, identity, marker, nodatasum, width, span_n, blocks) in entries {
+            let bytes = blocks
+                .checked_mul(u64::from(width))
+                .filter(|&b| b <= bytes_left && span_n <= spans_left)
+                .ok_or_else(|| corrupt("block hashes length"))?;
+            (spans_left, bytes_left) = (spans_left - span_n, bytes_left - bytes);
+            let mut list = Vec::with_capacity(span_n as usize);
+            for _ in 0..span_n {
+                list.push((spans.u64()?, spans.u64()?));
+            }
+            let blob = csums.take_usize(bytes)?.to_vec();
+            let value = BlockHashes::from_parts(list, blob, width)
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| corrupt("block hashes spans"))?;
+            hashes.push(Seen {
+                last_seen,
+                value: FileHashes {
+                    identity,
+                    marker,
+                    nodatasum,
+                    hashes: value,
+                },
+            });
+        }
+        if spans_left != 0 || bytes_left != 0 {
+            return Err(corrupt("block hashes length"));
+        }
+    }
     if !r.0.is_empty() {
         return Err(corrupt("trailing data"));
     }
@@ -256,13 +328,14 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
         fingerprints,
         rejections,
         ranges,
+        hashes,
     })
 }
 
 /// Normalize in place, then evict oldest-first across the record types. A
-/// tie evicts fingerprints, then range digests, before rejections,
-/// preserving retry suppression. Sorting only occurs on overflow and uses
-/// no proportional scratch allocation.
+/// tie evicts block hashes, fingerprints, then range digests, before
+/// rejections, preserving retry suppression. Sorting only occurs on
+/// overflow and uses no proportional scratch allocation.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     assert!((OVERHEAD + SAMPLING..=MAX_FILE_BYTES).contains(&limit));
     let mut report = SaveReport::default();
@@ -275,18 +348,26 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     prune(&mut data.ranges, now, &mut report, |r| {
         check_range(r).is_ok()
     });
+    prune(&mut data.hashes, now, &mut report, |h| {
+        valid_marker(h.marker) && !h.hashes.is_empty()
+    });
     let mut size = encoded_size(data);
     if size > limit as u128 {
+        data.hashes.sort_unstable_by_key(|v| v.last_seen);
         data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
         data.ranges.sort_unstable_by_key(|v| v.last_seen);
         data.rejections.sort_unstable_by_key(|v| v.last_seen);
-        let (mut nf, mut ng, mut nr) = (0, 0, 0);
+        let (mut nh, mut nf, mut ng, mut nr) = (0, 0, 0, 0);
         while size > limit as u128 {
             let age = |seen: Option<u64>| seen.unwrap_or(u64::MAX);
+            let h = age(data.hashes.get(nh).map(|v| v.last_seen));
             let f = age(data.fingerprints.get(nf).map(|v| v.last_seen));
             let g = age(data.ranges.get(ng).map(|v| v.last_seen));
             let r = age(data.rejections.get(nr).map(|v| v.last_seen));
-            if nf < data.fingerprints.len() && f <= g && f <= r {
+            if nh < data.hashes.len() && h <= f && h <= g && h <= r {
+                size -= hashes_size(&data.hashes[nh].value);
+                nh += 1;
+            } else if nf < data.fingerprints.len() && f <= g && f <= r {
                 nf += 1;
                 size -= FINGERPRINT as u128;
             } else if ng < data.ranges.len() && g <= r {
@@ -297,12 +378,18 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
                 size -= REJECTION as u128;
             }
         }
+        data.hashes.drain(..nh);
         data.fingerprints.drain(..nf);
         data.ranges.drain(..ng);
         data.rejections.drain(..nr);
-        report.evicted = nf + ng + nr;
+        report.evicted = nh + nf + ng + nr;
     }
     report
+}
+
+/// Encoded bytes of one file's block hashes: its entry, spans and csums.
+fn hashes_size(h: &FileHashes) -> u128 {
+    (HASHES + h.hashes.spans().len() * SPAN + h.hashes.csums().len()) as u128
 }
 
 fn prune<T>(
@@ -331,6 +418,11 @@ fn encoded_size(data: &Data) -> u128 {
         + data.fingerprints.len() as u128 * FINGERPRINT as u128
         + data.rejections.len() as u128 * REJECTION as u128
         + data.ranges.len() as u128 * RANGE as u128
+        + data
+            .hashes
+            .iter()
+            .map(|h| hashes_size(&h.value))
+            .sum::<u128>()
 }
 
 /// Only called on the data just returned by prepare, under an exclusive borrow.
@@ -341,7 +433,7 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
-    w.u32(4);
+    w.u32(7);
     w.0.extend(fsid);
     w.u64(size as u64);
     w.0.extend(data.confirm_key.0);
@@ -380,6 +472,18 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
             w.u32(cap);
         }
     }
+    w.section(4, data.hashes.len(), HASHES);
+    for entry in &data.hashes {
+        let v = &entry.value;
+        w.u64(entry.last_seen);
+        w.identity(v.identity);
+        w.marker(v.marker);
+        w.0.push(u8::from(v.nodatasum));
+        w.0.push(v.hashes.width());
+        w.u64(v.hashes.spans().len() as u64);
+        let width = u64::from(v.hashes.width());
+        w.u64(v.hashes.csums().len() as u64 / width.max(1));
+    }
     w.section(5, data.ranges.len(), RANGE);
     for entry in &data.ranges {
         let v = entry.value;
@@ -389,6 +493,27 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
         w.u64(v.offset);
         w.u64(v.len);
         w.0.extend(v.digest.0);
+    }
+    let spans: usize = data
+        .hashes
+        .iter()
+        .map(|h| h.value.hashes.spans().len())
+        .sum();
+    w.section(6, spans, SPAN);
+    for entry in &data.hashes {
+        for &(start, count) in entry.value.hashes.spans() {
+            w.u64(start);
+            w.u64(count);
+        }
+    }
+    let csums: usize = data
+        .hashes
+        .iter()
+        .map(|h| h.value.hashes.csums().len())
+        .sum();
+    w.section(7, csums, 1);
+    for entry in &data.hashes {
+        w.0.extend(entry.value.hashes.csums());
     }
     w.0.extend(*blake3::hash(&w.0).as_bytes());
     debug_assert_eq!(w.0.len(), size);

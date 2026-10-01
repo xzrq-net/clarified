@@ -1,4 +1,5 @@
 use super::*;
+use crate::csum::Checksum;
 use proptest::prelude::*;
 
 const FSID: [u8; 16] = [0x35; 16];
@@ -51,6 +52,7 @@ fn example() -> Data {
             },
         }],
         ranges: Vec::new(),
+        hashes: Vec::new(),
     }
 }
 
@@ -91,12 +93,12 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 494);
+    assert_eq!(bytes.len(), 566);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[3, 0, 0, 0, 4, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[4, 0, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID);
-    assert_eq!(&bytes[40..48], &494u64.to_le_bytes());
+    assert_eq!(&bytes[40..48], &566u64.to_le_bytes());
     assert_eq!(&bytes[48..80], &[0x42; 32]);
     // One 126-byte fingerprint: explicit identity and signed timestamp bytes.
     assert_eq!(&bytes[80..88], &[1, 0, 0, 0, 1, 0, 0, 0]);
@@ -121,25 +123,27 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(&bytes[430..434], &8u32.to_le_bytes());
     assert_eq!(&bytes[434..438], &16u32.to_le_bytes());
     // No range digests.
-    assert_eq!(&bytes[438..446], &[5, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[446..462], &[0; 16]);
+    for (at, kind) in [(438, 4u8), (462, 5), (486, 6), (510, 7)] {
+        assert_eq!(&bytes[at..at + 8], &[kind, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&bytes[at + 8..at + 24], &[0; 16]);
+    }
 }
 
 #[test]
 fn cache_range_digests_roundtrip_and_are_checked() {
     let data = with_range();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 494 + RANGE);
+    assert_eq!(bytes.len(), 566 + RANGE);
     assert_eq!(decode(&bytes, FSID), Ok(data));
-    assert_eq!(&bytes[446..454], &108u64.to_le_bytes());
-    assert_eq!(&bytes[454..462], &1u64.to_le_bytes());
-    assert_eq!(&bytes[522..530], &4096u64.to_le_bytes());
-    assert_eq!(&bytes[530..538], &4097u64.to_le_bytes());
-    assert_eq!(&bytes[538..570], &[0xef; 32]);
+    assert_eq!(&bytes[470..478], &108u64.to_le_bytes());
+    assert_eq!(&bytes[478..486], &1u64.to_le_bytes());
+    assert_eq!(&bytes[546..554], &4096u64.to_le_bytes());
+    assert_eq!(&bytes[554..562], &4097u64.to_le_bytes());
+    assert_eq!(&bytes[562..594], &[0xef; 32]);
     for (offset, value) in [
-        (530, 0u64),     // empty
-        (522, u64::MAX), // overflowing
-        (522, 8192),     // past the marker's size
+        (554, 0u64),     // empty
+        (546, u64::MAX), // overflowing
+        (546, 8192),     // past the marker's size
     ] {
         assert!(
             matches!(
@@ -151,18 +155,100 @@ fn cache_range_digests_roundtrip_and_are_checked() {
     }
 }
 
+/// `data` with block hashes of two files: one span of two blocks, and two
+/// spans.
+fn with_hashes(mut data: Data) -> Data {
+    let fingerprint = data.fingerprints[0].value;
+    for (ino, blocks) in [(42u64, &[5u64, 6][..]), (44, &[0, 2, 3][..])] {
+        let mut hashes = BlockHashes::default();
+        for &block in blocks {
+            hashes.push(block, Checksum::from_stored(&[block as u8 + 1; 4]));
+        }
+        data.hashes.push(Seen {
+            last_seen: NOW,
+            value: FileHashes {
+                identity: Identity {
+                    ino,
+                    ..fingerprint.identity
+                },
+                marker: fingerprint.fingerprint.marker,
+                nodatasum: ino == 44,
+                hashes,
+            },
+        });
+    }
+    data
+}
+
+#[test]
+fn cache_block_hashes_roundtrip_are_checked_and_evicted_by_size() {
+    let data = with_hashes(example());
+    let bytes = encoded(&data);
+    // Two entries, three spans, five csums.
+    assert_eq!(bytes.len(), 566 + 2 * HASHES + 3 * SPAN + 5 * 4);
+    assert_eq!(decode(&bytes, FSID), Ok(data.clone()));
+    // The first entry: identity, marker, nodatasum, width, spans, blocks.
+    assert_eq!(&bytes[446..454], &(2 * HASHES as u64).to_le_bytes());
+    let entry = 462;
+    assert_eq!(&bytes[entry + 8..entry + 16], &256u64.to_le_bytes());
+    assert_eq!(&bytes[entry + 16..entry + 24], &42u64.to_le_bytes());
+    assert_eq!(&bytes[entry + 60..entry + 62], &[0, 4]);
+    assert_eq!(&bytes[entry + 62..entry + 70], &1u64.to_le_bytes());
+    assert_eq!(&bytes[entry + 70..entry + 78], &2u64.to_le_bytes());
+    let second = entry + HASHES;
+    for (offset, value) in [
+        (second + 60, 2u8), // nodatasum boolean
+        (second + 61, 5),   // unsupported width
+        (second + 62, 3),   // more spans than held
+        (second + 70, 9),   // more blocks than held
+    ] {
+        assert!(
+            matches!(
+                decode(&change(&bytes, offset, &[value]), FSID),
+                Err(Invalid::Corrupt(_))
+            ),
+            "{offset}"
+        );
+    }
+    // Spans: overlapping or empty ones are corrupt.
+    // Section 4's entries, section 5's header, section 6's header.
+    let first_span = 462 + 2 * HASHES + SECTION + SECTION;
+    assert_eq!(
+        &bytes[first_span..first_span + 16],
+        &[5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let overlapping = change(&bytes, first_span + 2 * SPAN, &0u64.to_le_bytes());
+    assert!(matches!(
+        decode(&overlapping, FSID),
+        Err(Invalid::Corrupt(_))
+    ));
+    // Evicted oldest first, whole: entry, spans and csums.
+    let mut data = data;
+    data.hashes[0].last_seen = NOW - 1;
+    let full = encoded_size(&data) as usize;
+    let report = prepare(&mut data, NOW, full - 1);
+    assert_eq!(report.evicted, 1);
+    assert_eq!(data.hashes.len(), 1);
+    assert_eq!(data.hashes[0].value.identity.ino, 44);
+    assert_eq!(encode(&data, FSID).len(), full - (HASHES + SPAN + 2 * 4));
+}
+
 /// An older version: the same records, without the sections it didn't
 /// have (1: policy and range digests; 2: range digests), resealed.
-fn downgrade(v3: &[u8], version: u32) -> Vec<u8> {
-    let keep = if version == 1 { 2 } else { 3 };
-    let mut end = HEADER;
-    for _ in 0..keep {
-        let len = u64::from_le_bytes(v3[end + 8..end + 16].try_into().unwrap());
-        end += SECTION + len as usize;
+fn downgrade(v4: &[u8], version: u32) -> Vec<u8> {
+    let keep = sections_of(version).unwrap();
+    let mut old = v4[..HEADER].to_vec();
+    let mut at = HEADER;
+    while at < v4.len() - TRAILER {
+        let kind = u32::from_le_bytes(v4[at..at + 4].try_into().unwrap());
+        let len = u64::from_le_bytes(v4[at + 8..at + 16].try_into().unwrap()) as usize;
+        if keep.contains(&kind) {
+            old.extend(&v4[at..at + SECTION + len]);
+        }
+        at += SECTION + len;
     }
-    let mut old = v3[..end].to_vec();
     old[16..20].copy_from_slice(&version.to_le_bytes());
-    old[20..24].copy_from_slice(&(keep as u32).to_le_bytes());
+    old[20..24].copy_from_slice(&(keep.len() as u32).to_le_bytes());
     let len = (old.len() + TRAILER) as u64;
     old[40..48].copy_from_slice(&len.to_le_bytes());
     old.extend([0; TRAILER]);
@@ -181,18 +267,23 @@ fn cache_version_1_is_migrated_with_no_policy_pinned() {
     assert_eq!(inspect(&v1, FSID).unwrap().0, 1);
     let read = decode(&v1, FSID).unwrap();
     assert_eq!(read, data);
-    // Saved again, it is version 3 (with whatever policy the run pinned).
+    // Saved again, it is version 4 (with whatever policy the run pinned).
     let pinned = Data {
         sampling: Some(SamplingPolicy::new(1).unwrap()),
         ..read
     };
-    let v3 = encoded(&pinned);
-    assert_eq!(&v3[16..20], &3u32.to_le_bytes());
-    assert_eq!(decode(&v3, FSID), Ok(pinned));
-    // Version 2: the policy, no range digests.
-    let v2 = downgrade(&encoded(&with_range()), 2);
+    let v4 = encoded(&pinned);
+    assert_eq!(&v4[16..20], &4u32.to_le_bytes());
+    assert_eq!(decode(&v4, FSID), Ok(pinned));
+    // Version 2: the policy, no range digests; version 3: those, no block
+    // hashes.
+    let full = with_hashes(with_range());
+    let v2 = downgrade(&encoded(&full), 2);
     assert_eq!(v2.len(), 470);
     assert_eq!(decode(&v2, FSID), Ok(example()));
+    let v3 = downgrade(&encoded(&full), 3);
+    assert_eq!(v3.len(), 494 + RANGE);
+    assert_eq!(decode(&v3, FSID), Ok(with_range()));
     // Version 1 never had section 3: one there is unknown, not a policy.
     let mut with_policy = encoded(&example());
     with_policy[16..24].copy_from_slice(&[1, 0, 0, 0, 4, 0, 0, 0]);
@@ -229,14 +320,14 @@ fn cache_empty_format_and_expiry() {
         ..example()
     };
     let empty = encoded(&empty_data);
-    assert_eq!(empty.len(), 232);
+    assert_eq!(empty.len(), 304);
     assert_eq!(decode(&empty, FSID).unwrap(), empty_data);
     let unpinned = Data {
         sampling: None,
         ..empty_data
     };
     let bare = encoded(&unpinned);
-    assert_eq!(bare.len(), 208);
+    assert_eq!(bare.len(), 280);
     assert_eq!(decode(&bare, FSID).unwrap(), unpinned);
     let mut data = example();
     let entry = data.fingerprints[0];
@@ -341,13 +432,13 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 fn cache_unknown_versions_sections_and_filesystems() {
     let bytes = encoded(&example());
     assert_eq!(
-        decode(&change(&bytes, 16, &4u32.to_le_bytes()), FSID),
-        Err(Invalid::Version(4))
+        decode(&change(&bytes, 16, &5u32.to_le_bytes()), FSID),
+        Err(Invalid::Version(5))
     );
     assert_eq!(
-        decode(&change(&bytes, 80, &4u32.to_le_bytes()), FSID),
+        decode(&change(&bytes, 80, &8u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
-            kind: 4,
+            kind: 8,
             version: 1
         })
     );

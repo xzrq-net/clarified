@@ -500,7 +500,8 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
             .saturating_add(stats.extent_bytes_read),
         cache_hits: stats
             .fingerprint_cache_hits
-            .saturating_add(stats.confirm_cache_hits),
+            .saturating_add(stats.confirm_cache_hits)
+            .saturating_add(stats.extent_cache_hits),
     }
 }
 

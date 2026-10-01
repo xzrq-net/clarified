@@ -119,8 +119,9 @@ Nested records
   `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`,
   `io_error`, `error`), detailed by a warning. Unavailable means the run
   neither uses nor writes it. `progress.cache_hits` counts cached
-  hints used instead of reading: a file's fingerprint and its
-  confirmation digest count once each.
+  hints used instead of reading: a file's fingerprint, its confirmation
+  digest, a range's confirmation digest, and a file's block hashes (all
+  that partial matching would otherwise read) count once each.
 * `sampling`: `status: disabled` (exactly when `policies.whole_files`); or
   `status: enabled` with `policy`, `modulus` (M, positive: one block hash in M
   is indexed), `bucket_limit` and `per_file_limit` (positive: occurrences of

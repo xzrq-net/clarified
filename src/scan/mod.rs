@@ -54,6 +54,7 @@ mod census;
 mod confirm;
 mod fingerprint;
 mod layout;
+mod memo;
 mod model;
 mod partial;
 
@@ -65,9 +66,10 @@ use rustix::fs::Advice;
 pub use census::CensusGap;
 pub use confirm::ConfirmKey;
 pub use fingerprint::Digest;
+pub use memo::BlockHashes;
 
 use crate::apply::Rejection;
-use crate::cache::{CacheFile, FileFingerprint, RangeDigest};
+use crate::cache::{CacheFile, FileFingerprint, FileHashes, RangeDigest};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Compat, Role};
@@ -172,6 +174,9 @@ pub struct Cached<'a> {
     /// length), with the marker they hold for: used, like `files`'
     /// confirmation digests, only under the same key and marker.
     pub ranges: HashMap<(Identity, u64, u64), (ContentMarker, Digest)>,
+    /// Earlier block hashes that could only be had by reading, by identity:
+    /// used where the marker and `NODATASUM` flag are the same.
+    pub hashes: HashMap<Identity, &'a FileHashes>,
     /// The key of the `files`' confirmation digests, and of this run's. If
     /// `None`, this run confirms under a random key of its own, reuses no
     /// confirmation digest, and reports none ([`Scan::confirmed`]).
@@ -211,6 +216,10 @@ pub struct Scan {
     /// Range confirmation digests this run derived by reading, for the
     /// cache (as `confirmed`: none taken from it, none without its key).
     pub range_digests: Vec<RangeDigest>,
+    /// Block hashes this run read, for the cache: the files partial
+    /// matching streamed by reading some blocks (not those it had all from
+    /// the cache).
+    pub block_hashes: Vec<FileHashes>,
     /// The walk's diagnostics, in order.
     pub walk_diagnostics: Vec<walk::Diagnostic>,
     pub diagnostics: Vec<Diagnostic>,
@@ -420,6 +429,9 @@ pub struct Stats {
     /// Extent-level: bytes read to hash blocks without a usable stored csum,
     /// streaming and looking up.
     pub extent_bytes_read: u64,
+    /// Extent-level: files streamed with block hashes from the cache
+    /// instead of reading.
+    pub extent_cache_hits: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,6 +667,7 @@ pub fn scan_with(
         hinted: HashSet::new(),
         confirmed: Vec::new(),
         range_digests: Vec::new(),
+        block_hashes: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
         left: HashSet::new(),
@@ -745,6 +758,7 @@ pub fn scan_with(
         hinted,
         confirmed,
         range_digests,
+        block_hashes,
         mut diagnostics,
         unmodelled,
         left,
@@ -798,6 +812,7 @@ pub fn scan_with(
         hinted,
         confirmed,
         range_digests,
+        block_hashes,
         walk_diagnostics,
         diagnostics,
         unmodelled,
@@ -1045,6 +1060,7 @@ struct Scanner<'a> {
     hinted: HashSet<walk::FileId>,
     confirmed: Vec<(walk::FileId, Digest)>,
     range_digests: Vec<RangeDigest>,
+    block_hashes: Vec<FileHashes>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.

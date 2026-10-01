@@ -16,3 +16,5 @@ stream, keyed by identity + content marker + `NODATASUM`, like whole-file
 fingerprints. Lookups (`BlockSource::block`) still read live data, so
 compressed neighbourhoods of real matches are still read. Needs a format
 version bump (v3) with v2 migration.
+
+Closed: Per-file cached csums for read-only-hashable blocks (cache v4); unchanged compressed rerun reads 0.

@@ -22,8 +22,8 @@
 //!
 //! Format and upgrade policy are documented in `format.rs`. Version 2 added
 //! the pinned sampling policy ([`Data::sampling`]), version 3 range
-//! confirmation digests ([`Data::ranges`]); older versions are read as
-//! "none yet". Old readers refuse to save unknown versions/sections, so
+//! confirmation digests ([`Data::ranges`]), version 4 per-file block
+//! hashes ([`Data::hashes`]); older versions are read as "none yet". Old readers refuse to save unknown versions/sections, so
 //! they cannot silently erase what a newer build wrote.
 
 mod format;
@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use crate::apply::Rejection;
 use crate::extent::SamplingPolicy;
 use crate::lock::LockError;
-use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
+use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
@@ -66,6 +66,8 @@ pub struct Data {
     pub rejections: Vec<Seen<Rejection>>,
     /// Confirmation digests of ranges partial matching read.
     pub ranges: Vec<Seen<RangeDigest>>,
+    /// Block hashes partial matching could only get by reading.
+    pub hashes: Vec<Seen<FileHashes>>,
 }
 
 impl Data {
@@ -80,6 +82,7 @@ impl Data {
             fingerprints: Vec::new(),
             rejections: Vec::new(),
             ranges: Vec::new(),
+            hashes: Vec::new(),
         }
     }
 }
@@ -125,6 +128,18 @@ pub struct RangeDigest {
     pub offset: u64,
     pub len: u64,
     pub digest: Digest,
+}
+
+/// A file's block hashes that partial matching could only get by reading it
+/// ([`BlockHashes`]), as of `marker` and its `NODATASUM` flag: native
+/// csums of content, so independent of the sampling policy and
+/// `--min-size`. Hold while the marker does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHashes {
+    pub identity: Identity,
+    pub marker: ContentMarker,
+    pub nodatasum: bool,
+    pub hashes: BlockHashes,
 }
 
 /// A pinned inode of the cache infrastructure, on its *actual* filesystem.

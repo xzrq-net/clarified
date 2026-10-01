@@ -38,7 +38,7 @@ fn location(cache: &Cache) -> EventPath {
 }
 
 fn entries(data: &cache::Data) -> u64 {
-    (data.fingerprints.len() + data.rejections.len() + data.ranges.len()) as u64
+    (data.fingerprints.len() + data.rejections.len() + data.ranges.len() + data.hashes.len()) as u64
 }
 
 pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
@@ -197,9 +197,13 @@ impl State {
             .collect();
         // A clock before 1970 fails the save below, with its own message.
         let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs());
-        cache
-            .data
-            .record(now, &observed, &scan.range_digests, rejections);
+        cache.data.record(
+            now,
+            &observed,
+            &scan.range_digests,
+            &scan.block_hashes,
+            rejections,
+        );
         match cache.save() {
             Ok(report) => CacheSave::Saved {
                 entries: entries(&cache.data),

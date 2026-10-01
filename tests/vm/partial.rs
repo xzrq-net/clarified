@@ -642,11 +642,11 @@ fn cache_path(fs: &Btrfs) -> std::path::PathBuf {
     format!("/var/cache/clarified/{uuid}.cache").into()
 }
 
-/// Rewrites a version 3 cache file as version 1: the same fingerprints and
+/// Rewrites a version 4 cache file as version 1: the same fingerprints and
 /// rejections, without the policy and range digest sections, resealed.
 fn downgrade_to_v1(path: &std::path::Path) {
     let v2 = fs::read(path).unwrap();
-    assert_eq!(&v2[16..24], &[3, 0, 0, 0, 4, 0, 0, 0]);
+    assert_eq!(&v2[16..24], &[4, 0, 0, 0, 7, 0, 0, 0]);
     let mut at = 80;
     for _ in 0..2 {
         let len = u64::from_le_bytes(v2[at + 8..at + 16].try_into().unwrap());
@@ -668,7 +668,7 @@ fn downgrade_to_v1(path: &std::path::Path) {
 /// The first run that samples chooses M for its memory and pins it; later
 /// runs keep it whatever their memory, and say so. Without the cache, M is
 /// chosen anew each run, and isn't pinned. A version 1 cache keeps its
-/// records, has no policy pinned yet, and is written back as version 3
+/// records, has no policy pinned yet, and is written back as version 4
 /// with the run's choice.
 #[test]
 fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
@@ -728,8 +728,8 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let bytes = fs::read(cache_path(&fs)).unwrap();
     assert_eq!(
         &bytes[16..20],
-        &3u32.to_le_bytes(),
-        "written back as version 3"
+        &4u32.to_le_bytes(),
+        "written back as version 4"
     );
     assert_eq!(sampling(&run(&[], tiny)), (1, true));
 
@@ -1079,4 +1079,74 @@ fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
         "{text}"
     );
     assert!(!text.contains("pinned"), "{text}");
+}
+
+/// What partial matching read to hash blocks (streams and lookups).
+fn matching_read(stream: &Stream) -> u64 {
+    u64_of(&stream.finished()["sampling"]["bytes_read"])
+}
+
+/// Compressed blocks have no stored csums, so partial matching hashes them
+/// by reading; the cache keeps those hashes per file and content marker.
+/// An unchanged rerun reads nothing; a changed file is read again, alone;
+/// a re-chosen sampling policy keeps them (they are csums of content,
+/// whatever the policy).
+#[test]
+fn hashes_of_compressed_blocks_are_cached_per_file() {
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    });
+    let data = compressible(1040, 8 * MIB);
+    fs.write("a", &data);
+    let mut b = compressible(1041, MIB);
+    b.extend(&data);
+    fs.write("b", &b);
+    fs.sync();
+
+    let first = json(&fs, &[], 0);
+    let streamed = matching_read(&first);
+    assert!(streamed >= (data.len() + b.len()) as u64, "{streamed}");
+    assert!(!first.candidates().is_empty());
+    let second = json(&fs, &[], 0);
+    assert_eq!(matching_read(&second), 0, "hashes from the cache");
+    assert_eq!(bytes_read(&second), 0, "and confirmation digests too");
+    assert_eq!(actions(&second), actions(&first), "the same plan");
+
+    // b grows: its marker changes, so b alone is hashed again.
+    let mut file = OpenOptions::new().append(true).open(fs.path("b")).unwrap();
+    file.write_all(&compressible(1042, MIB)).unwrap();
+    drop(file);
+    fs.sync();
+    let changed = json(&fs, &[], 0);
+    let read = matching_read(&changed);
+    assert!(
+        (b.len() as u64..(b.len() + data.len()) as u64).contains(&read),
+        "{read}"
+    );
+    assert!(!changed.candidates().is_empty());
+
+    // Another sampling policy (an older one pinned, so re-chosen): the
+    // block hashes still hold.
+    let path = cache_path(&fs);
+    let mut bytes = fs::read(&path).unwrap();
+    let mut at = 80;
+    for _ in 0..2 {
+        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        at += 24 + len as usize;
+    }
+    let version = at + 24;
+    bytes[version..version + 4].copy_from_slice(&4u32.to_le_bytes());
+    let end = bytes.len() - 32;
+    let trailer = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(trailer.as_bytes());
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&bytes, 0)
+        .unwrap();
+    let repinned = json(&fs, &[], 0);
+    assert_eq!(repinned.started()["sampling"]["pin"], "new");
+    assert_eq!(matching_read(&repinned), 0);
 }

@@ -16,7 +16,10 @@
 //! 2. **Match.** The matcher streams each file's block hashes and looks up
 //!    neighbouring blocks on demand ([`Source`]). Hashes come from
 //!    `GET_CSUMS` where the kernel has stored csums, else from reading
-//!    (compressed, `NODATASUM`, zero csums, the partial EOF block). Every
+//!    (compressed, `NODATASUM`, zero csums, the partial EOF block). Those
+//!    read hashes are kept per file ([`BlockHashes`]): lookups use them
+//!    instead of reading again, and so does a later run, through the
+//!    cache, while the file's marker holds. Every
 //!    stream and every lookup window is bracketed by the file's content
 //!    marker; a file that changes or can't be read is invalidated, which
 //!    only drops its own matches.
@@ -48,8 +51,8 @@ use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, Phase, Problem, RangeDigest,
-    SamplingReport, Scanner, Seen, Stage,
+    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes, Phase,
+    Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
 };
 use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
@@ -67,6 +70,10 @@ const WINDOW: u64 = 256;
 /// Lookup windows kept (each at most `WINDOW` hashes of 34 bytes: about
 /// 35 MiB in all).
 const WINDOWS: usize = 4096;
+/// Bytes of learned block hashes kept in a run (for lookups and the
+/// cache): 64M crc32c csums, 256 GiB of compressed data. Files past it are
+/// read again for lookups, and next run.
+const MEMO_BUDGET: usize = 256 << 20;
 /// Blocks hashed per step while streaming a file.
 const STREAM_CHUNK: u64 = 4096;
 /// Runs of up to this many members the planner plans all-pairs; larger ones
@@ -239,8 +246,13 @@ impl Scanner<'_> {
             entries: &entries,
             windows: Windows::default(),
             failed: HashMap::new(),
+            memos: (0..entries.len()).map(|_| None).collect(),
+            memo_bytes: 0,
         };
         let coverage = extent::find(&infos, matcher, &mut source, |c| found.push(c));
+        // What streaming read is kept for the cache, whatever came after.
+        let learned = source.learned();
+        self.block_hashes.extend(learned);
         let coverage = match coverage {
             Ok(coverage) => coverage,
             Err(extent::Error::Source(Cancelled)) => {
@@ -1068,12 +1080,16 @@ fn native_digest(
     while at < last {
         let count = STREAM_CHUNK.min(last - at);
         out.clear();
-        let source = HashSource {
+        // Read for real: a confirmation never rests on a hint.
+        let mut source = HashSource {
             fd,
             size: file.marker.size,
             nodatasum: file.compat.nodatasum,
             fs,
             zero,
+            known: None,
+            learned: None,
+            read: 0,
         };
         source.hashes(at, count, bytes_read, &mut out)?;
         for hash in &out {
@@ -1096,6 +1112,14 @@ struct HashSource<'a> {
     fs: &'a FsInfo,
     /// The native csum of an all-zero block.
     zero: Checksum,
+    /// Hashes of blocks that need reading, as known for this content
+    /// (cached, or kept from this run's stream): used instead of reading.
+    known: Option<&'a BlockHashes>,
+    /// Where to keep the hashes of every block that needs reading, read or
+    /// known, in block order.
+    learned: Option<&'a mut BlockHashes>,
+    /// Blocks that needed reading and weren't known.
+    read: u64,
 }
 
 impl HashSource<'_> {
@@ -1108,7 +1132,7 @@ impl HashSource<'_> {
     /// zero block's counts as zeros, consistently for a file that doesn't
     /// change). The caller brackets the call with the file's marker.
     fn hashes(
-        &self,
+        &mut self,
         first: u64,
         count: u64,
         bytes_read: &mut u64,
@@ -1131,18 +1155,52 @@ impl HashSource<'_> {
         Ok(())
     }
 
-    fn hash_bytes(&self, bytes: &[u8]) -> BlockHash {
-        if bytes.iter().all(|&b| b == 0) {
+    /// The hash of the block at `offset`, which has no usable stored csum:
+    /// known, or read (reading ahead up to `ahead`) and hashed. A csum equal
+    /// to that of zeros of the same length is [`BlockHash::Zero`], as for
+    /// stored csums, so known and read hashes classify alike.
+    fn unstored(
+        &mut self,
+        offset: u64,
+        ahead: u64,
+        reader: &mut Reader<'_, '_>,
+    ) -> Result<BlockHash, Problem> {
+        let block = u64::from(self.fs.sectorsize);
+        let index = offset / block;
+        let len = block.min(self.size - offset);
+        let sum = match self.known.and_then(|k| k.get(index)) {
+            Some(sum) => sum,
+            None => {
+                self.read += 1;
+                // With hashes known, the next blocks likely are too.
+                let ahead = if self.known.is_some() {
+                    offset + block
+                } else {
+                    ahead
+                };
+                let sum = csum::compute(self.fs.csum_type, reader.block(offset, block, ahead)?);
+                sum.expect("scan checks the csum type first")
+            }
+        };
+        if let Some(learned) = self.learned.as_deref_mut() {
+            learned.push(index, sum);
+        }
+        let zero = if len == block {
+            self.zero
+        } else {
+            let zeros = vec![0; len as usize];
+            csum::compute(self.fs.csum_type, &zeros).expect("scan checks the csum type first")
+        };
+        Ok(if sum == zero {
             BlockHash::Zero
         } else {
-            let sum = csum::compute(self.fs.csum_type, bytes);
-            BlockHash::Data(sum.expect("scan checks the csum type first"))
-        }
+            BlockHash::Data(sum)
+        })
     }
 
     /// Data csums: `GET_CSUMS`, reading only where it has no usable csum.
     fn stored(
-        &self,
+        &mut self,
         start: u64,
         end: u64,
         reader: &mut Reader<'_, '_>,
@@ -1197,7 +1255,7 @@ impl HashSource<'_> {
                         } else {
                             range_end
                         };
-                        self.hash_bytes(reader.block(offset, block, ahead)?)
+                        self.unstored(offset, ahead, reader)?
                     }
                 };
                 out.push(hash);
@@ -1210,7 +1268,7 @@ impl HashSource<'_> {
     /// `NODATASUM` data, where `GET_CSUMS` can't tell holes from data:
     /// FIEMAP says which blocks are written, and those are read.
     fn read_unsummed(
-        &self,
+        &mut self,
         start: u64,
         end: u64,
         reader: &mut Reader<'_, '_>,
@@ -1249,7 +1307,7 @@ impl HashSource<'_> {
             } else {
                 let mut offset = s;
                 while offset < t {
-                    out.push(self.hash_bytes(reader.block(offset, block, t)?));
+                    out.push(self.unstored(offset, t, reader)?);
                     offset += block;
                 }
             }
@@ -1347,17 +1405,86 @@ struct Source<'s, 'a> {
     windows: Windows,
     /// Files that failed, and how: they fail every later lookup the same way.
     failed: HashMap<usize, FileIssue>,
+    /// Per file, once streamed: the hashes of its blocks that need reading,
+    /// for its lookups (and, if some were read, the cache). `None` past the
+    /// budget: its lookups read.
+    memos: Vec<Option<Memo<'a>>>,
+    /// Bytes the learned memos hold, within [`MEMO_BUDGET`].
+    memo_bytes: usize,
 }
 
-impl Source<'_, '_> {
-    fn hash_source<'f>(&'f self, fd: BorrowedFd<'f>, entry: Entry) -> HashSource<'f> {
+/// A streamed file's hashes of blocks that need reading.
+enum Memo<'c> {
+    /// All from the cache.
+    Cached(&'c BlockHashes),
+    /// Some read this run: the whole set, for the cache too.
+    Learned(BlockHashes),
+}
+
+impl Memo<'_> {
+    fn hashes(&self) -> &BlockHashes {
+        match self {
+            Memo::Cached(hashes) => hashes,
+            Memo::Learned(hashes) => hashes,
+        }
+    }
+}
+
+impl<'a> Source<'_, 'a> {
+    fn hash_source<'f>(
+        &'f self,
+        fd: BorrowedFd<'f>,
+        entry: Entry,
+        known: Option<&'f BlockHashes>,
+        learned: Option<&'f mut BlockHashes>,
+    ) -> HashSource<'f> {
         HashSource {
             fd,
             size: entry.marker.size,
             nodatasum: entry.compat.nodatasum,
             fs: &self.scanner.fs,
             zero: self.zero,
+            known,
+            learned,
+            read: 0,
         }
+    }
+
+    /// The cache's hashes for `entry`, if they are for its content: the
+    /// same marker and `NODATASUM` flag.
+    fn cached_hashes(&self, entry: Entry) -> Option<&'a BlockHashes> {
+        let cached: &'a Cached<'a> = self.scanner.cached;
+        let identity = self.scanner.inventory.file(entry.id).identity;
+        let hashes = cached.hashes.get(&identity)?;
+        ((hashes.marker, hashes.nodatasum) == (entry.marker, entry.compat.nodatasum))
+            .then_some(&hashes.hashes)
+    }
+
+    /// The learned hashes of the files that read some blocks and stayed
+    /// unchanged throughout, for the cache.
+    fn learned(self) -> Vec<FileHashes> {
+        let Source {
+            scanner,
+            entries,
+            memos,
+            failed,
+            ..
+        } = self;
+        (memos.into_iter().enumerate())
+            .filter(|(i, _)| !failed.contains_key(i))
+            .filter_map(|(i, memo)| match memo? {
+                Memo::Learned(hashes) if !hashes.is_empty() => {
+                    let entry = entries[i];
+                    Some(FileHashes {
+                        identity: scanner.inventory.file(entry.id).identity,
+                        marker: entry.marker,
+                        nodatasum: entry.compat.nodatasum,
+                        hashes,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Records why file `i` can't supply its sequence; the matcher drops
@@ -1388,6 +1515,9 @@ impl Source<'_, '_> {
         let mut spans = Spans { each, span: None };
         let mut out = Vec::new();
         let mut at = 0;
+        let known = self.cached_hashes(entry);
+        let mut learned = BlockHashes::default();
+        let mut misses = 0;
         for data in layout.data_spans(end) {
             spans.push(BlockHash::Unwritten, (data.start - at) / block);
             let (mut first, stop) = (data.start / block, data.end / block);
@@ -1398,8 +1528,9 @@ impl Source<'_, '_> {
                 let count = STREAM_CHUNK.min(stop - first);
                 out.clear();
                 let mut read = 0;
-                let hashed =
-                    (self.hash_source(fd, entry)).hashes(first, count, &mut read, &mut out);
+                let mut source = self.hash_source(fd, entry, known, Some(&mut learned));
+                let hashed = source.hashes(first, count, &mut read, &mut out);
+                misses += source.read;
                 self.scanner.stats.extent_bytes_read += read;
                 hashed?;
                 for &hash in &out {
@@ -1415,6 +1546,17 @@ impl Source<'_, '_> {
         if ContentMarker::of(&sys::statx(fd).map_err(Problem::from)?) != entry.marker {
             return Err(Code::Changed.into());
         }
+        self.memos[i] = match known {
+            Some(known) if misses == 0 => {
+                self.scanner.stats.extent_cache_hits += 1;
+                Some(Memo::Cached(known))
+            }
+            _ if self.memo_bytes + learned.bytes() <= MEMO_BUDGET => {
+                self.memo_bytes += learned.bytes();
+                Some(Memo::Learned(learned))
+            }
+            _ => None,
+        };
         Ok(())
     }
 
@@ -1431,7 +1573,9 @@ impl Source<'_, '_> {
         let count = WINDOW.min(blocks - first);
         let mut out = Vec::with_capacity(count as usize);
         let mut read = 0;
-        let hashed = (self.hash_source(fd, entry)).hashes(first, count, &mut read, &mut out);
+        let known = self.memos[i].as_ref().map(Memo::hashes);
+        let hashed =
+            (self.hash_source(fd, entry, known, None)).hashes(first, count, &mut read, &mut out);
         self.scanner.stats.extent_bytes_read += read;
         hashed?;
         if ContentMarker::of(&sys::statx(fd)?) != entry.marker {
