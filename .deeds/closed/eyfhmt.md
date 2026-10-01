@@ -11,3 +11,5 @@ bracketed by generations. They were kept separate while scan was being
 edited concurrently. Fold them into one module both use (design "Code shape"
 lists a `layout` module), keeping scan's model-building and apply's
 expectation-checking views on top.
+
+Closed: Shared src/layout.rs readers; scan and apply keep explicit per-caller semantics.

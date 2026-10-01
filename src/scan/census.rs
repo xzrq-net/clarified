@@ -2,8 +2,9 @@
 
 use std::os::fd::BorrowedFd;
 
-use super::layout::{AllocKey, alloc_generation};
-use crate::sys::{self, Errno, ExtentRef, LogicalIno};
+use super::layout::{AllocKey, data_generation};
+use crate::layout::{self as shared, AllocAddr, Census};
+use crate::sys::{Errno, ExtentRef};
 
 /// Why an allocation that could otherwise be retired has no usable census
 /// ([`crate::plan::Census::Unknown`]): it is not retired this run.
@@ -23,25 +24,26 @@ pub enum CensusGap {
 }
 
 /// The references to `alloc` (`LOGICAL_INO_V2` with `IGNORE_OFFSET`), as
-/// long as the extent tree holds the allocation `alloc` identifies before
-/// and after the call.
+/// long as the extent tree holds the data allocation `alloc` identifies
+/// before and after the call.
 pub(super) fn references(fd: BorrowedFd<'_>, alloc: AllocKey) -> Result<Vec<ExtentRef>, CensusGap> {
     let Some(generation) = alloc.generation else {
         return Err(CensusGap::Delayed);
     };
-    let still_there = || match alloc_generation(fd, alloc.disk_bytenr, alloc.disk_num_bytes) {
-        Ok(Some(g)) if g == generation => Ok(()),
-        Ok(Some(_)) => Err(CensusGap::Reallocated),
-        Ok(None) => Err(CensusGap::Delayed),
+    let addr = AllocAddr {
+        disk_bytenr: alloc.disk_bytenr,
+        disk_num_bytes: alloc.disk_num_bytes,
+    };
+    let data = |lookup| Ok(data_generation(lookup));
+    match shared::census(fd, addr, generation, data) {
+        Ok(Census::Complete(refs)) => Ok(refs),
+        Ok(Census::Truncated) => Err(CensusGap::Truncated),
+        Ok(Census::ChangedBefore(Some(_)) | Census::ChangedAfter(Some(_))) => {
+            Err(CensusGap::Reallocated)
+        }
+        Ok(Census::ChangedBefore(None) | Census::ChangedAfter(None) | Census::NotFound) => {
+            Err(CensusGap::Delayed)
+        }
         Err(errno) => Err(CensusGap::Error(errno)),
-    };
-    still_there()?;
-    let refs = match sys::logical_ino_v2(fd, alloc.disk_bytenr, true) {
-        Ok(LogicalIno::Complete(refs)) => refs,
-        Ok(LogicalIno::Truncated { .. }) => return Err(CensusGap::Truncated),
-        Err(Errno::NOENT) => return Err(CensusGap::Delayed),
-        Err(errno) => return Err(CensusGap::Error(errno)),
-    };
-    still_there()?;
-    Ok(refs)
+    }
 }

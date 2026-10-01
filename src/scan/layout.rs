@@ -1,12 +1,14 @@
 //! A file's extent layout (docs/design.md "Modes": extent layout): its file
-//! extent items in root mode, FIEMAP in unprivileged mode.
+//! extent items in root mode (read by [`crate::layout`]), FIEMAP in
+//! unprivileged mode. The scan's view: a file with an item it can't model
+//! (inline, unparseable, encrypted) takes no part.
 
 use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 
 use super::Problem;
-use crate::sys::uapi::{BTRFS_EXTENT_DATA_KEY, BTRFS_EXTENT_ITEM_KEY, BTRFS_EXTENT_TREE_OBJECTID};
-use crate::sys::{self, ExtentItem, FiemapFlags, FileExtentItem, FileExtentKind, Key, Tree};
+use crate::layout::{self as shared, AllocAddr, ExtentLookup, FileItem};
+use crate::sys::{self, FiemapFlags, FileExtentKind};
 
 /// An allocation, identified for as long as it exists: the extent item
 /// `(disk_bytenr, EXTENT_ITEM, disk_num_bytes)` of the extent tree and its
@@ -116,21 +118,12 @@ impl Layout {
         if wait {
             sys::sync_extents(fd)?;
         }
-        let min = Key {
-            objectid: ino,
-            item_type: BTRFS_EXTENT_DATA_KEY,
-            offset: 0,
-        };
-        let max = Key {
-            offset: u64::MAX,
-            ..min
-        };
-        let mut search = sys::tree_search(fd, Tree::Id(subvol), min, max);
+        let mut items = shared::file_items(fd, subvol, ino, 0, u64::MAX);
         let mut generations: HashMap<(u64, u64), Option<u64>> = HashMap::new();
         let mut extents = Vec::new();
-        while let Some(item) = search.next()? {
-            let offset = item.key.offset;
-            let (ptr, prealloc) = match parse_item(item.data)? {
+        while let Some(item) = items.next()? {
+            let offset = item.offset;
+            let (ptr, prealloc) = match kind(&item)? {
                 FileExtentKind::Inline { .. } => return Err(super::Code::Inline.into()),
                 FileExtentKind::Hole { .. } => continue,
                 FileExtentKind::Regular(ptr) => (ptr, false),
@@ -142,7 +135,11 @@ impl Layout {
         }
         if identify {
             for (&(disk_bytenr, disk_num_bytes), generation) in &mut generations {
-                *generation = alloc_generation(fd, disk_bytenr, disk_num_bytes)?;
+                let alloc = AllocAddr {
+                    disk_bytenr,
+                    disk_num_bytes,
+                };
+                *generation = alloc_generation(fd, alloc)?;
             }
         }
         let extents = (extents.into_iter())
@@ -309,58 +306,37 @@ impl Layout {
     }
 }
 
-/// Parses a file extent item; encodings this tool doesn't handle
-/// (encryption) are unsupported.
-fn parse_item(data: &[u8]) -> Result<FileExtentKind, Problem> {
-    let unsupported = || Problem::from(super::Code::Unsupported);
-    let parsed = FileExtentItem::parse(data).ok_or_else(unsupported)?;
-    if parsed.encryption != 0 || parsed.other_encoding != 0 {
-        return Err(unsupported());
-    }
-    Ok(parsed.kind)
+/// What a file extent item maps; encodings this tool doesn't handle
+/// (encryption), and items that don't parse, are unsupported.
+fn kind(item: &FileItem) -> Result<FileExtentKind, Problem> {
+    item.plain().ok_or_else(|| super::Code::Unsupported.into())
 }
 
-/// The generation of the data allocation `(disk_bytenr, disk_num_bytes)` in
-/// the extent tree, or `None` if there is none (freed, or still a delayed
-/// ref).
-pub(super) fn alloc_generation(
-    fd: BorrowedFd<'_>,
-    disk_bytenr: u64,
-    disk_num_bytes: u64,
-) -> sys::Result<Option<u64>> {
-    let key = Key {
-        objectid: disk_bytenr,
-        item_type: BTRFS_EXTENT_ITEM_KEY,
-        offset: disk_num_bytes,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(BTRFS_EXTENT_TREE_OBJECTID), key, key);
-    let Some(item) = search.next()? else {
-        return Ok(None);
-    };
-    Ok(ExtentItem::parse(item.data)
-        .filter(ExtentItem::is_data)
-        .map(|e| e.generation))
+/// The generation of the data allocation `alloc` in the extent tree, or
+/// `None` if there is none (freed, or still a delayed ref): anything else
+/// at its key, parsed or not, identifies no data allocation.
+fn alloc_generation(fd: BorrowedFd<'_>, alloc: AllocAddr) -> sys::Result<Option<u64>> {
+    Ok(data_generation(shared::extent_item(fd, alloc)?))
+}
+
+pub(super) fn data_generation(lookup: ExtentLookup) -> Option<u64> {
+    match lookup {
+        ExtentLookup::Item(extent) if extent.is_data() => Some(extent.generation),
+        ExtentLookup::Item(_) | ExtentLookup::Unparseable | ExtentLookup::Missing => None,
+    }
 }
 
 /// The regular extent item of inode `ino` in subvolume `subvol` at file
-/// offset `offset`; `None` if there is no regular item there.
+/// offset `offset`; `None` if there is no plain regular item there.
 pub(super) fn regular_item_at(
     fd: BorrowedFd<'_>,
     subvol: u64,
     ino: u64,
     offset: u64,
 ) -> sys::Result<Option<sys::ExtentPtr>> {
-    let key = Key {
-        objectid: ino,
-        item_type: BTRFS_EXTENT_DATA_KEY,
-        offset,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(subvol), key, key);
-    let Some(item) = search.next()? else {
-        return Ok(None);
-    };
-    Ok(match parse_item(item.data) {
-        Ok(FileExtentKind::Regular(ptr)) => Some(ptr),
+    let mut items = shared::file_items(fd, subvol, ino, offset, offset);
+    Ok(match items.next()?.and_then(|item| item.plain()) {
+        Some(FileExtentKind::Regular(ptr)) => Some(ptr),
         _ => None,
     })
 }

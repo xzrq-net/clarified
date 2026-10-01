@@ -206,11 +206,10 @@ fn mappings_root(
     let Some(target_generation) = target_generation else {
         return Err(Mismatch::CensusUnknown);
     };
-    if layout::generation(fs, target).map_err(error(None))? != Some(target_generation) {
-        return Err(Mismatch::Allocation(group.retires));
-    }
-    let Some(refs) = layout::census(fs, target, target_generation).map_err(error(None))? else {
-        return Err(Mismatch::CensusUnknown);
+    let refs = match layout::census(fs, target, target_generation).map_err(error(None))? {
+        Ok(refs) => refs,
+        Err(layout::NoCensus::Allocation) => return Err(Mismatch::Allocation(group.retires)),
+        Err(layout::NoCensus::Unknown) => return Err(Mismatch::CensusUnknown),
     };
 
     // Every reference is an item of a destination that references the

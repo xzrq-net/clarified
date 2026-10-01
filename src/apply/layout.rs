@@ -1,27 +1,19 @@
 //! Reading mappings for preflight and verify: file extent items, extent
-//! items and the census in root mode; FIEMAP in unprivileged mode.
+//! items and the census in root mode (read by [`crate::layout`]); FIEMAP in
+//! unprivileged mode.
 //!
-//! The scan reads the same things (`scan::layout`, `scan::census`); these
-//! are the apply-side views, which compare against expectations instead of
-//! building a model.
+//! These are the apply-side views of what the scan also reads: they compare
+//! against expectations instead of building a model. An item that maps no
+//! allocation this code can name (a hole, inline data, an unparseable or
+//! encrypted item) is simply absent: no expected mapping can match it.
 
 use std::os::fd::BorrowedFd;
 
-use crate::sys::uapi::{
-    BTRFS_EXTENT_DATA_KEY, BTRFS_EXTENT_ITEM_KEY, BTRFS_EXTENT_TREE_OBJECTID,
-    BTRFS_ORPHAN_ITEM_KEY, BTRFS_ORPHAN_OBJECTID, BTRFS_ROOT_TREE_OBJECTID,
-};
-use crate::sys::{
-    self, ExtentItem, ExtentRef, FiemapExtent, FiemapFlags, FileExtentItem, FileExtentKind, Key,
-    LogicalIno, Tree,
-};
+use crate::layout::{self as shared, ExtentLookup, FileItem};
+use crate::sys::uapi::{BTRFS_ORPHAN_ITEM_KEY, BTRFS_ORPHAN_OBJECTID, BTRFS_ROOT_TREE_OBJECTID};
+use crate::sys::{self, ExtentRef, FiemapExtent, FiemapFlags, FileExtentKind, Key, Tree};
 
-/// An allocation as the extent tree keys it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AllocKey {
-    pub disk_bytenr: u64,
-    pub disk_num_bytes: u64,
-}
+pub(super) use crate::layout::AllocAddr as AllocKey;
 
 /// A file extent item that references an allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +36,7 @@ impl Item {
 /// Root mode: the file extent items of inode `ino` in subvolume `subvol`
 /// that overlap file bytes `[start, end)` and reference allocations, in
 /// file order, after writing back the file (open as `fd`) so they are
-/// current. Holes, inline items and items this code can't parse are left
-/// out: they map no allocation, so no expected mapping can match them.
+/// current. Items mapping no allocation are left out.
 ///
 /// The cost follows the items in and just before the range, not the
 /// file's: the item covering `start` is found by searching back from
@@ -64,8 +55,8 @@ pub(super) fn items_in(
     loop {
         let low = start.saturating_sub(back);
         let found = search(fd, subvol, ino, low, end - 1)?;
-        if low == 0 || found.iter().any(|(offset, _)| *offset <= start) {
-            let items = found.into_iter().filter_map(|(_, item)| item);
+        if low == 0 || found.iter().any(|f| f.offset <= start) {
+            let items = found.iter().filter_map(allocation);
             return Ok(items.filter(|i| i.end() > start).collect());
         }
         back = back.saturating_mul(2).max(128 << 10);
@@ -81,43 +72,35 @@ pub(super) fn item_at(
     offset: u64,
 ) -> sys::Result<Option<Item>> {
     let found = search(fd, subvol, ino, offset, offset)?;
-    Ok(found.into_iter().find_map(|(_, item)| item))
+    Ok(found.iter().find_map(allocation))
 }
 
-/// The `EXTENT_DATA` items of `ino` keyed in `[low, high]`: each key offset,
-/// with the item if it references an allocation.
+/// Every `EXTENT_DATA` item of `ino` keyed in `[low, high]`.
 fn search(
     fd: BorrowedFd<'_>,
     subvol: u64,
     ino: u64,
     low: u64,
     high: u64,
-) -> sys::Result<Vec<(u64, Option<Item>)>> {
-    let key = |offset| Key {
-        objectid: ino,
-        item_type: BTRFS_EXTENT_DATA_KEY,
-        offset,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(subvol), key(low), key(high));
+) -> sys::Result<Vec<FileItem>> {
+    let mut items = shared::file_items(fd, subvol, ino, low, high);
     let mut found = Vec::new();
-    while let Some(item) = search.next()? {
-        found.push((item.key.offset, parse_item(item.key.offset, item.data)));
+    while let Some(item) = items.next()? {
+        found.push(item);
     }
     Ok(found)
 }
 
-fn parse_item(offset: u64, data: &[u8]) -> Option<Item> {
-    let parsed = FileExtentItem::parse(data)?;
-    let (ptr, prealloc) = match parsed.kind {
+/// The allocation `item` references, if it is a plain regular or
+/// preallocated item.
+fn allocation(item: &FileItem) -> Option<Item> {
+    let (ptr, prealloc) = match item.plain()? {
         FileExtentKind::Regular(ptr) => (ptr, false),
         FileExtentKind::Prealloc(ptr) => (ptr, true),
         FileExtentKind::Inline { .. } | FileExtentKind::Hole { .. } => return None,
     };
-    if parsed.encryption != 0 || parsed.other_encoding != 0 {
-        return None;
-    }
     Some(Item {
-        offset,
+        offset: item.offset,
         len: ptr.num_bytes,
         alloc: AllocKey {
             disk_bytenr: ptr.disk_bytenr,
@@ -161,41 +144,47 @@ pub(super) fn maps(
 /// generation like any reuse. `EUCLEAN` if the item can't be parsed, so
 /// that it never reads as gone.
 pub(super) fn generation(fd: BorrowedFd<'_>, alloc: AllocKey) -> sys::Result<Option<u64>> {
-    let key = Key {
-        objectid: alloc.disk_bytenr,
-        item_type: BTRFS_EXTENT_ITEM_KEY,
-        offset: alloc.disk_num_bytes,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(BTRFS_EXTENT_TREE_OBJECTID), key, key);
-    let Some(item) = search.next()? else {
-        return Ok(None);
-    };
-    match ExtentItem::parse(item.data) {
-        Some(extent) => Ok(Some(extent.generation)),
-        None => Err(sys::Errno::UCLEAN),
+    generation_of(shared::extent_item(fd, alloc)?)
+}
+
+fn generation_of(lookup: ExtentLookup) -> sys::Result<Option<u64>> {
+    match lookup {
+        ExtentLookup::Missing => Ok(None),
+        ExtentLookup::Unparseable => Err(sys::Errno::UCLEAN),
+        ExtentLookup::Item(extent) => Ok(Some(extent.generation)),
     }
 }
 
-/// The references to `alloc`, which has generation `generation`, sorted and
-/// deduplicated:
-/// `None` if the census is truncated or finds nothing, or the allocation is
-/// no longer the same one afterwards.
+/// Why [`census`] has no references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoCensus {
+    /// `alloc` wasn't the allocation of that generation to begin with.
+    Allocation,
+    /// The census is truncated or finds nothing, or the allocation is no
+    /// longer the same one afterwards.
+    Unknown,
+}
+
+/// The references to `alloc`, of generation `generation`, sorted and
+/// deduplicated.
 pub(super) fn census(
     fd: BorrowedFd<'_>,
     alloc: AllocKey,
     generation: u64,
-) -> sys::Result<Option<Vec<ExtentRef>>> {
-    let mut refs = match sys::logical_ino_v2(fd, alloc.disk_bytenr, true) {
-        Ok(LogicalIno::Complete(refs)) => refs,
-        Ok(LogicalIno::Truncated { .. }) | Err(sys::Errno::NOENT) => return Ok(None),
-        Err(errno) => return Err(errno),
-    };
-    if self::generation(fd, alloc)? != Some(generation) {
-        return Ok(None);
-    }
-    refs.sort();
-    refs.dedup();
-    Ok(Some(refs))
+) -> sys::Result<Result<Vec<ExtentRef>, NoCensus>> {
+    Ok(
+        match shared::census(fd, alloc, generation, generation_of)? {
+            shared::Census::Complete(mut refs) => {
+                refs.sort();
+                refs.dedup();
+                Ok(refs)
+            }
+            shared::Census::ChangedBefore(_) => Err(NoCensus::Allocation),
+            shared::Census::Truncated
+            | shared::Census::NotFound
+            | shared::Census::ChangedAfter(_) => Err(NoCensus::Unknown),
+        },
+    )
 }
 
 /// Whether subvolume `root` is deleted and waiting for the cleaner: its
