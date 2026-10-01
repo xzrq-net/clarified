@@ -1,29 +1,35 @@
-//! Rule 3's fragmentation bound, kept apart so it can be tuned in M4 against
+//! Rule 3's fragmentation bound, kept apart so it can be tuned against
 //! realistic layouts.
 //!
-//! The bound: a destination file's footprint in a group may be redirected
-//! onto no more contiguous source pieces than the larger of
+//! The unit is a *stretch* of the destination: a run of adjacent file blocks
+//! that all reference the allocation being retired (one or more segments).
+//! A *piece* is a run of the file that references consecutive bytes of one
+//! allocation, however many source files the actions making it read from.
+//!
+//! The bound: after the remap, each stretch may be in no more pieces than
+//! the larger of
 //!
 //! - the pieces it is in now (dedupe never makes it more fragmented than it
 //!   is), and
-//! - the most 128 KiB extents a range of that length can touch, at the worst
+//! - the most 128 KiB extents a range of its length can touch, at the worst
 //!   alignment: what an ordinary compressed copy needs, so compressed sources
 //!   are never penalized.
 //!
-//! It is conservative: a 1 MiB footprint in one piece accepts at most 9
-//! source pieces. When the bound refuses even the fewest-pieces sources, the
-//! allocation is not retired; the fragmented copy is then usually retired
-//! onto the contiguous one instead.
-//!
-//! A "piece" is a run of the file that references consecutive bytes of one
-//! allocation, however many source files the actions that make it read
-//! from.
+//! Stretches are judged separately, so a file that is already split (a clone
+//! whose blocks were partly rewritten: thousands of short stretches) is
+//! limited by how much each stretch grows, not by its total piece count. A
+//! stretch of L bytes from a source in one allocation stays one piece, and
+//! every source allocation boundary inside it costs one more, which a
+//! stretch of two blocks or more can always afford. A deliberately
+//! fragmented source is refused: a 1 MiB stretch accepts at most 9 pieces,
+//! not 256. The planner also prefers sources needing the fewest pieces, so a
+//! contiguous copy wins whenever one exists.
 
 /// The largest extent btrfs writes compressed data in.
 const COMPRESSED_EXTENT: u64 = 128 * 1024;
 
-/// Whether a destination footprint of `footprint_blocks` blocks, now in
-/// `dest_pieces` pieces, may be redirected onto `source_pieces` pieces.
+/// Whether a destination stretch of `footprint_blocks` blocks, now in
+/// `dest_pieces` pieces, may end up in `source_pieces` pieces.
 pub(super) fn acceptable(
     block_size: u64,
     footprint_blocks: u64,

@@ -75,3 +75,36 @@ fn large_class_of_identical_files() {
             .all(|g| g.actions[0].src_alloc == AllocId(0))
     );
 }
+
+#[test]
+fn preferred_short_sources_do_not_expand_long_alternatives() {
+    // D's N blocks each have two sources: block i of U (one contiguous
+    // allocation, but reached through N one-block files) and a one-block
+    // source-only copy (an allocation that stays anyway, so preferred).
+    // Expanding U's long continuation at every block would be quadratic.
+    const N: u64 = 8192;
+    let mut w = World::default();
+    let content: Vec<u32> = (0..N as u32).collect();
+    // D's allocation is bookended (twice its size on disk), so it is tried
+    // first, while U could still be retired.
+    let xd = w.alloc(
+        &content,
+        Some(2 * N * crate::world::B),
+        crate::world::Kind::Complete,
+    );
+    let u = w.plain(&content);
+    let d = w.rw(N, &[data(0, N, xd, 0)]);
+    for i in 0..N {
+        let through_u = w.rw(1, &[data(0, 1, u, i)]);
+        let own = w.plain(&[i as u32]);
+        let pinned = w.file(
+            crate::world::B,
+            clarified::plan::Role::SourceOnly,
+            crate::world::owner(0),
+            &[data(0, 1, own, 0)],
+        );
+        w.equal(d, i, through_u, 0, 1);
+        w.equal(d, i, pinned, 0, 1);
+    }
+    timed(&w, Duration::from_secs(2));
+}

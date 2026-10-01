@@ -1187,3 +1187,22 @@ fn adjacent_runs_make_one_piece_whichever_twin_they_name() {
     assert!(adjacent_runs_through_twins(true));
     assert!(adjacent_runs_through_twins(false));
 }
+
+#[test]
+fn pieces_are_counted_physically_across_adjacent_references() {
+    // D references X[0..2] then X[4..6]: one stretch of 4 blocks, in 2
+    // pieces now. Source-only Y holds D's first block and Z the other three:
+    // after the remap D is in 2 pieces (Y, then Z across the boundary
+    // between D's references), which the bound allows.
+    let mut w = World::default();
+    let x = w.plain(&[1, 2, 9, 9, 3, 4]);
+    let y = w.plain(&[1]);
+    let z = w.plain(&[2, 3, 4]);
+    let d = w.rw(4, &[data(0, 2, x, 0), data(2, 2, x, 4)]);
+    let ys = w.file(B, Role::SourceOnly, owner(0), &[data(0, 1, y, 0)]);
+    let zs = w.file(3 * B, Role::SourceOnly, owner(0), &[data(0, 3, z, 0)]);
+    w.equal(d, 0, ys, 0, 1);
+    w.equal(d, 1, zs, 0, 3);
+    let p = check(&w);
+    assert_eq!(retired(&p), [(0, x.0)], "{p:#?}");
+}

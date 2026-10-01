@@ -100,11 +100,8 @@ fn worth_deferring(
     pieces: &[Piece],
     kept: &[bool],
 ) -> bool {
-    let by_file = pieces.chunk_by(|a, b| a.dst == b.dst);
-    let fragments = refs
-        .chunk_by(|a, b| a.0 == b.0)
-        .zip(by_file)
-        .any(|(dest_refs, dest_pieces)| physical(dest_pieces) > dest_refs.len());
+    let fragments =
+        (stretch_pieces(st, refs, pieces).into_iter()).any(|(_, now, after)| after > now);
     let Some(x_bytes) = st.allocs[x].disk_bytes else {
         return false;
     };
@@ -229,63 +226,99 @@ fn cover_all(
     prefer: Prefer,
 ) -> Option<Vec<Piece>> {
     let mut pieces = Vec::new();
-    for &(d, i) in refs {
-        let seg = &st.files[d].segs[i];
-        pieces.extend(cover(st, d, seg, x, retired, kept, prefer)?);
+    for (d, segs) in stretches(st, refs) {
+        pieces.extend(cover(st, d, segs, x, retired, kept, prefer)?);
     }
     Some(pieces)
 }
 
-/// The fragmentation bound, over each destination file's whole footprint.
-/// `refs` and `pieces` are both in destination file order.
-fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
-    let by_file = pieces.chunk_by(|a, b| a.dst == b.dst);
-    refs.chunk_by(|a, b| a.0 == b.0)
-        .zip(by_file)
-        .all(|(dest_refs, dest_pieces)| {
-            let d = dest_refs[0].0;
-            assert_eq!(d, dest_pieces[0].dst, "every reference has pieces");
-            let footprint = dest_refs
-                .iter()
-                .map(|&(_, i)| st.files[d].segs[i].len)
-                .sum();
-            fragmentation::acceptable(
-                st.block_size,
-                footprint,
-                dest_refs.len(),
-                physical(dest_pieces),
-            )
-        })
+/// `x`'s references (in file and offset order) as stretches: runs of
+/// segments adjacent in one file, as (file, segments).
+fn stretches<'a>(
+    st: &'a State,
+    refs: &'a [(usize, usize)],
+) -> impl Iterator<Item = (usize, &'a [Seg])> {
+    let adjacent = |a: &(usize, usize), b: &(usize, usize)| {
+        a.0 == b.0
+            && b.1 == a.1 + 1
+            && st.files[a.0].segs[a.1].end() == st.files[b.0].segs[b.1].start
+    };
+    refs.chunk_by(adjacent).map(|run| {
+        let (d, first) = run[0];
+        (d, &st.files[d].segs[first..first + run.len()])
+    })
 }
 
-/// Physical pieces among `pieces`.
+/// Per stretch of `x`'s references (see [`stretches`]), its blocks, the
+/// physical pieces it is in now (one per segment), and the physical pieces
+/// it would be in after `pieces`, which are in the same order.
+fn stretch_pieces(
+    st: &State,
+    refs: &[(usize, usize)],
+    pieces: &[Piece],
+) -> Vec<(u64, usize, usize)> {
+    let mut rest = pieces;
+    let out = stretches(st, refs)
+        .map(|(d, segs)| {
+            let end = segs[segs.len() - 1].end();
+            let n = rest
+                .iter()
+                .take_while(|p| p.dst == d && p.dst_start < end)
+                .count();
+            let (mine, more) = rest.split_at(n);
+            rest = more;
+            let blocks = segs.iter().map(|s| s.len).sum();
+            (blocks, segs.len(), physical(mine))
+        })
+        .collect();
+    assert!(rest.is_empty(), "pieces follow the references");
+    out
+}
+
+/// The fragmentation bound, per stretch of the destination (see
+/// [`fragmentation`]).
+fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
+    (stretch_pieces(st, refs, pieces).into_iter())
+        .all(|(blocks, now, after)| fragmentation::acceptable(st.block_size, blocks, now, after))
+}
+
+/// Physical pieces among `pieces` (consecutive, of one stretch).
 fn physical(pieces: &[Piece]) -> usize {
     pieces.iter().filter(|p| !p.continues).count()
 }
 
-/// Covers one reference with source pieces, choosing at each position by
-/// `prefer` among the physical pieces that can start there: by what it costs
-/// (with `Prefer::Kept`), then by how far it reaches (which needs the fewest
-/// pieces), then by the lowest bytes. Decisions depend on bytes only: which
-/// of several files holding the same bytes an action reads from is settled
-/// last, by lowest (file, block). `None` if some block has no valid source.
+/// Covers one stretch `segs` of file `d` with source pieces, choosing at
+/// each position among the physical pieces that can start there: with
+/// `Prefer::Kept`, only those from allocations that stay anyway if there
+/// are any; then the one reaching furthest (which needs the fewest pieces);
+/// then the lowest bytes. Decisions depend on bytes only: which of several
+/// files holding the same bytes an action reads from is settled last, by
+/// lowest (file, block). Only candidates that can win are expanded, and the
+/// winner's reach bounds every expansion, so the work is linear in the
+/// stretch for a given number of candidates. `None` if some block has no
+/// valid source.
 fn cover(
     st: &State,
     d: usize,
-    seg: &Seg,
+    segs: &[Seg],
     x: usize,
     retired: &[bool],
     kept: &[bool],
     prefer: Prefer,
 ) -> Option<Vec<Piece>> {
     let mut edges = Vec::new();
-    let mut pos = seg.start;
+    let end = segs[segs.len() - 1].end();
+    let mut pos = segs[0].start;
     let mut out = Vec::new();
-    while pos < seg.end() {
+    while pos < end {
+        let seg = seg_at(segs, pos);
         st.edges[d].covering(pos, &mut edges);
         let mut starts: Vec<Piece> = (edges.iter())
             .filter_map(|e| piece_at(st, d, seg, x, retired, e, pos))
             .collect();
+        if prefer == Prefer::Kept && starts.iter().any(|p| kept[p.src_alloc]) {
+            starts.retain(|p| kept[p.src_alloc]);
+        }
         // One start per distinct bytes: the action reaching furthest.
         starts.sort_by_key(|p| {
             (
@@ -298,12 +331,10 @@ fn cover(
         });
         starts.dedup_by_key(|p| (p.src_alloc, p.src_alloc_off));
         let best = (starts.into_iter())
-            .map(|first| physical_piece(st, d, seg, x, retired, first, &mut edges))
+            .map(|first| physical_piece(st, d, segs, x, retired, first, &mut edges))
             .min_by_key(|parts| {
-                let first = &parts[0];
-                let costs = prefer == Prefer::Kept && !kept[first.src_alloc];
                 let reach: u64 = parts.iter().map(|p| p.len).sum();
-                (costs, Reverse(reach), first.src_alloc, first.src_alloc_off)
+                (Reverse(reach), parts[0].src_alloc, parts[0].src_alloc_off)
             })?;
         pos += best.iter().map(|p| p.len).sum::<u64>();
         out.extend(best);
@@ -311,28 +342,35 @@ fn cover(
     Some(out)
 }
 
-/// The physical piece starting with action `first`: continued, while the
-/// reference lasts, by actions from any file whose next blocks hold the next
+/// The segment of `segs` (adjacent, sorted) containing block `pos`.
+fn seg_at(segs: &[Seg], pos: u64) -> &Seg {
+    &segs[segs.partition_point(|s| s.end() <= pos)]
+}
+
+/// The physical piece starting with action `first`: continued, within the
+/// stretch `segs`, by actions from any file whose next blocks hold the next
 /// bytes of the same allocation (the longest such, then lowest (file,
 /// block)). Its extent depends on the bytes only.
 fn physical_piece(
     st: &State,
     d: usize,
-    seg: &Seg,
+    segs: &[Seg],
     x: usize,
     retired: &[bool],
     first: Piece,
     edges: &mut Vec<Edge>,
 ) -> Vec<Piece> {
+    let end = segs[segs.len() - 1].end();
     let mut parts = vec![first];
     loop {
         let last = parts[parts.len() - 1];
         let next = last.dst_start + last.len;
-        if next >= seg.end() {
+        if next >= end {
             break;
         }
         st.edges[d].covering(next, edges);
         let want = (last.src_alloc, last.src_alloc_off + last.len);
+        let seg = seg_at(segs, next);
         let more = (edges.iter())
             .filter_map(|e| piece_at(st, d, seg, x, retired, e, next))
             .filter(|p| (p.src_alloc, p.src_alloc_off) == want)

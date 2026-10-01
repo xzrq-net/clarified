@@ -114,41 +114,30 @@ fn alone_retirable(
     for (d, map) in maps.iter().enumerate() {
         let file = &model.files[d];
         let eof = file.size.div_ceil(bs) as usize;
-        // Runs of blocks referencing consecutive blocks of x.
+        // Stretches: runs of adjacent blocks referencing x.
         let mut runs: Vec<Vec<usize>> = Vec::new();
         for (i, &b) in map.iter().enumerate() {
             if alloc_of(b) != Some(x) {
                 continue;
             }
             any = true;
-            let Block::Data(_, off) = b else { return false };
+            let Block::Data(..) = b else { return false };
             if file.role != Role::Both || i >= eof {
                 return false;
             }
             match runs.last_mut() {
-                Some(r)
-                    if *r.last().unwrap() + 1 == i
-                        && off > 0
-                        && map[i - 1] == Block::Data(x, off - 1) =>
-                {
-                    r.push(i)
-                }
+                Some(r) if *r.last().unwrap() + 1 == i => r.push(i),
                 _ => runs.push(vec![i]),
             }
         }
-        if runs.is_empty() {
-            continue;
-        }
-        let mut pieces = 0;
         for run in &runs {
+            let blocks: Vec<u64> = run.iter().map(|&i| i as u64).collect();
+            let now = pieces(map, &blocks);
             match min_pieces(model, maps, equal, rejected, x, d, run) {
-                Some(n) => pieces += n,
-                None => return false,
+                Some(after)
+                    if after as u64 <= now.max(compressed_like(bs, blocks.len() as u64)) => {}
+                _ => return false,
             }
-        }
-        let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
-        if pieces as u64 > (runs.len() as u64).max(compressed_like(bs, footprint)) {
-            return false;
         }
     }
     any
@@ -292,7 +281,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 ));
             }
             // Rule 3's bound on the real outcome: physical pieces of each
-            // destination file's footprint, before and after.
+            // stretch of adjacent destination blocks, before and after.
             let mut footprints: Vec<(usize, u64)> = g
                 .actions
                 .iter()
@@ -301,13 +290,13 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 })
                 .collect();
             footprints.sort();
-            for blocks in footprints.chunk_by(|a, b| a.0 == b.0) {
+            for blocks in footprints.chunk_by(|a, b| a.0 == b.0 && b.1 == a.1 + 1) {
                 let d = blocks[0].0;
                 let blocks: Vec<u64> = blocks.iter().map(|b| b.1).collect();
                 let (was, now) = (pieces(&before[d], &blocks), pieces(&cur[d], &blocks));
                 if now > was.max(compressed_like(bs, blocks.len() as u64)) {
                     return Err(format!(
-                        "round {}: retiring {x} fragments file {d} from {was} to {now} pieces",
+                        "round {}: retiring {x} fragments a stretch of file {d} from {was} to {now} pieces",
                         g.round
                     ));
                 }
