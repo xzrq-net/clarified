@@ -900,7 +900,7 @@ pub struct Tally {
     unknown_bytes: u64,
     unknown_reasons: BTreeSet<ReasonCode>,
     retired_bytes: u64,
-    retirement_unknown: bool,
+    retirement_unknown_reasons: BTreeSet<ReasonCode>,
     pending_bytes: u64,
     groups_failed: u64,
     operations: u64,
@@ -939,9 +939,12 @@ impl Tally {
                 }
                 match op.retirement.retired_bytes {
                     ObservedBytes::Known { bytes } => self.retired_bytes += bytes,
-                    ObservedBytes::Unknown { known_bytes, .. } => {
+                    ObservedBytes::Unknown {
+                        known_bytes,
+                        reason,
+                    } => {
                         self.retired_bytes += known_bytes;
-                        self.retirement_unknown = true;
+                        self.retirement_unknown_reasons.insert(reason);
                     }
                     ObservedBytes::NotApplicable { .. } => {}
                 }
@@ -980,10 +983,12 @@ impl Tally {
                 known_bytes: 0,
                 reason: ReasonCode::Unprivileged,
             }
-        } else if self.retirement_unknown {
+        } else if let Some(&reason) = self.retirement_unknown_reasons.first() {
+            // The schema has one summary reason; keep every cause in
+            // knowledge below, with a stable summary regardless of event order.
             ObservedBytes::Unknown {
                 known_bytes: self.retired_bytes,
-                reason: ReasonCode::VerificationIncomplete,
+                reason,
             }
         } else {
             ObservedBytes::Known {
@@ -1005,6 +1010,7 @@ impl Tally {
             gaps.push(ReasonCode::MissingOperation);
         }
         gaps.extend(self.unknown_reasons.iter().copied());
+        gaps.extend(self.retirement_unknown_reasons.iter().copied());
         if self.pending_bytes != 0 {
             gaps.push(ReasonCode::PendingDeletion);
         }
@@ -1387,6 +1393,49 @@ mod tests {
                 (Outcome::Skipped, Some(reason), 0, 0),
             );
             assert_eq!(finished.exit_code(), 3);
+        }
+    }
+
+    #[test]
+    fn totals_keep_retirement_causes_and_known_bytes() {
+        let stopped = Observed::Gone { bytes: 11 };
+        let unknown = Observed::Unknown(Errno::IO);
+        for (observed, reasons) in [
+            (vec![stopped], vec![ReasonCode::GroupStopped]),
+            (vec![unknown], vec![ReasonCode::VerificationIncomplete]),
+            (
+                vec![stopped, unknown],
+                vec![ReasonCode::GroupStopped, ReasonCode::VerificationIncomplete],
+            ),
+            (
+                vec![unknown, stopped],
+                vec![ReasonCode::GroupStopped, ReasonCode::VerificationIncomplete],
+            ),
+        ] {
+            let mut tally = Tally::default();
+            tally.record(&Event::RunStarted(started(true)));
+            for observed in std::iter::once(Observed::Retired { bytes: 7 }).chain(observed) {
+                tally.record(&Event::Operation(Operation {
+                    group_id: 1,
+                    actions: Vec::new(),
+                    retirement: retirement(observed, true),
+                }));
+            }
+            let finished = tally.finish(
+                Completeness::Complete,
+                Completion::Completed,
+                None,
+                CacheSave::Unused,
+                SamplingSummary::Disabled,
+            );
+            assert!(matches!(
+                finished.totals.retired_bytes,
+                ObservedBytes::Unknown { known_bytes: 7, reason } if reason == reasons[0]
+            ));
+            assert!(matches!(
+                finished.knowledge,
+                Completeness::Incomplete { reasons: actual } if actual == reasons
+            ));
         }
     }
 

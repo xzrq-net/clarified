@@ -10,7 +10,6 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const BLOCK: u64 = 4096;
@@ -44,9 +43,21 @@ impl Default for Config {
 
 /// Serializes loop device setup and teardown. mkfs.btrfs checks whether its
 /// image backs a mounted loop device by opening every /dev/loopN, which fails
-/// (ENXIO, ENODEV) when another thread's mount or umount changes one
-/// meanwhile.
-static LOOP_DEVICES: Mutex<()> = Mutex::new(());
+/// (ENXIO, ENODEV) when another test's mount or umount changes one meanwhile.
+/// Each caller opens its own file description, so the flock covers threads
+/// and child processes, including private mount namespaces sharing /tmp.
+/// Never unlink the lock file: all callers must keep locking the same inode.
+fn lock_loop_devices() -> File {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open("/tmp/clarified-loop-devices.lock")
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    lock
+}
 
 /// A fresh btrfs on a sparse image in the guest's /tmp (tmpfs), loop-mounted
 /// at a private directory.
@@ -81,7 +92,7 @@ impl Btrfs {
             mkfs.extend(["-U", uuid]);
         }
         mkfs.push(image.to_str().unwrap());
-        let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        let loop_guard = lock_loop_devices();
         run("mkfs.btrfs", &mkfs);
 
         let mnt = scratch.join("mnt");
@@ -225,15 +236,20 @@ impl Btrfs {
 impl Drop for Btrfs {
     fn drop(&mut self) {
         drop(self.root.take());
-        // -R: also whatever a test mounted inside (bind mounts).
+        // -R: also whatever a test mounted inside. --all-targets removes
+        // aliases outside the fixture (e.g. /var/cache) too, so their last
+        // unmount cannot detach the loop device later, outside the lock.
         // Another test's thread spawning a process copies every fd of
         // ours into the child until it execs (which closes them, all being
         // close-on-exec): a brief EBUSY. Retried for a second, so that only
         // an fd really left open fails.
         let mut unmounted = false;
         for _ in 0..50 {
-            let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-            let status = Command::new("umount").arg("-R").arg(&self.mnt).status();
+            let loop_guard = lock_loop_devices();
+            let status = Command::new("umount")
+                .args(["-R", "--all-targets"])
+                .arg(&self.mnt)
+                .status();
             drop(loop_guard);
             unmounted = status.is_ok_and(|s| s.success());
             if unmounted {

@@ -30,7 +30,7 @@ pub struct Observed {
 impl Cache {
     /// What a scan may use: this cache's own files (to leave alone) and its
     /// unexpired hints, with the confirm key their digests are under.
-    pub fn hints(&self) -> Cached {
+    pub fn hints(&self) -> Cached<'_> {
         // A clock before 1970 keeps every hint; saving then fails anyway.
         let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs());
         Cached {
@@ -50,13 +50,14 @@ impl Data {
     /// The hints at time `now`, without the cache's own files: records not
     /// yet expired and, of several fingerprints of one identity (which only
     /// a damaged writer leaves), the latest.
-    pub fn hints(&self, now: u64) -> Cached {
+    pub fn hints(&self, now: u64) -> Cached<'_> {
         Cached {
             own_files: Vec::new(),
             files: latest(&self.fingerprints)
                 .into_iter()
+                .map(|(identity, index)| (identity, &self.fingerprints[index]))
                 .filter(|(_, seen)| live(now, seen.last_seen))
-                .map(|(identity, seen)| (identity, seen.value))
+                .map(|(identity, seen)| (identity, &seen.value))
                 .collect(),
             rejections: (self.rejections.iter())
                 .filter(|r| live(now, r.last_seen))
@@ -92,7 +93,10 @@ impl Data {
         ranges: &[RangeDigest],
         rejections: &[Rejection],
     ) {
-        let mut files = latest(&self.fingerprints);
+        let mut files: HashMap<_, _> = latest(&self.fingerprints)
+            .into_iter()
+            .map(|(identity, index)| (identity, self.fingerprints[index]))
+            .collect();
         let markers: HashMap<Identity, ContentMarker> = (observed.iter())
             .map(|o| (o.identity, o.fingerprint.marker))
             .chain(ranges.iter().map(|r| (r.identity, r.marker)))
@@ -188,13 +192,13 @@ impl Data {
     }
 }
 
-/// Fingerprints by identity; the latest seen of duplicates.
-fn latest(entries: &[Seen<FileFingerprint>]) -> HashMap<Identity, Seen<FileFingerprint>> {
-    let mut files: HashMap<Identity, Seen<FileFingerprint>> = HashMap::new();
-    for &entry in entries {
-        let slot = files.entry(entry.value.identity).or_insert(entry);
-        if entry.last_seen > slot.last_seen {
-            *slot = entry;
+/// Indexes fingerprints in place by identity; the latest seen of duplicates.
+fn latest(entries: &[Seen<FileFingerprint>]) -> HashMap<Identity, usize> {
+    let mut files = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let slot = files.entry(entry.value.identity).or_insert(index);
+        if entry.last_seen > entries[*slot].last_seen {
+            *slot = index;
         }
     }
     files
@@ -315,7 +319,7 @@ mod tests {
     fn duplicate_identities_resolve_to_the_latest() {
         let mut data = empty();
         let old = derived(1, 1, None);
-        for (last_seen, t) in [(5, 1), (9, 2), (7, 3)] {
+        for (last_seen, t) in [(5, 1), (9, 2), (7, 3), (9, 4)] {
             data.fingerprints.push(Seen {
                 last_seen,
                 value: FileFingerprint {
@@ -330,6 +334,12 @@ mod tests {
         }
         let hints = data.hints(10);
         assert_eq!(hints.files[&identity(1)].fingerprint.marker, marker(2));
+        assert!(std::ptr::eq(
+            hints.files[&identity(1)],
+            &data.fingerprints[1].value
+        ));
+        assert_eq!(data.hints(9 + MAX_AGE - 1).files.len(), 1);
+        assert!(data.hints(9 + MAX_AGE).files.is_empty());
         data.record(10, &[], &[], &[]);
         assert_eq!(data.fingerprints.len(), 1);
     }

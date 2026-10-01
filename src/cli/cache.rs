@@ -169,7 +169,7 @@ impl State {
 
     /// What the scan may use: the cache's own files to leave alone, and
     /// (if ready) its hints.
-    pub fn hints(&self) -> scan::Cached {
+    pub fn hints(&self) -> scan::Cached<'_> {
         match self {
             State::Ready(cache) => cache.hints(),
             State::Held(cache) => scan::Cached {

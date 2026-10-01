@@ -160,11 +160,11 @@ pub enum Stage {
 /// run observes the same identity and content marker, and none of them can
 /// make the kernel remap unequal bytes.
 #[derive(Debug, Default)]
-pub struct Cached {
+pub struct Cached<'a> {
     /// The run's own cache and lock files: they take neither role.
     pub own_files: Vec<CacheFile>,
-    /// Earlier fingerprints, by identity.
-    pub files: HashMap<Identity, FileFingerprint>,
+    /// Earlier fingerprints, indexed by identity without copying the records.
+    pub files: HashMap<Identity, &'a FileFingerprint>,
     /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
     /// the recorded markers keep the planner from pairing the ranges again.
     pub rejections: Vec<Rejection>,
@@ -549,7 +549,7 @@ pub fn scan_with(
     scope: Scope,
     fd_budget: usize,
     options: Options,
-    cached: &Cached,
+    cached: &Cached<'_>,
     observer: &mut dyn Observer,
 ) -> Result<Scan, ScanError> {
     // Extent-level matching needs root mode's extent items and census.
@@ -1037,7 +1037,7 @@ struct Scanner<'a> {
     observer: &'a mut dyn Observer,
     /// Set once the observer cancels; every pass then stops.
     cancelled: bool,
-    cached: &'a Cached,
+    cached: &'a Cached<'a>,
     unmodelled: Vec<Unmodelled>,
     /// Present when the csum is weak: classes are confirmed by reading.
     confirm_key: Option<ConfirmKey>,
@@ -1073,7 +1073,10 @@ impl Scanner<'_> {
 
     /// The cached fingerprint of admitted file `id`, if any.
     fn cached(&self, id: walk::FileId) -> Option<&FileFingerprint> {
-        self.cached.files.get(&self.inventory.file(id).identity)
+        self.cached
+            .files
+            .get(&self.inventory.file(id).identity)
+            .copied()
     }
 
     fn leave_set(

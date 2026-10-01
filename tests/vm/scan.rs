@@ -1000,7 +1000,24 @@ fn unprivileged_changed_and_vanished_files_are_left_out() {
         fs.chown(name, USER, USER);
     }
     fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
+    let hook = |stage, inventory: &Inventory, id| {
+        if stage != Stage::Survey {
+            return;
+        }
+        let path = inventory.path(id);
+        if path.ends_with(b"/victim") {
+            // Change the size after admission, before reopen: no dependence
+            // on how soon a same-byte write advances the timestamps.
+            OpenOptions::new()
+                .write(true)
+                .open(OsStr::from_bytes(&path))
+                .unwrap()
+                .set_len(BLOCK)
+                .unwrap();
+        } else if path.ends_with(b"/gone") {
+            fs::remove_file(OsStr::from_bytes(&path)).unwrap();
+        }
+    };
     let s = as_user(USER, USER, || scan_with(&fs, &["u"], with_hook(hook)));
     assert_eq!(
         s.file_diagnostics(),
