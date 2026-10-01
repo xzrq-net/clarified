@@ -320,6 +320,14 @@ same stream.
   this sound for ordinary writes. Root mode also compares the inode transid,
   but tree search sees it only after btrfs flushes delayed inode updates, so
   ctime is the effective check.
+  - Known limits:
+    - **Direct-IO overwrites.** They stamp ctime before their data is flushed
+      (`fs/btrfs/direct-io.c:874`, `file.c:1062`). A bracket that lands in that
+      window can keep a stale fingerprint. Only files the racer can write are
+      affected, and the kernel compare still protects content.
+    - **FIEMAP stalls.** FIEMAP takes the inode lock shared, and the wait
+      can't be interrupted. A buffered writer whose source buffer is backed by
+      FUSE could stall the scan (not reproduced).
 
 ### Nominate
 
