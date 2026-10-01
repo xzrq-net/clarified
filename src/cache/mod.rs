@@ -1,0 +1,168 @@
+//! Persistent hints, never evidence for correctness or authorization.
+//!
+//! [`Cache::open`] locates, locks and loads one filesystem's cache. Keep the
+//! handle alive across the read/update/save transaction; drop it to unlock.
+//! Report both open/save errors and [`Cache::load_status`] to the user and
+//! proceed uncached on failure. There is deliberately no path override.
+//!
+//! Root ignores the environment and uses `/var/cache/clarified`. Other users
+//! use absolute `XDG_CACHE_HOME`, or `$HOME/.cache` when unset/empty/relative.
+//! Every ancestor is checked through descriptors; missing base directories
+//! are created only beneath checked parents. See [`crate::lock`] for the
+//! shared trust rules. Cache files additionally must have exactly one link.
+//!
+//! [`Cache::files`] supplies filesystem-qualified `(subvol, ino)` keys for
+//! the future walk hook: on the walk's superblock, classify these as Neither.
+//! It includes the lock and every cache inode installed/read by this handle,
+//! pinned until drop to prevent inode reuse. Refresh after save. The cache's
+//! filesystem can differ from the filesystem whose hints it holds.
+//!
+//! Format and upgrade policy are documented in `format.rs`. M4 must bump the
+//! version when adding sampling policy/samples; old readers refuse to save
+//! unknown versions/sections so they cannot silently erase a pinned policy.
+
+mod format;
+mod storage;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::apply::Rejection;
+use crate::lock::LockError;
+use crate::scan::Fingerprint;
+use crate::sys::{Errno, Superblock};
+use crate::walk::Identity;
+
+pub use storage::Cache;
+
+/// Maximum serialized file size, including framing and BLAKE3 trailer.
+/// Both read and save enforce this limit (64 MiB).
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Entries unseen for this many seconds expire when saved.
+pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Data {
+    pub fingerprints: Vec<Seen<FileFingerprint>>,
+    pub rejections: Vec<Seen<Rejection>>,
+}
+
+/// `last_seen` is UTC seconds since the Unix epoch. Integration should refresh
+/// it only after observing the entry's identity and content marker(s) again.
+/// Future timestamps are clamped to the save time (clock rollback cannot
+/// make an entry immortal); an age of exactly 30 days expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen<T> {
+    pub last_seen: u64,
+    pub value: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub identity: Identity,
+    pub fingerprint: Fingerprint,
+}
+
+/// A pinned inode of the cache infrastructure, on its *actual* filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheFile {
+    pub superblock: Superblock,
+    pub subvol: Option<u64>,
+    pub ino: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadStatus {
+    Missing,
+    Loaded,
+    /// Data is empty. Report this diagnostic; see [`Invalid`] for save rules.
+    Ignored(Invalid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    /// This is not ours; never replace it, including a truncated magic.
+    WrongMagic,
+    /// A newer/different format; never overwrite it with older semantics.
+    Version(u32),
+    /// An unknown section or section revision; never overwrite it.
+    Section { kind: u32, version: u32 },
+    /// The file belongs to another filesystem; never overwrite it.
+    Filesystem,
+    /// Too large to read or write; existing files are preserved.
+    TooLarge,
+    /// Recognizable v1 cache, but damaged. Ignored and replaceable on save.
+    Corrupt(&'static str),
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
+            Self::Version(v) => write!(f, "unsupported cache version {v}"),
+            Self::Section { kind, version } => {
+                write!(f, "unsupported cache section {kind} version {version}")
+            }
+            Self::Filesystem => f.write_str("cache belongs to another filesystem"),
+            Self::TooLarge => f.write_str("cache exceeds 64 MiB"),
+            Self::Corrupt(problem) => write!(f, "corrupt cache: {problem}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    NoHome,
+    Trust(LockError),
+    Held(PathBuf),
+    Io {
+        path: PathBuf,
+        errno: Errno,
+    },
+    /// Existing data cannot safely be replaced.
+    Preserve {
+        path: PathBuf,
+        reason: Invalid,
+    },
+    /// In-memory data cannot be encoded; no replacement occurred.
+    Encode(Invalid),
+    /// The clock predates the Unix epoch; no replacement occurred.
+    Clock,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoHome => f.write_str("HOME is not set to an absolute path"),
+            Self::Trust(e) => e.fmt(f),
+            Self::Held(p) => write!(f, "{}: cache is locked by another run", p.display()),
+            Self::Io { path, errno } => write!(f, "{}: {errno}", path.display()),
+            Self::Preserve { path, reason } => {
+                write!(f, "{}: refusing replacement: {reason}", path.display())
+            }
+            Self::Encode(reason) => reason.fmt(f),
+            Self::Clock => f.write_str("system clock predates the Unix epoch"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<LockError> for Error {
+    fn from(value: LockError) -> Self {
+        Self::Trust(value)
+    }
+}
+
+fn io(path: &Path, errno: Errno) -> Error {
+    Error::Io {
+        path: path.to_owned(),
+        errno,
+    }
+}
+
+fn untrusted(path: &Path, problem: &'static str) -> Error {
+    LockError::Untrusted {
+        path: path.to_owned(),
+        problem,
+    }
+    .into()
+}

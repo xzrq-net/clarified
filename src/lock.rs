@@ -94,22 +94,7 @@ impl RunLock {
     /// pass the trust check.
     pub fn acquire_in(runtime_dir: &Path, fs: &FsInfo) -> Result<RunLock, LockError> {
         let euid = geteuid();
-        let normal = |c: Component<'_>| matches!(c, Component::RootDir | Component::Normal(_));
-        if !runtime_dir.is_absolute() || !runtime_dir.components().all(normal) {
-            return Err(untrusted(runtime_dir, "not an absolute path without .."));
-        }
-        // O_PATH: the checks and the *at calls below need no read access.
-        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-        let runtime = match rustix::fs::openat2(CWD, runtime_dir, flags, Mode::empty(), resolve) {
-            Ok(fd) => fd,
-            Err(Errno::LOOP) => return Err(untrusted(runtime_dir, "a symlink on the path")),
-            Err(errno) => {
-                let path = runtime_dir.to_owned();
-                return Err(LockError::Io { path, errno });
-            }
-        };
-        check_ancestors(runtime.as_fd(), runtime_dir, euid)?;
+        let runtime = open_trusted_dir(runtime_dir, euid)?;
 
         let dir_path = runtime_dir.join("clarified");
         let dir = open_private_dir(runtime.as_fd(), &dir_path, euid)?;
@@ -137,7 +122,7 @@ impl RunLock {
     }
 }
 
-fn geteuid() -> u32 {
+pub(crate) fn geteuid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
@@ -156,7 +141,32 @@ fn trusted_owner_and_mode(stat: &rustix::fs::Stat, euid: u32) -> Result<(), &'st
 
 /// Checks `dir` (opened from `path`) and every directory above it, up to
 /// the process's root.
-fn check_ancestors(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<(), LockError> {
+pub(crate) fn check_ancestors(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+) -> Result<(), LockError> {
+    check_ancestors_impl(dir, path, euid, false)
+}
+
+/// The cache also distinguishes mount aliases when detecting the process
+/// root. Binding a directory onto its own child gives child and parent the
+/// same (dev, ino), but different mounts; higher ancestors still need checks.
+/// Keep the run lock's existing behavior separate from the cache change.
+pub(crate) fn check_ancestors_with_mounts(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+) -> Result<(), LockError> {
+    check_ancestors_impl(dir, path, euid, true)
+}
+
+fn check_ancestors_impl(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+    distinguish_mounts: bool,
+) -> Result<(), LockError> {
     let mut current = rustix::io::dup(dir).map_err(|errno| LockError::Io {
         path: path.to_owned(),
         errno,
@@ -177,7 +187,11 @@ fn check_ancestors(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<(), Lo
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let parent = rustix::fs::openat(&current, "..", flags, Mode::empty()).map_err(io)?;
         let parent_stat = rustix::fs::fstat(&parent).map_err(io)?;
-        if (parent_stat.st_dev, parent_stat.st_ino) == (stat.st_dev, stat.st_ino) {
+        if (parent_stat.st_dev, parent_stat.st_ino) == (stat.st_dev, stat.st_ino)
+            && (!distinguish_mounts
+                || sys::statx(parent.as_fd()).map_err(io)?.mnt_id
+                    == sys::statx(current.as_fd()).map_err(io)?.mnt_id)
+        {
             return Ok(());
         }
         current = parent;
@@ -198,7 +212,11 @@ fn untrusted(path: &Path, problem: &'static str) -> LockError {
 
 /// Opens (creating if needed) the `clarified` directory in `parent`, never
 /// through a symlink, and checks it is the user's and private.
-fn open_private_dir(parent: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<OwnedFd, LockError> {
+pub(crate) fn open_private_dir(
+    parent: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+) -> Result<OwnedFd, LockError> {
     let io = |errno| LockError::Io {
         path: path.to_owned(),
         errno,
@@ -237,7 +255,11 @@ fn open_private_dir(parent: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<Ow
 /// (never following a symlink) and checked before it is opened, so nothing
 /// else (a FIFO, a device) is ever opened. Opened read-only: `flock` needs
 /// no write access, and nothing is ever written.
-fn open_lock_file(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<OwnedFd, LockError> {
+pub(crate) fn open_lock_file(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+) -> Result<OwnedFd, LockError> {
     let io = |errno| LockError::Io {
         path: path.to_owned(),
         errno,
@@ -277,4 +299,27 @@ fn open_lock_file(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<OwnedFd
         return sys::reopen(fd.as_fd(), OFlags::RDONLY | OFlags::NONBLOCK).map_err(io);
     }
     Ok(fd)
+}
+
+/// Shared by the run lock and cache. No component may redirect resolution;
+/// the opened ancestors, rather than path-based metadata, establish trust.
+pub(crate) fn open_trusted_dir(path: &Path, euid: u32) -> Result<OwnedFd, LockError> {
+    let normal = |c: Component<'_>| matches!(c, Component::RootDir | Component::Normal(_));
+    if !path.is_absolute() || !path.components().all(normal) {
+        return Err(untrusted(path, "not an absolute path without .."));
+    }
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    let dir = match rustix::fs::openat2(CWD, path, flags, Mode::empty(), resolve) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => return Err(untrusted(path, "a symlink on the path")),
+        Err(errno) => {
+            return Err(LockError::Io {
+                path: path.to_owned(),
+                errno,
+            });
+        }
+    };
+    check_ancestors(dir.as_fd(), path, euid)?;
+    Ok(dir)
 }
