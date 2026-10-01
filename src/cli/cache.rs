@@ -60,9 +60,10 @@ fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
     })
 }
 
-/// A path in a message, reversibly escaped like every other path.
+/// A path in a message, reversibly escaped like every other path, with
+/// the `DIR/..` of trust checks resolved.
 fn shown(path: &Path) -> String {
-    events::escape(path.as_os_str().as_encoded_bytes())
+    super::shown_dir(path)
 }
 
 /// `error`'s message, with its paths escaped (its `Display` shows them

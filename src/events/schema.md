@@ -155,7 +155,10 @@ Nested records
   occurrence `count`, nullable `file`, nullable positive OS `errno`, and a
   human-readable `message`. Consumers branch on `reason`, never on prose.
   Aggregate diagnostics use a null file. Do not emit individual occurrences
-  and then count them a second time in aggregates. Final `reason_counts` is
+  and then count them a second time in aggregates. The CLI aggregates
+  routine per-file skips (info severity: symlinks, inline files, excluded
+  entries, …) into one diagnostic per reason with their `count`, where a
+  reason has more than one, unless `-v`; warnings stay per file. Final `reason_counts` is
   authoritative. Human output hides only per-file skips unless verbose.
 * Candidate actions have `action_id`, `source`, `destination`, `evidence`
   (`csum` or `confirmed`). IDs are unique within a group; group IDs are unique
@@ -332,8 +335,10 @@ the pair is a whole file). Each range is shown in one IEC unit, the largest
 that still tells its ends apart; exact bytes if verbose. Notices give sizes
 in IEC units too; JSON fields carry the exact counts. The ten pairs with the largest prediction come
 first; groups spanning several pairs follow as groups.
-Skip summaries count `kind: skip` diagnostics; general reason counts may also
-include notices and failures and are not all labelled as skips.
+Skip summaries count `kind: skip` diagnostics (inline files only if verbose:
+they are routine, tiny and can't be shared); general reason counts may also
+include notices and failures and are not all labelled as skips. A run whose
+scan was interrupted says so instead of "nothing to dedupe".
 
 `HumanOptions::stderr_is_tty` enables a single updating progress line using CR
 and ANSI erase-line sequences. It defaults to false: redirected stderr has no

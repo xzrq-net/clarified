@@ -134,13 +134,25 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             (ScopeKind::Paths, paths)
         }
     };
+    // The scope's own mount is read-only (every root's, or the
+    // filesystem's): every file is source only, which the warning above
+    // says, so read-only mounts elsewhere add nothing.
+    let readonly_scope = match scope.filesystem() {
+        Some(filesystem) => filesystem.readonly_mount(),
+        None => scope.roots().iter().all(|r| r.readonly_mount()),
+    };
     let elsewhere = scope.readonly_mounts();
+    let (located, unlocated): (&[Vec<u8>], &[Vec<u8>]) = if readonly_scope {
+        (&[], &[])
+    } else {
+        (elsewhere.located(), elsewhere.unlocated())
+    };
     let waived = if args.modify_readonly {
         " (waived by --modify-readonly)"
     } else {
         ""
     };
-    for point in elsewhere.located() {
+    for point in located {
         warnings.push(Notice {
             reason: ReasonCode::ReadonlyMountElsewhere,
             message: format!(
@@ -150,7 +162,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             ),
         });
     }
-    for point in elsewhere.unlocated() {
+    for point in unlocated {
         warnings.push(Notice {
             reason: ReasonCode::ReadonlyMountElsewhere,
             message: format!(
@@ -206,7 +218,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                     warnings.push(Notice {
                         reason: ReasonCode::SamplingRepinned,
                         message: format!(
-                            "partial matching: the pinned sampling rate (1 in {from}) needs more                              index memory than {}; using 1 in {} instead, {pinned}. Matches                              converge again under the new rate after one more run",
+                            "partial matching: the pinned sampling rate (1 in {from}) needs more \
+                             index memory than {}; using 1 in {} instead, {pinned}. Matches \
+                             converge again under the new rate after one more run",
                             budget_text(chosen.budget),
                             chosen.policy.modulus()
                         ),
@@ -329,6 +343,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mut observer = ScanObserver {
         stream: &mut stream,
         policy,
+        readonly_scope,
         last_progress: None,
         error: None,
     };
@@ -367,7 +382,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             plan::plan(&scan.model)
                 .map_err(|error| Fatal::new(format!("planning failed: {error}")))?
         };
-        for diagnostic in report::diagnostics(&scan, &plan) {
+        let mut diagnostics = report::diagnostics(&scan, &plan);
+        if !args.verbose {
+            diagnostics = report::aggregate_routine_skips(diagnostics);
+        }
+        for diagnostic in diagnostics {
             stream.emit(Event::Diagnostic(diagnostic))?;
         }
         for candidate in report::candidates(&scan, &plan) {
@@ -451,6 +470,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
 struct ScanObserver<'a> {
     stream: &'a mut Stream,
     policy: walk::Policy,
+    /// The scope's own mount is read-only: every subvolume is source only.
+    readonly_scope: bool,
     last_progress: Option<Instant>,
     /// The first output failure; the scan is cancelled after it.
     error: Option<Fatal>,
@@ -471,7 +492,11 @@ impl ScanObserver<'_> {
 
 impl scan::Observer for ScanObserver<'_> {
     fn subvolume(&mut self, subvolume: &walk::Subvolume) {
-        let event = Event::Subvolume(report::subvolume(subvolume, self.policy));
+        let event = Event::Subvolume(report::subvolume(
+            subvolume,
+            self.policy,
+            self.readonly_scope,
+        ));
         self.emit(event);
     }
 
@@ -616,21 +641,39 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
     }
 }
 
+/// `path` with its `..` components resolved lexically: trust checks name
+/// an ancestor as `DIR/..`, and the directories they check are free of
+/// symlinks, so this is the directory itself.
+pub fn resolved(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            component => out.push(component),
+        }
+    }
+    out
+}
+
+/// A trust-check path for a message: resolved, reversibly escaped.
+pub fn shown_dir(path: &Path) -> String {
+    events::escape(resolved(path).as_os_str().as_encoded_bytes())
+}
+
 fn lock_error(error: LockError) -> Fatal {
     let message = match &error {
         LockError::Held { path } => format!(
             "another clarified run is applying on this filesystem (lock {} is held)",
-            events::escape(path.as_os_str().as_encoded_bytes())
+            shown_dir(path)
         ),
-        LockError::Io { path, errno } => format!(
-            "run lock {}: {}",
-            events::escape(path.as_os_str().as_encoded_bytes()),
-            strerror(*errno)
-        ),
-        LockError::Untrusted { path, problem } => format!(
-            "run lock {}: untrusted: {problem}",
-            events::escape(path.as_os_str().as_encoded_bytes())
-        ),
+        LockError::Io { path, errno } => {
+            format!("run lock {}: {}", shown_dir(path), strerror(*errno))
+        }
+        LockError::Untrusted { path, problem } => {
+            format!("run lock {}: untrusted: {problem}", shown_dir(path))
+        }
         LockError::NoRuntimeDir => format!("run lock: {error}"),
     };
     Fatal::new(message)

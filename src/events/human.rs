@@ -52,6 +52,8 @@ pub struct Human<O, E> {
     /// remapped part of their data.
     stopped_groups: u64,
     partly_applied: u64,
+    /// The scan was interrupted, so nothing was planned.
+    unplanned: bool,
 }
 
 /// Unretired records of one section and reason; the records themselves
@@ -115,6 +117,7 @@ impl<O: Write, E: Write> Human<O, E> {
             source_only: Vec::new(),
             stopped_groups: 0,
             partly_applied: 0,
+            unplanned: false,
         }
     }
 
@@ -238,6 +241,13 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             Event::RunFinished(finish) => {
                 self.clear_progress()?;
+                // An interrupted scan stops before planning: an empty plan
+                // is no conclusion then.
+                self.unplanned = !self.plan_shown
+                    && matches!(
+                        &finish.coverage,
+                        Completeness::Incomplete { reasons } if reasons.contains(&ReasonCode::Interrupted)
+                    );
                 self.plan()?;
                 self.skip_summary()?;
                 self.results(finish)?;
@@ -301,12 +311,14 @@ impl<O: Write, E: Write> Human<O, E> {
     }
 
     fn skip_summary(&mut self) -> io::Result<()> {
-        if !self.skips.is_empty() {
-            let summaries = self
-                .skips
-                .iter()
-                .map(|(code, n)| skipped(*code, *n))
-                .collect::<Vec<_>>();
+        // Inline files are tiny and can't be shared, on every run: not
+        // news unless verbose (reason_counts keeps the count).
+        let shown = |code: &ReasonCode| self.options.verbose || *code != ReasonCode::Inline;
+        let summaries = (self.skips.iter())
+            .filter(|(code, _)| shown(code))
+            .map(|(code, n)| skipped(*code, *n))
+            .collect::<Vec<_>>();
+        if !summaries.is_empty() {
             writeln!(
                 self.stdout,
                 "skipped: {}{}",
@@ -389,7 +401,12 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             writeln!(self.stdout)?;
         }
-        if self.session.group_count == 0 {
+        if self.unplanned {
+            writeln!(
+                self.stdout,
+                "plan: none: the scan was interrupted before planning"
+            )?;
+        } else if self.session.group_count == 0 {
             writeln!(self.stdout, "plan: nothing to dedupe")?;
         } else {
             let mut groups = count(self.session.group_count, "group", "groups");
@@ -649,7 +666,9 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             if parts.is_empty() {
                 parts.push(
-                    if self.session.group_count == 0 {
+                    if self.unplanned {
+                        "nothing applied: the scan was interrupted before planning"
+                    } else if self.session.group_count == 0 {
                         "nothing to dedupe"
                     } else {
                         "no remaps confirmed"

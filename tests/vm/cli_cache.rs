@@ -389,6 +389,7 @@ fn the_cache_and_its_lock_take_no_part_even_through_a_bind_mount() {
     let scope = fs.path("u");
     let args = [
         OsStr::new("--json"),
+        OsStr::new("-v"),
         OsStr::new("--apply"),
         scope.as_os_str(),
     ];

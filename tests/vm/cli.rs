@@ -755,6 +755,7 @@ fn cross_owner_pairs_are_untouched_unless_opted_in() {
     let out = clarified(&[
         OsStr::new("--apply"),
         OsStr::new("--json"),
+        OsStr::new("-v"),
         fs.root().as_os_str(),
     ]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
@@ -797,6 +798,7 @@ fn nocow_files_are_skipped_unless_included() {
     let out = clarified(&[
         OsStr::new("--apply"),
         OsStr::new("--json"),
+        OsStr::new("-v"),
         fs.root().as_os_str(),
     ]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
@@ -858,6 +860,7 @@ fn exclude_is_honored() {
     let out = clarified(&[
         OsStr::new("--apply"),
         OsStr::new("--json"),
+        OsStr::new("-v"),
         OsStr::new("--exclude"),
         ex.as_os_str(),
         OsStr::new("--exclude"),
@@ -1367,10 +1370,14 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
                 serde_json::json!({"status": "incomplete", "reasons": ["interrupted"]})
             );
         } else {
+            let text = out.text();
+            assert!(text.contains("interrupted by signal 2"), "{text}");
+            // No conclusion drawn from a plan never made.
             assert!(
-                out.text().contains("interrupted by signal 2"),
-                "{}",
-                out.text()
+                text.contains("plan: none: the scan was interrupted before planning")
+                    && text.contains("stopped: nothing applied: the scan was interrupted")
+                    && !text.contains("nothing to dedupe"),
+                "{text}"
             );
         }
         for name in ["vol/a", "vol/b"] {
@@ -1442,5 +1449,58 @@ fn a_file_being_written_is_busy_not_incomplete() {
         stream
             .reasons()
             .contains(&("changed".into(), bytes_of(&live)))
+    );
+}
+
+/// Routine per-file skips (symlinks here) come as one count per reason in
+/// JSONL, per file with `-v`; the authoritative count is the same.
+#[test]
+fn routine_skips_are_aggregated_unless_verbose() {
+    let fs = Btrfs::new();
+    fs.write("a", b"x");
+    for i in 0..3 {
+        std::os::unix::fs::symlink("a", fs.path(&format!("link{i}"))).unwrap();
+    }
+    let quiet = Stream::parse(&clarified(&[OsStr::new("--json"), fs.root().as_os_str()]));
+    let symlinks: Vec<&Value> = (quiet.diagnostics().into_iter())
+        .filter(|d| d["reason"] == "symlink")
+        .collect();
+    assert_eq!(symlinks.len(), 1, "{symlinks:?}");
+    assert_eq!(symlinks[0]["count"], 3);
+    assert_eq!(symlinks[0]["file"], Value::Null);
+    assert_eq!(quiet.finished()["reason_counts"]["symlink"], 3);
+    let verbose = Stream::parse(&clarified(&[
+        OsStr::new("--json"),
+        OsStr::new("-v"),
+        fs.root().as_os_str(),
+    ]));
+    let each = (verbose.diagnostics().into_iter())
+        .filter(|d| d["reason"] == "symlink" && !d["file"].is_null())
+        .count();
+    assert_eq!(each, 3);
+    assert_eq!(verbose.finished()["reason_counts"]["symlink"], 3);
+}
+
+/// A trust failure names the directory it found untrusted, not
+/// `DIR/..`.
+#[test]
+fn trust_failures_name_the_resolved_directory() {
+    let fs = Btrfs::new();
+    fs.mkdir("u");
+    fs.chown("u", USER, USER);
+    // Its parent, /tmp, is world-writable.
+    let runtime = PathBuf::from(format!("/tmp/clarified-run-{}", std::process::id()));
+    fs::create_dir(&runtime).unwrap();
+    std::os::unix::fs::chown(&runtime, Some(USER), Some(USER)).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = user_command(&[OsStr::new("--apply"), fs.path("u").as_os_str()]);
+    command.env("XDG_RUNTIME_DIR", &runtime);
+    let out = output(command);
+    fs::remove_dir(&runtime).unwrap();
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("run lock /tmp: untrusted"),
+        "{}",
+        out.stderr
     );
 }

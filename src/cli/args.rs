@@ -44,8 +44,9 @@ pub struct Args {
     #[arg(long)]
     pub json: bool,
 
-    /// List every group and every skipped file with its reason (human
-    /// output; JSONL always has everything).
+    /// List every group and every skipped file with its reason; in JSONL,
+    /// routine skips (symlinks, inline files, …) per file instead of one
+    /// count per reason.
     #[arg(short, long)]
     pub verbose: bool,
 

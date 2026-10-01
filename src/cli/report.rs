@@ -58,6 +58,45 @@ pub fn diagnostics(scan: &Scan, plan: &Plan) -> Vec<Diagnostic> {
     out
 }
 
+/// Folds per-file info-level skips (symlinks, inline files, …: routine,
+/// nothing to act on) into one aggregate diagnostic per reason, with the
+/// count, where a reason has more than one; the aggregate takes the first
+/// one's place. Warnings stay per file. `-v` keeps every one.
+pub fn aggregate_routine_skips(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let routine = |d: &Diagnostic| {
+        d.severity == Severity::Info && d.kind == DiagnosticKind::Skip && d.file.is_some()
+    };
+    let mut per_reason: BTreeMap<ReasonCode, (u64, u64)> = BTreeMap::new();
+    for d in diagnostics.iter().filter(|d| routine(d)) {
+        let entry = per_reason.entry(d.reason).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(d.count);
+    }
+    let mut out = Vec::with_capacity(diagnostics.len());
+    for d in diagnostics {
+        let Some(&(records, count)) = per_reason.get(&d.reason).filter(|_| routine(&d)) else {
+            out.push(d);
+            continue;
+        };
+        if records < 2 {
+            out.push(d);
+            continue;
+        }
+        if count == 0 {
+            continue; // folded into the aggregate already emitted
+        }
+        out.push(Diagnostic {
+            file: None,
+            errno: None,
+            count,
+            message: format!("{} ({count} entries; -v lists them)", d.message),
+            ..d
+        });
+        per_reason.insert(d.reason, (records, 0));
+    }
+    out
+}
+
 /// Whether a diagnostic bears on coverage: a policy limit
 /// ([`ReasonCode::is_limit`], coverage `limited`), or any warning (coverage
 /// `incomplete`) except an `--exclude` that matched nothing (which narrowed
@@ -543,18 +582,27 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
 
 /// A subvolume as the walk entered it. Read-only mounts are per PATH, not
 /// per subvolume, so they are notices in `run_started` instead.
-pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
+/// `readonly_scope`: the scope's own mount is read-only, which no flag
+/// waives (the kernel refuses with `EROFS`).
+pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy, readonly_scope: bool) -> Subvolume {
     let subvolume = match s.readonly {
         Some(false) => None,
         Some(true) => Some(ReasonCode::ReadonlySubvolume),
         None => Some(ReasonCode::Error),
     };
-    let elsewhere = s
-        .readonly_mount_elsewhere
+    let elsewhere = (s.readonly_mount_elsewhere && !readonly_scope)
         .then_some(ReasonCode::ReadonlyMountElsewhere);
     // Both are waived by --modify-readonly.
-    let reasons: Vec<ReasonCode> = subvolume.into_iter().chain(elsewhere).collect();
-    let access = if reasons.is_empty() || policy.modify_readonly {
+    let waivable = subvolume.into_iter().chain(elsewhere);
+    let mut reasons: Vec<ReasonCode> = if policy.modify_readonly {
+        Vec::new()
+    } else {
+        waivable.collect()
+    };
+    if readonly_scope {
+        reasons.insert(0, ReasonCode::ReadonlyMount);
+    }
+    let access = if reasons.is_empty() {
         Access::SourceAndDestination
     } else {
         Access::SourceOnly { reasons }
@@ -1613,5 +1661,43 @@ mod tests {
         );
         let coverage = Completeness::of(found.iter().map(|f| f.0).collect());
         assert!(coverage.is_incomplete());
+    }
+
+    #[test]
+    fn routine_skips_fold_into_one_per_reason() {
+        let skip = |reason, severity, name: &[u8]| Diagnostic {
+            reason,
+            severity,
+            kind: DiagnosticKind::Skip,
+            count: 1,
+            file: Some(File {
+                identity: None,
+                location: EventPath(name.to_vec()),
+            }),
+            errno: None,
+            message: "inline data".into(),
+        };
+        let input = vec![
+            skip(ReasonCode::Inline, Severity::Info, b"/a"),
+            skip(ReasonCode::Symlink, Severity::Info, b"/l"),
+            skip(ReasonCode::Unreadable, Severity::Warning, b"/u"),
+            skip(ReasonCode::Inline, Severity::Info, b"/b"),
+            skip(ReasonCode::Unreadable, Severity::Warning, b"/v"),
+            skip(ReasonCode::Inline, Severity::Info, b"/c"),
+        ];
+        let out = aggregate_routine_skips(input);
+        let shape: Vec<(ReasonCode, u64, bool)> = (out.iter())
+            .map(|d| (d.reason, d.count, d.file.is_some()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (ReasonCode::Inline, 3, false),
+                (ReasonCode::Symlink, 1, true),
+                (ReasonCode::Unreadable, 1, true),
+                (ReasonCode::Unreadable, 1, true),
+            ]
+        );
+        assert_eq!(out[0].message, "inline data (3 entries; -v lists them)");
     }
 }

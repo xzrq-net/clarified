@@ -2108,3 +2108,21 @@ fn verbose_unretired_sets_differing_past_the_shown_files_stay_apart() {
         "{out}"
     );
 }
+
+#[test]
+fn inline_skips_are_summarized_only_if_verbose() {
+    let mut inline = skip();
+    inline.reason = ReasonCode::Inline;
+    inline.file = None;
+    inline.count = 5643;
+    let mut events = example();
+    events.insert(5, Event::Diagnostic(inline));
+    let (out, _) = human_output(&events, false);
+    assert!(
+        out.contains("skipped: 1 symlink (-v for details)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("inline"), "{out}");
+    let (out, _) = human_output(&events, true);
+    assert!(out.contains("5643 entries (inline data)"), "{out}");
+}

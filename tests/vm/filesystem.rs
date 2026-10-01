@@ -405,6 +405,7 @@ fn excludes_cover_nested_subvolumes() {
     let alt = Mount::subvol(&fs, "c");
     let exclude = |rel: &str| fs.path(rel).into_os_string();
     let args = [
+        OsStr::new("-v"),
         OsStr::new("--exclude"),
         &exclude("d"),
         OsStr::new("--exclude"),
@@ -645,8 +646,31 @@ fn readonly_path_mount_makes_everything_source_only() {
         warnings.iter().any(|w| w["reason"] == "readonly_mount"),
         "{warnings:?}"
     );
+    // One warning: the PATH mount is also a read-only mount "elsewhere",
+    // which would say the same again.
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w["reason"] == "readonly_mount_elsewhere"),
+        "{warnings:?}"
+    );
+    // Every subvolume is marked, since every file is source only.
+    for (id, (_, access)) in subvolumes(&stream) {
+        assert_eq!(
+            access["reasons"][0], "readonly_mount",
+            "subvolume {id}: {access}"
+        );
+    }
     assert!(stream.candidates().is_empty(), "{:?}", pairs(&stream));
     assert_eq!((physical(&fs, "a/x"), physical(&fs, "b/y")), before);
+    let human = clarified(&[OsStr::new("--filesystem"), alt.0.as_os_str()]);
+    let text = human.text();
+    // The warning, and the four subvolumes summarized on one line.
+    assert_eq!(text.matches("read-only mount").count(), 2, "{text}");
+    assert!(
+        text.contains("subvolumes  4 read-only mount, source only: fs:/ … fs:/c"),
+        "{text}"
+    );
 }
 
 /// Owners hidden by an idmapped mount never pair files (P6). In path
@@ -679,7 +703,11 @@ fn idmapped_mounts_never_pair_different_owners() {
     );
     assert_eq!(fs::metadata(idmapped.path("p1")).unwrap().uid(), 65534);
 
-    let out = clarified(&[OsStr::new("--json"), idmapped.0.as_os_str()]);
+    let out = clarified(&[
+        OsStr::new("--json"),
+        OsStr::new("-v"),
+        idmapped.0.as_os_str(),
+    ]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let paths = Stream::parse(&out);
     assert!(paths.candidates().is_empty(), "{:?}", paths.pairs());

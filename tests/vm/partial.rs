@@ -747,7 +747,8 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     assert_eq!(sampling(&shrunk), (m, false));
     let warnings = shrunk.started()["warnings"].as_array().unwrap();
     assert!(
-        warnings.iter().any(|w| w["reason"] == "sampling_repinned"),
+        warnings.iter().any(|w| w["reason"] == "sampling_repinned"
+            && !w["message"].as_str().unwrap().contains("  ")),
         "{warnings:?}"
     );
     assert_eq!(sampling(&run(&[], ample)), (m, true), "never refined");

@@ -122,6 +122,7 @@ a reference to equal data elsewhere. A *source* is only read.
 | file reached by walking your PATHs, on the same mount | source and destination | |
 | file in a read-only subvolume (snapshot) | source only | `--modify-readonly` |
 | file on a read-only mount | source only | |
+| file under the root of a read-only mount of this filesystem elsewhere | source only | `--modify-readonly` |
 | immutable, append-only or fs-verity file | source only | |
 | unprivileged mode: file you neither own nor can write | source only | |
 | two files with different owners | never paired | `--cross-owner` |
@@ -277,12 +278,12 @@ clarified [OPTIONS] PATH...
 |---|---|
 | `--apply` | perform the dedupe (default: report only) |
 | `--json` | JSONL events on stdout instead of human output |
-| `-v` | list every group and skipped file (human output) |
+| `-v` | list every group and skipped file; in JSONL, routine skips per file rather than one count per reason |
 | `--exclude PATH` | leave a file or subtree out entirely (repeatable); it must exist |
 | `--whole-files` | only whole identical files; no partial matching |
 | `--min-size SIZE` | shortest partial match looked for (default `128K`; a multiple of the block size) |
 | `--filesystem` | the whole filesystem containing the one PATH (root only) |
-| `--modify-readonly` | allow files in read-only subvolumes as destinations |
+| `--modify-readonly` | allow files in read-only subvolumes, or under a read-only mount of this filesystem elsewhere, as destinations |
 | `--cross-owner` | allow pairing files of different owners |
 | `--include-nocow` | include NOCOW files |
 | `--no-cache` | neither read nor write the cache |
@@ -299,7 +300,9 @@ Notes on the less obvious flags:
   their data makes later in-place writes copy-on-write, which fragments the
   file and defeats the point of NOCOW.
 - **`--modify-readonly`** leaves snapshot contents as they are but changes
-  their extents and inode items.
+  their extents and inode items. It also waives the protection of
+  subvolumes mounted read-only somewhere else (but not of PATH's own
+  read-only mount, where the kernel refuses).
 - **`--exclude`** of a path that doesn't exist is a usage error (exit 2),
   not ignored: an exclusion protects what it names, and a typo must not
   leave that tree in scope. If there is nothing to exclude, drop the flag.
@@ -357,9 +360,11 @@ Here `locked` is an immutable copy. It can only be a source, and it stays
 allocated whatever happens, so the other three copies are shared from it.
 
 This option grants authority over the whole filesystem, which is why a plain
-PATH never expands to it. The read-only check uses the flags PATH's mount had
-at startup. A subvolume that is mounted read-only somewhere else is still a
-destination; only read-only subvolumes are protected.
+PATH never expands to it. The read-only checks use the mounts as they were at
+startup. If PATH's own mount is read-only, every file is source only. A
+subvolume or directory that is the root of a read-only mount of this
+filesystem somewhere else is source only too, with a warning, unless you pass
+`--modify-readonly`.
 
 ## The cache
 
@@ -628,9 +633,11 @@ jq -c 'select(.type == "diagnostic" and .severity != "info")
 jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authoritative counts
 ```
 
-Policy limits (`bucket_capped`, `work_limit`, `class_size_limit`) are info
-notices, so the first command doesn't list them. They show up in
-`reason_counts` and in `coverage.reasons`.
+Limits (`bucket_capped`, `work_limit`, `class_size_limit`, `busy`,
+`other_owner_denied`) are info-level, so the first command doesn't list them.
+They show up in `reason_counts` and in `coverage.reasons`. Routine info-level
+skips (symlinks, inline files, …) come as one diagnostic per reason with a
+`count` and no file; pass `-v` to get one per file.
 
 **What would be shared from where?**
 
@@ -657,6 +664,15 @@ jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
 ```
 
 ## Known limitations
+
+- **Snapshot-heavy trees cost memory and time per file entry.** Every file in
+  every snapshot is an entry the walk keeps, at about 1.3 KiB of memory each
+  today; 100 snapper snapshots of a 6,000-file tree took about 1.2 GiB. If the
+  snapshots are only there to be left alone, `--exclude` their directory: the
+  run is much faster and the plan is safe, because the reference census
+  still sees the snapshots' references and won't retire data they hold. It
+  is the same plan except where a snapshot holds the only other copy of some
+  data, which it can then no longer lend as a source.
 
 - **Unprivileged mode is whole-file only.** It skips any destination that
   shows `SHARED` or preallocated ranges, and it can't observe freed space.
