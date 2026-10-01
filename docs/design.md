@@ -317,10 +317,13 @@ same stream.
 
 ### Nominate
 
-The planner does not close equality transitively. Nomination must hand it each
-equal group either as all pairs, or as a star whose hub has written data
-wherever the other members do. A chain A–B–C retires less, and a hub with holes
-can relay nothing.
+Nomination hands the planner equal content as `EqualRun` classes: members at
+given offsets, all equal over a given length. An N-file whole-file group is a
+single class. The planner treats each class as a star around the member with
+the most written data, so edges stay linear. A member that the hub can't serve
+(because the hub is sparse there, or references the allocation being retired)
+gets no source from that class. The planner does not close equality across
+separate classes.
 
 - **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
   then by the sequence of block hashes.
@@ -370,6 +373,18 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
 - A *retirement group* is the set of actions that together redirect every
   reference to one destination allocation.
 
+**Census input.** An allocation's census is one of three forms:
+- `Listed`: root mode. The `LOGICAL_INO_V2` refs, resolved to (file, offset)
+  or `Outside`. The planner derives completeness itself: the list must match
+  the model's references exactly, with nothing `Outside`.
+- `Unknown`: the census was truncated or returned `ENOENT`.
+- `AssertedUnshared`: unprivileged mode, from FIEMAP showing no `SHARED`. Once
+  a planned remap shares such an allocation, later rounds no longer treat it as
+  complete.
+
+Malformed model input is never fatal. The offending file, run or rejection is
+dropped with a diagnostic, always in the direction of planning less.
+
 **Rules.**
 
 1. A destination allocation is planned only if:
@@ -398,8 +413,14 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
    - The bound is evaluated before splitting into actions, so splitting can't
      bypass it. When the bound refuses, the planner retries with the fewest
      possible pieces. This also stops an attacker from steering victims onto a
-     deliberately fragmented copy. Ties between equal-savings retirements go to
-   the one that doesn't increase destination pieces.
+     deliberately fragmented copy. A retirement that would increase a
+   destination's pieces is deferred to the end of its round, when it would pin
+   at least as many source bytes as it retires, so the less fragmenting
+   alternative goes first.
+   - Each round starts by marking allocations that can't be retired even on
+     their own as "stays anyway"; sources are preferred among those.
+   - A block can still be remapped in two rounds (about 2.5% of random worlds).
+     Avoiding that in general needs lookahead, which is not worth the cost.
 4. Ranges are block aligned, except a final range ending at both files' EOF.
 5. Ranges whose source and destination already map the same disk bytes are not
    planned. This follows from rule 2.
