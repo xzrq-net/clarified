@@ -411,10 +411,12 @@ dropped with a diagnostic, always in the direction of planning less.
 **Rules.**
 
 1. A destination allocation is planned only if:
-   - its census is complete (not truncated, not `ENOENT`). References held by
-     subvolumes pending deletion are invisible to the census, and they don't
-     matter: they disappear when the cleaner finishes, so retirement is only
-     delayed. Verify reports that case as `pending`;
+   - its census is complete (not truncated, not `ENOENT`). Refs from roots
+     the cleaner is already dropping are omitted, and they don't matter: they
+     disappear when the cleaner finishes, so retirement is only delayed, and
+     verify reports that case as `pending`. Deleted subvolumes the cleaner
+     hasn't started on still appear in the census as `Outside`, so their
+     allocations are not planned (the safe direction);
    - every reference is admitted, a permitted destination and pair-compatible;
    - every reference range is covered by confirmed runs, with no hole or
      prealloc range on either side of any action.
