@@ -5,11 +5,13 @@
 //! would make "copies" that already share extents.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const BLOCK: u64 = 4096;
@@ -17,6 +19,93 @@ pub const BLOCK_USIZE: usize = BLOCK as usize;
 
 /// An unprivileged uid/gid for [`as_user`] (no passwd entry needed).
 pub const USER: u32 = 1000;
+
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Excludes fork/exec while lock descriptors are opened or closed. CLOEXEC
+/// alone leaves a window in which a child keeps another thread's flock alive.
+/// Also used around concurrent lock-acquisition tests, so their contenders
+/// can race each other while no child can inherit the resulting descriptors.
+/// Do not run commands inside `f`; thread creation is fine.
+pub fn without_spawning<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// Every VM test command goes through here. Rust's spawn waits for exec (or
+/// failure); waiting for the running child must happen outside the mutex.
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    without_spawning(|| command.spawn())
+}
+
+/// Runs a command with null stdin and captured stdout/stderr.
+pub fn output(command: &mut Command) -> io::Result<Output> {
+    spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .wait_with_output()
+}
+
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
+    spawn(command)?.wait()
+}
+
+/// Test-owned locks use these aliases so both acquisition and destruction
+/// exclude child creation, including destruction during unwinding. The mutex
+/// is not held for the lock's lifetime: tests may spawn real contenders.
+pub type RunLock = Guarded<clarified::lock::RunLock>;
+pub type Cache = Guarded<clarified::cache::Cache>;
+
+#[derive(Debug)]
+pub struct Guarded<T>(Option<T>);
+
+impl<T> Guarded<T> {
+    fn try_new<E>(open: impl FnOnce() -> Result<T, E>) -> Result<Self, E> {
+        without_spawning(|| open().map(|value| Self(Some(value))))
+    }
+}
+
+impl RunLock {
+    pub fn acquire(fs: &clarified::sys::FsInfo) -> Result<Self, clarified::lock::LockError> {
+        Self::try_new(|| clarified::lock::RunLock::acquire(fs))
+    }
+
+    pub fn acquire_in(
+        runtime: &Path,
+        fs: &clarified::sys::FsInfo,
+    ) -> Result<Self, clarified::lock::LockError> {
+        Self::try_new(|| clarified::lock::RunLock::acquire_in(runtime, fs))
+    }
+}
+
+impl Cache {
+    pub fn open(fs: &clarified::sys::FsInfo) -> Result<Self, clarified::cache::Error> {
+        Self::try_new(|| clarified::cache::Cache::open(fs))
+    }
+}
+
+impl<T> Deref for Guarded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl<T> DerefMut for Guarded<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for Guarded<T> {
+    fn drop(&mut self) {
+        without_spawning(|| drop(self.0.take()));
+    }
+}
 
 /// How to make and mount the filesystem.
 pub struct Config {
@@ -246,10 +335,11 @@ impl Drop for Btrfs {
         let mut unmounted = false;
         for _ in 0..50 {
             let loop_guard = lock_loop_devices();
-            let status = Command::new("umount")
-                .args(["-R", "--all-targets"])
-                .arg(&self.mnt)
-                .status();
+            let status = status(
+                Command::new("umount")
+                    .args(["-R", "--all-targets"])
+                    .arg(&self.mnt),
+            );
             drop(loop_guard);
             unmounted = status.is_ok_and(|s| s.success());
             if unmounted {
@@ -301,11 +391,8 @@ pub fn as_user<T: Send>(uid: u32, gid: u32, f: impl FnOnce() -> T + Send) -> T {
 
 /// Runs a command, panicking with its output if it fails.
 pub fn run(program: &str, args: &[&str]) -> String {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|e| panic!("{program}: {e}"));
+    let output =
+        output(Command::new(program).args(args)).unwrap_or_else(|e| panic!("{program}: {e}"));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

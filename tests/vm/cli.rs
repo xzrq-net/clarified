@@ -19,11 +19,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clarified::lock::RunLock;
 use clarified::sys::{FiemapFlags, fiemap};
 use serde_json::Value;
 
-use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, USER, random_bytes, run};
+use crate::fixture::{self, BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, random_bytes, run};
 
 const BIN: &str = env!("CARGO_BIN_EXE_clarified");
 /// A second unprivileged user, for cross-owner pairs.
@@ -87,7 +86,7 @@ pub(crate) fn user_command<S: AsRef<OsStr>>(args: &[S]) -> Command {
 }
 
 pub(crate) fn output(mut command: Command) -> Output {
-    let out = command.output().unwrap();
+    let out = fixture::output(&mut command).unwrap();
     Output {
         status: out.status,
         stdout: out.stdout,
@@ -300,11 +299,12 @@ fn free_bytes(fs: &Btrfs) -> u64 {
 /// `btrfs inspect-internal logical-resolve`: whether it succeeded, its
 /// stdout and stderr.
 fn logical_resolve(fs: &Btrfs, address: u64) -> (bool, String, String) {
-    let out = Command::new("btrfs")
-        .args(["inspect-internal", "logical-resolve", &address.to_string()])
-        .arg(fs.root())
-        .output()
-        .unwrap();
+    let out = fixture::output(
+        Command::new("btrfs")
+            .args(["inspect-internal", "logical-resolve", &address.to_string()])
+            .arg(fs.root()),
+    )
+    .unwrap();
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
     (out.status.success(), text(out.stdout), text(out.stderr))
 }
@@ -993,7 +993,7 @@ fn paused_apply(fs: &Btrfs, dir: &Path, at: &str) -> std::process::Child {
     command
         .env("CLARIFIED_TEST_PAUSE_DIR", dir)
         .env("CLARIFIED_TEST_PAUSE_AT", at);
-    command.spawn().unwrap()
+    fixture::spawn(&mut command).unwrap()
 }
 
 /// Three 20 MiB copies: two groups, two calls each (16 MiB, then 4 MiB).
@@ -1279,7 +1279,7 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
         command
             .env("CLARIFIED_TEST_SCAN_PAUSE_DIR", &dir)
             .stdout(fs::File::create(&stdout).unwrap());
-        let child = command.spawn().unwrap();
+        let child = fixture::spawn(&mut command).unwrap();
         wait_for(&dir.join("paused"));
         let so_far = fs::read_to_string(&stdout).unwrap();
         if json {

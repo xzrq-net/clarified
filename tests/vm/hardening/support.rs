@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::{Output, command};
-use crate::fixture::{Btrfs, run};
+use crate::fixture::{self, Btrfs, run};
 
 pub fn apply(scope: &Path) -> Command {
     command(&[
@@ -39,7 +39,7 @@ impl Process {
             .stderr(File::create(&stderr).unwrap())
             .process_group(0);
         Self {
-            child: command.spawn().unwrap(),
+            child: fixture::spawn(&mut command).unwrap(),
             stdout,
             stderr,
             deadline: Instant::now() + Duration::from_secs(25),

@@ -11,14 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clarified::apply::Rejection;
 use clarified::cache::{
-    Cache, Data, Error, FileFingerprint, Invalid, LoadStatus, MAX_AGE, MAX_FILE_BYTES, Seen,
+    Data, Error, FileFingerprint, Invalid, LoadStatus, MAX_AGE, MAX_FILE_BYTES, Seen,
 };
 use clarified::lock::LockError;
 use clarified::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
 use clarified::sys::{self, FsInfo, Timestamp};
 use clarified::walk::Identity;
 
-use crate::fixture::{Btrfs, USER, as_user, run};
+use crate::fixture::{self, Btrfs, Cache, RunLock, USER, as_user, run};
 
 fn child(case: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -33,7 +33,7 @@ fn child(case: &str) -> Command {
     cmd
 }
 fn success(mut cmd: Command) {
-    let out = cmd.output().unwrap();
+    let out = fixture::output(&mut cmd).unwrap();
     assert!(
         out.status.success(),
         "{}\n{}",
@@ -173,7 +173,7 @@ fn cache_child() {
                 }
                 // Cache and apply locks must coexist at the same base.
                 let runtime = Path::new(expected).parent().unwrap();
-                let _run_lock = clarified::lock::RunLock::acquire_in(runtime, &info).unwrap();
+                let _run_lock = RunLock::acquire_in(runtime, &info).unwrap();
                 cache.data = data();
                 let _ = cache.save().unwrap();
                 let path = cache.path().to_owned();
@@ -565,10 +565,7 @@ fn concurrent(info: &FsInfo) {
     assert_eq!(fs::metadata(cache.lock_path()).unwrap().ino(), lock_ino);
     drop(cache);
     use std::io::BufRead;
-    let mut holder = child("holder")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut holder = fixture::spawn(child("holder").stdout(std::process::Stdio::piped())).unwrap();
     let stdout = holder.stdout.take().unwrap();
     let mut lines = std::io::BufReader::new(stdout).lines();
     assert!(lines.any(|l| l.unwrap() == "LOCKED"));
@@ -773,10 +770,7 @@ fn cache_reports_specific_concurrent_trust_changes() {
 
 fn ready_child(case: &str, ready: &str) -> std::process::Child {
     use std::io::BufRead;
-    let mut child = child(case)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = fixture::spawn(child(case).stdout(std::process::Stdio::piped())).unwrap();
     let stdout = child.stdout.take().unwrap();
     assert!(
         std::io::BufReader::new(stdout)

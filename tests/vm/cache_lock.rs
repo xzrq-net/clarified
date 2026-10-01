@@ -7,17 +7,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Barrier;
 
-use clarified::lock::{LockError, RunLock};
+use clarified::lock::LockError;
 use clarified::sys::{self, FsInfo};
 
-use crate::fixture::{Btrfs, USER, as_user, run};
+use crate::fixture::{self, Btrfs, RunLock, USER, as_user, run};
 
 fn case(name: &str) {
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "cache_lock::cache_lock_child", "--nocapture"])
-        .env("CLARIFIED_CACHE_LOCK_CASE", name)
-        .output()
-        .unwrap();
+    let output = fixture::output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cache_lock::cache_lock_child", "--nocapture"])
+            .env("CLARIFIED_CACHE_LOCK_CASE", name),
+    )
+    .unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -140,27 +141,32 @@ fn concurrent(info: &FsInfo) {
         rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o777));
         let ready = Barrier::new(8);
         let acquired = Barrier::new(8);
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        as_user(USER, USER, || {
-                            ready.wait();
-                            let result = RunLock::acquire_in(Path::new(&runtime), info);
-                            // Keep the successful lock alive until every contender
-                            // has tried: exactly one may acquire the same inode.
-                            acquired.wait();
-                            match result {
-                                Ok(_) => 1,
-                                Err(LockError::Held { .. }) => 0,
-                                other => panic!("unexpected first-creation result: {other:?}"),
-                            }
+        // Keep real lock creation concurrent: exclude forks for the entire
+        // wave, rather than serializing the individual acquire calls.
+        fixture::without_spawning(|| {
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            as_user(USER, USER, || {
+                                ready.wait();
+                                let result =
+                                    clarified::lock::RunLock::acquire_in(Path::new(&runtime), info);
+                                // Keep the successful lock alive until every contender
+                                // has tried: exactly one may acquire the same inode.
+                                acquired.wait();
+                                match result {
+                                    Ok(_) => 1,
+                                    Err(LockError::Held { .. }) => 0,
+                                    other => panic!("unexpected first-creation result: {other:?}"),
+                                }
+                            })
                         })
                     })
-                })
-                .collect();
-            let holders: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
-            assert_eq!(holders, 1);
+                    .collect();
+                let holders: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+                assert_eq!(holders, 1);
+            })
         });
     }
 }

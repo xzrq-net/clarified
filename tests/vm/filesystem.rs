@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::Value;
 
 use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, random_bytes, run};
+use crate::fixture::{self, BLOCK_USIZE, Btrfs, random_bytes, run};
 
 /// A mount made by a test, unmounted (and its mount point removed) on drop.
 /// Declare it after the [`Btrfs`] it shows, so it goes first.
@@ -64,10 +64,8 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        let unmounted = std::process::Command::new("umount")
-            .arg(&self.0)
-            .status()
-            .is_ok_and(|s| s.success());
+        let unmounted =
+            fixture::status(Command::new("umount").arg(&self.0)).is_ok_and(|s| s.success());
         if unmounted && self.0.starts_with("/tmp/clarified-alt-") {
             let _ = fs::remove_dir(&self.0);
         }
@@ -596,7 +594,7 @@ fn subvolume_deleted_before_the_walk_vanished() {
         fs.root().as_os_str(),
     ]);
     cmd.env("CLARIFIED_TEST_RESOLVED_PAUSE_DIR", &pause);
-    let child = cmd.spawn().unwrap();
+    let child = fixture::spawn(&mut cmd).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !pause.join("paused").exists() {
         assert!(std::time::Instant::now() < deadline, "never paused");

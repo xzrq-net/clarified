@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use clarified::sys::{CsumRangeKind, Errno, get_csums, get_csums_with_buffer};
 
 use crate::fixture::{
-    BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, random_bytes,
+    self, BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, random_bytes,
 };
 
 /// A GET_CSUMS range with its csums copied out.
@@ -63,12 +63,13 @@ fn crc32c(data: &[u8]) -> u32 {
 
 /// A hash computed by a coreutils command reading `data` on stdin.
 fn coreutils_hash(program: &str, args: &[&str], data: &[u8]) -> Vec<u8> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = fixture::spawn(
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     child.stdin.take().unwrap().write_all(data).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());

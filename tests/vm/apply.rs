@@ -20,13 +20,13 @@ use clarified::apply::{
     self, ActionOutcome, Applied, Cause, Failure, GroupState, Mismatch, Options, Retirement, Stage,
     Stop,
 };
-use clarified::lock::{LockError, RunLock};
+use clarified::lock::LockError;
 use clarified::plan::{self, Plan};
 use clarified::scan::{self, AllocIdentity, Scan};
 use clarified::sys::{DedupeDest, Errno, FiemapFlags, dedupe_range, fiemap};
 use clarified::walk::{Reason, Scope, default_fd_budget};
 
-use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, USER, as_user, random_bytes, run};
+use crate::fixture::{self, BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, as_user, random_bytes, run};
 
 /// A scan of some paths of `fs`, and its plan.
 struct Planned {
@@ -842,10 +842,13 @@ fn unprivileged_lock_in_runtime_dir() {
 fn file_size_limit_stops_the_group_before_the_call() {
     let exe = std::env::current_exe().unwrap();
     let test = "apply::file_size_limit_child";
-    let output = std::process::Command::new(exe)
-        .args([test, "--exact", "--ignored", "--test-threads=1"])
-        .output()
-        .unwrap();
+    let output = fixture::output(std::process::Command::new(exe).args([
+        test,
+        "--exact",
+        "--ignored",
+        "--test-threads=1",
+    ]))
+    .unwrap();
     assert!(
         output.status.success(),
         "{:?}\n{}{}",
