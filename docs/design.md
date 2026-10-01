@@ -477,9 +477,9 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
      that it caused itself.
   2. Issue `FIDEDUPERANGE` in chunks of at most 16 MiB and at most 64
      destinations per call.
-  3. On the first failure, stop the group. Earlier actions in the group are
-     content-safe but won't retire the allocation; they are reported as
-     `partial`.
+  3. On the first failure, stop the group. Earlier actions in the group stay
+     `ok`, because their calls succeeded. The group counts as failed, and its
+     allocation is reported as still present.
 - Outcomes:
   - `FILE_DEDUPE_RANGE_DIFFERS` → reported as `different`, never as "file
     changed", because inequality doesn't reveal its cause. Rejection evidence
@@ -493,6 +493,12 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
     mode. A rename of a parent directory does not.
 - SIGINT and SIGTERM: finish the current call, stop, verify what was done,
   save the cache, report, exit 1. Interruption at any point is content-safe.
+  - The handlers only set a flag and reset both signals to their default, so
+    a second signal kills at once.
+  - `SA_RESTART` keeps dedupe calls from failing with `EINTR`.
+  - With `--apply`, the run lock is taken *before* the scan, so a held lock
+    fails fast and no other apply changes the tree under the scan.
+    Report-only runs never take the lock.
 
 ### Verify
 
@@ -595,7 +601,7 @@ The human output starts with a status block:
 - the active policies;
 - the cache path and entry count;
 - notable warnings, such as qgroups being enabled (each dedupe has an
-  accounting cost) or `GET_CSUMS` being unavailable.
+  accounting cost) or a read-only mount in scope.
 
 Then progress on stderr, the plan, and the results. Filenames are printed with
 control characters escaped.
