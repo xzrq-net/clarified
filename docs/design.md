@@ -552,9 +552,17 @@ dropped with a diagnostic, always in the direction of planning less.
      - Ordinary compressed sources therefore pass.
      - Diverged clones pass too: each rewritten block cuts the clone into
        short stretches, and each stretch is judged on its own growth.
-     - A deliberately fragmented source is still refused (a 1 MiB stretch
-       accepts 9 pieces, not 256), and the planner prefers the fewest pieces
-       whenever a contiguous source exists.
+     - A second, per-file rule caps growth: the pieces gained, summed over a
+       destination file's stretches in a group, may not exceed
+       `ceil(footprint / 128 KiB)`, the extent-boundary density of an
+       ordinary compressed copy. This refuses a deliberately fragmented
+       source even when every stretch is short (for example every third
+       block rewritten, with a source in 4 KiB allocations).
+     - The planner prefers the fewest pieces whenever a contiguous source
+       exists.
+     - Stretches lined up adversarially so that each straddles a compressed
+       source's 128 KiB extent boundary can still be refused. That is a
+       missed opportunity, never a wrong action.
    - The bound is evaluated before splitting into actions, so splitting can't
      bypass it. When the bound refuses, the planner retries with the fewest
      possible pieces. This also stops an attacker from steering victims onto a
