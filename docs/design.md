@@ -349,25 +349,43 @@ separate classes.
 
 - **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
   then by the sequence of block hashes.
-- **Extent-level (root).**
-  - Use content-defined sampling: index only blocks whose native csum falls in
-    a deterministic 1-in-M sample, so runs are reproducible and P5 holds.
-  - Each index bucket seeds candidate pairs, which are extended in both
-    directions block by block while hashes match.
-  - Runs shorter than `--min-size` are dropped.
-  - Bucket size is capped (deterministic choice) so that hot blocks and crafted
-    repetition can't cause quadratic blowup. A capped bucket is reported as
-    coverage loss. Crafted collisions can starve genuine candidates of a
-    bucket, which is a missed opportunity, never a wrong action, and it is
-    reported.
-  - M is chosen on the first run from a memory budget and then pinned in the
-    cache, so it doesn't drift with free RAM. `run_started` reports it. If
-    memory can no longer hold the pinned M, the run reports incomplete
-    coverage instead of silently changing policy.
-  - The coverage figure is a probability for non-adversarial content, per
-    distinct sampled hash: repeated identical blocks share one sampling
-    decision, and crafted content gets no probabilistic guarantee.
-  - Within-file duplicates are found the same way.
+- **Extent-level (root)** — `src/extent`, a pure module; its header lists the
+  numbered invariants.
+  - **Sampling.** Index only blocks whose native csum falls in a
+    deterministic 1-in-M sample (all-zero blocks excluded), so runs are
+    reproducible and P5 holds. Per file, retained occurrences of a hash are
+    spaced at least `--min-size` apart, so short-period data still matches.
+  - **Seeds.** Each bucket links its occurrences as a star around a hub, plus
+    each member to its predecessor, so seeds are linear in bucket size. Seeds
+    are extended in both directions block by block while hashes match, with
+    neighbour hashes fetched on demand. Zero blocks extend a match; holes and
+    prealloc stop it.
+  - **Output is classes, not pairs**, because the planner treats each class
+    as a star and does not close equality across classes.
+    - Connected matches become classes over their common intervals; nested
+      intervals give several classes.
+    - Periodic data within one file becomes classes of tiles.
+    - `--min-size` filters *maximal* matches. Slices the planner composes from
+      them may be shorter; the planner's fragmentation bound governs those.
+  - **Work bounds.** Lookups are charged against an allowance proportional to
+    *written* blocks (at most 24× written blocks), so holes and sparse files
+    can't inflate the budget. Extension is round-robin. Buckets beyond a
+    backstop cap, and per-file occurrence caps, are reported as coverage loss.
+  - **Changes during a run.** A file that changes or vanishes during lookups
+    invalidates only its own seeds; its bucket neighbours are re-linked.
+  - **Policy.** M is chosen on the first run from a memory budget and pinned in
+    the cache, so it doesn't drift with free RAM; `run_started` reports it. If
+    memory can no longer hold the pinned M, the run reports incomplete coverage
+    instead of silently changing policy. P5 holds only for runs without
+    capacity loss.
+  - **Coverage.** The coverage figure is a probability for non-adversarial
+    content, counted per distinct sampled hash (repeated identical blocks share
+    one sampling decision). Crafted content gets no probabilistic guarantee.
+    Decoy members (blocks scrambled across lower-ordered files) can hide a pair,
+    and that uncertainty is reported with a loss bound rather than silently.
+  - **Confirmation gate.** Candidates turn into planner input only through
+    confirmation (a `Confirmed` value with a private constructor). The confirm
+    digest provider is trusted.
 
 ### Confirm
 
