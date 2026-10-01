@@ -391,6 +391,24 @@ pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 /// the mount, without its submounts unless `AT_RECURSIVE` is also given.
 pub const OPEN_TREE_CLONE: libc::c_uint = 1;
 
+/// `__NR_open_tree_attr` (arch/x86/entry/syscalls/syscall_64.tbl:467; the
+/// same on every architecture but alpha).
+pub const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
+/// `mount_attr` flag (include/uapi/linux/mount.h:127): an idmapped mount.
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+
+/// `struct mount_attr` (include/uapi/linux/mount.h:133-138), first
+/// published version.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MountAttr {
+    pub attr_set: u64,
+    pub attr_clr: u64,
+    pub propagation: u64,
+    pub userns_fd: u64,
+}
+layout!(MountAttr, size 32, attr_set @ 0, attr_clr @ 8, propagation @ 16, userns_fd @ 24);
+
 /// `struct mnt_id_req`, first published version (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -456,9 +474,6 @@ pub const BTRFS_ROOT_ITEM_KEY: u8 = 132;
 /// In the root tree, `(subvolume, ROOT_BACKREF, parent subvolume)`: where it
 /// is linked (`struct btrfs_root_ref` + name).
 pub const BTRFS_ROOT_BACKREF_KEY: u8 = 144;
-/// Root item flag: deletion of the subvolume has started
-/// (`btrfs_delete_subvolume`).
-pub const BTRFS_ROOT_SUBVOL_DEAD: u64 = 1 << 48;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 /// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
 pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;

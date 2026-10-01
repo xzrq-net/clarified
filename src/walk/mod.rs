@@ -59,7 +59,6 @@ use crate::cache::CacheFile;
 use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_FIRST_FREE_OBJECTID};
 use crate::sys::{self, Errno, Stat};
 use inventory::{DirId, btrfs_fid};
-use scope::Origin;
 
 /// `(subvol, ino)`: an inode of the scope's filesystem.
 type InodeKey = (u64, u64);
@@ -184,16 +183,19 @@ pub struct Walk {
     /// Directory fds the stack may hold.
     max_depth: usize,
     euid: u32,
+    /// What statx reports for an owner it can't map ([`Reason::UnknownOwner`]).
+    overflow_uid: u32,
     swapfiles: HashSet<InodeKey>,
     /// The run's own cache and lock files on this filesystem.
     own_files: HashSet<InodeKey>,
-    /// Directories walked once, as roots, never entered from a parent: the
-    /// directory roots; in `--filesystem` scope, every listed subvolume's
-    /// root directory (including those left out).
+    /// Directory roots, which are walked once, as roots.
     root_dirs: HashSet<InodeKey>,
     /// Directories entered so far.
     visited: HashSet<InodeKey>,
     readonly_subvols: HashMap<u64, bool>,
+    /// Subvolumes whose root directory the walk reached, entered or not
+    /// (excluded, too deep, ...): each is accounted for by then.
+    reached_subvols: HashSet<u64>,
     /// The root being walked, and the next one to start.
     root: usize,
     next_root: usize,
@@ -257,30 +259,36 @@ impl Walk {
                 HashSet::new()
             }
         };
+        let overflow_uid = overflow_uid().unwrap_or_else(|errno| {
+            pending.push_back(Diagnostic {
+                code: Code::Error,
+                path: OVERFLOW_UID.as_bytes().to_vec(),
+                errno: Some(errno),
+            });
+            DEFAULT_OVERFLOW_UID
+        });
         let own_files = (own_files.iter())
             .filter(|f| f.superblock == scope.superblock)
             .filter_map(|f| Some((f.subvol?, f.ino)))
             .collect();
-        let root_dirs = match scope.filesystem() {
-            // Every subvolume, walked as a root or left out on purpose.
-            Some(filesystem) => (filesystem.listed.iter())
-                .map(|&id| (id, BTRFS_FIRST_FREE_OBJECTID))
-                .collect(),
-            None => (scope.roots().iter())
-                .filter(|r| r.is_dir())
-                .map(|r| r.key())
-                .collect(),
-        };
+        let root_dirs = scope
+            .roots()
+            .iter()
+            .filter(|r| r.is_dir())
+            .map(|r| r.key())
+            .collect();
         Walk {
             inventory: Inventory::new(scope, policy),
             policy,
             max_depth: fd_budget - reserved,
             euid: geteuid(),
+            overflow_uid,
             swapfiles,
             own_files,
             root_dirs,
             visited: HashSet::new(),
             readonly_subvols: HashMap::new(),
+            reached_subvols: HashSet::new(),
             root: 0,
             next_root: 0,
             stack: Vec::new(),
@@ -384,6 +392,7 @@ impl Walk {
         }
         if !self.finished {
             self.finished = true;
+            self.report_unreached_subvolumes();
             for exclude in &self.inventory.scope().excludes {
                 if !exclude.reached {
                     self.pending.push_back(Diagnostic {
@@ -396,6 +405,66 @@ impl Walk {
             return Step::Continue;
         }
         Step::Done
+    }
+
+    /// `--filesystem`: once the walk is over, reports each subvolume that
+    /// was live when the scope was resolved but whose root directory the
+    /// walk didn't reach. The root tree is read again: one deleted since is
+    /// `vanished`; one whose links put it at or under an `--exclude`d
+    /// directory is `excluded`; any other is `unreached_subvolume`, a
+    /// coverage warning (not linked from the top level, or under a
+    /// directory the walk skipped). The links may be torn by concurrent
+    /// renames (see [`filesystem`]), which only changes the report.
+    fn report_unreached_subvolumes(&mut self) {
+        let scope = self.inventory.scope();
+        let Some(fs) = scope.filesystem() else {
+            return;
+        };
+        let unreached: Vec<u64> = (fs.live.iter())
+            .filter(|id| !self.reached_subvols.contains(id))
+            .copied()
+            .collect();
+        if unreached.is_empty() {
+            return;
+        }
+        let mut found = Vec::new();
+        match filesystem::Listing::read(scope.fs_fd()) {
+            Err(errno) => {
+                for id in unreached {
+                    found.push((Code::Error, filesystem::unlocated_path(id), Some(errno)));
+                }
+            }
+            Ok(mut listing) => {
+                for id in unreached {
+                    let unlocated = filesystem::unlocated_path(id);
+                    if !listing.live.contains(&id) {
+                        found.push((Code::Vanished, unlocated, None));
+                        continue;
+                    }
+                    found.push(match listing.locate(id) {
+                        Ok(located) => {
+                            let excluded = (scope.excludes.iter())
+                                .any(|e| e.key.is_some_and(|key| located.ancestors.contains(&key)));
+                            let code = if excluded {
+                                Code::Excluded
+                            } else {
+                                Code::UnreachedSubvolume
+                            };
+                            (code, located.path, None)
+                        }
+                        Err(filesystem::Unlocated::Unlinked) => {
+                            (Code::UnreachedSubvolume, unlocated, None)
+                        }
+                        Err(filesystem::Unlocated::Error(errno)) => {
+                            (Code::Error, unlocated, Some(errno))
+                        }
+                    });
+                }
+            }
+        }
+        for (code, path, errno) in found {
+            self.diagnose(code, path, errno);
+        }
     }
 
     fn pop(&mut self) {
@@ -420,41 +489,23 @@ impl Walk {
     }
 
     fn start_root(&mut self) -> Step {
-        let scope = self.inventory.scope();
-        let root = &scope.roots()[self.root];
+        let root = &self.inventory.scope().roots()[self.root];
         self.path = root.path().to_vec();
         // Statted afresh: time has passed since the scope was resolved.
-        let pinned = match &root.origin {
-            Origin::Path { fd, .. } => {
-                rustix::io::dup(fd).and_then(|fd| Ok((sys::statx(fd.as_fd())?, fd)))
-            }
-            Origin::Subvolume(id) => {
-                let filesystem = scope.filesystem().expect("subvolume roots have one");
-                filesystem.pin_subvolume(*id)
-            }
-        };
+        let pinned = rustix::io::dup(&root.fd).and_then(|fd| Ok((sys::statx(fd.as_fd())?, fd)));
         let (stat, fd) = match pinned {
             Ok(pinned) => pinned,
-            // A subvolume deleted since it was listed (`btrfs_get_root_ref`
-            // refuses it; the handle decode reports any failure as ESTALE).
-            Err(Errno::STALE) if matches!(root.origin, Origin::Subvolume(_)) => {
-                self.diagnose(Code::Vanished, self.path.clone(), Some(Errno::STALE));
-                return Step::Continue;
-            }
             Err(errno) => {
                 self.diagnose(Code::Error, self.path.clone(), Some(errno));
                 return Step::Continue;
             }
         };
         let subvol = stat.subvol.expect("resolved roots have subvolume ids");
+        self.note_subvol(subvol, fd.as_fd());
         if stat.file_type == FileType::Directory {
-            // Notes the subvolume once open (a subvolume root's pin is
-            // `O_PATH`, which ioctls refuse).
             self.enter_dir(fd, &stat, subvol, None, b"", 0);
             Step::Continue
         } else {
-            // A file root's fd is its PATH's, open for real.
-            self.note_subvol(subvol, fd.as_fd());
             let dir_id = self.inventory.push_dir(None, self.root, b"");
             self.visit_file(fd, stat, dir_id, b"")
         }
@@ -519,18 +570,16 @@ impl Walk {
             return;
         };
         let key = (subvol, stat.ino);
-        // Before excludes: a root left out by an exclude was reported then.
-        if self.root_dirs.contains(&key) {
-            // A subvolume in `--filesystem` scope is walked (or left out)
-            // as such, which needs no mention here.
-            if self.inventory.scope().filesystem().is_none() {
-                self.diagnose(Code::NestedRoot, path, None);
-            }
-            return;
+        if stat.ino == BTRFS_FIRST_FREE_OBJECTID {
+            self.reached_subvols.insert(subvol);
         }
         if let Some(exclude) = self.inventory.scope_mut().exclude_mut(key) {
             exclude.reached = true;
             self.diagnose(Code::Excluded, path, None);
+            return;
+        }
+        if self.root_dirs.contains(&key) {
+            self.diagnose(Code::NestedRoot, path, None);
             return;
         }
         if self.visited.contains(&key) {
@@ -585,6 +634,7 @@ impl Walk {
     /// known. Every file's subvolume is noted before the file is visited:
     /// it is its directory's (or, for a file root, noted by `start_root`).
     fn note_subvol(&mut self, subvol: u64, fd: BorrowedFd<'_>) {
+        self.reached_subvols.insert(subvol);
         if self.readonly_subvols.contains_key(&subvol) {
             return;
         }
@@ -644,6 +694,9 @@ impl Walk {
         }
         if self.swapfiles.contains(&key) {
             reasons.insert(Reason::Swapfile);
+        }
+        if stat.uid == self.overflow_uid {
+            reasons.insert(Reason::UnknownOwner);
         }
         if self.own_files.contains(&key) {
             reasons.insert(Reason::Cache);
@@ -715,6 +768,18 @@ impl Walk {
         self.current = Some((fd, stat));
         Step::File(id)
     }
+}
+
+const OVERFLOW_UID: &str = "/proc/sys/kernel/overflowuid";
+/// The kernel's default (`DEFAULT_OVERFLOWUID`, include/linux/highuid.h),
+/// assumed if the sysctl can't be read.
+const DEFAULT_OVERFLOW_UID: u32 = 65534;
+
+/// The uid statx reports for owners it can't map (`from_kuid_munged`).
+fn overflow_uid() -> sys::Result<u32> {
+    let text = sys::read_procfs(OVERFLOW_UID)?;
+    let text = std::str::from_utf8(&text).map_err(|_| Errno::INVAL)?;
+    text.trim().parse().map_err(|_| Errno::INVAL)
 }
 
 fn geteuid() -> u32 {

@@ -60,10 +60,10 @@ pub enum Code {
     /// `--filesystem`: a deleted subvolume waiting for the cleaner; not
     /// walked.
     DeletedSubvolume,
-    /// `--filesystem`: a subvolume whose location could not be
-    /// established from its links, so whether an `--exclude` covers it is
-    /// unknown; not walked.
-    UnlinkedSubvolume,
+    /// `--filesystem`: a subvolume the walk did not reach: not linked from
+    /// the top level, or under a directory the walk skipped (too deep, or
+    /// failed). Its files are not admitted.
+    UnreachedSubvolume,
     /// Any other failure; `errno` says which.
     Error,
 }
@@ -86,7 +86,7 @@ impl Code {
             Code::PermissionDenied => "permission_denied",
             Code::ExcludeUnreached => "exclude_unreached",
             Code::DeletedSubvolume => "pending_deletion",
-            Code::UnlinkedSubvolume => "unlinked_subvolume",
+            Code::UnreachedSubvolume => "unreached_subvolume",
             Code::Error => "error",
         }
     }
@@ -108,7 +108,7 @@ impl Code {
             | Code::TooDeep
             | Code::PermissionDenied
             | Code::ExcludeUnreached
-            | Code::UnlinkedSubvolume
+            | Code::UnreachedSubvolume
             | Code::Error => Severity::Warning,
         }
     }

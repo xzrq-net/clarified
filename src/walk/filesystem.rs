@@ -1,20 +1,23 @@
-//! `--filesystem` scope: every subvolume the root tree lists, where it is
-//! linked, and how that is displayed (docs/design.md "Scope").
+//! `--filesystem` scope: the subvolumes the root tree lists, and where they
+//! are linked, for reporting the ones the walk did not reach
+//! (docs/design.md "Scope").
+//!
+//! Admission never depends on this: the walk reaches subvolumes by path
+//! from the top level, evaluating `--exclude` as it goes, exactly as in
+//! path scope. A location assembled here comes from link items read at
+//! different times (`ROOT_BACKREF`, then each directory's `INODE_REF`), so
+//! under concurrent renames it may be a path that never existed. It only
+//! decides how an unreached subvolume is reported (`excluded` or a
+//! coverage warning) and what it is called.
 //!
 //! Display paths start at the top-level subvolume's root directory and are
 //! written `fs:/a/b` (`fs:/` is that directory itself). Paths a run prints
 //! for other scopes are absolute, so the `fs:` prefix can't be mistaken for
 //! one; the subvolumes needn't be mounted anywhere, so no absolute path
-//! could name them. A subvolume whose location can't be established is
-//! named `fs:subvolid=N` in its diagnostic.
-//!
-//! Where a subvolume is linked comes from metadata, read once when the scope
-//! is resolved: its `ROOT_BACKREF` (parent subvolume, directory, name), and
-//! the `INODE_REF` chain from that directory up to its subvolume's root. The
-//! same chain lists the directories above it, which decide whether an
-//! `--exclude` covers it.
+//! could name them. A subvolume whose location is unknown is named
+//! `fs:subvolid=N`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 
 use super::InodeKey;
@@ -33,112 +36,119 @@ const PREFIX: &[u8] = b"fs:";
 /// metadata (or one formed by concurrent renames).
 const MAX_DEPTH: usize = 1 << 16;
 
-/// A subvolume the root tree lists, in id order.
-#[derive(Debug)]
-pub(super) struct Listed {
-    pub(super) id: u64,
-    pub(super) state: State,
+/// The top level's root directory, as displayed.
+pub(super) fn top_level_path() -> Vec<u8> {
+    [PREFIX, b"/"].concat()
 }
 
-#[derive(Debug)]
-pub(super) enum State {
-    /// Deleted and waiting for the cleaner: an orphan item, no references
-    /// left, or marked dead. Its files are no one's any more.
-    Deleted,
-    Linked(Located),
-    /// Live, but where it is linked could not be established: no single
-    /// `ROOT_BACKREF`, a broken or looping `INODE_REF` chain, or the same
-    /// for a subvolume above it. Missing links happen transiently while a
-    /// subvolume is being created or a directory above it renamed.
-    Unlinked,
-    /// Reading its metadata failed.
-    Error(Errno),
-}
-
-/// Where a subvolume is linked.
-#[derive(Clone, Debug)]
-pub(super) struct Located {
-    /// Its root directory's display path (`fs:/…`).
-    pub(super) path: Vec<u8>,
-    /// Its root directory and every directory above it up to the top
-    /// level's root: excluding any of them excludes this subvolume.
-    pub(super) ancestors: Vec<InodeKey>,
-}
-
-/// The display path of a subvolume that is not located.
+/// The display path of subvolume `id` when its location is unknown.
 pub(super) fn unlocated_path(id: u64) -> Vec<u8> {
     let mut path = PREFIX.to_vec();
     path.extend_from_slice(format!("subvolid={id}").as_bytes());
     path
 }
 
-/// Lists every subvolume of the filesystem `fd` is on, and locates the live
-/// ones. Needs `CAP_SYS_ADMIN` (tree search).
+/// Where a subvolume is linked, as far as its link items said.
+#[derive(Clone, Debug)]
+pub(super) struct Located {
+    /// Its root directory's display path (`fs:/…`).
+    pub(super) path: Vec<u8>,
+    /// Its root directory and every directory above it up to the top
+    /// level's root.
+    pub(super) ancestors: Vec<InodeKey>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Unlocated {
+    /// No single `ROOT_BACKREF`, a broken or looping `INODE_REF` chain, or
+    /// the same for a subvolume above it (transiently, while a subvolume is
+    /// created or a directory above it renamed).
+    Unlinked,
+    Error(Errno),
+}
+
+impl From<Errno> for Unlocated {
+    fn from(errno: Errno) -> Self {
+        Unlocated::Error(errno)
+    }
+}
+
+/// The subvolumes the root tree lists, read once.
 ///
 /// No snapshot of the metadata is promised (see [`sys::tree_search`]): a
-/// subvolume created meanwhile may be missing or unlinked, one deleted
-/// meanwhile may still look live (opening it fails later).
-pub(super) fn list(fd: BorrowedFd<'_>) -> sys::Result<Vec<Listed>> {
-    let mut items: Vec<(u64, Option<RootItem>)> = Vec::new();
-    let mut backrefs: HashMap<u64, Vec<(u64, Option<RootRef>)>> = HashMap::new();
-    let min = Key {
-        objectid: BTRFS_FS_TREE_OBJECTID,
-        item_type: 0,
-        offset: 0,
-    };
-    let max = Key {
-        objectid: BTRFS_LAST_FREE_OBJECTID,
-        item_type: u8::MAX,
-        offset: u64::MAX,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(BTRFS_ROOT_TREE_OBJECTID), min, max);
-    while let Some(item) = search.next()? {
-        let key = item.key;
-        // Between the top level and the first subvolume id are the
-        // filesystem's internal trees (csum, quota, uuid, ...).
-        if key.objectid != BTRFS_FS_TREE_OBJECTID && key.objectid < BTRFS_FIRST_FREE_OBJECTID {
-            continue;
-        }
-        match key.item_type {
-            BTRFS_ROOT_ITEM_KEY => items.push((key.objectid, RootItem::parse(item.data))),
-            BTRFS_ROOT_BACKREF_KEY => backrefs
-                .entry(key.objectid)
-                .or_default()
-                .push((key.offset, RootRef::parse(item.data))),
-            _ => {}
-        }
-    }
-    // One ROOT_ITEM per subvolume; keys come in order, so ids do too.
-    items.dedup_by_key(|(id, _)| *id);
-    let orphans = orphans(fd)?;
-    let deleted = |id: u64, item: &RootItem| item.deleted() || orphans.contains(&id);
+/// subvolume created or deleted meanwhile may be missed, or seen either
+/// way.
+pub(super) struct Listing<'fd> {
+    /// Live subvolumes, the top level included.
+    pub(super) live: BTreeSet<u64>,
+    /// Deleted and waiting for the cleaner: an orphan item, or no
+    /// references left. (Not the `DEAD` flag: a failed delete can leave it
+    /// on a live subvolume, `btrfs_delete_subvolume`.)
+    pub(super) deleted: BTreeSet<u64>,
+    locator: Locator<'fd>,
+}
 
-    let live: HashSet<u64> = (items.iter())
-        .filter(|(id, item)| item.is_some_and(|item| !deleted(*id, &item)))
-        .map(|(id, _)| *id)
-        .collect();
-    let mut locator = Locator {
-        fd,
-        live,
-        backrefs,
-        located: HashMap::new(),
-        dir_parents: HashMap::new(),
-    };
-    let listed = (items.into_iter())
-        .map(|(id, item)| {
-            let state = match item {
-                None => State::Unlinked, // malformed root item
-                Some(item) if deleted(id, &item) => State::Deleted,
-                Some(_) => match locator.locate(id) {
-                    Ok(located) => State::Linked(located),
-                    Err(Unlocated::Unlinked) => State::Unlinked,
-                    Err(Unlocated::Error(errno)) => State::Error(errno),
-                },
-            };
-            Listed { id, state }
+impl<'fd> Listing<'fd> {
+    /// Lists the subvolumes of the filesystem `fd` is on. Needs
+    /// `CAP_SYS_ADMIN` (tree search).
+    pub(super) fn read(fd: BorrowedFd<'fd>) -> sys::Result<Listing<'fd>> {
+        let mut items: Vec<(u64, Option<RootItem>)> = Vec::new();
+        let mut backrefs: HashMap<u64, Vec<(u64, Option<RootRef>)>> = HashMap::new();
+        let min = Key {
+            objectid: BTRFS_FS_TREE_OBJECTID,
+            item_type: 0,
+            offset: 0,
+        };
+        let max = Key {
+            objectid: BTRFS_LAST_FREE_OBJECTID,
+            item_type: u8::MAX,
+            offset: u64::MAX,
+        };
+        let mut search = sys::tree_search(fd, Tree::Id(BTRFS_ROOT_TREE_OBJECTID), min, max);
+        while let Some(item) = search.next()? {
+            let key = item.key;
+            // Between the top level and the first subvolume id are the
+            // filesystem's internal trees (csum, quota, uuid, ...).
+            if key.objectid != BTRFS_FS_TREE_OBJECTID && key.objectid < BTRFS_FIRST_FREE_OBJECTID {
+                continue;
+            }
+            match key.item_type {
+                BTRFS_ROOT_ITEM_KEY => items.push((key.objectid, RootItem::parse(item.data))),
+                BTRFS_ROOT_BACKREF_KEY => backrefs
+                    .entry(key.objectid)
+                    .or_default()
+                    .push((key.offset, RootRef::parse(item.data))),
+                _ => {}
+            }
+        }
+        let orphans = orphans(fd)?;
+        let (mut live, mut deleted) = (BTreeSet::new(), BTreeSet::new());
+        for (id, item) in items {
+            // A malformed root item counts as live: the walk decides.
+            if orphans.contains(&id) || item.is_some_and(|item| item.refs == 0) {
+                deleted.insert(id);
+            } else {
+                live.insert(id);
+            }
+        }
+        let locator = Locator {
+            fd,
+            live: live.iter().copied().collect(),
+            backrefs,
+            located: HashMap::new(),
+            dir_parents: HashMap::new(),
+        };
+        Ok(Listing {
+            live,
+            deleted,
+            locator,
         })
-        .collect();
-    Ok(listed)
+    }
+
+    /// Where live subvolume `id` is linked.
+    pub(super) fn locate(&mut self, id: u64) -> Result<Located, Unlocated> {
+        self.locator.locate(id)
+    }
 }
 
 /// Subvolumes with an orphan item in the root tree: deleted, waiting for
@@ -161,18 +171,6 @@ fn orphans(fd: BorrowedFd<'_>) -> sys::Result<HashSet<u64>> {
         ids.insert(item.key.offset);
     }
     Ok(ids)
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Unlocated {
-    Unlinked,
-    Error(Errno),
-}
-
-impl From<Errno> for Unlocated {
-    fn from(errno: Errno) -> Self {
-        Unlocated::Error(errno)
-    }
 }
 
 struct Locator<'fd> {

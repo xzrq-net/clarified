@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{FileType, OFlags};
 
 use super::classify::{Policy, Reasons, Role};
-use super::scope::{Origin, Root, Scope};
+use super::scope::{Root, Scope};
 use super::{PIN, STRICT, open_file, with_noatime};
 use crate::sys::{self, BtrfsFid, Errno, FileHandle, Stat};
 
@@ -260,18 +260,15 @@ impl Inventory {
         let record = self.file(id);
         let root = self.root_of(record);
         if self.scope.mode().is_root() {
-            reopen_by_handle(record, self.scope.mount_fd(root), root.mnt_id())
+            reopen_by_handle(record, root)
         } else {
             self.reopen_by_path(record, root)
         }
     }
 
     fn reopen_by_path(&self, record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
-        let Origin::Path { fd: root_fd, .. } = &root.origin else {
-            unreachable!("--filesystem scope is root mode's");
-        };
         let components = self.components(record);
-        let mut pin = rustix::io::dup(root_fd)?;
+        let mut pin = rustix::io::dup(&root.fd)?;
         for (i, name) in components.iter().enumerate() {
             let dir = pin.as_fd();
             pin = match sys::openat2(dir, *name, PIN, STRICT) {
@@ -304,20 +301,15 @@ impl Inventory {
     }
 }
 
-/// Opens `record`'s inode by handle through `mount_fd`, an fd on mount
-/// `mnt_id`.
-fn reopen_by_handle(
-    record: &FileRecord,
-    mount_fd: BorrowedFd<'_>,
-    mnt_id: u64,
-) -> sys::Result<Reopen> {
+fn reopen_by_handle(record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
     let wanted = record.identity;
     let fid = BtrfsFid {
         root: wanted.subvol,
         ino: wanted.ino,
         generation: wanted.generation,
     };
-    let handle = FileHandle::btrfs(fid, mnt_id);
+    let handle = FileHandle::btrfs(fid, root.mnt_id());
+    let mount_fd: BorrowedFd<'_> = root.fd.as_fd();
     let opened = with_noatime(|noatime| {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | noatime;
         sys::open_by_handle(mount_fd, &handle, flags)

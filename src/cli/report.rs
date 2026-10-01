@@ -100,10 +100,10 @@ fn walk_diagnostic(d: &walk::Diagnostic) -> Diagnostic {
             ReasonCode::PendingDeletion,
             "deleted subvolume waiting for the cleaner; not walked",
         ),
-        Code::UnlinkedSubvolume => (
-            ReasonCode::UnlinkedSubvolume,
-            "subvolume whose location in the filesystem could not be established (so \
-             whether --exclude covers it is unknown); not walked",
+        Code::UnreachedSubvolume => (
+            ReasonCode::UnreachedSubvolume,
+            "subvolume not reached by the walk (not linked from the top level, or under \
+             a directory not walked); its files were not examined",
         ),
         Code::Error => (ReasonCode::Error, "walk error"),
     };
@@ -143,6 +143,7 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
         Reason::ReadonlySubvolume => ReasonCode::ReadonlySubvolume,
         Reason::ReadonlyMount => ReasonCode::ReadonlyMount,
         Reason::NotWritable => ReasonCode::NotWritable,
+        Reason::UnknownOwner => ReasonCode::UnknownOwner,
     }
 }
 
@@ -193,6 +194,11 @@ fn neither(
         Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
         Reason::Unreadable => (Severity::Warning, "not readable"),
         Reason::Unclassified => (Severity::Warning, "could not be classified"),
+        Reason::UnknownOwner => (
+            Severity::Info,
+            "owner not mapped by the mount's idmapping or this user namespace; left out, \
+             so that files of different owners never share data",
+        ),
         _ => unreachable!("only these reasons exclude a file from both roles"),
     };
     Diagnostic {

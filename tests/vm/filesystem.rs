@@ -1,17 +1,19 @@
 //! `--filesystem` scope end to end (docs/design.md "Scope"): every
-//! subvolume, mounted or not, walked once through a private copy of the
-//! PATH's mount, with paths shown from the top level as `fs:/…`.
+//! subvolume, mounted or not, reached by path from the top level through a
+//! private copy of the PATH's mount, with paths shown from the top level as
+//! `fs:/…`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 
-use crate::cli::{Stream, clarified, output, physical, u64_of, user_command};
+use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
 use crate::fixture::{BLOCK_USIZE, Btrfs, random_bytes, run};
 
 /// A mount made by a test, unmounted (and its mount point removed) on drop.
@@ -32,8 +34,13 @@ impl Mount {
     /// new mount point: the top level and every subvolume outside `subvol`
     /// are unreachable by path from it.
     fn subvol(fs: &Btrfs, subvol: &str) -> Mount {
+        Mount::subvol_with(fs, subvol, "")
+    }
+
+    /// [`Mount::subvol`] with more mount options, e.g. `",ro"`.
+    fn subvol_with(fs: &Btrfs, subvol: &str, more: &str) -> Mount {
         let dir = Mount::point();
-        let options = format!("subvol={subvol}");
+        let options = format!("subvol={subvol}{more}");
         let device = device(fs.root());
         run(
             "mount",
@@ -95,7 +102,12 @@ fn subvol_id(path: &Path) -> u64 {
 fn json(args: &[&OsStr], code: i32) -> Stream {
     let mut all = vec![OsStr::new("--filesystem"), OsStr::new("--json")];
     all.extend(args);
-    let out = clarified(&all);
+    checked(command(&all), code)
+}
+
+/// Runs `command`, checks its exit code, and parses its JSONL.
+fn checked(command: Command, code: i32) -> Stream {
+    let out = output(command);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.code(), code, "{}{stdout}", out.stderr);
     Stream::parse(&out)
@@ -460,4 +472,229 @@ fn filesystem_scope_is_refused_unprivileged_and_takes_one_path() {
     // A file names its filesystem as well as a directory does.
     let stream = json(&[file.as_os_str()], 0);
     assert_eq!(subvolumes(&stream).len(), 1);
+}
+
+/// `--exclude` is evaluated as the walk reaches entries, so a subvolume
+/// that stays under an excluded directory is never admitted, however its
+/// links change meanwhile. The renames make the subvolume's `INODE_REF`
+/// chain, read one link at a time, pass outside the excluded directory
+/// (`fs:/oN/d/sb`, a path that never existed); admission must not depend
+/// on such a read. Every directory that ever leaves `x` is empty by then.
+/// (Measured: about one run in ten reads such a location outside `x`,
+/// where the design before reach-time admission admitted the subvolume.)
+#[test]
+fn exclusion_holds_under_concurrent_renames() {
+    let fs = Btrfs::new();
+    fs.mkdir("x");
+    fs.mkdir("x/d");
+    fs.subvolume("x/d/sb");
+    let data = random_bytes(951, 16 * BLOCK_USIZE);
+    fs.write("x/d/sb/f", &data);
+    fs.write("t", &data);
+    fs.sync();
+    let sb = subvol_id(&fs.path("x/d/sb"));
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let renamer = scope.spawn(|| {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let (inner, outer) = (format!("x/b{n}"), format!("o{n}"));
+                fs.mkdir(&inner);
+                fs::rename(fs.path("x/d"), fs.path(&format!("{inner}/d"))).unwrap();
+                fs::rename(fs.path(&format!("{inner}/d")), fs.path("x/d")).unwrap();
+                fs::rename(fs.path(&inner), fs.path(&outer)).unwrap();
+                fs::remove_dir(fs.path(&outer)).unwrap();
+                n += 1;
+            }
+            n
+        });
+        let exclude = fs.path("x").into_os_string();
+        for _ in 0..50 {
+            let args = [
+                OsStr::new("--filesystem"),
+                OsStr::new("--json"),
+                OsStr::new("--exclude"),
+                &exclude,
+                fs.root().as_os_str(),
+            ];
+            let out = output(command(&args));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // 3: the report of the unreached subvolume may read a torn
+            // location, which only makes it a warning.
+            assert!([0, 3].contains(&out.code()), "{}{stdout}", out.stderr);
+            let stream = Stream::parse(&out);
+            assert!(!subvolumes(&stream).contains_key(&sb));
+            assert!(stream.candidates().is_empty(), "{:?}", pairs(&stream));
+            let paths = file_paths(&stream);
+            assert!(paths.iter().all(|p| !p.contains("sb/")), "{paths:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(renamer.join().unwrap() > 0);
+    });
+}
+
+/// A subvolume the walk can't reach (here, below the directory depth the
+/// fd limit allows) is reported as a coverage warning, at its location.
+#[test]
+fn unreached_subvolume_is_a_coverage_warning() {
+    let fs = Btrfs::new();
+    let mut deep = String::from("d");
+    for _ in 0..30 {
+        fs.mkdir(&deep);
+        deep.push_str("/d");
+    }
+    fs.mkdir(&deep);
+    let sub = format!("{deep}/sub");
+    fs.subvolume(&sub);
+    fs.write(&format!("{sub}/f"), b"data");
+    fs.sync();
+
+    let mut cmd = command(&[
+        OsStr::new("--filesystem"),
+        OsStr::new("--json"),
+        fs.root().as_os_str(),
+    ]);
+    // SAFETY: setrlimit is async-signal-safe.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            let limit = libc::rlimit {
+                rlim_cur: 48,
+                rlim_max: 48,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let stream = checked(cmd, 3);
+    let reasons = stream.reasons();
+    assert!(reasons.iter().any(|(r, _)| r == "too_deep"), "{reasons:?}");
+    let unreached = (
+        "unreached_subvolume".to_owned(),
+        format!("fs:/{sub}").into_bytes(),
+    );
+    assert!(reasons.contains(&unreached), "{reasons:?}");
+    let coverage = &stream.finished()["coverage"];
+    assert_eq!(coverage["status"], "incomplete", "{coverage}");
+}
+
+/// A subvolume deleted after it was listed and before the walk is
+/// `vanished`, not a coverage gap.
+#[test]
+fn subvolume_deleted_before_the_walk_vanished() {
+    let fs = Btrfs::new();
+    fs.subvolume("gone");
+    fs.write("gone/f", b"data");
+    fs.sync();
+    let gone = subvol_id(&fs.path("gone"));
+    let pause = Mount::point();
+    let mut cmd = command(&[
+        OsStr::new("--filesystem"),
+        OsStr::new("--json"),
+        fs.root().as_os_str(),
+    ]);
+    cmd.env("CLARIFIED_TEST_RESOLVED_PAUSE_DIR", &pause);
+    let child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !pause.join("paused").exists() {
+        assert!(std::time::Instant::now() < deadline, "never paused");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run("btrfs", &["subvolume", "delete", to_str(&fs.path("gone"))]);
+    fs::write(pause.join("go"), "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    fs::remove_dir_all(&pause).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}{stdout}");
+    let out = crate::cli::Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: stderr.into_owned(),
+    };
+    let stream = Stream::parse(&out);
+    let vanished = (
+        "vanished".to_owned(),
+        format!("fs:subvolid={gone}").into_bytes(),
+    );
+    assert!(
+        stream.reasons().contains(&vanished),
+        "{:?}",
+        stream.reasons()
+    );
+    assert!(!subvolumes(&stream).contains_key(&gone));
+}
+
+/// A read-only PATH mount makes every file source only, with a warning.
+#[test]
+fn readonly_path_mount_makes_everything_source_only() {
+    let fs = Btrfs::new();
+    for subvol in ["a", "b", "c"] {
+        fs.subvolume(subvol);
+    }
+    let data = random_bytes(961, 16 * BLOCK_USIZE);
+    fs.write("a/x", &data);
+    fs.write("b/y", &data);
+    fs.sync();
+    let alt = Mount::subvol_with(&fs, "c", ",ro");
+    let before = (physical(&fs, "a/x"), physical(&fs, "b/y"));
+
+    let stream = json(&[OsStr::new("--apply"), alt.0.as_os_str()], 0);
+    let warnings = stream.started()["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["reason"] == "readonly_mount"),
+        "{warnings:?}"
+    );
+    assert!(stream.candidates().is_empty(), "{:?}", pairs(&stream));
+    assert_eq!((physical(&fs, "a/x"), physical(&fs, "b/y")), before);
+}
+
+/// Owners hidden by an idmapped mount never pair files (P6). In path
+/// scope, an owner the mount doesn't map is unknown, so the file takes no
+/// part; `--filesystem` drops the mapping and sees the real owners.
+#[test]
+fn idmapped_mounts_never_pair_different_owners() {
+    let fs = Btrfs::new();
+    let x = random_bytes(971, 16 * BLOCK_USIZE);
+    let y = random_bytes(972, 16 * BLOCK_USIZE);
+    for (rel, data, uid) in [
+        ("p1", &x, 1000),
+        ("p2", &x, 1001),
+        ("q1", &y, 1000),
+        ("q2", &y, 1000),
+    ] {
+        fs.write(rel, data);
+        fs.chown(rel, uid, uid);
+    }
+    fs.sync();
+    // Maps neither 1000 nor 1001.
+    let idmapped = Mount::at(
+        &Mount::point(),
+        &[
+            "--bind",
+            "-o",
+            "X-mount.idmap=b:5000:5000:1",
+            to_str(fs.root()),
+        ],
+    );
+    assert_eq!(fs::metadata(idmapped.path("p1")).unwrap().uid(), 65534);
+
+    let out = clarified(&[OsStr::new("--json"), idmapped.0.as_os_str()]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let paths = Stream::parse(&out);
+    assert!(paths.candidates().is_empty(), "{:?}", paths.pairs());
+    let unknown = paths.reasons();
+    assert!(
+        unknown.iter().filter(|(r, _)| r == "unknown_owner").count() == 4,
+        "{unknown:?}"
+    );
+
+    let stream = json(&[idmapped.0.as_os_str()], 0);
+    let found = pairs(&stream);
+    let pair: Vec<BTreeSet<&str>> = (found.iter())
+        .map(|(d, s)| BTreeSet::from([d.as_str(), s.as_str()]))
+        .collect();
+    assert_eq!(pair, [BTreeSet::from(["fs:/q1", "fs:/q2"])]);
 }

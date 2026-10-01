@@ -78,6 +78,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         Scope::resolve(&args.paths, &args.exclude)
     };
     let scope = scope.map_err(scope_error)?;
+    #[cfg(feature = "vm-tests")]
+    test_hooks::resolved_pause();
     let fs = *scope.fs_info();
     let checksum = match fs.csum_type {
         CsumType::Crc32c => "crc32c",

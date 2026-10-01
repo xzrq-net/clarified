@@ -337,11 +337,6 @@ impl RootItem {
             refs: u32::from_le_bytes(data.get(216..220)?.try_into().ok()?),
         })
     }
-
-    /// Deleted, or being deleted: no longer linked, or marked dead.
-    pub fn deleted(&self) -> bool {
-        self.refs == 0 || self.flags & uapi::BTRFS_ROOT_SUBVOL_DEAD != 0
-    }
 }
 
 /// A `ROOT_BACKREF` item (`struct btrfs_root_ref` + name,
@@ -395,12 +390,6 @@ mod tests {
         root[216..220].copy_from_slice(&1u32.to_le_bytes());
         let parsed = RootItem::parse(&root).unwrap();
         assert_eq!((parsed.flags, parsed.refs), (1, 1));
-        assert!(!parsed.deleted());
-        root[216..220].copy_from_slice(&0u32.to_le_bytes());
-        assert!(RootItem::parse(&root).unwrap().deleted());
-        root[208..216].copy_from_slice(&uapi::BTRFS_ROOT_SUBVOL_DEAD.to_le_bytes());
-        root[216..220].copy_from_slice(&1u32.to_le_bytes());
-        assert!(RootItem::parse(&root).unwrap().deleted());
         assert_eq!(RootItem::parse(&root[..219]), None);
 
         let mut backref = Vec::new();

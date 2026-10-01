@@ -42,11 +42,12 @@ Nested records
   written `fs:/a/b` (`fs:/` is the top level's root directory), since the
   subvolumes needn't be mounted anywhere. `fs:subvolid=N` names subvolume
   `N` when its location is unknown (diagnostics only). Paths of `paths`
-  runs are absolute, so neither form can be mistaken for one. Subvolumes
-  left out of a `filesystem` scope get a diagnostic: `pending_deletion`
-  (deleted, waiting for the cleaner), `excluded`, or `unlinked_subvolume`
-  (location unknown, so whether an exclusion covers it is unknown; a
-  warning).
+  runs are absolute, so neither form can be mistaken for one. The walk
+  starts at the top level and reaches subvolumes by path; each subvolume
+  it doesn't reach gets a diagnostic: `pending_deletion` (deleted, waiting
+  for the cleaner), `vanished` (deleted during the run), `excluded` (its
+  links put it under an exclusion), or `unreached_subvolume` (a warning:
+  not linked from the top level, or under a directory not walked).
 * `subvolume`: one per subvolume the walk entered, as it is entered (ids are
   unique within a run): `id`, `location` (a path object: where the walk
   entered it), `access`. Access has `role: source_and_destination`, or

@@ -79,3 +79,18 @@ pub fn scan_hook()
         }
     })
 }
+
+/// From `CLARIFIED_TEST_RESOLVED_PAUSE_DIR`: once the scope is resolved,
+/// before the walk, create `DIR/paused` and wait for `DIR/go` to exist.
+pub fn resolved_pause() {
+    let Some(dir) = std::env::var_os("CLARIFIED_TEST_RESOLVED_PAUSE_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::write(dir.join("paused"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("go").exists() {
+        assert!(Instant::now() < deadline, "no go within 60 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

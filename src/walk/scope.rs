@@ -1,58 +1,46 @@
 //! The PATH and `--exclude` arguments, resolved once (docs/design.md "Walk",
 //! "Scope").
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
-use super::filesystem::{self, State};
+use super::filesystem::{self, Listing};
 use super::{Code, Diagnostic, InodeKey, PIN, STRICT, open_dir, open_file};
 use crate::mode::Mode;
-use crate::sys::uapi::{BTRFS_FIRST_FREE_OBJECTID, BTRFS_SUPER_MAGIC};
+use crate::sys::uapi::{BTRFS_FIRST_FREE_OBJECTID, BTRFS_FS_TREE_OBJECTID, BTRFS_SUPER_MAGIC};
 use crate::sys::{self, BtrfsFid, Errno, FileHandle, FsInfo, Stat, Superblock};
 
-/// Where the walk starts: a PATH argument, or in `--filesystem` scope one
-/// subvolume's root directory.
+/// Where the walk starts: a PATH argument, or in `--filesystem` scope the
+/// top-level subvolume's root directory.
 #[derive(Debug)]
 pub struct Root {
-    pub(super) origin: Origin,
-    /// For display: the resolved PATH, or the subvolume's `fs:/…` path.
-    path: Vec<u8>,
-    /// The mount the walk stays on (unique mount id).
-    mnt_id: u64,
-    readonly_mount: bool,
-}
-
-#[derive(Debug)]
-pub(super) enum Origin {
     /// The resolved inode, opened for real (directory, or read-only file):
     /// the base for re-walking admission paths, the fd for ioctls, and the
     /// mount fd for opening by handle.
-    Path { fd: OwnedFd, stat: Stat },
-    /// The root directory of this subvolume, opened by handle through the
-    /// scope's [`Filesystem`] mount when the walk gets to it.
-    Subvolume(u64),
+    pub(super) fd: OwnedFd,
+    pub(super) stat: Stat,
+    /// For display: the resolved PATH, or `fs:/`.
+    path: Vec<u8>,
+    readonly_mount: bool,
 }
 
 impl Root {
-    /// The resolved path, or `fs:/…` path, for display.
+    /// The resolved path, or `fs:/`, for display.
     pub fn path(&self) -> &[u8] {
         &self.path
     }
 
     pub fn is_dir(&self) -> bool {
-        match &self.origin {
-            Origin::Path { stat, .. } => stat.file_type == FileType::Directory,
-            Origin::Subvolume(_) => true,
-        }
+        self.stat.file_type == FileType::Directory
     }
 
     /// The mount the walk stays on (unique mount id).
     pub fn mnt_id(&self) -> u64 {
-        self.mnt_id
+        self.stat.mnt_id
     }
 
     pub fn readonly_mount(&self) -> bool {
@@ -60,37 +48,37 @@ impl Root {
     }
 
     pub(super) fn key(&self) -> InodeKey {
-        match &self.origin {
-            Origin::Path { stat, .. } => inode_key(stat),
-            Origin::Subvolume(id) => (*id, BTRFS_FIRST_FREE_OBJECTID),
-        }
+        inode_key(&self.stat)
     }
 }
 
-/// `--filesystem` scope: the private mount every subvolume is reached
-/// through.
+/// `--filesystem` scope. The walk's one root is the top-level subvolume's
+/// root directory, opened by handle through a private copy of the PATH's
+/// mount ([`sys::clone_mount`]). From there it is the path walk: nested
+/// subvolumes are reached as directories, and `--exclude` is evaluated as
+/// each entry is reached.
 ///
-/// It is a copy of the PATH's mount ([`sys::clone_mount`]): the same
-/// filesystem and mount flags, with nothing mounted inside it, in an
-/// anonymous mount namespace no mount propagates into. Subvolume roots are
-/// opened by handle through it and the walk proceeds from them as usual,
-/// pinning each entry with `RESOLVE_NO_XDEV`, so every pin is on this mount
-/// (asserted): no other mount is crossed, and nothing outside the
-/// filesystem is reachable. Directories other mounts hide are walked:
-/// they are part of the filesystem.
+/// The copy shows the same filesystem, without the PATH mount's idmapping
+/// and with nothing mounted inside it, in an anonymous mount namespace no
+/// mount propagates into. Every pin is resolved with `RESOLVE_NO_XDEV` from
+/// a directory on the copy (asserted), so no other mount is crossed and
+/// nothing outside the filesystem is reachable. Directories that other
+/// mounts hide are walked: they are part of the filesystem. So is a
+/// subvolume mounted read-only somewhere else: its files may be
+/// destinations, which is part of the filesystem-wide grant. The copy's
+/// mount flags are the PATH mount's when the scope was resolved; a later
+/// `remount,bind,ro` of that mount reaches neither the walk nor apply.
+///
+/// Subvolumes are listed from the root tree when the scope is resolved,
+/// only to report those the walk doesn't reach (the walk does, at its end).
 #[derive(Debug)]
 pub struct Filesystem {
     path: Vec<u8>,
     /// Keeps the copy mounted (closing it unmounts it).
     _clone: OwnedFd,
-    /// The copy's root, opened for real (`open_by_handle_at` and ioctls
-    /// refuse `O_PATH` fds).
-    pub(super) mount: OwnedFd,
-    pub(super) mnt_id: u64,
     readonly_mount: bool,
-    /// Every subvolume the root tree listed, walked or not: the walk never
-    /// enters these through a parent directory.
-    pub(super) listed: HashSet<u64>,
+    /// The subvolumes live when the scope was resolved.
+    pub(super) live: BTreeSet<u64>,
 }
 
 impl Filesystem {
@@ -102,32 +90,6 @@ impl Filesystem {
     /// Whether the PATH's mount is read-only, so no file is a destination.
     pub fn readonly_mount(&self) -> bool {
         self.readonly_mount
-    }
-
-    /// Opens subvolume `id`'s root directory by handle, as an `O_PATH` pin
-    /// on the scope's mount.
-    pub(super) fn pin_subvolume(&self, id: u64) -> sys::Result<(Stat, OwnedFd)> {
-        // Generation 0 asks btrfs not to check it (`btrfs_get_dentry`,
-        // fs/btrfs/export.c:79). The subvolume id alone is unambiguous:
-        // ids are never reused while the filesystem is mounted
-        // (`btrfs_get_free_objectid` only counts up from the highest id
-        // found at mount time), and the scope holds its mount.
-        let fid = BtrfsFid {
-            root: id,
-            ino: BTRFS_FIRST_FREE_OBJECTID,
-            generation: 0,
-        };
-        let handle = FileHandle::btrfs(fid, self.mnt_id);
-        let flags = OFlags::PATH | OFlags::DIRECTORY;
-        let pin = sys::open_by_handle(self.mount.as_fd(), &handle, flags)?;
-        let stat = sys::statx(pin.as_fd())?;
-        assert!(
-            stat.file_type == FileType::Directory
-                && (stat.subvol, stat.ino) == (Some(id), BTRFS_FIRST_FREE_OBJECTID)
-                && stat.mnt_id == self.mnt_id,
-            "open_by_handle returned another inode than subvolume {id}'s root"
-        );
-        Ok((stat, pin))
     }
 }
 
@@ -236,7 +198,7 @@ impl Scope {
                 });
             }
         }
-        let first = path_fd(&roots[0]);
+        let first = roots[0].fd.as_fd();
         let fs = sys::fs_info(first).map_err(path_error(&roots[0].path))?;
         let mode = Mode::probe(first).map_err(ScopeError::Probe)?;
         Ok(Scope {
@@ -251,16 +213,10 @@ impl Scope {
     }
 
     /// `--filesystem` scope: every subvolume of the filesystem `path` is
-    /// on, mounted or not, each walked once from its root directory, which
-    /// is opened by handle through a private copy of `path`'s mount (see
-    /// [`Filesystem`]). Root mode only ([`ScopeError::FilesystemNeedsRoot`]).
-    ///
-    /// Subvolumes are listed now, from the root tree; one created later is
-    /// walked only if the walk reaches it through a directory. Left out,
-    /// each with a diagnostic the walk reports: subvolumes deleted and
-    /// waiting for the cleaner; those at or under an `--exclude`d
-    /// directory; and those whose location can't be established, since an
-    /// exclude might cover them. Holds two fds, plus one per exclude.
+    /// on, mounted or not (see [`Filesystem`]). Root mode only
+    /// ([`ScopeError::FilesystemNeedsRoot`]). Subvolumes deleted and
+    /// waiting for the cleaner are reported by the walk. Holds two fds, plus
+    /// one per exclude.
     pub fn resolve_filesystem(
         path: impl AsRef<OsStr>,
         excludes: &[impl AsRef<OsStr>],
@@ -268,96 +224,50 @@ impl Scope {
         let path = path.as_ref().as_bytes();
         let (named, _, superblock) = resolve_root(path)?;
         let err = path_error(&named.path);
-        let named_fd = path_fd(&named);
-        let fs = sys::fs_info(named_fd).map_err(&err)?;
-        let mode = Mode::probe(named_fd).map_err(ScopeError::Probe)?;
+        let fs = sys::fs_info(named.fd.as_fd()).map_err(&err)?;
+        let mode = Mode::probe(named.fd.as_fd()).map_err(ScopeError::Probe)?;
         if !mode.is_root() {
             return Err(ScopeError::FilesystemNeedsRoot);
         }
-        let mut excludes = excludes
+        let excludes = excludes
             .iter()
             .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let clone = sys::clone_mount(named_fd).map_err(|errno| ScopeError::MountCopy {
+        let clone = sys::clone_mount(named.fd.as_fd()).map_err(|errno| ScopeError::MountCopy {
             path: named.path.clone(),
             errno,
         })?;
-        let mount = if named.is_dir() {
-            open_dir(clone.as_fd())
-        } else {
-            open_file(clone.as_fd())
-        };
-        let mount = mount.map_err(&err)?;
-        let stat = sys::statx(mount.as_fd()).map_err(&err)?;
-        assert_eq!(
-            (stat.subvol, stat.ino),
-            (Some(named.key().0), named.key().1),
-            "the mount copy's root is not the PATH"
-        );
-        let readonly_mount = mount_readonly(mount.as_fd()).map_err(&err)?;
-        let listed = filesystem::list(mount.as_fd()).map_err(&err)?;
-
-        let mut roots = Vec::new();
-        let mut skipped = Vec::new();
-        let mut skip = |code, path, errno| skipped.push(Diagnostic { code, path, errno });
-        for subvolume in &listed {
-            let id = subvolume.id;
-            let located = match &subvolume.state {
-                State::Linked(located) => located,
-                State::Deleted => {
-                    skip(Code::DeletedSubvolume, filesystem::unlocated_path(id), None);
-                    continue;
-                }
-                State::Unlinked => {
-                    skip(
-                        Code::UnlinkedSubvolume,
-                        filesystem::unlocated_path(id),
-                        None,
-                    );
-                    continue;
-                }
-                &State::Error(errno) => {
-                    skip(Code::Error, filesystem::unlocated_path(id), Some(errno));
-                    continue;
-                }
-            };
-            let mut excluded = false;
-            for exclude in &mut excludes {
-                if exclude
-                    .key
-                    .is_some_and(|key| located.ancestors.contains(&key))
-                {
-                    exclude.reached = true;
-                    excluded = true;
-                }
-            }
-            if excluded {
-                skip(Code::Excluded, located.path.clone(), None);
-                continue;
-            }
-            roots.push(Root {
-                origin: Origin::Subvolume(id),
-                path: located.path.clone(),
-                mnt_id: stat.mnt_id,
-                readonly_mount,
-            });
-        }
-        let filesystem = Filesystem {
-            path: named.path.clone(),
-            _clone: clone,
-            mount,
-            mnt_id: stat.mnt_id,
+        let top = open_top_level(clone.as_fd(), named.is_dir()).map_err(&err)?;
+        let readonly_mount = mount_readonly(top.as_fd()).map_err(&err)?;
+        let listing = Listing::read(top.as_fd()).map_err(&err)?;
+        let skipped = (listing.deleted.iter())
+            .map(|&id| Diagnostic {
+                code: Code::DeletedSubvolume,
+                path: filesystem::unlocated_path(id),
+                errno: None,
+            })
+            .collect();
+        let live = listing.live.clone();
+        drop(listing);
+        let root = Root {
+            stat: sys::statx(top.as_fd()).map_err(&err)?,
+            fd: top,
+            path: filesystem::top_level_path(),
             readonly_mount,
-            listed: listed.iter().map(|s| s.id).collect(),
         };
         Ok(Scope {
-            roots,
+            roots: vec![root],
             excludes,
             fs,
             superblock,
             mode,
-            filesystem: Some(filesystem),
+            filesystem: Some(Filesystem {
+                path: named.path.clone(),
+                _clone: clone,
+                readonly_mount,
+                live,
+            }),
             skipped,
         })
     }
@@ -386,30 +296,14 @@ impl Scope {
 
     /// An open (non-`O_PATH`) fd on the filesystem, for ioctls.
     pub fn fs_fd(&self) -> BorrowedFd<'_> {
-        match &self.filesystem {
-            Some(filesystem) => filesystem.mount.as_fd(),
-            None => path_fd(&self.roots[0]),
-        }
-    }
-
-    /// An open fd on `root`'s mount, for opening files by handle.
-    pub(super) fn mount_fd<'a>(&'a self, root: &'a Root) -> BorrowedFd<'a> {
-        match (&root.origin, &self.filesystem) {
-            (Origin::Path { fd, .. }, _) => fd.as_fd(),
-            (Origin::Subvolume(_), Some(filesystem)) => filesystem.mount.as_fd(),
-            (Origin::Subvolume(_), None) => unreachable!("subvolume roots are filesystem scope's"),
-        }
+        self.roots[0].fd.as_fd()
     }
 
     /// The fds the scope holds open for the run.
     pub fn held_fds(&self) -> usize {
-        let roots = match &self.filesystem {
-            // The mount copy, as made and as opened; subvolume roots are
-            // opened when walked.
-            Some(_) => 2,
-            None => self.roots.len(),
-        };
-        roots + self.excludes.len()
+        // --filesystem also holds its mount copy.
+        let clone = usize::from(self.filesystem.is_some());
+        self.roots.len() + clone + self.excludes.len()
     }
 
     pub(super) fn exclude_mut(&mut self, key: InodeKey) -> Option<&mut Exclude> {
@@ -448,19 +342,41 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let fd = fd.map_err(&err)?;
     let root = Root {
         path: sys::fd_path(fd.as_fd()).map_err(&err)?,
-        mnt_id: stat.mnt_id,
         readonly_mount: mount_readonly(fd.as_fd()).map_err(&err)?,
-        origin: Origin::Path { fd, stat },
+        fd,
+        stat,
     };
     Ok((root, parent, superblock))
 }
 
-/// The open fd of a PATH root.
-fn path_fd(root: &Root) -> BorrowedFd<'_> {
-    match &root.origin {
-        Origin::Path { fd, .. } => fd.as_fd(),
-        Origin::Subvolume(_) => unreachable!("not a PATH root"),
-    }
+/// The top-level subvolume's root directory, opened by handle through
+/// `clone` (an `O_PATH` fd on a mount copy, of a directory or a file).
+fn open_top_level(clone: BorrowedFd<'_>, is_dir: bool) -> sys::Result<OwnedFd> {
+    // open_by_handle_at needs a real fd on the mount.
+    let mount = if is_dir {
+        open_dir(clone)?
+    } else {
+        open_file(clone)?
+    };
+    let mnt_id = sys::statx(mount.as_fd())?.mnt_id;
+    let fid = BtrfsFid {
+        root: BTRFS_FS_TREE_OBJECTID,
+        ino: BTRFS_FIRST_FREE_OBJECTID,
+        // 0: unchecked (`btrfs_get_dentry`, fs/btrfs/export.c:79). The top
+        // level can't be deleted, so this root is always the same one.
+        generation: 0,
+    };
+    let handle = FileHandle::btrfs(fid, mnt_id);
+    let flags = OFlags::PATH | OFlags::DIRECTORY;
+    let pin = sys::open_by_handle(mount.as_fd(), &handle, flags)?;
+    let stat = sys::statx(pin.as_fd())?;
+    assert!(
+        stat.file_type == FileType::Directory
+            && (stat.subvol, stat.ino) == (Some(fid.root), fid.ino)
+            && stat.mnt_id == mnt_id,
+        "open_by_handle returned another inode than the top level's root"
+    );
+    open_dir(pin.as_fd())
 }
 
 fn mount_readonly(fd: BorrowedFd<'_>) -> sys::Result<bool> {
@@ -546,7 +462,7 @@ fn excluded_ancestor<'a>(
         return Ok(Some(exclude));
     }
     let err = path_error(&root.path);
-    let start = parent.map_or(path_fd(root), |p| p.as_fd());
+    let start = parent.map_or(root.fd.as_fd(), |p| p.as_fd());
     if sys::statx(start).map_err(&err)?.mnt_id != root.mnt_id() {
         return Ok(None);
     }

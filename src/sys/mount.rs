@@ -1,4 +1,4 @@
-//! `statmount(2)`: which filesystem instance a mount shows; `open_tree(2)`:
+//! `statmount(2)`: which filesystem instance a mount shows; `open_tree_attr(2)`:
 //! a private copy of a mount.
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -58,14 +58,22 @@ pub fn superblock(mnt_id: u64) -> Result<Superblock> {
     })
 }
 
-/// `open_tree(fd, "", AT_EMPTY_PATH | OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`:
-/// a private copy of the mount `fd` is on, rooted at `fd`'s file, as an
-/// `O_PATH` fd. The copy shows the same filesystem with the same mount flags
-/// (read-only, idmapping), but nothing is mounted inside it: submounts are
-/// not copied (no `AT_RECURSIVE`), and it sits in an anonymous mount
-/// namespace, which mount propagation skips (`propagate_one`,
-/// fs/pnode.c:268). It is unmounted when the returned fd is closed
-/// (`FMODE_NEED_UNMOUNT`); other fds on it keep working.
+/// `open_tree_attr(fd, "", AT_EMPTY_PATH | OPEN_TREE_CLONE |
+/// OPEN_TREE_CLOEXEC, {attr_clr: MOUNT_ATTR_IDMAP})`: a private copy of the
+/// mount `fd` is on, rooted at `fd`'s file, as an `O_PATH` fd.
+///
+/// - It shows the same filesystem with the mount's flags (read-only,
+///   nosuid, ...) as they are now; later changes to the original mount
+///   don't reach the copy.
+/// - Without the mount's idmapping, if it had one: owners are the
+///   filesystem's own, so files of different owners never look alike
+///   (removing it is allowed on a fresh copy, `build_mount_idmapped`,
+///   fs/namespace.c:4996-5010).
+/// - Nothing is mounted inside it: submounts are not copied (no
+///   `AT_RECURSIVE`), and it sits in an anonymous mount namespace, which
+///   mount propagation skips (`propagate_one`, fs/pnode.c:268).
+/// - It is unmounted when the returned fd is closed (`FMODE_NEED_UNMOUNT`);
+///   other fds on it keep working.
 ///
 /// Needs `CAP_SYS_ADMIN` over the caller's mount namespace (`may_mount`,
 /// `EPERM`). `EINVAL` if the mount is unbindable or has locked submounts
@@ -74,20 +82,27 @@ pub fn clone_mount(fd: BorrowedFd<'_>) -> Result<OwnedFd> {
     let flags = libc::AT_EMPTY_PATH as libc::c_uint
         | uapi::OPEN_TREE_CLONE
         | libc::O_CLOEXEC as libc::c_uint;
-    // SAFETY: the path is a valid NUL-terminated string; the kernel reads
-    // nothing else. Integers are widened to long, the type syscall(2) reads.
+    let mut attr = uapi::MountAttr {
+        attr_clr: uapi::MOUNT_ATTR_IDMAP,
+        ..Default::default()
+    };
+    // SAFETY: the path is a valid NUL-terminated string and attr a complete
+    // struct mount_attr of the size passed; the kernel only reads them.
+    // Integers are widened to long, the type syscall(2) reads.
     let ret = unsafe {
         libc::syscall(
-            libc::SYS_open_tree,
+            uapi::SYS_OPEN_TREE_ATTR,
             libc::c_long::from(fd.as_raw_fd()),
             c"".as_ptr(),
             libc::c_long::from(flags),
+            &raw mut attr,
+            std::mem::size_of::<uapi::MountAttr>(),
         )
     };
     if ret < 0 {
         return Err(last_errno());
     }
-    let fd = i32::try_from(ret).expect("open_tree returns an fd");
+    let fd = i32::try_from(ret).expect("open_tree_attr returns an fd");
     // SAFETY: the kernel returned a new fd that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }

@@ -511,7 +511,8 @@ reason_codes! {
     NoDestination => "no_destination", Shared => "shared",
     CacheFile => "cache_file", CacheLocked => "cache_locked",
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
-    CacheLocation => "cache_location", UnlinkedSubvolume => "unlinked_subvolume",
+    CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
+    UnknownOwner => "unknown_owner",
 }
 
 #[cfg(test)]

@@ -41,10 +41,17 @@ pub enum Reason {
     /// Unprivileged mode: neither owned by nor writable for the user
     /// (`may_dedupe_file`, fs/remap_range.c:416).
     NotWritable,
+    /// Owned by the overflow uid (`/proc/sys/kernel/overflowuid`), which is
+    /// what statx reports for an owner the mount's idmapping or the
+    /// caller's user namespace doesn't map (`from_kuid_munged`). Files of
+    /// different real owners would look alike, so the file takes no part
+    /// (P6), even under `--cross-owner`. Files really owned by that uid
+    /// (`nobody`) are left out too.
+    UnknownOwner,
 }
 
 impl Reason {
-    const ALL: [Reason; 12] = [
+    const ALL: [Reason; 13] = [
         Reason::Excluded,
         Reason::Swapfile,
         Reason::Cache,
@@ -57,6 +64,7 @@ impl Reason {
         Reason::ReadonlySubvolume,
         Reason::ReadonlyMount,
         Reason::NotWritable,
+        Reason::UnknownOwner,
     ];
 
     pub fn code(self) -> &'static str {
@@ -73,6 +81,7 @@ impl Reason {
             Reason::ReadonlySubvolume => "readonly_subvolume",
             Reason::ReadonlyMount => "readonly_mount",
             Reason::NotWritable => "not_writable",
+            Reason::UnknownOwner => "unknown_owner",
         }
     }
 
@@ -87,7 +96,8 @@ impl Reason {
             | Reason::Cache
             | Reason::Nocow
             | Reason::Unreadable
-            | Reason::Unclassified => Role::Neither,
+            | Reason::Unclassified
+            | Reason::UnknownOwner => Role::Neither,
             Reason::Immutable
             | Reason::AppendOnly
             | Reason::Verity
