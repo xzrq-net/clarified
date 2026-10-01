@@ -98,6 +98,8 @@ pub(super) struct State {
     pub block_size: u64,
     pub files: Vec<FileState>,
     pub allocs: Vec<AllocState>,
+    /// Files left out as malformed (their `segs` are empty).
+    pub dropped: Vec<bool>,
     /// Per file.
     pub edges: Vec<EdgeIndex>,
 }

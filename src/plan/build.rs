@@ -48,11 +48,18 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         block_size: bs,
         files,
         allocs,
+        dropped,
         edges: Vec::new(),
     };
-    let keep = keep_rank(&state);
-    state.edges = edges::build(model, &state.files, &dropped, &keep, &mut diags);
+    build_edges(model, &mut state, &mut diags);
     Ok((state, diags))
+}
+
+/// (Re)builds `st`'s edges from the model's runs for its current layouts:
+/// the hubs of large runs depend on them (`keep_rank`).
+pub(super) fn build_edges(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
+    let keep = keep_rank(st);
+    st.edges = edges::build(model, &st.files, &st.dropped, &keep, diags);
 }
 
 /// Per allocation, how strongly it is expected to stay, for choosing a

@@ -48,6 +48,9 @@ struct Spec {
     block_size: u8,
     allocs: Vec<AllocSpec>,
     files: Vec<FileSpec>,
+    /// One in three: this many (mod 24) more copies of one file, all in one
+    /// whole-file run, often past the planner's all-pairs limit.
+    crowd: u8,
     /// Drives every other random decision, cyclically.
     choices: Vec<u8>,
 }
@@ -85,12 +88,14 @@ fn spec() -> impl Strategy<Value = Spec> {
         any::<u8>(),
         prop::collection::vec(alloc, 1..=6),
         prop::collection::vec(file, 1..=6),
+        any::<u8>(),
         prop::collection::vec(any::<u8>(), 1..64),
     )
-        .prop_map(|(block_size, allocs, files, choices)| Spec {
+        .prop_map(|(block_size, allocs, files, crowd, choices)| Spec {
             block_size,
             allocs,
             files,
+            crowd,
             choices,
         })
 }
@@ -175,7 +180,32 @@ fn build(spec: &Spec) -> World {
         w.file(size, role, compat, &exts);
     }
     add_runs(&mut w, &mut ch);
+    add_crowd(&mut w, spec.crowd, &mut ch);
     w
+}
+
+/// Copies of one nonempty file (reflinking some of its data, or in new
+/// allocations; some source-only), and one whole-file run over all of them.
+fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
+    let nonempty: Vec<usize> = (0..w.model.files.len())
+        .filter(|&f| w.model.files[f].size > 0)
+        .collect();
+    if !crowd.is_multiple_of(3) || nonempty.is_empty() {
+        return;
+    }
+    let base = nonempty[usize::from(crowd / 3) % nonempty.len()];
+    let compat = w.model.files[base].compat;
+    let mut members = vec![clarified::plan::FileId(base)];
+    for _ in 0..8 + crowd % 24 {
+        let (size, exts) = copy_layout(w, base, ch);
+        let role = if ch.next().is_multiple_of(8) {
+            Role::SourceOnly
+        } else {
+            Role::Both
+        };
+        members.push(w.file(size, role, compat, &exts));
+    }
+    w.class(&members);
 }
 
 /// A layout with the content of file `orig`, in new allocations of 1-6
@@ -470,6 +500,11 @@ fn split_runs(model: &Model, ch: &mut Choices) -> Model {
 
 /// `world` with allocations renumbered at random and unreferenced ones
 /// dropped, as a fresh scan after apply would list them.
+///
+/// The order is random for worlds whose runs are all planned all-pairs: their
+/// fixed point doesn't depend on allocation order at all. A large run's hubs
+/// do depend on it (disk order is a tie-break), so for those the order is
+/// kept, as a fresh scan lists allocations by `disk_bytenr`.
 fn renumber(world: &World, ch: &mut Choices) -> World {
     let n = world.model.allocations.len();
     let used: Vec<bool> = (0..n)
@@ -478,9 +513,11 @@ fn renumber(world: &World, ch: &mut Choices) -> World {
             extents.any(|e| e.alloc.0 == a)
         })
         .collect();
+    let stars =
+        (world.model.equal.iter()).any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
     let mut keyed: Vec<(u64, usize)> = (0..n)
         .filter(|&a| used[a])
-        .map(|a| (ch.next(), a))
+        .map(|a| (if stars { 0 } else { ch.next() }, a))
         .collect();
     keyed.sort();
     let order: Vec<usize> = keyed.into_iter().map(|(_, a)| a).collect();
@@ -652,6 +689,16 @@ fn generator_exercises_the_planner() {
         hit(
             "class run",
             w.model.equal.iter().any(|r| r.members.len() > 2),
+        );
+        let star = w
+            .model
+            .equal
+            .iter()
+            .any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
+        hit("star run, plan", star && !p.groups.is_empty());
+        hit(
+            "star run, multi-round",
+            star && p.groups.iter().any(|g| g.round > 0),
         );
         hit("big block, plan", bs > 4096 && !p.groups.is_empty());
         hit(

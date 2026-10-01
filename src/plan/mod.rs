@@ -99,6 +99,12 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
         }
         groups.extend(retirements.iter().map(|r| state.to_group(round, r)));
         state.apply(&retirements);
+        // Choose large runs' hubs again for the new layouts, as a fresh plan
+        // of the remapped model would: a hub retired onto another allocation
+        // would otherwise leave copies of that allocation without a source,
+        // and the next run would plan them (P5). Its diagnostics repeat the
+        // first build's.
+        build::build_edges(model, &mut state, &mut Vec::new());
     }
     // At the fixed point: what still holds duplicated data, and why.
     let unretired = round::unretired(&state);

@@ -231,6 +231,16 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
         .push((b.1, b.1 + n));
 }
 
+/// Larger is better; see [`hub_key`].
+type HubKey = (
+    bool,
+    u64,
+    u64,
+    usize,
+    Reverse<Vec<(u64, u64, usize, u64)>>,
+    Reverse<(usize, u64)>,
+);
+
 /// How good a star's hub member `(file, start)` of an `n`-block run is,
 /// larger is better. Other members can only take sources from the hubs, so
 /// a hub should be a usable copy that stays: first one in few enough
@@ -238,19 +248,29 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
 /// contiguous destination, then the most written blocks in allocations no
 /// round can retire (source-only, census-pinned), then the most written
 /// blocks (a hole or prealloc block can't be a source), then the keep rank
-/// (`build::keep_rank`) of its first written allocation. Only members with
-/// the same layout tie further, broken by lowest (file, offset).
+/// (`build::keep_rank`) of its first written allocation, then the lowest
+/// layout (which allocation bytes each written block references). Only
+/// members with the same layout tie further, broken by lowest (file,
+/// offset).
 fn hub_key(
     bs: u64,
     files: &[FileState],
     keep: &[(bool, usize)],
     (f, start): (usize, u64),
     n: u64,
-) -> (bool, u64, u64, usize, Reverse<(usize, u64)>) {
+) -> HubKey {
     let end = start + n;
     let (mut pieces, mut pinned, mut data, mut rank) = (0, 0, 0, None);
+    let mut layout = Vec::new();
     for s in written(files, (f, start), n) {
-        let blocks = s.end().min(end) - s.start.max(start);
+        let from = s.start.max(start);
+        let blocks = s.end().min(end) - from;
+        layout.push((
+            from - start,
+            blocks,
+            s.alloc,
+            s.alloc_off + (from - s.start),
+        ));
         pieces += 1;
         data += blocks;
         if keep[s.alloc].0 {
@@ -259,7 +279,14 @@ fn hub_key(
         rank.get_or_insert(keep[s.alloc].1);
     }
     let usable = fragmentation::acceptable(bs, n, 1, pieces);
-    (usable, pinned, data, rank.unwrap_or(0), Reverse((f, start)))
+    (
+        usable,
+        pinned,
+        data,
+        rank.unwrap_or(0),
+        Reverse(layout),
+        Reverse((f, start)),
+    )
 }
 
 /// The written-data segments over blocks `start..start + n` of file `f`.

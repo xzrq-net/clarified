@@ -25,7 +25,10 @@ pub fn check(world: &World) -> Plan {
         replan.groups.is_empty(),
         "not a fixed point: {replan:#?}\nafter {p:#?}"
     );
-    if let Some(x) = retirable(&after_world, &after.maps).first() {
+    // The brute-force oracle models all-pairs runs only.
+    let stars =
+        (world.model.equal.iter()).any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
+    if !stars && let Some(x) = retirable(&after_world, &after.maps).first() {
         panic!("allocation {x} is still retirable after {p:#?}");
     }
     p
