@@ -13,7 +13,16 @@
   }: let
     pkgs = import nixpkgs {system = "x86_64-linux";};
     craneLib = crane.mkLib pkgs;
-    clarified = craneLib.buildPackage {src = craneLib.cleanCargoSource ./.;};
+    # Cargo sources plus the non-Rust files the crate embeds or tests read
+    # (src/events/schema.md, golden outputs, proptest regressions).
+    src = pkgs.lib.cleanSourceWith {
+      src = ./.;
+      filter = path: type:
+        craneLib.filterCargoSources path type
+        || pkgs.lib.hasInfix "/src/" path
+        || pkgs.lib.hasInfix "/tests/" path;
+    };
+    clarified = craneLib.buildPackage {inherit src;};
     vm = import ./nix/vm {inherit pkgs;};
   in {
     packages.x86_64-linux = {
