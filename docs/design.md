@@ -675,7 +675,16 @@ skipped retry.
     UUID; the next lock holder removes that UUID's stale temps with `unlinkat`.
 
   A failed check prints a warning and the run proceeds uncached. An existing
-  file without our magic header is never replaced.
+  file without our magic header is never replaced, except an empty regular
+  file owned by the user (for example after `: > cache` to reset it).
+  - **User caches only** (root's `/var/cache` and the run lock stay strict):
+    - symlinks in the path that are owned by root or the effective user are
+      resolved step by step, with the same checks on the target chain;
+    - directories writable by the effective user's own group (`gid == egid`,
+      user-private-group distros with umask 002) are accepted. An
+      unprivileged cache holds only hashes of files the user can already
+      read, so the worst a group-mate can do is poison hints, which costs
+      work, never data.
 - **Locks.** A separate lock file, `<uuid>.cache.lock`, is never renamed and is held
   while reading and writing the cache. The run lock for apply lives at
   `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/` (user).
