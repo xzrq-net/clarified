@@ -334,6 +334,20 @@ same stream.
     for all four algorithms by `tests/vm/csum.rs`; see `extent_writepage` in
     `fs/btrfs/extent_io.c` and `btrfs_truncate_inode_items` in
     `fs/btrfs/inode-item.c` (kernel 7.2.5).
+- **Snapshot-heavy trees.**
+  - A file laid out exactly like one already fingerprinted in the run gets no
+    cache record of its own; it takes its digest from that file every run.
+    Such copies, and files whose fingerprint comes from the cache, aren't
+    reopened at the fingerprint step. The survey re-checks size, mtime and
+    ctime after reading the layout.
+  - Partial matching reuses the whole-file survey instead of surveying long
+    files again.
+  - Files in read-only subvolumes skip the per-file FIEMAP write wait, but
+    only when the filesystem sync after the walk succeeded. That sync covers
+    every earlier write, and any later write bumps mtime/ctime even through
+    an fd opened before the subvolume became read-only
+    (`btrfs_write_check`). Every later use of the layout re-checks those
+    times. Read-write files still wait.
 - **Shortcut for snapshot-heavy trees** (root mode, datasum files only). Files
   whose extent layout is identical are already shared and are fingerprinted
   once. Identical means the same disk addresses *and* the same extent item
