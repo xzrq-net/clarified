@@ -104,8 +104,13 @@ otherwise. There is no read-everything fallback mode.
   EOF is silently rounded down, yet `bytes_deduped` reports the requested length
   (`generic_remap_check_len`, `remap_range.c:133`; `vfs_dedupe_file_range`).
 - One call is capped at 1 GiB of length (`remap_range.c:530`). btrfs loops in
-  16 MiB pieces internally (`reflink.c:20`, `:732`), committing between pieces.
-  A multi-piece call can fail midway with earlier pieces applied.
+  16 MiB pieces internally (`reflink.c:20`, `:732`) and remaps item by item
+  within a piece. A failed call can therefore leave part of its range
+  remapped: 448 KiB was observed before an `EDQUOT`. Failed ranges count as
+  *uncertain*.
+- `RLIMIT_FSIZE` silently shortens a dedupe (`generic_write_check_limits`),
+  and a call starting past the limit raises `SIGXFSZ`. The CLI raises the soft
+  limit at startup; apply refuses calls past the current limit.
 - `dest_count` above about 127 fails with `ENOMEM` (`fs/ioctl.c:428`).
   Per-destination status is separate from the top-level return; a source that
   shrank yields a top-level `EINVAL`.
@@ -160,7 +165,10 @@ otherwise. There is no read-everything fallback mode.
   - returns (inode, offset, root) only, with no lengths;
   - truncates at 16 MiB of output (`bytes_missing`, `elem_missed`);
   - returns `ENOENT` for allocations still in delayed refs, i.e. recent writes;
-  - omits refs from subvolumes pending deletion (`backref.c:620`).
+  - omits refs only from roots the cleaner is already dropping
+    (`BTRFS_ROOT_DELETING`, `backref.c:620`). Deleted subvolumes the cleaner
+    hasn't started on are still listed. Verify detects pending ones through
+    orphan items in the root tree.
   - Truncated or `ENOENT` means *unknown*, never *complete*.
 - `TREE_SEARCH_V2` needs `CAP_SYS_ADMIN`. `open_by_handle_at` needs
   `CAP_DAC_READ_SEARCH`. btrfs handles encode (root, inode, generation) and do
@@ -477,7 +485,10 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
   - Skip the group, with a reason: `EAGAIN` (send in progress), `EPERM`,
     `ETXTBSY`, `EINVAL`, `EDQUOT`.
   - Stop the run: `EIO`, `ENOSPC`, `EROFS`, `ENOMEM`, and any errno not
-    listed.
+    listed. Preflight `EIO`, `ENOMEM` and `EUCLEAN` also stop the run.
+  - Preflight compares size, mtime and ctime. Renaming, chmod or chattr on a
+    file bumps its ctime, so they cancel the group as `changed`, even in root
+    mode. A rename of a parent directory does not.
 - SIGINT and SIGTERM: finish the current call, stop, verify what was done,
   save the cache, report, exit 1. Interruption at any point is content-safe.
 
@@ -490,6 +501,8 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
   `uncertain`.
 - *Retired* bytes (root only) are planned destination allocations whose extent
   item is gone, or whose generation changed because the address was reused.
+  Verify first commits with `syncfs`, which also writes back all dirty data on
+  the filesystem.
 - Allocations held only by subvolumes pending deletion are reported as
   `pending`.
 - Unprivileged mode reports retired bytes as unknown.
@@ -531,6 +544,10 @@ skipped retry.
 - **Locks.** A separate lock file, `<uuid>.lock`, is never renamed and is held
   while reading and writing the cache. The run lock for apply lives at
   `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/` (user).
+  - The path must be absolute, free of symlinks and `..`.
+  - Each ancestor must pass the same trust check as the cache.
+  - The lock is taken with `LOCK_NB`, so a held lock fails immediately: an
+    apply can run for hours, and waiting would just fail later.
 - **Per-file content.**
   - identity;
   - content marker: size, mtime, ctime, and inode transid in root mode, taken
