@@ -344,13 +344,19 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         stream: &mut stream,
         policy,
         readonly_scope,
+        root,
+        verbose: args.verbose,
+        routine: report::Routine::default(),
         last_progress: None,
         error: None,
     };
     let hints = cache.state.hints();
     let scanned = scan::scan_with(scope, fd_budget, options, &hints, &mut observer);
     drop(hints);
-    if let Some(fatal) = observer.error {
+    let ScanObserver {
+        error, mut routine, ..
+    } = observer;
+    if let Some(fatal) = error {
         // What the scan established is kept, though it can't be reported.
         if let Ok(scan) = &scanned {
             let _ = cache.state.save(scan, &[]);
@@ -382,12 +388,18 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             plan::plan(&scan.model)
                 .map_err(|error| Fatal::new(format!("planning failed: {error}")))?
         };
-        let mut diagnostics = report::diagnostics(&scan, &plan);
-        if !args.verbose {
-            diagnostics = report::aggregate_routine_skips(diagnostics);
-        }
-        for diagnostic in diagnostics {
-            stream.emit(Event::Diagnostic(diagnostic))?;
+        // Routine skips are counted, one aggregate per reason, unless
+        // verbose: per-file events only then.
+        report::diagnostics(&scan, &plan, |d| {
+            if !args.verbose && report::Routine::is_routine(&d) {
+                routine.count(&d);
+                Ok(())
+            } else {
+                stream.emit(Event::Diagnostic(d))
+            }
+        })?;
+        for aggregate in std::mem::take(&mut routine).aggregates() {
+            stream.emit(Event::Diagnostic(aggregate))?;
         }
         for candidate in report::candidates(&scan, &plan) {
             stream.emit(Event::Candidate(candidate))?;
@@ -472,6 +484,10 @@ struct ScanObserver<'a> {
     policy: walk::Policy,
     /// The scope's own mount is read-only: every subvolume is source only.
     readonly_scope: bool,
+    root: bool,
+    /// Routine skips are reported per file (as they happen), else counted.
+    verbose: bool,
+    routine: report::Routine,
     last_progress: Option<Instant>,
     /// The first output failure; the scan is cancelled after it.
     error: Option<Fatal>,
@@ -487,6 +503,20 @@ impl ScanObserver<'_> {
         {
             self.error = Some(fatal);
         }
+    }
+
+    /// Takes `d` if it is a routine skip (streamed if verbose, else
+    /// counted): `false` if the scan should keep it for later.
+    fn routine(&mut self, d: events::Diagnostic) -> bool {
+        if !report::Routine::is_routine(&d) {
+            return false;
+        }
+        if self.verbose {
+            self.emit(Event::Diagnostic(d));
+        } else {
+            self.routine.count(&d);
+        }
+        true
     }
 }
 
@@ -519,6 +549,26 @@ impl scan::Observer for ScanObserver<'_> {
 
     fn cancelled(&mut self) -> bool {
         self.error.is_some() || signals::CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn walk_diagnostic(&mut self, d: walk::Diagnostic) -> Option<walk::Diagnostic> {
+        let other = report::other_owner(self.root, d.owner);
+        let event = report::walk_diagnostic(&d, other);
+        (!self.routine(event)).then_some(d)
+    }
+
+    fn left_out(
+        &mut self,
+        inventory: &walk::Inventory,
+        file: walk::FileId,
+        code: scan::Code,
+        errno: Option<Errno>,
+    ) -> bool {
+        // Warnings (and `changed`, which may yet become `busy`) are kept.
+        if code.severity() != walk::Severity::Info {
+            return true;
+        }
+        !self.routine(report::left_out(inventory, file, code, errno))
     }
 }
 

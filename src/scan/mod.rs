@@ -243,7 +243,8 @@ pub struct Scan {
     /// matching streamed by reading some blocks (not those it had all from
     /// the cache).
     pub block_hashes: Vec<ObservedHashes>,
-    /// The walk's diagnostics, in order.
+    /// The walk's diagnostics, in order: those the observer returned
+    /// ([`Observer::walk_diagnostic`]).
     pub walk_diagnostics: Vec<walk::Diagnostic>,
     pub diagnostics: Vec<Diagnostic>,
     /// Sets of same-size files that the model leaves out, and why.
@@ -322,6 +323,26 @@ pub trait Observer {
     /// Polled before each file; `true` ends the scan (see [`Scan::cancelled`]).
     fn cancelled(&mut self) -> bool {
         false
+    }
+    /// A walk diagnostic, as it happens. Return it for the scan to keep in
+    /// [`Scan::walk_diagnostics`], or `None` if the observer dealt with it
+    /// (counted or reported it: a tree with millions of symlinks needn't
+    /// keep a path for each).
+    fn walk_diagnostic(&mut self, diagnostic: walk::Diagnostic) -> Option<walk::Diagnostic> {
+        Some(diagnostic)
+    }
+    /// A file left out ([`Diagnostic::File`]), as it happens: `true` to keep
+    /// it in [`Scan::diagnostics`], `false` if the observer dealt with it. A
+    /// file left out as [`Code::Changed`] may still turn into
+    /// [`Code::Busy`] at the end of the scan, so keep those.
+    fn left_out(
+        &mut self,
+        _inventory: &Inventory,
+        _file: walk::FileId,
+        _code: Code,
+        _errno: Option<Errno>,
+    ) -> bool {
+        true
     }
 }
 
@@ -625,7 +646,7 @@ pub fn scan_with(
             walk::Poll::Done => break,
             walk::Poll::Pending => None,
             walk::Poll::Ready(Event::Diagnostic(d)) => {
-                walk_diagnostics.push(d);
+                walk_diagnostics.extend(observer.walk_diagnostic(d));
                 None
             }
             walk::Poll::Ready(Event::File(file)) => {
@@ -1290,8 +1311,10 @@ impl Scanner<'_> {
             };
             self.changed.insert(file, then);
         }
-        self.diagnostics
-            .push(Diagnostic::File { file, code, errno });
+        if (self.observer).left_out(self.inventory, file, code, errno) {
+            self.diagnostics
+                .push(Diagnostic::File { file, code, errno });
+        }
     }
 
     /// Surveys a candidate set and groups it by compatibility, keeping the

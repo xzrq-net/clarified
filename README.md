@@ -672,10 +672,11 @@ the two can differ a lot.
 ## Known limitations
 
 - **Snapshot-heavy trees cost memory and time per file entry.** Every file in
-  every snapshot is an entry the walk keeps, at about 1.3 KiB of memory each
-  today; 100 snapper snapshots of a 6,000-file tree took about 1.2 GiB. If the
-  snapshots are only there to be left alone, `--exclude` their directory: the
-  run is much faster and the plan is safe, because the reference census
+  every snapshot is an entry the walk keeps, at about 0.2 KiB of peak memory
+  each today; 100 snapper snapshots of a 6,000-file tree peaked at about
+  130 MiB, and took 4.5 s. If the snapshots are only there to be left alone,
+  `--exclude` their directory: the run is much faster and the plan is safe,
+  because the reference census
   still sees the snapshots' references and won't retire data they hold. It
   is the same plan except where a snapshot holds the only other copy of some
   data, which it can then no longer lend as a source.

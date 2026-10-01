@@ -166,8 +166,10 @@ Nested records
   and then count them a second time in aggregates. The CLI aggregates
   routine per-file skips (info severity: symlinks, inline files, excluded
   entries, …) into one diagnostic per reason with their `count`, where a
-  reason has more than one, unless `-v`; warnings stay per file. Final `reason_counts` is
-  authoritative. Human output hides only per-file skips unless verbose.
+  reason has more than one, unless `-v`, counting them as they happen (in
+  constant memory, after the scan's other diagnostics); with `-v` they are
+  streamed per file as they happen, during the scan. Warnings stay per
+  file. Final `reason_counts` is authoritative. Human output hides only per-file skips unless verbose.
 * Candidate actions have `action_id`, `source`, `destination`, `evidence`
   (`csum` or `confirmed`). IDs are unique within a group; group IDs are unique
   within a run. Source and destination lengths are equal and positive.

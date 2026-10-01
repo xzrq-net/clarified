@@ -20,81 +20,86 @@ use clarified::scan::{self, AllocIdentity, CensusGap, Scan};
 use clarified::sys::Errno;
 use clarified::walk::{self, Reason, Role};
 
-/// The scan's and planner's findings, in the order the stream carries them.
-pub fn diagnostics(scan: &Scan, plan: &Plan) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    // Unprivileged, what other users keep from you is expected for the
-    // mode: a stable limit, not something a rerun or a fix would change.
+/// Whether `owner` is another user's, in unprivileged mode: what other
+/// users keep from you is expected for the mode, a stable limit, not
+/// something a rerun or a fix would change.
+pub fn other_owner(root: bool, owner: Option<u32>) -> bool {
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
-    let other_owner = |owner: Option<u32>| {
-        !scan.inventory.scope().mode().is_root() && owner.is_some_and(|o| o != euid)
-    };
+    !root && owner.is_some_and(|o| o != euid)
+}
+
+/// The scan's and planner's findings, in the order the stream carries
+/// them, each passed to `emit` as it is built (no list of them is kept:
+/// routine skips can number millions). Those the scan's observer took
+/// as they happened are not among them.
+pub fn diagnostics<E>(
+    scan: &Scan,
+    plan: &Plan,
+    mut emit: impl FnMut(Diagnostic) -> Result<(), E>,
+) -> Result<(), E> {
+    let root = scan.inventory.scope().mode().is_root();
     for d in &scan.walk_diagnostics {
-        out.push(walk_diagnostic(d, other_owner(d.owner)));
+        emit(walk_diagnostic(d, other_owner(root, d.owner)))?;
     }
     let policy = scan.inventory.policy();
     for (id, record) in scan.inventory.files() {
         if record.role == Role::Neither {
-            out.push(neither(
-                scan,
-                id,
-                record,
-                policy,
-                other_owner(Some(record.uid)),
-            ));
+            let other = other_owner(root, Some(record.uid));
+            emit(neither(scan, id, record, policy, other))?;
         }
     }
     for d in &scan.diagnostics {
-        out.push(scan_diagnostic(scan, d));
+        emit(scan_diagnostic(scan, d))?;
     }
     if let Some(report) = &scan.sampling {
         let block = scan.inventory.scope().fs_info().sectorsize;
-        out.extend(sampling_diagnostics(report, block));
+        for d in sampling_diagnostics(report, block) {
+            emit(d)?;
+        }
     }
     for d in &plan.diagnostics {
-        out.push(plan_diagnostic(scan, d));
+        emit(plan_diagnostic(scan, d))?;
     }
-    out
+    Ok(())
 }
 
-/// Folds per-file info-level skips (symlinks, inline files, …: routine,
-/// nothing to act on) into one aggregate diagnostic per reason, with the
-/// count, where a reason has more than one; the aggregate takes the first
-/// one's place. Warnings stay per file. `-v` keeps every one.
-pub fn aggregate_routine_skips(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let routine = |d: &Diagnostic| {
+/// Routine skips: per-file, info level (symlinks, inline files, excluded
+/// entries, …), nothing to act on. Unless verbose, they are counted per
+/// reason in constant memory: a reason seen once is reported as that one
+/// event, a reason seen more often as one aggregate.
+#[derive(Default)]
+pub struct Routine {
+    /// Per reason: occurrences, and the first one.
+    counts: BTreeMap<ReasonCode, (u64, Diagnostic)>,
+}
+
+impl Routine {
+    pub fn is_routine(d: &Diagnostic) -> bool {
         d.severity == Severity::Info && d.kind == DiagnosticKind::Skip && d.file.is_some()
-    };
-    let mut per_reason: BTreeMap<ReasonCode, (u64, u64)> = BTreeMap::new();
-    for d in diagnostics.iter().filter(|d| routine(d)) {
-        let entry = per_reason.entry(d.reason).or_default();
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(d.count);
     }
-    let mut out = Vec::with_capacity(diagnostics.len());
-    for d in diagnostics {
-        let Some(&(records, count)) = per_reason.get(&d.reason).filter(|_| routine(&d)) else {
-            out.push(d);
-            continue;
-        };
-        if records < 2 {
-            out.push(d);
-            continue;
-        }
-        if count == 0 {
-            continue; // folded into the aggregate already emitted
-        }
-        out.push(Diagnostic {
-            file: None,
-            errno: None,
-            count,
-            message: format!("{} ({count} entries; -v lists them)", d.message),
-            ..d
-        });
-        per_reason.insert(d.reason, (records, 0));
+
+    pub fn count(&mut self, d: &Diagnostic) {
+        let entry = (self.counts.entry(d.reason)).or_insert_with(|| (0, d.clone()));
+        entry.0 = entry.0.saturating_add(d.count);
     }
-    out
+
+    /// Per reason counted: the one event, or an aggregate with no file and
+    /// the total count.
+    pub fn aggregates(self) -> impl Iterator<Item = Diagnostic> {
+        (self.counts.into_values()).map(|(count, first)| {
+            if count == first.count {
+                return first;
+            }
+            Diagnostic {
+                count,
+                file: None,
+                errno: None,
+                message: format!("{} ({count} entries; -v lists them)", first.message),
+                ..first
+            }
+        })
+    }
 }
 
 /// Whether a diagnostic bears on coverage: a policy limit
@@ -134,7 +139,7 @@ fn with_errno(text: &str, errno: Option<Errno>) -> String {
 }
 
 /// `other_owner`: the entry is another user's, in unprivileged mode.
-fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
+pub fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
     use walk::Code;
     if d.code == Code::PermissionDenied && other_owner {
         return Diagnostic {
@@ -245,9 +250,13 @@ fn identity(record: &walk::FileRecord) -> Identity {
 }
 
 fn walk_file(scan: &Scan, id: walk::FileId) -> File {
+    inventory_file(&scan.inventory, id)
+}
+
+fn inventory_file(inventory: &walk::Inventory, id: walk::FileId) -> File {
     File {
-        identity: Some(identity(scan.inventory.file(id))),
-        location: EventPath(scan.inventory.path(id)),
+        identity: Some(identity(inventory.file(id))),
+        location: EventPath(inventory.path(id)),
     }
 }
 
@@ -303,42 +312,7 @@ fn neither(
 fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
     match *d {
         scan::Diagnostic::File { file, code, errno } => {
-            use scan::Code;
-            let (reason, text) = match code {
-                Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
-                Code::Busy => (
-                    ReasonCode::Busy,
-                    "being written: changed during the scan and still changing at its end; \
-                     left out",
-                ),
-                Code::Changed => (
-                    ReasonCode::Changed,
-                    "changed during the scan, then settled; a rerun may include it",
-                ),
-                Code::Inline => (
-                    ReasonCode::Inline,
-                    "inline data; dedupe would copy it, not share it",
-                ),
-                Code::Unsupported => (ReasonCode::Unsupported, "unsupported extent encoding"),
-                Code::Amplified => (
-                    ReasonCode::Amplified,
-                    "data spans far more than its disk footprint; not read",
-                ),
-                Code::Error => (ReasonCode::Error, "scan error"),
-            };
-            Diagnostic {
-                reason,
-                severity: severity(code.severity()),
-                kind: if code == Code::Error {
-                    DiagnosticKind::Notice
-                } else {
-                    DiagnosticKind::Skip
-                },
-                count: 1,
-                file: Some(walk_file(scan, file)),
-                errno: errno_value(errno),
-                message: with_errno(text, errno),
-            }
+            left_out(&scan.inventory, file, code, errno)
         }
         scan::Diagnostic::Census { alloc, gap } => {
             let why = match gap {
@@ -385,6 +359,51 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
                 Some(errno),
             ),
         },
+    }
+}
+
+/// A file the scan left out, as an event.
+pub fn left_out(
+    inventory: &walk::Inventory,
+    file: walk::FileId,
+    code: scan::Code,
+    errno: Option<Errno>,
+) -> Diagnostic {
+    use scan::Code;
+    let (reason, text) = match code {
+        Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
+        Code::Busy => (
+            ReasonCode::Busy,
+            "being written: changed during the scan and still changing at its end; \
+             left out",
+        ),
+        Code::Changed => (
+            ReasonCode::Changed,
+            "changed during the scan, then settled; a rerun may include it",
+        ),
+        Code::Inline => (
+            ReasonCode::Inline,
+            "inline data; dedupe would copy it, not share it",
+        ),
+        Code::Unsupported => (ReasonCode::Unsupported, "unsupported extent encoding"),
+        Code::Amplified => (
+            ReasonCode::Amplified,
+            "data spans far more than its disk footprint; not read",
+        ),
+        Code::Error => (ReasonCode::Error, "scan error"),
+    };
+    Diagnostic {
+        reason,
+        severity: severity(code.severity()),
+        kind: if code == Code::Error {
+            DiagnosticKind::Notice
+        } else {
+            DiagnosticKind::Skip
+        },
+        count: 1,
+        file: Some(inventory_file(inventory, file)),
+        errno: errno_value(errno),
+        message: with_errno(text, errno),
     }
 }
 
@@ -1667,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn routine_skips_fold_into_one_per_reason() {
+    fn routine_skips_are_counted_per_reason() {
         let skip = |reason, severity, name: &[u8]| Diagnostic {
             reason,
             severity,
@@ -1680,27 +1699,29 @@ mod tests {
             errno: None,
             message: "inline data".into(),
         };
-        let input = vec![
+        let mut routine = Routine::default();
+        for d in [
             skip(ReasonCode::Inline, Severity::Info, b"/a"),
             skip(ReasonCode::Symlink, Severity::Info, b"/l"),
-            skip(ReasonCode::Unreadable, Severity::Warning, b"/u"),
             skip(ReasonCode::Inline, Severity::Info, b"/b"),
-            skip(ReasonCode::Unreadable, Severity::Warning, b"/v"),
             skip(ReasonCode::Inline, Severity::Info, b"/c"),
-        ];
-        let out = aggregate_routine_skips(input);
+        ] {
+            assert!(Routine::is_routine(&d));
+            routine.count(&d);
+        }
+        let warning = skip(ReasonCode::Unreadable, Severity::Warning, b"/u");
+        assert!(!Routine::is_routine(&warning));
+        let out: Vec<Diagnostic> = routine.aggregates().collect();
         let shape: Vec<(ReasonCode, u64, bool)> = (out.iter())
             .map(|d| (d.reason, d.count, d.file.is_some()))
             .collect();
         assert_eq!(
             shape,
             [
-                (ReasonCode::Inline, 3, false),
-                (ReasonCode::Symlink, 1, true),
-                (ReasonCode::Unreadable, 1, true),
-                (ReasonCode::Unreadable, 1, true),
+                (ReasonCode::Symlink, 1, true), // seen once: keeps its file
+                (ReasonCode::Inline, 3, false)
             ]
         );
-        assert_eq!(out[0].message, "inline data (3 entries; -v lists them)");
+        assert_eq!(out[1].message, "inline data (3 entries; -v lists them)");
     }
 }
