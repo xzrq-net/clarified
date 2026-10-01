@@ -533,10 +533,28 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
 - **Default.** The trees under the PATH arguments, crossing subvolumes but not
   mounts.
 - **`--filesystem` (root only).** Every subvolume of the filesystem containing
-  the single PATH, including subvolumes that aren't mounted. Subvolume roots are
-  enumerated from the root tree and opened by handle, and their paths are
-  displayed via `INO_LOOKUP`. This is an explicit grant of filesystem-wide
-  destination authority, which is why a plain path never expands to it.
+  the single PATH, including subvolumes that aren't mounted. This is an
+  explicit grant of filesystem-wide destination authority, which is why a plain
+  path never expands to it. Unprivileged runs and anything other than exactly
+  one PATH are usage errors (exit 2).
+  - **Private mount copy.** The walk goes through
+    `open_tree(OPEN_TREE_CLONE)` of PATH's mount: the same superblock and
+    mount flags, but no submounts and no propagation (anonymous namespace,
+    `fs/pnode.c:268`). Nothing outside the filesystem can be admitted, no
+    mount is crossed, and directories hidden under other mounts are walked,
+    because they are part of the filesystem.
+  - **Listing.** Subvolumes are listed from the root tree (ROOT_ITEM,
+    ROOT_BACKREF, orphan items), and each root is opened by handle
+    (id, 256) through the copy.
+    - Deleted subvolumes (orphan item, refs == 0 or DEAD) are skipped with a
+      `pending_deletion` note.
+    - Subvolumes without a reliable location are skipped with an
+      `unlinked_subvolume` warning, making coverage incomplete. This happens
+      transiently during snapshot creation or a rename.
+  - **Locations** come from the ROOT_BACKREF and INODE_REF chain. They are
+    displayed as `fs:/@home/user/file`, or `fs:subvolid=N` in diagnostics.
+  - **Excludes.** Excluding a directory excludes every subvolume beneath it.
+  - Subvolumes created after listing are walked only if reached inline.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles.
 
 ## Cache
