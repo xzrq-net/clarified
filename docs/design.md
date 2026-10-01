@@ -388,6 +388,32 @@ separate classes.
   - **Confirmation gate.** Candidates turn into planner input only through
     confirmation (a `Confirmed` value with a private constructor). The confirm
     digest provider is trusted.
+  - **Integration** (`src/scan/partial.rs`). Runs in root mode unless
+    `--whole-files` is given, after whole-file nomination.
+    1. Survey every file at least `--min-size` long.
+    2. Find *mirrors*: files whose identified layout is exactly another's
+       (reflinks, unchanged snapshot copies). Only one of each set is
+       matched; the rest follow it.
+    3. Stream only data spans; holes are counts. Lookups use cached 256-block
+       windows (one `GET_CSUMS` call, or reads for compressed, nodatasum,
+       zero-csum and EOF blocks). Each stream and window fill is bracketed by
+       the content marker.
+    4. Post-process classes: drop those with no possible destination, drop
+       those that restate a whole-file class, and cut sub-ranges where every
+       member already shares bytes. The cut is what lets a converged second
+       run read nothing.
+    5. Triage (census before confirm), then confirm, splitting classes by
+       digest.
+    - Whole-file classes stay in the same model as an exact special case (no
+      sampling, no minimum size). Retirement is counted per allocation, so a
+      twice-stated equality never double-counts.
+    - Runs handed to the planner are pairwise for classes of up to 32 copies,
+      grouped links for up to 16 distinct copies, and a star beyond that. P5
+      is not promised for classes past those limits.
+  - **Memory budget** (provisional). M comes from 1/8 of RAM (256 MiB–8 GiB)
+    and the filesystem's used bytes. The caps are pinned with M. `--min-size`
+    is not pinned: it is a user option, and P5 already assumes unchanged
+    options.
 
 ### Confirm
 
@@ -399,7 +425,9 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
   planning. This reads only candidates, and only their data spans, since
   sparseness is already equal within a class. The kernel compare that follows
   then mostly hits the page cache.
-- sha256 and blake2b filesystems skip confirmation.
+- sha256 and blake2b filesystems skip confirmation for whole-file classes.
+  Extent classes are always confirmed: on strong csums by re-deriving native
+  csums over the range (which reads compressed blocks).
 - The confirm key lives in the 0600 cache, so confirm digests can be reused
   across runs while the content marker is unchanged.
 - **Census before confirm.** The scan runs survey → fingerprint → nominate →
@@ -648,8 +676,10 @@ skipped retry.
     cache is reported and may be replaced. A file of
     an unknown version, or with unknown sections, is ignored and never
     overwritten, so a newer tool's pinned policy survives an older one.
-  - M4 sections (pinned sampling policy, sampled hashes) require a version bump
-    with an explicit migration from v1.
+  - Format v2 adds section 3, the pinned sampling policy (version, M and the
+    caps). A v1 file reads as "no policy pinned yet" and is written back as
+    v2. A pinned policy of another version or other caps leaves the cache
+    untouched and never overwritten (`Invalid::Policy`).
 - **Expiry and hint lifetime.**
   - `last_seen` is the time a run last *derived* a record: it read the file to
     fingerprint it, or recorded a kernel verdict.
@@ -865,7 +895,7 @@ Stage boundaries expose a test-only hook so tests can pause deterministically
 
 ## Open questions
 
-- Default memory budget and M for the sample index; to be decided in M4 with
-  measurements.
+- The memory budget for the sample index is provisional; follow-up `2nrfhf`
+  measures bytes per index entry and cgroup limits.
 - The exact fragmentation bound in plan rule 3; to be validated in M4 against
   realistic layouts.
