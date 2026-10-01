@@ -4,6 +4,7 @@ pub mod apply;
 pub mod cache;
 pub mod csum;
 pub mod events;
+pub mod extent;
 pub mod lock;
 pub mod mode;
 pub mod plan;
