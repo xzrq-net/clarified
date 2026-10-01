@@ -199,6 +199,11 @@ pub struct Unretired {
     /// Logical bytes of those references within EOF: the unprivileged
     /// stand-in for its size.
     pub logical_bytes: u64,
+    /// The part of its data that has an equal copy in another allocation,
+    /// in bytes (whole blocks, each counted once however many references
+    /// share it): what is actually duplicated, which can be far less than
+    /// its size when only some of it was matched.
+    pub duplicated_bytes: u64,
 }
 
 /// The first condition of rule 1 (or the fragmentation bound of rule 3) an

@@ -1206,3 +1206,36 @@ fn pieces_are_counted_physically_across_adjacent_references() {
     let p = check(&w);
     assert_eq!(retired(&p), [(0, x.0)], "{p:#?}");
 }
+
+#[test]
+fn duplicated_bytes_count_only_what_has_a_copy() {
+    // One block of X's four is equal to one of Y's three; nothing can be
+    // retired, and each is reported with one block duplicated, not its size.
+    let mut w = World::default();
+    let x = w.plain(&[1, 2, 3, 4]);
+    let y = w.plain(&[5, 6, 3]);
+    let f = w.rw(4, &[data(0, 4, x, 0)]);
+    let g = w.rw(3, &[data(0, 3, y, 0)]);
+    w.equal(f, 2, g, 2, 1);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    let dup: Vec<(usize, u64, u64)> = (p.unretired.iter())
+        .map(|u| (u.alloc.0, u.logical_bytes, u.duplicated_bytes))
+        .collect();
+    assert_eq!(dup, [(x.0, 4 * B, B), (y.0, 3 * B, B)]);
+
+    // Two references to the same blocks count them once.
+    let mut w = World::default();
+    let x = w.plain(&[1, 2]);
+    let y = w.plain(&[1, 2]);
+    let f = w.rw(2, &[data(0, 2, x, 0)]);
+    let s = w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, x, 0)]);
+    let g = w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, y, 0)]);
+    w.class(&[f, s, g]);
+    let p = check(&w);
+    let x_record = p.unretired.iter().find(|u| u.alloc == x).unwrap();
+    assert_eq!(
+        (x_record.logical_bytes, x_record.duplicated_bytes),
+        (4 * B, 2 * B)
+    );
+}

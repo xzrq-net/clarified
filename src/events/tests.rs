@@ -1569,6 +1569,7 @@ fn unretired_example() -> Unretired {
             bytes: 131_072,
             basis: ByteBasis::Allocation,
         },
+        duplicated_bytes: Some(131_072),
         files: vec![
             File {
                 identity: None,
@@ -1597,6 +1598,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             bytes: 4096,
             basis: ByteBasis::Logical,
         },
+        duplicated_bytes: Some(4096),
         files: unretired_example().files,
         blocker: None,
     };
@@ -1630,6 +1632,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     let mut uncompared = shared.clone();
     uncompared.reason = ReasonCode::NoDestination;
     uncompared.equality = Equality::SizeOnly;
+    uncompared.duplicated_bytes = None;
     let events = [
         Event::RunStarted(start),
         Event::Unretired(uncompared),
@@ -1722,6 +1725,7 @@ fn unretired_data_is_checked() {
     rejected(&with(extents));
     let mut uncompared = unretired_example();
     uncompared.equality = Equality::SizeOnly;
+    uncompared.duplicated_bytes = None;
     rejected(&with(uncompared));
     // Evidence must fit the filesystem's checksum (crc32c here).
     let mut strong = unretired_example();
@@ -2125,4 +2129,56 @@ fn inline_skips_are_summarized_only_if_verbose() {
     assert!(!out.contains("inline"), "{out}");
     let (out, _) = human_output(&events, true);
     assert!(out.contains("5643 entries (inline data)"), "{out}");
+}
+
+#[test]
+fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let mut events = vec![Event::RunStarted(start)];
+    for i in 0..3u64 {
+        let mut u = unretired_example();
+        u.reason = ReasonCode::NoSource;
+        u.detail = None;
+        u.blocker = None;
+        let allocation = u.allocation.as_mut().unwrap();
+        allocation.disk_bytenr += i * (128 << 20);
+        allocation.disk_num_bytes = 128 << 20;
+        u.bytes.bytes = 128 << 20;
+        u.duplicated_bytes = Some(1 << 20);
+        events.push(Event::Unretired(u));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, false);
+    assert!(
+        out.contains(
+            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): no usable copy to share from\n"
+        ),
+        "{out}"
+    );
+    assert!(json_output(&events).contains(r#""duplicated_bytes":1048576"#));
+
+    let with = |u: Unretired| [Event::RunStarted(started()), Event::Unretired(u)];
+    let mut zero = unretired_example();
+    zero.duplicated_bytes = Some(0);
+    rejected(&with(zero));
+    let mut uncompared = unretired_example();
+    uncompared.equality = Equality::SizeOnly;
+    uncompared.reason = ReasonCode::NoDestination;
+    uncompared.detail = None;
+    uncompared.allocation = None;
+    uncompared.bytes.basis = ByteBasis::Logical;
+    rejected(&with(uncompared.clone()));
+    uncompared.duplicated_bytes = None;
+    let mut logical = unretired_example();
+    logical.allocation = None;
+    logical.bytes.basis = ByteBasis::Logical;
+    logical.duplicated_bytes = Some(logical.bytes.bytes + 1);
+    rejected(&with(logical));
 }

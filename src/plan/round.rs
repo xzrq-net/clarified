@@ -458,8 +458,10 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
     let refs = st.references();
     let none_retired = vec![false; st.allocs.len()];
     (0..st.allocs.len())
-        .filter(|&x| !refs[x].is_empty() && copied_elsewhere(st, x, &refs[x]))
-        .map(|x| {
+        .filter(|&x| !refs[x].is_empty())
+        .map(|x| (x, copied_elsewhere(st, x, &refs[x])))
+        .filter(|&(_, copied)| copied != 0)
+        .map(|(x, copied)| {
             let refs = &refs[x];
             let first = |bad: &dyn Fn(usize, &Seg) -> bool| {
                 (refs.iter())
@@ -502,32 +504,53 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
                 obstacle,
                 files,
                 logical_bytes,
+                // Whole blocks, so at most a block more than the data where
+                // it ends at EOF; never more than the references hold.
+                duplicated_bytes: copied.saturating_mul(bs).min(logical_bytes),
             }
         })
         .collect()
 }
 
-/// Whether some block of `x`'s references has equal content (an edge) whose
-/// source maps another allocation. Without one, `x` holds the only copy of
-/// that content: nothing is duplicated, so there is nothing to explain.
-fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> bool {
+/// How many blocks of allocation `x` (counted once, by allocation offset,
+/// however many references share them) have equal content (an edge from a
+/// reference) whose source maps another allocation. Without any, `x` holds
+/// the only copy of its content: nothing is duplicated, so there is
+/// nothing to explain.
+fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
     let mut edges = Vec::new();
-    refs.iter().any(|&(d, i)| {
+    // Allocation block ranges with a copy elsewhere.
+    let mut copied: Vec<(u64, u64)> = Vec::new();
+    for &(d, i) in refs {
         let seg = &st.files[d].segs[i];
         st.edges[d].overlapping(seg.start, seg.end(), &mut edges);
-        edges.iter().any(|e| {
+        for e in &edges {
             let (start, end) = (e.start.max(seg.start), e.end.min(seg.end()));
             if start >= end {
-                return false;
+                continue;
             }
             // The source blocks of the overlap, and the segments over them.
             let from = e.src_start + (start - e.start);
             let to = from + (end - start);
             let segs = &st.files[e.src].segs;
             let first = segs.partition_point(|s| s.end() <= from);
-            (segs[first..].iter())
-                .take_while(|s| s.start < to)
-                .any(|s| s.alloc != x)
-        })
-    })
+            for s in segs[first..].iter().take_while(|s| s.start < to) {
+                if s.alloc == x {
+                    continue;
+                }
+                // Back to this reference's blocks, then to `x`'s.
+                let (a, b) = (s.start.max(from), s.end().min(to));
+                let (a, b) = (start + (a - from), start + (b - from));
+                let off = |pos: u64| seg.alloc_off + (pos - seg.start);
+                copied.push((off(a), off(b)));
+            }
+        }
+    }
+    copied.sort_unstable();
+    let (mut total, mut reach) = (0, 0);
+    for (a, b) in copied {
+        total += b.saturating_sub(a.max(reach));
+        reach = reach.max(b);
+    }
+    total
 }

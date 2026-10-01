@@ -688,6 +688,8 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
                 bytes: u.size.saturating_mul(copies),
                 basis: ByteBasis::Logical,
             },
+            duplicated_bytes: (equality != Equality::SizeOnly)
+                .then(|| u.size.saturating_mul(copies)),
             files: u.files.iter().map(|&f| walk_file(scan, f)).collect(),
             blocker: None,
         });
@@ -756,6 +758,7 @@ fn planned_unretired(
         equality,
         allocation,
         bytes,
+        duplicated_bytes: Some(u.duplicated_bytes),
         files: u.files.iter().map(|&f| file(f)).collect(),
         blocker,
     }

@@ -220,6 +220,19 @@ impl Session {
                         "only sets without a destination go uncompared",
                     )?;
                 }
+                require(
+                    unretired.duplicated_bytes.is_none()
+                        == (unretired.equality == Equality::SizeOnly),
+                    "duplicated bytes are known exactly when contents were compared",
+                )?;
+                if let Some(duplicated) = unretired.duplicated_bytes {
+                    require(
+                        duplicated != 0
+                            && (unretired.bytes.basis == ByteBasis::Allocation
+                                || duplicated <= unretired.bytes.bytes),
+                        "duplicated bytes must be positive and within the data",
+                    )?;
+                }
                 match &unretired.allocation {
                     Some(allocation) => {
                         require(mode == Mode::Root, "allocation identity needs root mode")?;

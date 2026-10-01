@@ -664,6 +664,11 @@ fn check_unretired(model: &Model, p: &Plan) {
         assert!(!retired.contains(&u.alloc.0), "{u:?} in {p:#?}");
         assert!(!u.files.is_empty() && u.files.windows(2).all(|w| w[0] < w[1]));
         assert!(u.files.iter().all(|f| f.0 < model.files.len()));
+        // Something is duplicated, and no more than the references hold.
+        assert!(
+            u.duplicated_bytes > 0 && u.duplicated_bytes <= u.logical_bytes,
+            "{u:?}"
+        );
         match u.obstacle {
             Obstacle::SourceOnly { file } => {
                 assert!(u.files.contains(&file));

@@ -656,12 +656,18 @@ jq -r 'select(.type == "candidate") | .actions[]
 
 ```sh
 jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
-  | map({reason: .[0].reason, records: length, bytes: (map(.bytes.bytes) | add)})' run.jsonl
+  | map({reason: .[0].reason, records: length, bytes: (map(.bytes.bytes) | add),
+         duplicated: (map(.duplicated_bytes // 0) | add)})' run.jsonl
 ```
 ```json
-[{"reason": "already_shared", "records": 1, "bytes": 41943040},
- {"reason": "source_only", "records": 4, "bytes": 134217728}]
+[{"reason": "already_shared", "records": 1, "bytes": 41943040, "duplicated": 41943040},
+ {"reason": "source_only", "records": 4, "bytes": 134217728, "duplicated": 134217728}]
 ```
+
+`bytes` is the allocations' size on disk (root mode), or file data; `duplicated`
+is how much of it actually has a copy elsewhere. With partial matching, an
+allocation can be listed because a small part of it is still duplicated, so
+the two can differ a lot.
 
 ## Known limitations
 

@@ -62,6 +62,8 @@ pub struct Human<O, E> {
 struct UnretiredSummary {
     count: u64,
     bytes: u64,
+    /// Of which duplicated (`Unretired::duplicated_bytes`, where known).
+    duplicated: u64,
     files: u64,
     records: Vec<Unretired>,
 }
@@ -195,6 +197,8 @@ impl<O: Write, E: Write> Human<O, E> {
                 let entry = self.unretired.entry(key).or_default();
                 entry.count += 1;
                 entry.bytes = entry.bytes.saturating_add(unretired.bytes.bytes);
+                let duplicated = unretired.duplicated_bytes.unwrap_or(0);
+                entry.duplicated = entry.duplicated.saturating_add(duplicated);
                 entry.files = entry.files.saturating_add(unretired.files.len() as u64);
                 if self.options.verbose {
                     entry.records.push(unretired.clone());
@@ -475,9 +479,11 @@ impl<O: Write, E: Write> Human<O, E> {
     /// Data already shared and sets never compared are not shortfalls, so
     /// they come after, on lines of their own.
     fn unretired_summary(&mut self) -> io::Result<()> {
+        let root = self.mode == Mode::Root;
         let mut reasons: Vec<_> = self.unretired.iter().collect();
         reasons.sort_by_key(|((section, code, detail), summary)| {
-            (*section, std::cmp::Reverse(summary.bytes), *code, *detail)
+            let size = (summary.duplicated, summary.bytes);
+            (*section, std::cmp::Reverse(size), *code, *detail)
         });
         let mut heading = None;
         for (&(section, code, detail), summary) in reasons {
@@ -514,9 +520,11 @@ impl<O: Write, E: Write> Human<O, E> {
                 heading = Some(section);
             }
             match section {
-                Section::Equal | Section::Unconfirmed => {
-                    writeln!(self.stdout, "  {} in {what}: {why}", bytes(summary.bytes))?
-                }
+                Section::Equal | Section::Unconfirmed => writeln!(
+                    self.stdout,
+                    "  {}: {why}",
+                    duplicated(summary.duplicated, summary.bytes, &what, root)
+                )?,
                 Section::Shared => writeln!(
                     self.stdout,
                     "already shared: {} ({} of copies that take no extra space)",
@@ -541,7 +549,7 @@ impl<O: Write, E: Write> Human<O, E> {
             // allocations (a compressed file has one per 128 KiB).
             // Keyed by every file, shown by the first four.
             type Set = (Vec<Vec<u8>>, Option<Vec<u8>>);
-            let mut sets: BTreeMap<Set, (String, Option<String>, u64, u64)> = BTreeMap::new();
+            let mut sets: BTreeMap<Set, (String, Option<String>, u64, u64, u64)> = BTreeMap::new();
             for record in &summary.records {
                 let key = (
                     record.files.iter().map(|f| f.location.0.clone()).collect(),
@@ -555,22 +563,33 @@ impl<O: Write, E: Write> Human<O, E> {
                         files.push(format!("… {} more", record.files.len() - 4));
                     }
                     let blocker = record.blocker.as_ref().map(|b| b.location.to_string());
-                    (files.join(", "), blocker, 0, 0)
+                    (files.join(", "), blocker, 0, 0, 0)
                 });
                 entry.2 += 1;
                 entry.3 = entry.3.saturating_add(record.bytes.bytes);
+                entry.4 = (entry.4).saturating_add(record.duplicated_bytes.unwrap_or(0));
             }
-            for (files, blocker, records, total) in sets.into_values() {
+            for (files, blocker, records, total, dup) in sets.into_values() {
                 write!(self.stdout, "    {files}")?;
                 if section != Section::NotCompared {
-                    write!(self.stdout, "  {}", bytes(total))?;
                     if records > 1 && !matches!(code, ReasonCode::NoDestination) {
                         let what = if self.mode == Mode::Root {
                             count(records, "allocation", "allocations")
                         } else {
                             count(records, "file's data", "files' data")
                         };
-                        write!(self.stdout, " in {what}")?;
+                        write!(self.stdout, "  {}", duplicated(dup, total, &what, root))?;
+                    } else if dup != total
+                        && matches!(section, Section::Equal | Section::Unconfirmed)
+                    {
+                        let one = if root {
+                            "an allocation"
+                        } else {
+                            "a file's data"
+                        };
+                        write!(self.stdout, "  {}", duplicated(dup, total, one, root))?;
+                    } else {
+                        write!(self.stdout, "  {}", bytes(total))?;
                     }
                 }
                 if let Some(blocker) = blocker {
@@ -1040,6 +1059,23 @@ impl Pair {
             )?;
         }
         Ok(())
+    }
+}
+
+/// "3 MiB in 3 allocations"; or where the duplicated data differs from
+/// their size (only part matched, or compressed), "1 MiB duplicated, in 3
+/// allocations (172 MiB on disk)": the duplicated data first, the size as
+/// context. `root`: sizes are allocations' disk bytes, else file data.
+fn duplicated(duplicated: u64, size: u64, what: &str, root: bool) -> String {
+    if duplicated == size {
+        format!("{} in {what}", bytes(size))
+    } else {
+        let unit = if root { "on disk" } else { "of file data" };
+        format!(
+            "{} duplicated, in {what} ({} {unit})",
+            bytes(duplicated),
+            bytes(size)
+        )
     }
 }
 

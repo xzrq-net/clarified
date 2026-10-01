@@ -18,7 +18,7 @@ from the new `totals.groups_stopped` (groups the run's stop left unfinished
 are no longer failures), added `totals.predicted_retired_bytes` and
 `sampling.memory_budget`, and made `busy` and `other_owner_denied` limits
 (coverage `limited`); additively, the `sampling_repinned` and
-`cache_derived_dropped` notices.
+`cache_derived_dropped` notices, and `unretired.duplicated_bytes`.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -35,7 +35,7 @@ The eight records, in serialization order:
 | `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
-| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `files`, `blocker` |
+| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker` |
 | `operation` | `group_id`, `actions`, `retirement` |
 | `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
 
@@ -103,8 +103,16 @@ Nested records
   file's data, or for a set all copies but one (for `size_only`, what
   they would be if equal; for `already_shared`, copies that take no
   space of their own). An allocation is never both unretired and a
-  candidate's, nor unretired twice. These records describe the plan: they
-  precede operations.
+  candidate's, nor unretired twice. `duplicated_bytes` is how much data
+  actually has an equal copy elsewhere, in logical bytes counted once each
+  (whole blocks): for an allocation, the part still duplicated once the
+  plan is done, which with partial matching can be far less than its
+  size, and for a compressed one can exceed its disk size; for a set of
+  files, `bytes`. It is positive, at most `bytes` when that is logical,
+  and null exactly when `equality` is `size_only`. Human output leads with
+  it where it differs from the size: "1 MiB duplicated, in 3 allocations
+  (172 MiB on disk)". These records describe the plan: they precede
+  operations.
 * A path object has exactly one key: `path` for valid UTF-8, otherwise
   `path_b64` (standard RFC 4648 base64, with padding). Decode it to Unix bytes.
   A file has `identity` (or null) and the same path key, flattened. An identity

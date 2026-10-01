@@ -344,6 +344,11 @@ pub struct Unretired {
     /// Its disk size (`allocation` basis), else the logical bytes of the
     /// files' data (each file counted).
     pub bytes: Estimate,
+    /// Logical bytes of its data that have an equal copy elsewhere, each
+    /// counted once: for an allocation, the part still duplicated (with
+    /// partial matching, often far less than its size); for a set of
+    /// files, `bytes`. Null when equality is `size_only` (not compared).
+    pub duplicated_bytes: Option<u64>,
     /// The candidate files referencing it, or the equal files.
     pub files: Vec<File>,
     /// The file the reason is about (`source_only`, `preallocated`).
