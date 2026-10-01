@@ -60,9 +60,13 @@
 //! a capacity cap. For buckets of at most 2*PER_FILE_CAP members (including
 //! every two-file bucket), audit every eligible pair: a direct completed search
 //! or a retained witness at its exact diagonal and seed position explains it.
-//! Implication alone does not. Only unexplained buckets cause selection
-//! uncertainty; larger divergent buckets remain conservative. This adds O(E)
-//! storage and O(E log(E+2)) work, without additional block lookups. Runs
+//! A completed below-minimum extension counts, including a one-block native
+//! hash match from an isolated CRC32C collision. Three-member buckets enumerate
+//! every pair, so such a collision leaves no unexplained relationship. The
+//! native hashes agree at the seed; only byte confirmation can reject it.
+//! Implication alone does not resolve a pair. Only unexplained buckets cause
+//! selection uncertainty; larger divergent buckets remain conservative. This
+//! adds O(E) storage and O(E log(E+2)) work, without additional block lookups. Runs
 //! without retained seeds, and longer equality beyond an implied interval,
 //! are not guaranteed. Conflicting translations and interacting periodic runs
 //! retain sound direct evidence but report incomplete class closure. Coverage
@@ -575,6 +579,8 @@ fn check_hash(hash: BlockHash) -> Result<(), InvalidInput> {
 
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod collision_tests;
 #[cfg(test)]
 mod regressions;
 #[cfg(test)]

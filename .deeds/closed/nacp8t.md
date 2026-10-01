@@ -15,3 +15,5 @@ colliding member's extensions stop at once). A tighter rule (e.g. only
 count divergence between members whose extensions reached some length, or
 key buckets with a second hash) would make the bound informative. The
 notice is verbose-only in human output for this reason (src/events/human.rs).
+
+Closed: Covered by explained-divergence audit; forged crc32c collision regression added.
