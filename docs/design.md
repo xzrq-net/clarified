@@ -411,8 +411,12 @@ separate classes.
       - up to 16 copies: one run, which the planner plans all-pairs;
       - up to 32 groups of copies referencing distinct bytes: linear pairwise
         links (mirrors don't count toward the limit);
-      - beyond that: one run, planned as a star with a hub the planner picks
-        independently of walk order. Reported as `class_size_limit`, which
+      - beyond that: one run, planned as *two* stars. The first hub is
+        chosen by a walk-order-independent key: a copy the fragmentation
+        bound accepts, then the most blocks in never-retirable allocations,
+        then the most written blocks, then retirement order. The second hub
+        is the best member sharing no allocation with the first, so copies of
+        the first hub's own allocation still get a source. Reported as `class_size_limit`, which
         makes coverage *limited*; P5 is not promised there.
     - Files that become mirrors after apply stop being streamed. A mirror
       holds exactly its representative's bytes, so no equality is lost except
