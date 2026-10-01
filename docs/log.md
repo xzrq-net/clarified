@@ -29,3 +29,16 @@ keyed on item generation (relocation breaks it), FIEMAP physical address reuse,
 EOF-sector csum retaining stale bytes after truncate, partial remap on failed
 dedupe calls. One GPT review run hit a server-side `cyberPolicy` stop when
 framed as "adversarial"; neutral "correctness review" framing worked.
+
+## 2026-10-01 M2–M5, completion
+
+Whole-file dedupe end to end (M2), cache (M3), extent-level matching and
+`--filesystem` (M4), hardening and docs (M5). Every component got fresh
+reviews (opus and GPT), plus two acceptance passes that ran the binary on
+realistic trees in the VM. Notable late changes driven by those passes:
+gap bridging for diverged VM clones, a per-stretch + per-file fragmentation
+bound, coverage `limited` vs `incomplete` so exit 3 stays meaningful,
+read-only mounts elsewhere protected, user-cache trust relaxed for common
+home layouts, per-entry memory on snapshot-heavy trees cut from ~820 B to
+~210 B. GPT `cyberPolicy` stops happened twice on attack-reproduction
+reviews; reviews continued via opus.

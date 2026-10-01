@@ -903,6 +903,10 @@ One JSON object per line with a `type` field; stdout carries nothing else.
 
 - **Paths** appear as a `path` string when they are valid UTF-8, and as
   `path_b64` otherwise.
+- Routine info-level skips (inline files, symlinks, …) are counted per reason
+  in O(1) memory and emitted as one aggregate diagnostic per reason; with
+  `-v` they are streamed per file as they happen. Warnings are always per
+  file.
 - All integers are JSON numbers holding exact u64 values. The docs tell
   consumers to parse them as such; jq ≥1.7 and Python do.
 - A missing `run_finished`, or a `candidate` with no `operation` in apply mode,
