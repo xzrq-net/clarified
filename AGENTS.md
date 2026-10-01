@@ -20,6 +20,9 @@ If present, use the `deeds` tool and skill for task tracking.
   boot; host-built binaries run unchanged. The project dir is 9p inside the
   guest, so create scratch btrfs images under the guest's /tmp. Fixtures must
   write data with write(), not `cp`/`cat` (they reflink on btrfs).
+- `scripts/check` is the full gate: fmt, clippy `-D warnings`, host tests,
+  then `tests/vm` (feature `vm-tests`) as root in the VM via the `vm` cargo
+  runner. Extra args filter VM tests. Fixture: `tests/vm/fixture.rs`.
 - Work mode: one orchestrator session delegates implementation to opus
   subagents and review to opus subagents + GPT (`ception`), committing at issue
   boundaries.

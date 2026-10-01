@@ -117,7 +117,7 @@ described, never silently.
 - Read-only subvolumes are *not* protected. The `EROFS` check skips dedupe
   (`reflink.c:848`), and the only guard is `EAGAIN` while a send uses the
   destination root (`reflink.c:720`).
-- Destination permission (`may_dedupe_file`, `remap_range.c:428`): any one of
+- Destination permission (`may_dedupe_file`, `remap_range.c:416`): any one of
   `CAP_SYS_ADMIN`, opened for write, owner, or write permission. A read-only
   open is enough for owners and root. Owners can therefore dedupe into their own
   files inside read-only snapshots.
@@ -135,7 +135,7 @@ described, never silently.
   - csums the kernel can't find come back as zero bytes, indistinguishable
     from a real zero csum.
 - Data csums are a function of the bytes only, with no address salt. The
-  algorithm and size come from `BTRFS_IOC_FS_INFO`; `fs/btrfs/fs.c:44` lists
+  algorithm and size come from `BTRFS_IOC_FS_INFO`; `fs/btrfs/fs.c:12-17` lists
   them (crc32c, xxhash64, sha256, blake2b). crc32c and xxhash64 are not
   collision resistant and can be crafted.
 - FIEMAP (unprivileged):
@@ -225,7 +225,15 @@ same stream.
   Anything else is never opened for I/O. Subvolume boundaries are crossed
   freely.
 - Identity is (subvolume id, inode number, inode generation). Hardlinks collapse
-  to one identity, displayed under the first path seen.
+  to one identity, displayed under the first path seen. statx doesn't expose
+  the generation; `name_to_handle_at` is unprivileged and the btrfs handle
+  carries it.
+- ioctls fail with `EBADF` on `O_PATH` fds. Flags (NOCOW), `GET_SUBVOL_INFO`
+  and `GET_CSUMS` therefore run on the reopened regular-file fd, and
+  classification completes after the reopen.
+- `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
+  to `FS_IOC_GETFLAGS`. It is detected from `GET_CSUMS` (one `NoDataSum` range)
+  in both modes.
 - Classification:
   - **Neither role:**
     - excluded paths;
@@ -252,7 +260,9 @@ same stream.
   Compressed and uncompressed copies of the same data therefore match without
   reading the uncompressed side.
 - **Block classes.**
-  - Holes and prealloc are marked as such and never matched.
+  - Holes and prealloc are marked as such and never matched. `GET_CSUMS`
+    reports both as `Zeroed`; FIEMAP's `UNWRITTEN` flag tells them apart and
+    also reveals prealloc past EOF.
   - All-zero data blocks are ordinary data. They are only left out of the
     sample index, where they would form a giant bucket.
   - The EOF partial block is hashed by reading, because its csum covers padding.

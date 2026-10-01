@@ -1,0 +1,16 @@
+//! Tests against a real btrfs, run as root inside a disposable VM.
+//!
+//! Built only with `--features vm-tests`; `scripts/check` runs them through
+//! the `vm` harness (nix/vm/run.sh). Each test makes its own filesystem with
+//! [`fixture::Btrfs`].
+
+mod fixture;
+
+mod csums;
+mod dedupe;
+mod fiemap;
+mod file;
+mod fs_info;
+mod logical_ino;
+mod subvol;
+mod tree_search;

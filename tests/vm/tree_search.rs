@@ -1,0 +1,180 @@
+use std::os::fd::{AsFd, BorrowedFd};
+
+use clarified::sys::uapi::BTRFS_EXTENT_DATA_KEY;
+use clarified::sys::{
+    Errno, FileExtentItem, FileExtentKind, Key, Tree, fiemap, statx, tree_search,
+};
+
+use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, random_bytes};
+
+/// The file extent items of `fd`'s inode, keyed by file offset.
+pub fn file_extents(fd: BorrowedFd<'_>) -> Vec<(u64, FileExtentItem)> {
+    let ino = statx(fd).unwrap().ino;
+    let min = Key {
+        objectid: ino,
+        item_type: BTRFS_EXTENT_DATA_KEY,
+        offset: 0,
+    };
+    let max = Key {
+        offset: u64::MAX,
+        ..min
+    };
+    let mut search = tree_search(fd, Tree::OfFd, min, max);
+    let mut out = Vec::new();
+    while let Some(item) = search.next().unwrap() {
+        out.push((item.key.offset, FileExtentItem::parse(item.data).unwrap()));
+    }
+    out
+}
+
+fn kind_name(kind: &FileExtentKind) -> &'static str {
+    match kind {
+        FileExtentKind::Inline { .. } => "inline",
+        FileExtentKind::Hole { .. } => "hole",
+        FileExtentKind::Regular(_) => "regular",
+        FileExtentKind::Prealloc(_) => "prealloc",
+    }
+}
+
+#[test]
+fn reads_file_extent_items() {
+    let fs = Btrfs::new();
+    fs.write_at("f", 0, &random_bytes(1, 2 * BLOCK_USIZE));
+    fs.fallocate("f", 4 * BLOCK, BLOCK, false);
+    fs.write("inline", b"tiny");
+    fs.sync();
+
+    let f = fs.open("f");
+    let items = file_extents(f.as_fd());
+    let kinds: Vec<_> = items
+        .iter()
+        .map(|(offset, item)| (*offset, kind_name(&item.kind)))
+        .collect();
+    // NO_HOLES (the mkfs default) leaves the gap at [2, 4) blocks implicit.
+    assert_eq!(kinds, [(0, "regular"), (4 * BLOCK, "prealloc")]);
+
+    let FileExtentKind::Regular(data) = items[0].1.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        (data.offset, data.num_bytes, data.disk_num_bytes),
+        (0, 2 * BLOCK, 2 * BLOCK)
+    );
+    // FIEMAP's physical address of an uncompressed extent is its disk_bytenr.
+    assert_eq!(
+        fiemap(f.as_fd(), 0, BLOCK).unwrap()[0].physical,
+        data.disk_bytenr
+    );
+    assert_eq!(items[0].1.compression, 0);
+
+    let inline = file_extents(fs.open("inline").as_fd());
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0].1.kind, FileExtentKind::Inline { len: 4 });
+}
+
+#[test]
+fn resumes_when_the_buffer_fills() {
+    let fs = Btrfs::new();
+    // ~85 bytes per item: 4000 items need more than one 256 KiB call.
+    let count = 4000;
+    for i in 0..count {
+        fs.write_at("f", 2 * i * BLOCK, &i.to_le_bytes());
+    }
+    fs.sync();
+    let items = file_extents(fs.open("f").as_fd());
+    let offsets: Vec<u64> = items.iter().map(|(offset, _)| *offset).collect();
+    assert_eq!(
+        offsets,
+        (0..count).map(|i| 2 * i * BLOCK).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn range_is_a_key_interval_not_a_per_field_filter() {
+    let fs = Btrfs::new();
+    fs.write("f", &random_bytes(1, BLOCK_USIZE));
+    fs.sync();
+    let root = fs.root_fd();
+    let ino = statx(fs.open("f").as_fd()).unwrap().ino;
+    // From (ino, 0, 0) to (ino + 1, 0, 0): every item of ino, of any type
+    // and offset, even though min/max offset are both 0.
+    let min = Key {
+        objectid: ino,
+        item_type: 0,
+        offset: 0,
+    };
+    let max = Key {
+        objectid: ino + 1,
+        item_type: 0,
+        offset: 0,
+    };
+    let mut search = tree_search(root, Tree::OfFd, min, max);
+    let mut types = Vec::new();
+    while let Some(item) = search.next().unwrap() {
+        if item.key.objectid == ino {
+            types.push(item.key.item_type);
+        }
+    }
+    // INODE_ITEM (1), INODE_REF (12), EXTENT_DATA (108).
+    assert_eq!(types, [1, 12, BTRFS_EXTENT_DATA_KEY]);
+}
+
+#[test]
+fn whole_tree_by_id() {
+    let fs = Btrfs::new();
+    fs.subvolume("sv");
+    fs.write("sv/f", &random_bytes(1, BLOCK_USIZE));
+    fs.sync();
+    let sv_id = statx(fs.open("sv").as_fd()).unwrap().subvol.unwrap();
+    // Searched through an fd in another subvolume.
+    let mut search = tree_search(fs.root_fd(), Tree::Id(sv_id), Key::MIN, Key::MAX);
+    let mut keys = Vec::new();
+    while let Some(item) = search.next().unwrap() {
+        keys.push(item.key);
+    }
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    assert!(
+        keys.iter()
+            .any(|k| k.objectid == 257 && k.item_type == BTRFS_EXTENT_DATA_KEY)
+    );
+}
+
+/// The design's mode probe: a trivial search succeeds only for root.
+#[test]
+fn unprivileged_is_eperm() {
+    let fs = Btrfs::new();
+    let root = fs.root_fd();
+    let result = as_user(USER, USER, || {
+        tree_search(root, Tree::OfFd, Key::MIN, Key::MIN)
+            .next()
+            .err()
+    });
+    assert_eq!(result, Some(Errno::PERM));
+}
+
+#[test]
+fn explicit_hole_without_no_holes() {
+    let fs = Btrfs::with(Config {
+        features: vec!["^no-holes"],
+        ..Config::default()
+    });
+    fs.write_at("f", 0, &random_bytes(1, BLOCK_USIZE));
+    fs.write_at("f", 3 * BLOCK, &random_bytes(2, BLOCK_USIZE));
+    fs.sync();
+    let items = file_extents(fs.open("f").as_fd());
+    let kinds: Vec<_> = items
+        .iter()
+        .map(|(offset, item)| (*offset, item.kind))
+        .collect();
+    assert!(matches!(kinds[0], (0, FileExtentKind::Regular(_))));
+    assert_eq!(
+        kinds[1],
+        (
+            BLOCK,
+            FileExtentKind::Hole {
+                num_bytes: 2 * BLOCK
+            }
+        )
+    );
+    assert!(matches!(kinds[2], (off, FileExtentKind::Regular(_)) if off == 3 * BLOCK));
+}

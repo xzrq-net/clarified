@@ -4,3 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+libc = "0.2.189"
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs"] }
+
+[dev-dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "thread", "process"] }
+
+[features]
+# Builds the `vm` integration tests, which need root and a btrfs-capable
+# kernel. Run them through scripts/check, which boots a VM for them.
+vm-tests = []
+
+[[test]]
+name = "vm"
+path = "tests/vm/main.rs"
+required-features = ["vm-tests"]

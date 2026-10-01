@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The full check: formatting, lints, host tests, then the root/btrfs tests in
+# a disposable VM (the `vm` harness from the devshell, nix/vm/run.sh).
+# Extra arguments go to the VM test binary, e.g. `scripts/check csums`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=vm cargo test --features vm-tests --test vm -- "$@"

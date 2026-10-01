@@ -15,3 +15,5 @@ name_to_handle_at / open_by_handle_at, FS_IOC_GETFLAGS.
 Struct layouts mirror include/uapi headers in ~/src/linux-7.2.5 and carry
 compile-time size/offset assertions. Each wrapper gets a VM test against a real
 btrfs. See docs/design.md "Kernel facts".
+
+Closed: src/sys + tests/vm fixture + scripts/check; two review rounds (GPT, opus) folded in.

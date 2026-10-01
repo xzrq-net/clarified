@@ -1,0 +1,294 @@
+//! Scratch btrfs filesystems for VM tests: one per test, torn down on drop.
+//!
+//! Tests run as root inside the guest, in parallel threads. File data is
+//! written with plain write(2): coreutils `cp` and `cat` reflink on btrfs and
+//! would make "copies" that already share extents.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const BLOCK: u64 = 4096;
+pub const BLOCK_USIZE: usize = BLOCK as usize;
+
+/// An unprivileged uid/gid for [`as_user`] (no passwd entry needed).
+pub const USER: u32 = 1000;
+
+/// How to make and mount the filesystem.
+pub struct Config {
+    /// `mkfs.btrfs --csum`: crc32c, xxhash, sha256 or blake2.
+    pub csum: &'static str,
+    /// `mkfs.btrfs -O` items, e.g. `"^no-holes"`.
+    pub features: Vec<&'static str>,
+    /// `mount -o` items, e.g. `"compress-force=zstd"`, `"max_inline=0"`.
+    pub mount_options: Vec<&'static str>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            csum: "crc32c",
+            features: Vec::new(),
+            mount_options: Vec::new(),
+        }
+    }
+}
+
+/// Serializes loop device setup and teardown. mkfs.btrfs checks whether its
+/// image backs a mounted loop device by opening every /dev/loopN, which fails
+/// (ENXIO, ENODEV) when another thread's mount or umount changes one
+/// meanwhile.
+static LOOP_DEVICES: Mutex<()> = Mutex::new(());
+
+/// A fresh btrfs on a sparse image in the guest's /tmp (tmpfs), loop-mounted
+/// at a private directory.
+pub struct Btrfs {
+    scratch: PathBuf,
+    mnt: PathBuf,
+    root: Option<File>,
+}
+
+impl Btrfs {
+    pub fn new() -> Btrfs {
+        Btrfs::with(Config::default())
+    }
+
+    pub fn with(config: Config) -> Btrfs {
+        assert!(
+            rustix::process::geteuid().is_root(),
+            "VM tests need root; run them in the VM via scripts/check"
+        );
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = PathBuf::from(format!("/tmp/clarified-{}-{n}", std::process::id()));
+        fs::create_dir(&scratch).unwrap();
+
+        let image = scratch.join("image");
+        File::create(&image).unwrap().set_len(1 << 30).unwrap();
+        let mut mkfs = vec!["-q", "--csum", config.csum];
+        for feature in &config.features {
+            mkfs.extend(["-O", feature]);
+        }
+        mkfs.push(image.to_str().unwrap());
+        let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        run("mkfs.btrfs", &mkfs);
+
+        let mnt = scratch.join("mnt");
+        fs::create_dir(&mnt).unwrap();
+        // `loop` sets up an autoclear loop device, detached by umount.
+        let options = ["loop"].iter().chain(&config.mount_options).copied();
+        let options = options.collect::<Vec<_>>().join(",");
+        let mount_args = [
+            "-t",
+            "btrfs",
+            "-o",
+            &options,
+            image.to_str().unwrap(),
+            mnt.to_str().unwrap(),
+        ];
+        run("mount", &mount_args);
+        drop(loop_guard);
+
+        let root = File::open(&mnt).unwrap();
+        Btrfs {
+            scratch,
+            mnt,
+            root: Some(root),
+        }
+    }
+
+    /// The mount point.
+    pub fn root(&self) -> &Path {
+        &self.mnt
+    }
+
+    /// An fd for the mount point (the top-level subvolume's root directory).
+    pub fn root_fd(&self) -> BorrowedFd<'_> {
+        self.root.as_ref().unwrap().as_fd()
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.mnt.join(rel)
+    }
+
+    /// Creates (or truncates) `rel` and writes `data` with write(2).
+    pub fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
+        let path = self.path(rel);
+        File::create(&path).unwrap().write_all(data).unwrap();
+        path
+    }
+
+    /// Writes `data` at `offset` with pwrite(2), creating `rel` if needed.
+    /// Writing at separate offsets leaves holes between.
+    pub fn write_at(&self, rel: &str, offset: u64, data: &[u8]) -> PathBuf {
+        let path = self.path(rel);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.write_all_at(data, offset).unwrap();
+        path
+    }
+
+    pub fn open(&self, rel: &str) -> File {
+        File::open(self.path(rel)).unwrap()
+    }
+
+    pub fn mkdir(&self, rel: &str) -> PathBuf {
+        let path = self.path(rel);
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    pub fn subvolume(&self, rel: &str) -> PathBuf {
+        let path = self.path(rel);
+        run("btrfs", &["subvolume", "create", path.to_str().unwrap()]);
+        path
+    }
+
+    pub fn snapshot(&self, src: &str, dst: &str, readonly: bool) -> PathBuf {
+        let (src, dst) = (self.path(src), self.path(dst));
+        let mut args = vec!["subvolume", "snapshot"];
+        if readonly {
+            args.push("-r");
+        }
+        args.extend([src.to_str().unwrap(), dst.to_str().unwrap()]);
+        run("btrfs", &args);
+        dst
+    }
+
+    /// `chattr FLAGS rel`, e.g. `"+C"` (NOCOW, set while empty) or `"+i"`.
+    pub fn chattr(&self, rel: &str, flags: &str) {
+        run("chattr", &[flags, self.path(rel).to_str().unwrap()]);
+    }
+
+    pub fn chown(&self, rel: &str, uid: u32, gid: u32) {
+        std::os::unix::fs::chown(self.path(rel), Some(uid), Some(gid)).unwrap();
+    }
+
+    /// Makes `dst` a reflink copy of `src` (FICLONE): same extents.
+    pub fn reflink(&self, src: &str, dst: &str) -> PathBuf {
+        let src = self.open(src);
+        let path = self.path(dst);
+        let dst = File::create(&path).unwrap();
+        rustix::fs::ioctl_ficlone(&dst, &src).unwrap();
+        path
+    }
+
+    /// Preallocates `[offset, offset + len)` of `rel` (created if needed).
+    /// With `keep_size`, the file size doesn't grow (`fallocate -k`).
+    pub fn fallocate(&self, rel: &str, offset: u64, len: u64, keep_size: bool) -> PathBuf {
+        use rustix::fs::FallocateFlags;
+        let path = self.path(rel);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mode = if keep_size {
+            FallocateFlags::KEEP_SIZE
+        } else {
+            FallocateFlags::empty()
+        };
+        rustix::fs::fallocate(&file, mode, offset, len).unwrap();
+        path
+    }
+
+    /// Commits the running transaction (syncfs), so delayed refs are in the
+    /// extent tree and file extent items are final.
+    pub fn sync(&self) {
+        rustix::fs::syncfs(self.root_fd()).unwrap();
+    }
+}
+
+impl Drop for Btrfs {
+    fn drop(&mut self) {
+        drop(self.root.take());
+        // -R: also whatever a test mounted inside (bind mounts).
+        let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        let status = Command::new("umount").arg("-R").arg(&self.mnt).status();
+        drop(loop_guard);
+        if !status.is_ok_and(|s| s.success()) {
+            // Leave the scratch dir behind; the VM is disposable anyway.
+            let msg = format!("umount {} failed (fd still open?)", self.mnt.display());
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
+            }
+            return;
+        }
+        fs::remove_dir_all(&self.scratch).unwrap();
+    }
+}
+
+/// Runs `f` on a new thread whose credentials are `uid`/`gid`, with no
+/// supplementary groups and no capabilities (leaving uid 0 clears them).
+///
+/// Linux credentials are per thread; libc's setuid() broadcasts the change
+/// to every thread of the process, but the raw syscalls behind rustix's
+/// `set_thread_*` affect only the caller. So the change is confined to the
+/// thread, which ends when `f` returns, and the parallel tests keep root.
+///
+/// One process-wide effect remains: changing euid marks the shared mm
+/// non-dumpable (`commit_creds`, kernel/cred.c:381-388), so the test process
+/// can't dump core or be ptraced by non-root afterwards.
+pub fn as_user<T: Send>(uid: u32, gid: u32, f: impl FnOnce() -> T + Send) -> T {
+    use rustix::thread::{Gid, Uid, set_thread_groups, set_thread_res_gid, set_thread_res_uid};
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+            set_thread_groups(&[]).unwrap();
+            set_thread_res_gid(gid, gid, gid).unwrap();
+            // Leaving uid 0 for good clears the thread's capability sets.
+            set_thread_res_uid(uid, uid, uid).unwrap();
+            f()
+        });
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// Runs a command, panicking with its output if it fails.
+pub fn run(program: &str, args: &[&str]) -> String {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("{program}: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("{program} {args:?}: {}\n{stdout}{stderr}", output.status);
+    }
+    stdout
+}
+
+/// Incompressible bytes, the same for the same seed.
+pub fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    // xorshift64*: plenty for test data.
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        out.extend(state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Highly compressible bytes.
+pub fn compressible_bytes(len: usize) -> Vec<u8> {
+    b"clarified ".iter().copied().cycle().take(len).collect()
+}
