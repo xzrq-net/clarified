@@ -7,7 +7,9 @@
 //! [`Diagnostic`], always toward planning less.
 
 use super::edges;
-use super::model::{AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model};
+use super::model::{
+    AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model, Shortfall,
+};
 use super::state::{AllocState, FileState, ModelError, Seg, State, normalize};
 
 /// Offsets and lengths beyond this are malformed (it's `MAX_LFS_FILESIZE`), so
@@ -122,36 +124,45 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
                 });
                 return AllocState {
                     disk_bytes: None,
-                    complete: false,
+                    shortfall: Some(Shortfall::Malformed),
                     asserted_unshared: false,
                 };
             }
             refs.sort();
+            let shortfall = if tainted[a] {
+                Some(Shortfall::Malformed)
+            } else {
+                census_shortfall(alloc, &refs)
+            };
             AllocState {
                 disk_bytes: alloc.disk_bytes,
-                complete: !tainted[a] && census_matches(alloc, &refs),
+                shortfall,
                 asserted_unshared: alloc.census == Census::AssertedUnshared,
             }
         })
         .collect()
 }
 
-/// Whether the census evidence accounts for exactly `refs`, the sorted
-/// (file, extent offset) of the model's extents naming the allocation.
-fn census_matches(alloc: &Allocation, refs: &[(usize, u64)]) -> bool {
+/// Why the census evidence doesn't account for exactly `refs`, the sorted
+/// (file, extent offset) of the model's extents naming the allocation;
+/// `None` if it does.
+fn census_shortfall(alloc: &Allocation, refs: &[(usize, u64)]) -> Option<Shortfall> {
     match &alloc.census {
         Census::Listed(listed) => {
             let mut census = Vec::with_capacity(listed.len());
             for r in listed {
                 match *r {
                     CensusRef::File { file, offset } => census.push((file.0, offset)),
-                    CensusRef::Outside => return false,
+                    CensusRef::Outside => return Some(Shortfall::Outside),
                 }
             }
             census.sort();
-            census == refs
+            (census != refs).then_some(Shortfall::Mismatch)
         }
-        Census::Unknown => false,
-        Census::AssertedUnshared => refs.windows(2).all(|w| w[0].0 == w[1].0),
+        Census::Unknown => Some(Shortfall::Unknown),
+        Census::AssertedUnshared => {
+            let one_file = refs.windows(2).all(|w| w[0].0 == w[1].0);
+            (!one_file).then_some(Shortfall::Shared)
+        }
     }
 }

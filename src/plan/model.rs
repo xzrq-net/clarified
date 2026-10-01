@@ -167,12 +167,64 @@ pub struct Pairing {
     pub len: u64,
 }
 
-/// The planner's output: retirement groups in execution order, and what
-/// was left out of the model as malformed.
+/// The planner's output: retirement groups in execution order, the
+/// allocations with equal content elsewhere that no group retires (and why),
+/// and what was left out of the model as malformed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub groups: Vec<Group>,
+    pub unretired: Vec<Unretired>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// An allocation that still holds data with an equal copy in another
+/// allocation once the plan is done: what stays duplicated, and why. A copy
+/// that others were retired onto is listed only if equal copies remain
+/// elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unretired {
+    pub alloc: AllocId,
+    pub obstacle: Obstacle,
+    /// The model files referencing it once the plan is done, in order.
+    pub files: Vec<FileId>,
+    /// Logical bytes of those references within EOF: the unprivileged
+    /// stand-in for its size.
+    pub logical_bytes: u64,
+}
+
+/// The first condition of rule 1 (or the fragmentation bound of rule 3) an
+/// unretired allocation fails, checked in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Obstacle {
+    /// `file` (the first such) references it and may not be a destination.
+    SourceOnly { file: FileId },
+    /// `file` (the first such) references it as preallocated space, or past
+    /// EOF; such references are never redirected.
+    Prealloc { file: FileId },
+    /// The census doesn't show that the model's references are all of them.
+    Census(Shortfall),
+    /// Some block has no usable source: its equal copies are holes,
+    /// preallocated, in incompatible files, or map this same allocation.
+    NoSource,
+    /// Every block has a source, but no choice of them keeps a destination
+    /// file within the fragmentation bound.
+    Fragmentation,
+}
+
+/// Why an allocation's census is incomplete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// [`Census::Unknown`].
+    Unknown,
+    /// The census lists a reference from outside the model.
+    Outside,
+    /// The census and the model's references differ otherwise.
+    Mismatch,
+    /// [`Census::AssertedUnshared`], but more than one file references it,
+    /// as given or after remaps planned in earlier rounds.
+    Shared,
+    /// Malformed input, reported in [`Plan::diagnostics`].
+    Malformed,
 }
 
 /// A malformed part of the model and what the planner did instead. Builders

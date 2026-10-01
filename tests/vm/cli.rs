@@ -640,14 +640,18 @@ fn readonly_snapshot_is_source_only_unless_opted_in() {
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
     assert!(stream.candidates().is_empty(), "{:?}", stream.pairs());
-    let subvolumes = &stream.started()["scope"]["subvolumes"];
-    let snap = (subvolumes.as_array().unwrap().iter())
+    let subvolumes = stream.of_type("subvolume");
+    let snap = (subvolumes.iter())
         .find(|s| s["location"]["path"] == fs.path("snap").to_str().unwrap())
         .unwrap();
     assert_eq!(
         snap["access"],
         serde_json::json!({"role": "source_only", "reasons": ["readonly_subvolume"]})
     );
+    // Neither file could be a destination, so they were never read: no
+    // explanation, and no cost.
+    assert!(stream.of_type("unretired").is_empty());
+    assert_eq!(u64_of(&stream.finished()["totals"]["candidate_bytes"]), 0);
     assert_eq!(state(&fs.path("snap/x")), snap_before);
     let human = clarified(&[fs.root()]);
     assert!(
@@ -1115,4 +1119,191 @@ fn a_second_signal_kills() {
             assert_eq!(fs::read(fs.path(name)).unwrap(), data, "{name}");
         }
     }
+}
+
+/// Copies that a read-only snapshot taken afterwards also holds: nothing is
+/// retirable, and the run says why, per allocation and in a summary.
+#[test]
+fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
+    let fs = Btrfs::new();
+    fs.subvolume("vol");
+    let data = random_bytes(115, 64 * BLOCK_USIZE);
+    for name in ["vol/one", "vol/two", "vol/three"] {
+        fs.write(name, &data);
+    }
+    fs.snapshot("vol", "snap", true);
+    fs.sync();
+
+    let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert!(stream.candidates().is_empty());
+    let unretired = stream.of_type("unretired");
+    assert_eq!(unretired.len(), 3, "{unretired:?}");
+    let mut blockers = BTreeSet::new();
+    for u in &unretired {
+        assert_eq!(u["reason"], "source_only", "{u}");
+        assert_eq!(u["detail"], "readonly_subvolume");
+        assert_eq!(u["bytes"]["basis"], "allocation");
+        assert_eq!(u64_of(&u["bytes"]["bytes"]), 64 * BLOCK);
+        assert_eq!(u64_of(&u["allocation"]["disk_num_bytes"]), 64 * BLOCK);
+        blockers.insert(path_bytes(&u["blocker"]));
+    }
+    let snapshot_copies: BTreeSet<_> = ["snap/one", "snap/two", "snap/three"]
+        .iter()
+        .map(|f| bytes_of(&fs.path(f)))
+        .collect();
+    assert_eq!(blockers, snapshot_copies);
+    assert_eq!(stream.finished()["reason_counts"]["source_only"], 3);
+
+    let human = clarified(&[fs.root()]);
+    let text = human.text();
+    assert!(
+        text.contains(concat!(
+            "plan: nothing to dedupe\n",
+            "not retired, though equal data exists:\n",
+            "  768 KiB in 3 allocations: also referenced by source-only files (read-only subvolume)\n",
+        )),
+        "{text}"
+    );
+    let verbose = clarified(&[OsStr::new("-v"), fs.root().as_os_str()]);
+    let because = format!("because of {}", fs.path("snap/two").display());
+    assert!(verbose.text().contains(&because), "{}", verbose.text());
+}
+
+/// Reflinked copies are reported as already shared, not as candidates.
+#[test]
+fn reflinked_copies_are_already_shared() {
+    let fs = Btrfs::new();
+    fs.write("a", &random_bytes(116, 16 * BLOCK_USIZE));
+    fs.reflink("a", "b");
+    fs.sync();
+    let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    let stream = Stream::parse(&out);
+    assert!(stream.candidates().is_empty());
+    let unretired = stream.of_type("unretired");
+    assert_eq!(unretired.len(), 1);
+    assert_eq!(unretired[0]["reason"], "already_shared");
+    assert_eq!(u64_of(&unretired[0]["bytes"]["bytes"]), 16 * BLOCK);
+    let human = clarified(&[fs.root()]);
+    assert!(
+        human
+            .text()
+            .contains("64 KiB in 1 set of equal files: already shared"),
+        "{}",
+        human.text()
+    );
+}
+
+/// Unprivileged, reflinked copies show the same FIEMAP extents: already
+/// shared too.
+#[test]
+fn unprivileged_reflinked_copies_are_already_shared() {
+    let fs = Btrfs::new();
+    fs.mkdir("u");
+    fs.chown("u", USER, USER);
+    fs.write("u/a", &random_bytes(118, 16 * BLOCK_USIZE));
+    fs.reflink("u/a", "u/b");
+    fs.chown("u/a", USER, USER);
+    fs.chown("u/b", USER, USER);
+    fs.sync();
+    let out = output(user_command(&[
+        OsStr::new("--json"),
+        fs.path("u").as_os_str(),
+    ]));
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert!(stream.candidates().is_empty());
+    let unretired = stream.of_type("unretired");
+    assert_eq!(unretired.len(), 1, "{unretired:?}");
+    assert_eq!(unretired[0]["reason"], "already_shared");
+    assert_eq!(unretired[0]["allocation"], Value::Null);
+}
+
+/// The status comes out before the scan starts (here: held at its first
+/// file); a signal during the scan ends the run cleanly with what was found
+/// so far, exit 1, and nothing planned.
+#[test]
+fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
+    use rustix::process::Signal;
+    for json in [true, false] {
+        let fs = Btrfs::new();
+        fs.subvolume("vol");
+        let data = random_bytes(117, 16 * BLOCK_USIZE);
+        for name in ["vol/a", "vol/b"] {
+            fs.write(name, &data);
+        }
+        fs.sync();
+        let dir = pause_dir(&fs);
+        let stdout = dir.join("stdout");
+        let mut args = vec![OsStr::new("--apply"), fs.root().as_os_str()];
+        if json {
+            args.push(OsStr::new("--json"));
+        }
+        let mut command = command(&args);
+        command
+            .env("CLARIFIED_TEST_SCAN_PAUSE_DIR", &dir)
+            .stdout(fs::File::create(&stdout).unwrap());
+        let child = command.spawn().unwrap();
+        wait_for(&dir.join("paused"));
+        let so_far = fs::read_to_string(&stdout).unwrap();
+        if json {
+            let first = so_far.lines().next().unwrap();
+            assert!(first.starts_with(r#"{"type":"run_started""#), "{so_far}");
+            assert!(
+                so_far.contains(r#"{"type":"subvolume","id":256"#),
+                "{so_far}"
+            );
+        } else {
+            assert!(so_far.starts_with("clarified "), "{so_far}");
+            assert!(so_far.contains("APPLYING"), "{so_far}");
+            let vol = format!("subvolume   256    {}", fs.path("vol").display());
+            assert!(so_far.contains(&vol), "{so_far}");
+        }
+        assert!(!so_far.contains("run_finished") && !so_far.contains("plan:"));
+
+        signal(&child, Signal::INT);
+        let out = finish(child);
+        let out = Output {
+            stdout: fs::read(&stdout).unwrap(),
+            ..out
+        };
+        assert_eq!(out.code(), 1, "{}", out.stderr);
+        if json {
+            let stream = Stream::parse(&out);
+            assert!(stream.candidates().is_empty());
+            let finished = stream.finished();
+            assert_eq!(finished["completion"], "interrupted");
+            assert_eq!(finished["interruption"]["signal"], libc::SIGINT);
+            assert_eq!(
+                finished["coverage"],
+                serde_json::json!({"status": "incomplete", "reasons": ["interrupted"]})
+            );
+        } else {
+            assert!(
+                out.text().contains("interrupted by signal 2"),
+                "{}",
+                out.text()
+            );
+        }
+        for name in ["vol/a", "vol/b"] {
+            assert_eq!(fs::read(fs.path(name)).unwrap(), data);
+        }
+        assert_ne!(physical(&fs, "vol/a"), physical(&fs, "vol/b"));
+    }
+}
+
+/// Every subvolume entered is reported, including empty ones the walk
+/// enters last.
+#[test]
+fn every_subvolume_entered_is_reported() {
+    let fs = Btrfs::new();
+    fs.subvolume("empty");
+    let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let ids: Vec<u64> = (stream.of_type("subvolume").iter())
+        .map(|s| u64_of(&s["id"]))
+        .collect();
+    assert_eq!(ids, [5, 256]);
 }

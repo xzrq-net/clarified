@@ -40,6 +40,15 @@ pub struct Human<O, E> {
     failed_reasons: BTreeSet<ReasonCode>,
     uncertain_reasons: BTreeSet<ReasonCode>,
     skips: BTreeMap<ReasonCode, u64>,
+    unretired: BTreeMap<(ReasonCode, Option<ReasonCode>), UnretiredSummary>,
+}
+
+/// Unretired records of one reason; the records themselves only if verbose.
+#[derive(Default)]
+struct UnretiredSummary {
+    count: u64,
+    bytes: u64,
+    records: Vec<Unretired>,
 }
 
 impl<O: Write, E: Write> Human<O, E> {
@@ -63,6 +72,7 @@ impl<O: Write, E: Write> Human<O, E> {
             failed_reasons: BTreeSet::new(),
             uncertain_reasons: BTreeSet::new(),
             skips: BTreeMap::new(),
+            unretired: BTreeMap::new(),
         }
     }
 
@@ -108,6 +118,34 @@ impl<O: Write, E: Write> Human<O, E> {
                         )?;
                     }
                     self.progress_active = true;
+                }
+            }
+            Event::Subvolume(subvolume) => {
+                self.clear_progress()?;
+                write!(
+                    self.stdout,
+                    "subvolume   {:<6} {}",
+                    subvolume.id, subvolume.location
+                )?;
+                if let Access::SourceOnly { reasons: codes } = &subvolume.access {
+                    let why = (codes.iter())
+                        .map(|&code| match code {
+                            ReasonCode::ReadonlySubvolume => "read-only".to_owned(),
+                            code => reason(code),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(self.stdout, "  {why}: source only")?;
+                }
+                writeln!(self.stdout)?;
+            }
+            Event::Unretired(unretired) => {
+                let key = (unretired.reason, unretired.detail);
+                let entry = self.unretired.entry(key).or_default();
+                entry.count += 1;
+                entry.bytes = entry.bytes.saturating_add(unretired.bytes.bytes);
+                if self.options.verbose {
+                    entry.records.push(unretired.clone());
                 }
             }
             Event::Diagnostic(diagnostic) => self.diagnostic(diagnostic)?,
@@ -279,7 +317,54 @@ impl<O: Write, E: Write> Human<O, E> {
                 )?;
             }
         }
+        self.unretired_summary()?;
         self.plan_shown = true;
+        Ok(())
+    }
+
+    /// Why equal data stays duplicated, by reason; each case if verbose.
+    fn unretired_summary(&mut self) -> io::Result<()> {
+        if self.unretired.is_empty() {
+            return Ok(());
+        }
+        writeln!(self.stdout, "not retired, though equal data exists:")?;
+        let mut reasons: Vec<_> = self.unretired.iter().collect();
+        reasons.sort_by_key(|(key, summary)| (std::cmp::Reverse(summary.bytes), **key));
+        for (&(code, detail), summary) in reasons {
+            let n = summary.count;
+            let what = match code {
+                ReasonCode::AlreadyShared | ReasonCode::NoDestination => {
+                    count(n, "set of equal files", "sets of equal files")
+                }
+                _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
+                _ => count(n, "file's data", "files' data"),
+            };
+            let why = match (code, detail) {
+                (ReasonCode::SourceOnly, Some(detail)) => {
+                    format!("also referenced by source-only files ({})", reason(detail))
+                }
+                _ => reason(code),
+            };
+            writeln!(self.stdout, "  {} in {what}: {why}", bytes(summary.bytes))?;
+            for record in &summary.records {
+                let mut files: Vec<String> = (record.files.iter().take(4))
+                    .map(|f| f.location.to_string())
+                    .collect();
+                if record.files.len() > 4 {
+                    files.push(format!("… {} more", record.files.len() - 4));
+                }
+                write!(
+                    self.stdout,
+                    "    {}  {}",
+                    files.join(", "),
+                    bytes(record.bytes.bytes)
+                )?;
+                if let Some(blocker) = &record.blocker {
+                    write!(self.stdout, ", because of {}", blocker.location)?;
+                }
+                writeln!(self.stdout)?;
+            }
+        }
         Ok(())
     }
 
@@ -488,40 +573,6 @@ impl<O: Write, E: Write> Human<O, E> {
                 "            "
             };
             writeln!(self.stdout, "{label}{path}")?;
-        }
-        let subvolumes = start
-            .scope
-            .subvolumes
-            .iter()
-            .map(|subvolume| (subvolume, subvolume.location.to_string()))
-            .collect::<Vec<_>>();
-        let width = subvolumes
-            .iter()
-            .map(|(_, path)| path.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(64);
-        for (subvolume, path) in subvolumes {
-            write!(
-                self.stdout,
-                "              {path:width$}  subvolume {}",
-                subvolume.id
-            )?;
-            if let Access::SourceOnly { reasons: codes } = &subvolume.access {
-                let why = codes
-                    .iter()
-                    .map(|code| {
-                        if *code == ReasonCode::ReadonlySubvolume {
-                            "read-only".to_owned()
-                        } else {
-                            reason(*code)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(self.stdout, ", {why}: source only")?;
-            }
-            writeln!(self.stdout)?;
         }
         for exclusion in &start.scope.exclusions {
             writeln!(self.stdout, "            excluded {exclusion}")?;

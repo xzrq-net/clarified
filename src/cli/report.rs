@@ -10,10 +10,10 @@ use clarified::apply::{
 use clarified::events::{
     Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, Candidate, Completeness,
     Completion, Diagnostic, DiagnosticKind, Estimate, Event, EventPath, Evidence, File, FileRange,
-    Identity, Interruption, ObservedBytes, Operation, Outcome, Progress, ReasonCode, Retirement,
-    RunFinished, Severity, Subvolume, Totals,
+    Identity, Interruption, ObservedBytes, Operation, Outcome, Phase, Progress, ReasonCode,
+    Retirement, RunFinished, Severity, Subvolume, Totals, Unretired,
 };
-use clarified::plan::{self, Plan};
+use clarified::plan::{self, Obstacle, Plan, Shortfall};
 use clarified::scan::{self, AllocIdentity, CensusGap, Scan};
 use clarified::sys::Errno;
 use clarified::walk::{self, Reason, Role};
@@ -295,37 +295,31 @@ fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {
     }
 }
 
-/// Subvolumes as the walk found them. Read-only mounts are per PATH, not
+/// A subvolume as the walk entered it. Read-only mounts are per PATH, not
 /// per subvolume, so they are notices in `run_started` instead.
-pub fn subvolumes(scan: &Scan) -> Vec<Subvolume> {
-    let policy = scan.inventory.policy();
-    (scan.inventory.subvolumes().iter())
-        .map(|s| {
-            let reason = match s.readonly {
-                Some(false) => None,
-                Some(true) => Some(ReasonCode::ReadonlySubvolume),
-                None => Some(ReasonCode::Error),
-            };
-            let access = match reason {
-                Some(reason) if !policy.modify_readonly => Access::SourceOnly {
-                    reasons: vec![reason],
-                },
-                _ => Access::SourceAndDestination,
-            };
-            Subvolume {
-                id: s.id,
-                location: EventPath(s.path.clone()),
-                access,
-            }
-        })
-        .collect()
+pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
+    let reason = match s.readonly {
+        Some(false) => None,
+        Some(true) => Some(ReasonCode::ReadonlySubvolume),
+        None => Some(ReasonCode::Error),
+    };
+    let access = match reason {
+        Some(reason) if !policy.modify_readonly => Access::SourceOnly {
+            reasons: vec![reason],
+        },
+        _ => Access::SourceAndDestination,
+    };
+    Subvolume {
+        id: s.id,
+        location: EventPath(s.path.clone()),
+        access,
+    }
 }
 
-/// The scan summary.
-pub fn progress(scan: &Scan) -> Progress {
-    let stats = &scan.stats;
+/// The scan's totals so far, as progress in `phase`.
+pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
     Progress {
-        phase: clarified::events::Phase::Scan,
+        phase,
         files_scanned: stats.considered,
         bytes_scanned: stats.considered_bytes,
         bytes_read: stats
@@ -333,6 +327,88 @@ pub fn progress(scan: &Scan) -> Progress {
             .saturating_add(stats.confirm_bytes_read),
         cache_hits: 0,
     }
+}
+
+/// Equal data the plan leaves duplicated: the planner's unretired
+/// allocations, then the equal files the scan left out of the model.
+pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
+    let root = scan.inventory.scope().mode().is_root();
+    let policy = scan.inventory.policy();
+    let mut out = Vec::new();
+    for u in &plan.unretired {
+        let blamed = |file: plan::FileId| Some(model_file(scan, file));
+        let (reason, detail, blocker) = match u.obstacle {
+            Obstacle::SourceOnly { file } => {
+                let record = scan.inventory.file(scan.files[file.0]);
+                let why = limiting(record.reasons, policy).map(reason_code);
+                (ReasonCode::SourceOnly, why, blamed(file))
+            }
+            Obstacle::Prealloc { file } => (ReasonCode::Preallocated, None, blamed(file)),
+            // Unprivileged, an unknown census means FIEMAP showed sharing
+            // (scan's model) with something unknown, possibly the very
+            // copies listed: separate copies aren't established.
+            Obstacle::Census(Shortfall::Unknown) if !root => (ReasonCode::Shared, None, None),
+            Obstacle::Census(Shortfall::Outside | Shortfall::Shared) => {
+                (ReasonCode::ReferencedElsewhere, None, None)
+            }
+            Obstacle::Census(Shortfall::Unknown | Shortfall::Mismatch) => {
+                (ReasonCode::CensusUnknown, None, None)
+            }
+            Obstacle::Census(Shortfall::Malformed) => (ReasonCode::Error, None, None),
+            Obstacle::NoSource => (ReasonCode::NoSource, None, None),
+            Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
+        };
+        let allocation = match scan.allocations[u.alloc.0] {
+            AllocIdentity::Extent {
+                disk_bytenr,
+                disk_num_bytes,
+                generation: Some(generation),
+            } => Some(Allocation {
+                disk_bytenr,
+                disk_num_bytes,
+                generation,
+            }),
+            _ => None,
+        };
+        let bytes = match &allocation {
+            Some(a) => Estimate {
+                bytes: a.disk_num_bytes,
+                basis: ByteBasis::Allocation,
+            },
+            None => Estimate {
+                bytes: u.logical_bytes,
+                basis: ByteBasis::Logical,
+            },
+        };
+        out.push(Unretired {
+            reason,
+            detail,
+            allocation,
+            bytes,
+            files: u.files.iter().map(|&f| model_file(scan, f)).collect(),
+            blocker,
+        });
+    }
+    for u in &scan.unmodelled {
+        let reason = match u.why {
+            scan::NotModelled::AlreadyShared => ReasonCode::AlreadyShared,
+            scan::NotModelled::NoDestination => ReasonCode::NoDestination,
+        };
+        // The duplicate bytes: all but one copy.
+        let copies = u.files.len() as u64 - 1;
+        out.push(Unretired {
+            reason,
+            detail: None,
+            allocation: None,
+            bytes: Estimate {
+                bytes: u.size.saturating_mul(copies),
+                basis: ByteBasis::Logical,
+            },
+            files: u.files.iter().map(|&f| walk_file(scan, f)).collect(),
+            blocker: None,
+        });
+    }
+    out
 }
 
 /// Group `g` of the plan's id in the stream.
@@ -643,7 +719,11 @@ impl Tally {
                 }
                 self.pending_bytes += op.retirement.pending_bytes;
             }
-            Event::RunStarted(_) | Event::Progress(_) | Event::RunFinished(_) => {}
+            Event::Unretired(u) => *self.reason_counts.entry(u.reason).or_default() += 1,
+            Event::RunStarted(_)
+            | Event::Progress(_)
+            | Event::Subvolume(_)
+            | Event::RunFinished(_) => {}
         }
     }
 
@@ -770,7 +850,6 @@ mod tests {
                 kind: ScopeKind::Paths,
                 paths: vec![EventPath(b"/x".to_vec())],
                 exclusions: Vec::new(),
-                subvolumes: Vec::new(),
             },
             policies: Policies {
                 whole_files: true,

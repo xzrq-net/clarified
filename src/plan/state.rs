@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::edges::EdgeIndex;
-use super::model::{Action, AllocId, Compat, ExtentKind, FileId, Group, Role};
+use super::model::{Action, AllocId, Compat, ExtentKind, FileId, Group, Role, Shortfall};
 use super::round::Retirement;
 
 /// The only model-wide invariant whose violation makes planning impossible.
@@ -72,11 +72,18 @@ pub(super) struct FileState {
 
 pub(super) struct AllocState {
     pub disk_bytes: Option<u64>,
-    /// The census accounts for exactly the model's references.
-    pub complete: bool,
+    /// Why the census doesn't account for exactly the model's references;
+    /// `None` when it does.
+    pub shortfall: Option<Shortfall>,
     /// Completeness rests on the unprivileged assertion, which only holds
     /// while one file references the allocation.
     pub asserted_unshared: bool,
+}
+
+impl AllocState {
+    pub fn complete(&self) -> bool {
+        self.shortfall.is_none()
+    }
 }
 
 pub(super) struct State {
@@ -150,7 +157,7 @@ impl State {
             for s in &file.segs {
                 let a = &mut self.allocs[s.alloc];
                 if a.asserted_unshared && *holder[s.alloc].get_or_insert(f) != f {
-                    a.complete = false;
+                    a.shortfall = Some(Shortfall::Shared);
                 }
             }
         }

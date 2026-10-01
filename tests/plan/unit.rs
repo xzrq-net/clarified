@@ -1,7 +1,9 @@
 //! Hand-written cases. Each runs through the simulator's checks and the fixed
 //! point check (`sim::check`), then pins the expected outcome.
 
-use clarified::plan::{AllocId, Diagnostic, FileId, ModelError, Plan, Role, plan};
+use clarified::plan::{
+    AllocId, Diagnostic, FileId, ModelError, Obstacle, Plan, Role, Shortfall, plan,
+};
 
 use crate::sim::check;
 use crate::world::{B, Kind, World, data, owner, prealloc};
@@ -804,4 +806,135 @@ fn block_size_is_a_parameter() {
             "{pieces} pieces"
         );
     }
+}
+
+/// (allocation, obstacle) of each unretired allocation.
+fn unretired(p: &Plan) -> Vec<(usize, Obstacle)> {
+    p.unretired
+        .iter()
+        .map(|u| (u.alloc.0, u.obstacle))
+        .collect()
+}
+
+#[test]
+fn copies_shared_with_a_read_only_snapshot_explain_why_nothing_is_planned() {
+    // O1 and O2 are equal copies; a read-only snapshot taken afterwards
+    // holds both allocations (S1, S2), so neither can be retired.
+    let mut w = World::default();
+    let x = w.plain(&[1, 2]);
+    let y = w.plain(&[1, 2]);
+    let o1 = w.rw(2, &[data(0, 2, x, 0)]);
+    let o2 = w.rw(2, &[data(0, 2, y, 0)]);
+    let s1 = w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, x, 0)]);
+    let s2 = w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, y, 0)]);
+    w.class(&[o1, o2, s1, s2]);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    assert_eq!(
+        unretired(&p),
+        [
+            (x.0, Obstacle::SourceOnly { file: s1 }),
+            (y.0, Obstacle::SourceOnly { file: s2 }),
+        ]
+    );
+    assert_eq!(p.unretired[0].files, [o1, s1]);
+    assert_eq!(p.unretired[0].logical_bytes, 4 * B);
+}
+
+#[test]
+fn the_surviving_copy_and_unique_data_are_not_unretired() {
+    // Three copies: two retired onto the third, which is their source.
+    let mut w = World::default();
+    let allocs: Vec<_> = (0..3).map(|_| w.plain(&[7, 8])).collect();
+    let files: Vec<_> = (allocs.iter())
+        .map(|&a| w.rw(2, &[data(0, 2, a, 0)]))
+        .collect();
+    w.class(&files);
+    let unique = w.plain(&[9]);
+    w.rw(1, &[data(0, 1, unique, 0)]);
+    let p = check(&w);
+    assert_eq!(p.groups.len(), 2);
+    assert_eq!(unretired(&p), []);
+}
+
+#[test]
+fn each_obstacle_is_reported() {
+    // Prealloc in the same allocation; G's Y goes onto X.
+    let mut w = World::default();
+    let x = w.plain(&[1, 2, 0, 0]);
+    let y = w.plain(&[1, 2]);
+    let z = w.plain(&[1, 2]);
+    let f = w.rw(4, &[data(0, 2, x, 0), prealloc(2, 2, x, 2)]);
+    let g = w.rw(4, &[data(0, 2, y, 0)]);
+    // H's Z has an outside reference: it stays too.
+    let h = w.rw(4, &[data(0, 2, z, 0)]);
+    w.census[z.0] = Kind::Outside;
+    w.class(&[f, g, h]);
+    let p = check(&w);
+    assert_eq!(retired(&p), [(0, y.0)]);
+    // X, which Y was retired onto, still has a copy in Z.
+    assert_eq!(
+        unretired(&p),
+        [
+            (x.0, Obstacle::Prealloc { file: f }),
+            (z.0, Obstacle::Census(Shortfall::Outside))
+        ]
+    );
+
+    // Holes and prealloc are no source.
+    let mut w = World::default();
+    let x = w.plain(&[0]);
+    let y = w.plain(&[0, 0]);
+    let f = w.rw(2, &[prealloc(1, 1, x, 0)]);
+    let g = w.rw(2, &[data(0, 2, y, 0)]);
+    w.whole(f, g);
+    let p = check(&w);
+    assert_eq!(
+        unretired(&p),
+        [
+            (x.0, Obstacle::Prealloc { file: f }),
+            (y.0, Obstacle::NoSource)
+        ]
+    );
+
+    // Unknown census on both sides.
+    let mut w = World::default();
+    let x = w.alloc(&[1], Some(B), Kind::Unknown);
+    let y = w.alloc(&[1], Some(B), Kind::Stale);
+    let f = w.rw(1, &[data(0, 1, x, 0)]);
+    let g = w.rw(1, &[data(0, 1, y, 0)]);
+    w.whole(f, g);
+    let p = check(&w);
+    assert_eq!(
+        unretired(&p),
+        [
+            (x.0, Obstacle::Census(Shortfall::Unknown)),
+            (y.0, Obstacle::Census(Shortfall::Mismatch)),
+        ]
+    );
+}
+
+#[test]
+fn fragmentation_bound_is_reported() {
+    // As in unprivileged_fiemap_extents_stay_separate_pieces.
+    let mut w = World::default();
+    let fs = w.alloc(&[1, 0, 2, 0, 3], None, Kind::Unknown);
+    let fd = w.alloc(&[1, 2, 3], None, Kind::Asserted);
+    let s = w.file(
+        3 * B,
+        Role::SourceOnly,
+        owner(0),
+        &[data(0, 1, fs, 0), data(1, 1, fs, 2), data(2, 1, fs, 4)],
+    );
+    let d = w.rw(3, &[data(0, 3, fd, 0)]);
+    w.whole(s, d);
+    let p = check(&w);
+    assert_eq!(
+        unretired(&p),
+        [
+            (fs.0, Obstacle::SourceOnly { file: s }),
+            (fd.0, Obstacle::Fragmentation)
+        ]
+    );
+    assert_eq!(p.unretired[1].logical_bytes, 3 * B);
 }

@@ -9,3 +9,5 @@ census unknown, NOCOW, prealloc, fragmentation bound, unprivileged SHARED,
 ...), with counts and bytes, and per-group detail under -v. JSONL needs the
 same information as structured records. Needs the planner/scan to surface
 reasons for non-retirement rather than silently dropping.
+
+Closed: Plan::unretired + scan unmodelled reasons; unretired events; human summary.

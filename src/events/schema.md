@@ -1,5 +1,8 @@
-Version 1 output contract
+Version 2 output contract
 =========================
+
+Version 2 moved subvolumes out of `run_started` into `subvolume` records
+(so the status comes before the scan) and added `unretired` records.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -7,14 +10,16 @@ exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
 count passes through floating point. `null` means an optional field is absent;
 unknown measurements instead carry an explicit status and reason.
 
-The six records, in serialization order:
+The eight records, in serialization order:
 
 | type | fields (in addition to `type`) |
 |---|---|
 | `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
 | `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `cache_hits` |
+| `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
+| `unretired` | `reason`, `detail`, `allocation`, `bytes`, `files`, `blocker` |
 | `operation` | `group_id`, `actions`, `retirement` |
 | `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption` |
 
@@ -25,11 +30,36 @@ Nested records
 * `filesystem`: `uuid`, `checksum` strings.
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`, `get_csums`
   booleans describing probe results, not inferred from uid.
-* `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`, `subvolumes`.
-  Paths are resolved paths. A subvolume has `id`, `location`, `access`.
-  Access has `role: source_and_destination`, or `role: source_only` plus a
-  nonempty `reasons` list. Scope describes discovery at startup; it is not an
+* `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`. Paths are
+  resolved paths. Scope describes the arguments at startup; it is not an
   authorization token or a promise that attributes cannot change.
+* `subvolume`: one per subvolume the walk entered, as it is entered (ids are
+  unique within a run): `id`, `location` (a path object: where the walk
+  entered it), `access`. Access has `role: source_and_destination`, or
+  `role: source_only` plus a nonempty `reasons` list.
+* `unretired`: data that has an equal copy elsewhere but that the plan leaves
+  duplicated, with a `reason`. Either one destination-side allocation the
+  planner could not retire (`allocation` set in root mode; unprivileged:
+  one file's data, `allocation` null), or a set of equal files left out
+  before planning (`already_shared`: they reference the same extents;
+  `no_destination`: none may be a destination). Planner reasons:
+  `source_only` (with `detail`, the walk reason of `blocker`),
+  `preallocated` (`blocker` references it as unwritten space or past EOF),
+  `referenced_elsewhere` (the census lists references outside the
+  candidates), `census_unknown`, `no_source`, `fragmentation`, and
+  unprivileged `shared` (FIEMAP shows the file's data shared with something
+  unknown, possibly the other copies listed, so whether separate copies
+  remain is not established). Each allocation that still has equal data in
+  another one once the plan is done is listed, including one others were
+  retired onto; data whose content was never compared is not (for example
+  equal files none of which may be a destination are not read). `files`
+  are the candidate files referencing it once the plan is done (as
+  simulated, not observed), or the equal files.
+  `bytes` is the allocation size (`basis: allocation`, equal to
+  `allocation.disk_num_bytes`), else logical bytes (`basis: logical`): the
+  file's data, or for a set of equal files all copies but one. An
+  allocation is never both unretired and a candidate's, nor unretired twice.
+  These records describe the plan: they precede operations.
 * A path object has exactly one key: `path` for valid UTF-8, otherwise
   `path_b64` (standard RFC 4648 base64, with padding). Decode it to Unix bytes.
   A file has `identity` (or null) and the same path key, flattened. An identity
@@ -108,7 +138,9 @@ Nested records
 Stream and renderer contract
 ----------------------------
 
-One `run_started` comes first. All candidates precede operations. There is one
+One `run_started` comes first, before the scan; `subvolume` and `progress`
+records follow while it runs. All candidates and unretired records precede
+operations. There is one
 terminal `operation` per candidate group in apply mode, accounting for every
 action, including skipped/unattempted actions. Producers buffer ioctl outcomes
 until verification can populate the independent retirement observation. A
@@ -134,10 +166,12 @@ within a run, even in different groups; this prevents double-counted savings.
 failed groups or incomplete coverage, otherwise 0. Unknown retirement alone
 does not make unprivileged operation fail. Usage errors (2) precede this stream.
 
-Human output prints status first, then a scan summary and plan before the first
+Human output prints status first, then a line per subvolume as it is
+entered, then a scan summary and plan (with unretired data summarized by
+reason, largest first; each record under it if verbose) before the first
 apply-phase progress, operation or finish, then results. Apply-phase progress
-(`apply`, `verify`) is apply-only and ends the candidates. Byte quantities use IEC units with at most
-one decimal, calculated using integer arithmetic. Lower bounds round downward.
+(`apply`, `verify`) is apply-only and ends the candidates. Byte quantities use
+IEC units with at most one decimal, calculated using integer arithmetic. Lower bounds round downward.
 Complete/zero/default status lines are omitted. Report-only has no apply results.
 
 The default plan lists the ten groups with the largest prediction, descending,

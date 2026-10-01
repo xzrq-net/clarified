@@ -1050,3 +1050,31 @@ fn reopen_by_admission_path() {
     });
     assert_eq!(opens.count(), 0);
 }
+
+/// `Walk::poll` yields between directories, so a tree without files can't
+/// hold a caller (say, one checking for cancellation) for long, and it
+/// produces the same events as `next`.
+#[test]
+fn poll_yields_between_directories() {
+    let fs = Btrfs::new();
+    let mut path = String::new();
+    for i in 0..50 {
+        path.push_str(&format!("d{i}/"));
+        fs.mkdir(&path);
+    }
+    fs.write(&format!("{path}f"), b"x");
+    let scope = Scope::resolve(&[fs.root()], &[] as &[PathBuf]).unwrap();
+    let mut walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let (mut pending, mut files) = (0, 0);
+    loop {
+        match walk.poll() {
+            clarified::walk::Poll::Pending => pending += 1,
+            clarified::walk::Poll::Ready(Event::File(_)) => files += 1,
+            clarified::walk::Poll::Ready(Event::Diagnostic(d)) => panic!("{d:?}"),
+            clarified::walk::Poll::Done => break,
+        }
+    }
+    assert_eq!(files, 1);
+    // At least one empty step per directory entered and left.
+    assert!(pending >= 100, "{pending}");
+}

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -27,8 +27,10 @@ pub mod schema {}
 pub enum Event {
     RunStarted(RunStarted),
     Progress(Progress),
+    Subvolume(Subvolume),
     Diagnostic(Diagnostic),
     Candidate(Candidate),
+    Unretired(Unretired),
     Operation(Operation),
     RunFinished(RunFinished),
 }
@@ -83,7 +85,6 @@ pub struct Scope {
     /// Resolved user arguments, never silently expanded to filesystem scope.
     pub paths: Vec<EventPath>,
     pub exclusions: Vec<EventPath>,
-    pub subvolumes: Vec<Subvolume>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -93,9 +94,11 @@ pub enum ScopeKind {
     Filesystem,
 }
 
+/// A subvolume the walk entered, reported as it is entered.
 #[derive(Clone, Debug, Serialize)]
 pub struct Subvolume {
     pub id: u64,
+    /// Where the walk entered it.
     pub location: EventPath,
     pub access: Access,
 }
@@ -274,6 +277,26 @@ pub enum ByteBasis {
     Logical,
 }
 
+/// Data with an equal copy elsewhere that the plan leaves duplicated, and
+/// why: one destination-side allocation (root), one file's data
+/// (unprivileged), or a set of equal files left out before planning
+/// (`already_shared`, `no_destination`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Unretired {
+    pub reason: ReasonCode,
+    /// For `source_only`: what makes `blocker` source-only.
+    pub detail: Option<ReasonCode>,
+    /// The allocation (root mode), or null.
+    pub allocation: Option<Allocation>,
+    /// Its disk size (`allocation` basis), else the logical bytes of the
+    /// files' data (each file counted).
+    pub bytes: Estimate,
+    /// The candidate files referencing it, or the equal files.
+    pub files: Vec<File>,
+    /// The file the reason is about (`source_only`, `preallocated`).
+    pub blocker: Option<File>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Operation {
     pub group_id: u64,
@@ -436,6 +459,9 @@ reason_codes! {
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
     RunStopped => "run_stopped", FileSizeLimit => "file_size_limit", NoSpace => "no_space",
     NotImplemented => "not_implemented", NotAttempted => "not_attempted",
+    SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
+    NoSource => "no_source", Fragmentation => "fragmentation",
+    NoDestination => "no_destination", Shared => "shared",
 }
 
 #[cfg(test)]

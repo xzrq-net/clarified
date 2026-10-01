@@ -146,6 +146,23 @@ struct Frame {
     parent_path_len: usize,
 }
 
+/// What [`Walk::poll`] found.
+pub enum Poll<'a> {
+    Ready(Event<'a>),
+    /// A step that produced no event; poll again.
+    Pending,
+    /// The walk is over.
+    Done,
+}
+
+/// What [`Walk::advance`] produced, before borrowing it out as an event.
+enum Advanced {
+    File(FileId),
+    Diagnostic(Diagnostic),
+    Nothing,
+    Done,
+}
+
 /// What one internal step produced.
 enum Step {
     /// A file was admitted.
@@ -245,6 +262,11 @@ impl Walk {
         }
     }
 
+    /// The subvolumes entered so far, in order.
+    pub fn subvolumes(&self) -> &[Subvolume] {
+        self.inventory.subvolumes()
+    }
+
     /// The inventory so far. After `next` returns `None`, it is complete.
     pub fn into_inventory(self) -> Inventory {
         self.inventory
@@ -253,24 +275,56 @@ impl Walk {
     #[allow(clippy::should_implement_trait)] // lending: events borrow the walk
     pub fn next(&mut self) -> Option<Event<'_>> {
         self.current = None;
-        let id = loop {
-            if let Some(diagnostic) = self.pending.pop_front() {
-                return Some(Event::Diagnostic(diagnostic));
-            }
-            match self.step() {
-                Step::File(id) => break id,
-                Step::Continue => continue,
-                Step::Done => return None,
+        let advanced = loop {
+            match self.advance() {
+                Advanced::Nothing => continue,
+                advanced => break advanced,
             }
         };
-        let (fd, stat) = self.current.as_ref().expect("set with the file");
-        Some(Event::File(Admitted {
-            id,
-            record: self.inventory.file(id),
-            stat,
-            fd: fd.as_ref().map(|fd| fd.as_fd()),
-            inventory: &self.inventory,
-        }))
+        self.event(advanced)
+    }
+
+    /// One step of [`Walk::next`]: an event, [`Poll::Pending`] after a step
+    /// that produced none (a directory entered or left, a hardlink seen
+    /// again), or [`Poll::Done`]. Each call does a bounded amount of work,
+    /// however large a tree without files is, so a caller can check for
+    /// cancellation in between.
+    pub fn poll(&mut self) -> Poll<'_> {
+        self.current = None;
+        match self.advance() {
+            Advanced::Nothing => Poll::Pending,
+            advanced => self.event(advanced).map_or(Poll::Done, Poll::Ready),
+        }
+    }
+
+    fn advance(&mut self) -> Advanced {
+        if let Some(diagnostic) = self.pending.pop_front() {
+            return Advanced::Diagnostic(diagnostic);
+        }
+        match self.step() {
+            Step::File(id) => Advanced::File(id),
+            Step::Continue => Advanced::Nothing,
+            Step::Done => Advanced::Done,
+        }
+    }
+
+    /// The event for what [`Walk::advance`] produced; `None` when done.
+    fn event(&self, advanced: Advanced) -> Option<Event<'_>> {
+        match advanced {
+            Advanced::Diagnostic(diagnostic) => Some(Event::Diagnostic(diagnostic)),
+            Advanced::File(id) => {
+                let (fd, stat) = self.current.as_ref().expect("set with the file");
+                Some(Event::File(Admitted {
+                    id,
+                    record: self.inventory.file(id),
+                    stat,
+                    fd: fd.as_ref().map(|fd| fd.as_fd()),
+                    inventory: &self.inventory,
+                }))
+            }
+            Advanced::Done => None,
+            Advanced::Nothing => unreachable!("callers skip empty steps"),
+        }
     }
 
     /// Visits the next entry, or starts the next root, or finishes.

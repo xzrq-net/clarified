@@ -37,6 +37,10 @@
 //! 8. [`Group::retired_bytes`] is the allocation's disk size if known, else
 //!    `None`; [`Group::logical_bytes`] is always known.
 //!
+//! At the fixed point, [`Plan::unretired`] lists every allocation that still
+//! has equal content in another allocation, with the first condition above
+//! it fails (`round::unretired`).
+//!
 //! The planner's decisions depend only on the content of the model, not on
 //! how extents and runs are split up or ordered, except that [`AllocId`] and
 //! [`FileId`] order break ties. Malformed files, runs and rejections are
@@ -75,7 +79,8 @@ mod state;
 
 pub use model::{
     Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun, Extent,
-    ExtentKind, File, FileId, FilePos, Group, Model, Pairing, Plan, Role,
+    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role, Shortfall,
+    Unretired,
 };
 pub use state::ModelError;
 
@@ -95,8 +100,11 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
         groups.extend(retirements.iter().map(|r| state.to_group(round, r)));
         state.apply(&retirements);
     }
+    // At the fixed point: what still holds duplicated data, and why.
+    let unretired = round::unretired(&state);
     Ok(Plan {
         groups,
+        unretired,
         diagnostics,
     })
 }

@@ -5,7 +5,7 @@ use std::cmp::{Ordering, Reverse};
 
 use super::edges::Edge;
 use super::fragmentation;
-use super::model::{ExtentKind, Role};
+use super::model::{AllocId, ExtentKind, FileId, Obstacle, Role, Unretired};
 use super::state::{Seg, State};
 
 /// One allocation to retire and the remaps that do it.
@@ -122,7 +122,7 @@ fn worth_deferring(
 /// within EOF. (Coverage by runs also implies the last, since runs lie within
 /// EOF.)
 fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
-    st.allocs[x].complete
+    st.allocs[x].complete()
         && !refs[x].is_empty()
         && refs[x].iter().all(|&(d, i)| {
             let file = &st.files[d];
@@ -319,5 +319,88 @@ fn piece_at(
         src_start: s_block,
         src_alloc: src_seg.alloc,
         src_alloc_off: src_seg.alloc_off + (s_block - src_seg.start),
+    })
+}
+
+/// At the fixed point (`st` after the last round), every allocation still
+/// referenced that has equal content in another allocation, with what keeps
+/// it from being retired: the first of rule 1's conditions it fails, else
+/// the fragmentation bound. (Retired allocations have no references left,
+/// and the one others were retired onto usually holds the only copy now.)
+pub(super) fn unretired(st: &State) -> Vec<Unretired> {
+    let refs = st.references();
+    let none_retired = vec![false; st.allocs.len()];
+    (0..st.allocs.len())
+        .filter(|&x| !refs[x].is_empty() && copied_elsewhere(st, x, &refs[x]))
+        .map(|x| {
+            let refs = &refs[x];
+            let first = |bad: &dyn Fn(usize, &Seg) -> bool| {
+                (refs.iter())
+                    .find(|&&(d, i)| bad(d, &st.files[d].segs[i]))
+                    .map(|&(d, _)| FileId(d))
+            };
+            let obstacle = if let Some(file) = first(&|d, _| st.files[d].role != Role::Both) {
+                Obstacle::SourceOnly { file }
+            } else if let Some(file) =
+                first(&|d, seg| seg.kind != ExtentKind::Data || seg.end() > st.files[d].blocks)
+            {
+                Obstacle::Prealloc { file }
+            } else if let Some(shortfall) = st.allocs[x].shortfall {
+                Obstacle::Census(shortfall)
+            } else {
+                match cover_all(st, x, refs, &none_retired, &[], Prefer::FewestPieces) {
+                    None => Obstacle::NoSource,
+                    Some(pieces) => {
+                        // Otherwise the last round would have retired it.
+                        assert!(
+                            !within_bound(st, refs, &pieces),
+                            "allocation {x} is retirable at the fixed point"
+                        );
+                        Obstacle::Fragmentation
+                    }
+                }
+            };
+            let mut files: Vec<FileId> = refs.iter().map(|&(d, _)| FileId(d)).collect();
+            files.dedup();
+            let bs = st.block_size;
+            let logical_bytes = (refs.iter())
+                .map(|&(d, i)| {
+                    let seg = &st.files[d].segs[i];
+                    let size = st.files[d].size;
+                    (seg.end() * bs).min(size).saturating_sub(seg.start * bs)
+                })
+                .sum();
+            Unretired {
+                alloc: AllocId(x),
+                obstacle,
+                files,
+                logical_bytes,
+            }
+        })
+        .collect()
+}
+
+/// Whether some block of `x`'s references has equal content (an edge) whose
+/// source maps another allocation. Without one, `x` holds the only copy of
+/// that content: nothing is duplicated, so there is nothing to explain.
+fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> bool {
+    let mut edges = Vec::new();
+    refs.iter().any(|&(d, i)| {
+        let seg = &st.files[d].segs[i];
+        st.edges[d].overlapping(seg.start, seg.end(), &mut edges);
+        edges.iter().any(|e| {
+            let (start, end) = (e.start.max(seg.start), e.end.min(seg.end()));
+            if start >= end {
+                return false;
+            }
+            // The source blocks of the overlap, and the segments over them.
+            let from = e.src_start + (start - e.start);
+            let to = from + (end - start);
+            let segs = &st.files[e.src].segs;
+            let first = segs.partition_point(|s| s.end() <= from);
+            (segs[first..].iter())
+                .take_while(|s| s.start < to)
+                .any(|s| s.alloc != x)
+        })
     })
 }

@@ -9,12 +9,12 @@ mod test_hooks;
 
 use std::io::{self, IsTerminal, Stderr, Stdout, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use clarified::apply;
 use clarified::events::{
     self, Cache, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions,
-    Intent, Jsonl, Mode, Notice, Phase, Policies, Progress, ReasonCode, RunStarted, Sampling,
-    ScopeKind,
+    Intent, Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
 };
 use clarified::lock::{LockError, RunLock};
 use clarified::plan;
@@ -134,28 +134,13 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         )));
     }
 
-    if tty {
-        eprint!("scanning…");
-    }
+    // From here on a signal stops the run cleanly: the scan polls for it
+    // between files, apply before each call.
+    signals::install();
     let policy = walk::Policy {
         include_nocow: args.include_nocow,
         modify_readonly: args.modify_readonly,
     };
-    let options = scan::Options {
-        policy,
-        cross_owner: args.cross_owner,
-        ..scan::Options::default()
-    };
-    let scan = scan::scan(scope, fd_budget, options).map_err(|error| {
-        let scan::ScanError::UnsupportedCsum(csum) = error;
-        Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
-    })?;
-    let plan =
-        plan::plan(&scan.model).map_err(|error| Fatal::new(format!("planning failed: {error}")))?;
-    if tty {
-        eprint!("\r\x1b[2K");
-    }
-
     let root = mode.is_root();
     let started = RunStarted {
         schema_version: events::SCHEMA_VERSION,
@@ -180,7 +165,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             kind: ScopeKind::Paths,
             paths,
             exclusions,
-            subvolumes: report::subvolumes(&scan),
         },
         policies: Policies {
             // Extent-level matching arrives in M4; until then every match
@@ -199,25 +183,66 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         sampling: Sampling::Disabled,
         warnings,
     };
-
     let mut stream = Stream {
         out: Output::new(args, tty),
         tally: report::Tally::default(),
     };
     stream.emit(Event::RunStarted(started))?;
-    stream.emit(Event::Progress(report::progress(&scan)))?;
+
+    let options = scan::Options {
+        policy,
+        cross_owner: args.cross_owner,
+        ..scan::Options::default()
+    };
+    #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
+    let mut options = options;
+    #[cfg(feature = "vm-tests")]
+    {
+        options.hook = test_hooks::scan_hook();
+    }
+    let mut observer = ScanObserver {
+        stream: &mut stream,
+        policy,
+        last_progress: None,
+        error: None,
+    };
+    let scanned = scan::scan_with(scope, fd_budget, options, &mut observer);
+    if let Some(fatal) = observer.error {
+        return Err(fatal);
+    }
+    let scan = scanned.map_err(|error| {
+        let scan::ScanError::UnsupportedCsum(csum) = error;
+        Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
+    })?;
+    stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
+    let interrupted_scan = scan.cancelled || signals::received().is_some();
+    let plan = if interrupted_scan {
+        // Nothing is planned from a partial scan; what it found is reported.
+        plan::Plan::default()
+    } else {
+        plan::plan(&scan.model).map_err(|error| Fatal::new(format!("planning failed: {error}")))?
+    };
     for diagnostic in report::diagnostics(&scan, &plan) {
         stream.emit(Event::Diagnostic(diagnostic))?;
     }
     for candidate in report::candidates(&scan, &plan) {
         stream.emit(Event::Candidate(candidate))?;
     }
-    let coverage = stream.tally.coverage();
+    for unretired in report::unretired(&scan, &plan) {
+        stream.emit(Event::Unretired(unretired))?;
+    }
+    let coverage = if interrupted_scan {
+        events::Completeness::Incomplete {
+            reasons: vec![ReasonCode::Interrupted],
+        }
+    } else {
+        stream.tally.coverage()
+    };
 
     let completion = match &lock {
+        _ if interrupted_scan => Completion::Interrupted,
         None => Completion::Completed,
         Some(lock) => {
-            signals::install();
             #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
             let mut options = apply::Options::new(&signals::CANCEL);
             #[cfg(feature = "vm-tests")]
@@ -233,15 +258,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 options.hook = Some(&hook);
             }
             // Ends the candidates; the human plan is printed before the work.
-            stream.emit(Event::Progress(Progress {
-                phase: Phase::Apply,
-                ..report::progress(&scan)
-            }))?;
+            stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
             let applied = apply::apply(&scan, &plan, lock, &options);
             if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
                 stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
             }
-            let policy = scan.inventory.policy();
             for operation in report::operations(&applied, policy, root) {
                 stream.emit(Event::Operation(operation))?;
             }
@@ -266,6 +287,57 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // Held through verify (inside apply) and reporting.
     drop(lock);
     Ok(code)
+}
+
+/// Streams the scan's discoveries and progress, and stops it on a signal
+/// or when output fails.
+struct ScanObserver<'a> {
+    stream: &'a mut Stream,
+    policy: walk::Policy,
+    last_progress: Option<Instant>,
+    /// The first output failure; the scan is cancelled after it.
+    error: Option<Fatal>,
+}
+
+/// How often progress is reported at most.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+impl ScanObserver<'_> {
+    fn emit(&mut self, event: Event) {
+        if self.error.is_none()
+            && let Err(fatal) = self.stream.emit(event)
+        {
+            self.error = Some(fatal);
+        }
+    }
+}
+
+impl scan::Observer for ScanObserver<'_> {
+    fn subvolume(&mut self, subvolume: &walk::Subvolume) {
+        let event = Event::Subvolume(report::subvolume(subvolume, self.policy));
+        self.emit(event);
+    }
+
+    fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
+        let now = Instant::now();
+        if self
+            .last_progress
+            .is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
+        {
+            return;
+        }
+        self.last_progress = Some(now);
+        let phase = match phase {
+            scan::Phase::Walk => Phase::Walk,
+            scan::Phase::Fingerprint => Phase::Scan,
+            scan::Phase::Confirm => Phase::Confirm,
+        };
+        self.emit(Event::Progress(report::progress(phase, stats)));
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.error.is_some() || signals::CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Raises the soft limit to the hard one. `RLIMIT_NOFILE` bounds the walk's
@@ -365,7 +437,7 @@ impl Stream {
 
 /// The renderer for this run: stdout carries only the chosen format.
 enum Output {
-    Human(Human<Stdout, Stderr>),
+    Human(Box<Human<Stdout, Stderr>>),
     Jsonl(Jsonl<Stdout>),
 }
 
@@ -378,7 +450,7 @@ impl Output {
                 verbose: args.verbose,
                 stderr_is_tty: tty,
             };
-            Output::Human(Human::new(io::stdout(), io::stderr(), options))
+            Output::Human(Box::new(Human::new(io::stdout(), io::stderr(), options)))
         }
     }
 

@@ -48,6 +48,13 @@ impl EdgeIndex {
         }
     }
 
+    /// Replaces `out` with the edges overlapping blocks `start..end`.
+    pub fn overlapping(&self, start: u64, end: u64, out: &mut Vec<Edge>) {
+        out.clear();
+        let starts_by = self.edges.partition_point(|e| e.start < end);
+        self.collect(1, 0, self.leaves, starts_by, start, out);
+    }
+
     /// Replaces `out` with the edges covering block `pos`.
     pub fn covering(&self, pos: u64, out: &mut Vec<Edge>) {
         out.clear();

@@ -54,3 +54,28 @@ impl Pause {
         }
     }
 }
+
+/// From `CLARIFIED_TEST_SCAN_PAUSE_DIR`: before the scan surveys its first
+/// file, create `DIR/paused` and wait for a signal (the cancel flag). The
+/// scan hook is a plain `fn`, so the directory is read from the
+/// environment there.
+pub fn scan_hook()
+-> Option<fn(clarified::scan::Stage, &clarified::walk::Inventory, clarified::walk::FileId)> {
+    std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR")?;
+    Some(|stage, _, _| {
+        if stage != clarified::scan::Stage::Survey {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR").unwrap());
+        let paused = dir.join("paused");
+        if paused.exists() {
+            return;
+        }
+        std::fs::write(&paused, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !CANCEL.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no signal within 60 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}

@@ -32,7 +32,12 @@ pub(super) enum Place {
     /// so it can't tell an allocation from a later one at the same address
     /// (nor, for a compressed extent, which part of it is referenced).
     /// `physical` only estimates the disk space the data occupies.
-    Unidentified { physical: u64 },
+    Unidentified {
+        physical: u64,
+        /// FIEMAP `ENCODED` (compressed): `physical` is the start of the
+        /// whole allocation, whichever part of it the extent references.
+        encoded: bool,
+    },
 }
 
 /// One extent of the file: written data, or preallocated (reads as zeros).
@@ -153,6 +158,7 @@ impl Layout {
                 prealloc: has(FiemapFlags::UNWRITTEN),
                 place: Place::Unidentified {
                     physical: e.physical,
+                    encoded: has(FiemapFlags::ENCODED),
                 },
             });
         }
@@ -188,6 +194,23 @@ impl Layout {
             )
         };
         (!nodatasum && self.extents.iter().all(identified)).then_some(&self.extents)
+    }
+
+    /// Like [`Layout::reuse_key`], but for telling, in the report only, that
+    /// files share all their data right now. Unprivileged layouts qualify
+    /// when FIEMAP shows them shared and nothing is compressed (a compressed
+    /// extent's address doesn't say which part of it is referenced): equal
+    /// physical addresses observed in one scan are then the same blocks.
+    /// (Address reuse in between could only mislabel files that are no
+    /// destinations anyway.)
+    pub fn sharing_key(&self, nodatasum: bool) -> Option<&[Extent]> {
+        let encoded = |e: &Extent| matches!(e.place, Place::Unidentified { encoded: true, .. });
+        match self.extents.first()?.place {
+            Place::Unidentified { .. } => {
+                (self.shared && !self.extents.iter().any(encoded)).then_some(&self.extents)
+            }
+            Place::Item { .. } => self.reuse_key(nodatasum),
+        }
     }
 
     pub fn has_prealloc(&self) -> bool {
@@ -235,7 +258,7 @@ impl Layout {
         for e in data() {
             match e.place {
                 Place::Item { alloc, .. } => allocs.push((alloc.disk_bytenr, alloc.disk_num_bytes)),
-                Place::Unidentified { physical } => {
+                Place::Unidentified { physical, .. } => {
                     ranges.push((physical, physical.saturating_add(e.len)))
                 }
             }
@@ -336,7 +359,10 @@ mod tests {
             offset,
             len,
             prealloc,
-            place: Place::Unidentified { physical: offset },
+            place: Place::Unidentified {
+                physical: offset,
+                encoded: false,
+            },
         }
     }
 
@@ -403,9 +429,15 @@ mod tests {
         assert_eq!(layout.data_disk_bytes(12), 64);
         // Physical ranges [100, 108) and [104, 112) overlap.
         let mut a = extent(0, 8, false);
-        a.place = Place::Unidentified { physical: 100 };
+        a.place = Place::Unidentified {
+            physical: 100,
+            encoded: false,
+        };
         let mut b = extent(8, 8, false);
-        b.place = Place::Unidentified { physical: 104 };
+        b.place = Place::Unidentified {
+            physical: 104,
+            encoded: false,
+        };
         let layout = checked(vec![a, b], false, 4).ok().unwrap();
         assert_eq!(layout.data_disk_bytes(16), 12);
     }

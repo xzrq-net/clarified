@@ -30,20 +30,6 @@ fn started() -> RunStarted {
             kind: ScopeKind::Paths,
             paths: vec![path(b"/data")],
             exclusions: vec![path(b"/data/tmp")],
-            subvolumes: vec![
-                Subvolume {
-                    id: 256,
-                    location: path(b"/data/vm"),
-                    access: Access::SourceAndDestination,
-                },
-                Subvolume {
-                    id: 257,
-                    location: path(b"/data/.snapshots/base"),
-                    access: Access::SourceOnly {
-                        reasons: vec![ReasonCode::ReadonlySubvolume],
-                    },
-                },
-            ],
         },
         policies: Policies {
             whole_files: true,
@@ -62,6 +48,23 @@ fn started() -> RunStarted {
             message: "qgroups enabled; each dedupe has an accounting cost".into(),
         }],
     }
+}
+
+fn subvolumes() -> [Event; 2] {
+    [
+        Event::Subvolume(Subvolume {
+            id: 256,
+            location: path(b"/data/vm"),
+            access: Access::SourceAndDestination,
+        }),
+        Event::Subvolume(Subvolume {
+            id: 257,
+            location: path(b"/data/.snapshots/base"),
+            access: Access::SourceOnly {
+                reasons: vec![ReasonCode::ReadonlySubvolume],
+            },
+        }),
+    ]
 }
 
 fn candidate() -> Candidate {
@@ -162,8 +165,11 @@ fn skip() -> Diagnostic {
 }
 
 fn example() -> Vec<Event> {
+    let [vm, base] = subvolumes();
     vec![
         Event::RunStarted(started()),
+        vm,
+        base,
         Event::Progress(Progress {
             phase: Phase::Scan,
             files_scanned: 2,
@@ -294,7 +300,7 @@ fn only_paths_needing_quotes_are_quoted() {
 fn tty_progress_updates_one_line_and_clears_before_other_output() {
     let mut events = example();
     events.insert(
-        2,
+        4,
         Event::Progress(Progress {
             phase: Phase::Confirm,
             files_scanned: 2,
@@ -750,7 +756,6 @@ fn all_external_human_strings_are_escaped() {
     start.filesystem.checksum = hostile.into();
     start.scope.paths = vec![path(hostile.as_bytes())];
     start.scope.exclusions = vec![path(b"\xff\x1b")];
-    start.scope.subvolumes[0].location = path(hostile.as_bytes());
     start.cache = Cache::Unavailable {
         location: Some(path(hostile.as_bytes())),
         reason: ReasonCode::CacheUntrusted,
@@ -766,8 +771,17 @@ fn all_external_human_strings_are_escaped() {
     diagnostic.kind = DiagnosticKind::Notice;
     diagnostic.message = hostile.into();
     diagnostic.file.as_mut().unwrap().location = path(hostile.as_bytes());
+    let subvolume = Event::Subvolume(Subvolume {
+        id: 300,
+        location: path(hostile.as_bytes()),
+        access: Access::SourceAndDestination,
+    });
     let (out, err) = human_output(
-        &[Event::RunStarted(start), Event::Diagnostic(diagnostic)],
+        &[
+            Event::RunStarted(start),
+            subvolume,
+            Event::Diagnostic(diagnostic),
+        ],
         false,
     );
     for stream in [out, err] {
@@ -866,7 +880,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
         cache_hits: 0,
     });
     let mut events = example();
-    events.insert(4, apply.clone());
+    events.insert(6, apply.clone());
     let mut human = Human::new(
         Vec::new(),
         Vec::new(),
@@ -890,7 +904,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
     );
     // The plan is out once applying starts, before any operation.
     let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
-    for event in &events[..5] {
+    for event in &events[..7] {
         human.emit(event).unwrap();
     }
     let (out, _) = human.into_inner();
@@ -1035,9 +1049,16 @@ fn unknowns_and_policy_constraints_cannot_be_reported_as_complete() {
     start.mode = Mode::Unprivileged;
     start.policies.whole_files = false;
     rejected(&[Event::RunStarted(start)]);
-    let mut start = started();
-    start.scope.subvolumes[0].access = Access::SourceOnly { reasons: vec![] };
-    rejected(&[Event::RunStarted(start)]);
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Subvolume(Subvolume {
+            id: 257,
+            location: path(b"/x"),
+            access: Access::SourceOnly { reasons: vec![] },
+        }),
+    ]);
+    let [vm, _] = subvolumes();
+    rejected(&[Event::RunStarted(started()), vm.clone(), vm]);
     let mut events = example();
     let Event::RunFinished(finish) = events.last_mut().unwrap() else {
         unreachable!()
@@ -1205,7 +1226,7 @@ fn aggregate_skips_are_summarized_and_notices_are_visible_without_verbose() {
         Event::Diagnostic(aggregate),
         Event::Diagnostic(notice),
     ];
-    events.extend(example().into_iter().skip(3));
+    events.extend(example().into_iter().skip(5));
     if let Some(Event::RunFinished(finish)) = events.last_mut() {
         // Seven skips and one notice; only the skips belong in the summary.
         finish.reason_counts.insert(ReasonCode::Symlink, 8);
@@ -1286,4 +1307,126 @@ fn truncated_run_never_gets_an_implicit_finish() {
     }
     assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 2);
     assert!(!String::from_utf8(bytes).unwrap().contains("run_finished"));
+}
+
+fn unretired_example() -> Unretired {
+    Unretired {
+        reason: ReasonCode::SourceOnly,
+        detail: Some(ReasonCode::ReadonlySubvolume),
+        allocation: Some(Allocation {
+            disk_bytenr: 2_097_152,
+            disk_num_bytes: 131_072,
+            generation: 8,
+        }),
+        bytes: Estimate {
+            bytes: 131_072,
+            basis: ByteBasis::Allocation,
+        },
+        files: vec![
+            File {
+                identity: None,
+                location: path(b"/data/vm/a"),
+            },
+            File {
+                identity: None,
+                location: path(b"/data/.snapshots/base/a"),
+            },
+        ],
+        blocker: Some(File {
+            identity: None,
+            location: path(b"/data/.snapshots/base/a"),
+        }),
+    }
+}
+
+#[test]
+fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
+    let shared = Unretired {
+        reason: ReasonCode::AlreadyShared,
+        detail: None,
+        allocation: None,
+        bytes: Estimate {
+            bytes: 4096,
+            basis: ByteBasis::Logical,
+        },
+        files: unretired_example().files,
+        blocker: None,
+    };
+    let mut finish = finished();
+    finish.totals = Totals {
+        candidate_bytes: 0,
+        deduped_bytes: 0,
+        retired_bytes: ObservedBytes::NotApplicable {
+            reason: ReasonCode::ReportOnly,
+        },
+        unknown_bytes: 0,
+        pending_retired_bytes: 0,
+        groups_failed: 0,
+    };
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let events = [
+        Event::RunStarted(start),
+        Event::Unretired(unretired_example()),
+        Event::Unretired(shared),
+        Event::RunFinished(finish),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(out.ends_with(concat!(
+        "plan: nothing to dedupe\n",
+        "not retired, though equal data exists:\n",
+        "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
+        "  4 KiB in 1 set of equal files: already shared\n",
+    )), "{out}");
+    let (out, _) = human_output(&events, true);
+    assert!(out.contains(concat!(
+        "    /data/vm/a, /data/.snapshots/base/a  128 KiB, because of /data/.snapshots/base/a\n",
+        "  4 KiB in 1 set of equal files: already shared\n",
+        "    /data/vm/a, /data/.snapshots/base/a  4 KiB\n",
+    )), "{out}");
+    let json = json_output(&events);
+    assert!(
+        json.contains(r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume""#)
+    );
+}
+
+#[test]
+fn unretired_data_is_checked() {
+    let with = |u: Unretired| [Event::RunStarted(started()), Event::Unretired(u)];
+    // Not the allocation a candidate retires, nor listed twice.
+    let mut same = unretired_example();
+    same.allocation.as_mut().unwrap().disk_bytenr = 1_048_576;
+    same.allocation.as_mut().unwrap().generation = 10;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Unretired(same),
+    ]);
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Unretired(unretired_example()),
+        Event::Unretired(unretired_example()),
+    ]);
+    let mut bytes = unretired_example();
+    bytes.bytes.bytes = 1;
+    rejected(&with(bytes));
+    let mut basis = unretired_example();
+    basis.allocation = None;
+    rejected(&with(basis));
+    let mut detail = unretired_example();
+    detail.reason = ReasonCode::NoSource;
+    rejected(&with(detail));
+    let mut empty = unretired_example();
+    empty.files.clear();
+    rejected(&with(empty));
+    let mut start = started();
+    start.mode = Mode::Unprivileged;
+    rejected(&[
+        Event::RunStarted(start),
+        Event::Unretired(unretired_example()),
+    ]);
+    // Plan-time records: not after operations.
+    let mut late = example();
+    late.insert(7, Event::Unretired(unretired_example()));
+    rejected(&late[..8]);
 }

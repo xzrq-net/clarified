@@ -50,6 +50,7 @@ pub(super) struct Session {
     // keep lengths so terminal operation accounting can be checked.
     groups: BTreeMap<u64, Option<PendingGroup>>,
     destination_allocations: BTreeSet<(u64, u64)>,
+    subvolumes: BTreeSet<u64>,
     pub group_count: u64,
     pub action_count: u64,
     pub candidate_bytes: u64,
@@ -114,11 +115,6 @@ impl Session {
                     "filesystem scope requires root mode",
                 )?;
             }
-            for subvolume in &start.scope.subvolumes {
-                if let Access::SourceOnly { reasons } = &subvolume.access {
-                    require(!reasons.is_empty(), "source-only scope needs a reason")?;
-                }
-            }
             if let Sampling::Enabled {
                 modulus,
                 bucket_limit,
@@ -143,6 +139,44 @@ impl Session {
                 if matches!(progress.phase, Phase::Apply | Phase::Verify) {
                     require(intent == Intent::Apply, "apply progress in report-only run")?;
                     self.applying = true;
+                }
+            }
+            Event::Subvolume(subvolume) => {
+                require(
+                    self.subvolumes.insert(subvolume.id),
+                    "subvolume reported twice",
+                )?;
+                if let Access::SourceOnly { reasons } = &subvolume.access {
+                    require(!reasons.is_empty(), "source-only scope needs a reason")?;
+                }
+            }
+            Event::Unretired(unretired) => {
+                require(!self.applying, "unretired data after operations began")?;
+                require(!unretired.files.is_empty(), "unretired data names no file")?;
+                require(
+                    unretired.detail.is_none() || unretired.reason == ReasonCode::SourceOnly,
+                    "only source_only has a detail",
+                )?;
+                match &unretired.allocation {
+                    Some(allocation) => {
+                        require(mode == Mode::Root, "allocation identity needs root mode")?;
+                        require(
+                            unretired.bytes.basis == ByteBasis::Allocation
+                                && unretired.bytes.bytes == allocation.disk_num_bytes
+                                && allocation.disk_num_bytes != 0,
+                            "unretired bytes disagree with the allocation",
+                        )?;
+                        // Disjoint from candidates: not retired, not twice.
+                        require(
+                            self.destination_allocations
+                                .insert((allocation.disk_bytenr, allocation.generation)),
+                            "unretired allocation also appears elsewhere",
+                        )?;
+                    }
+                    None => require(
+                        unretired.bytes.basis == ByteBasis::Logical,
+                        "unretired bytes without an allocation are logical",
+                    )?,
                 }
             }
             Event::Diagnostic(diagnostic) => {

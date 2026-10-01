@@ -11,7 +11,8 @@
 //! windows.
 
 use clarified::plan::{
-    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Pairing, Role, plan,
+    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Pairing, Plan, Role,
+    plan,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -467,6 +468,7 @@ proptest! {
     fn plan_is_valid_and_a_fixed_point(spec in spec()) {
         let w = build(&spec);
         let p = check(&w);
+        check_unretired(&w.model(), &p);
         let after = w.with_maps(&simulate(&w, &p).unwrap().maps);
         let renumbered = renumber(&after, &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan(&renumbered.model()).unwrap();
@@ -479,6 +481,28 @@ proptest! {
         let m = build(&spec).model();
         let recut = recut(&m, &mut Choices { v: &spec.choices, i: 3 });
         prop_assert_eq!(plan(&m).unwrap(), plan(&recut).unwrap());
+    }
+}
+
+/// Unretired allocations are distinct, in order, not retired, and name
+/// files that exist; a blamed file is among those referencing it and has
+/// the role or reference the obstacle says.
+fn check_unretired(model: &Model, p: &Plan) {
+    let retired: std::collections::BTreeSet<usize> = p.groups.iter().map(|g| g.retires.0).collect();
+    let ids: Vec<usize> = p.unretired.iter().map(|u| u.alloc.0).collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    for u in &p.unretired {
+        assert!(!retired.contains(&u.alloc.0), "{u:?} in {p:#?}");
+        assert!(!u.files.is_empty() && u.files.windows(2).all(|w| w[0] < w[1]));
+        assert!(u.files.iter().all(|f| f.0 < model.files.len()));
+        match u.obstacle {
+            Obstacle::SourceOnly { file } => {
+                assert!(u.files.contains(&file));
+                assert_eq!(model.files[file.0].role, Role::SourceOnly);
+            }
+            Obstacle::Prealloc { file } => assert!(u.files.contains(&file)),
+            _ => {}
+        }
     }
 }
 
@@ -518,6 +542,16 @@ fn generator_exercises_the_planner() {
                 .any(|g| w.census[g.retires.0] == Kind::Asserted),
         );
         hit("remapped again", sim.remapped_again > 0);
+        for u in &p.unretired {
+            let what = match u.obstacle {
+                Obstacle::SourceOnly { .. } => "unretired: source only",
+                Obstacle::Prealloc { .. } => "unretired: prealloc",
+                Obstacle::Census(_) => "unretired: census",
+                Obstacle::NoSource => "unretired: no source",
+                Obstacle::Fragmentation => "unretired: fragmentation",
+            };
+            hit(what, true);
+        }
     }
     eprintln!("of {total}: {count:#?}");
     assert!(count["nonempty"] > total / 4);
