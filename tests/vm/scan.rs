@@ -460,14 +460,25 @@ fn census_lists_references_outside_the_scope() {
     fs.sync();
 
     let s = scan(&fs, &["snapped", "alone"]);
+    // The snapshot (out of scope) also references the snapped copies, so
+    // the census taken before confirmation shows nothing of theirs can be
+    // retired: they are left unread, explained per allocation.
+    assert_eq!(s.classes(), strings(&[&["alone/a", "alone/b"]]));
+    assert_eq!(s.scan.stats.unconfirmed_classes, 1);
+    assert_eq!(s.scan.stats.confirm_bytes_read, 2 * 4 * BLOCK);
+    let unconfirmed = &s.scan.unconfirmed;
+    let mut explained: Vec<(String, plan::Obstacle)> = (unconfirmed.unretired.iter())
+        .map(|u| {
+            let [file] = u.files[..] else { panic!("{u:?}") };
+            (s.rel_of(unconfirmed.files[file.0]), u.obstacle)
+        })
+        .collect();
+    explained.sort_by(|a, b| a.0.cmp(&b.0));
+    let outside = plan::Obstacle::Census(plan::Shortfall::Outside);
     assert_eq!(
-        s.classes(),
-        strings(&[&["alone/a", "alone/b"], &["snapped/a", "snapped/b"]])
+        explained,
+        [("snapped/a".into(), outside), ("snapped/b".into(), outside)]
     );
-    for name in ["snapped/a", "snapped/b"] {
-        let census = s.listed(s.census(name, 0));
-        assert_eq!(census, [(None, 0), (Some(name.to_string()), 0)]);
-    }
     for name in ["alone/a", "alone/b"] {
         let census = s.listed(s.census(name, 0));
         assert_eq!(census, [(Some(name.to_string()), 0)]);
@@ -574,7 +585,7 @@ fn crc32c(data: &[u8]) -> u32 {
 
 /// `block` with byte `at` changed and four bytes from `fix` chosen so its
 /// crc32c is unchanged.
-fn forge_crc32c(block: &[u8], at: usize, fix: usize) -> Vec<u8> {
+pub(crate) fn forge_crc32c(block: &[u8], at: usize, fix: usize) -> Vec<u8> {
     let mut out = block.to_vec();
     out[at] ^= 0x5a;
     with_crc32c(&out, fix, crc32c(block))
@@ -1073,7 +1084,7 @@ fn census_gaps_are_reported() {
     assert_eq!(
         s.scan.diagnostics,
         [Diagnostic::Census {
-            alloc: victim_alloc,
+            alloc: s.scan.allocations[victim_alloc.0],
             gap: CensusGap::Delayed
         }]
     );

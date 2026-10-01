@@ -10,6 +10,7 @@ mod apply;
 mod cache;
 mod cache_lock;
 mod cli;
+mod cli_cache;
 mod csum;
 mod csums;
 mod dedupe;

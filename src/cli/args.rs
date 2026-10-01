@@ -58,4 +58,10 @@ pub struct Args {
     /// copy-on-write (fragmenting them), defeating NOCOW.
     #[arg(long)]
     pub include_nocow: bool,
+
+    /// Neither read nor write the cache of fingerprints and kernel verdicts
+    /// from earlier runs (its path is shown at the start; to start it over,
+    /// delete that file).
+    #[arg(long)]
+    pub no_cache: bool,
 }

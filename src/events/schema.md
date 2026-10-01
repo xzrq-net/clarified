@@ -1,8 +1,11 @@
-Version 2 output contract
+Version 3 output contract
 =========================
 
 Version 2 moved subvolumes out of `run_started` into `subvolume` records
 (so the status comes before the scan) and added `unretired` records.
+Version 3 added `unretired.equality`, so that `unretired` also describes
+copies whose equality was not established (not read to confirm, or never
+compared), and `run_finished.cache`.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -19,9 +22,9 @@ The eight records, in serialization order:
 | `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
-| `unretired` | `reason`, `detail`, `allocation`, `bytes`, `files`, `blocker` |
+| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `files`, `blocker` |
 | `operation` | `group_id`, `actions`, `retirement` |
-| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption` |
+| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption`, `cache` |
 
 Nested records
 --------------
@@ -37,12 +40,15 @@ Nested records
   unique within a run): `id`, `location` (a path object: where the walk
   entered it), `access`. Access has `role: source_and_destination`, or
   `role: source_only` plus a nonempty `reasons` list.
-* `unretired`: data that has an equal copy elsewhere but that the plan leaves
-  duplicated, with a `reason`. Either one destination-side allocation the
-  planner could not retire (`allocation` set in root mode; unprivileged:
-  one file's data, `allocation` null), or a set of equal files left out
-  before planning (`already_shared`: they reference the same extents;
-  `no_destination`: none may be a destination). Planner reasons:
+* `unretired`: data that has an equal copy elsewhere (or may have: see
+  `equality`) but that the plan leaves duplicated, with a `reason`. Either
+  one destination-side allocation the planner could not retire
+  (`allocation` set in root mode; unprivileged: one file's data,
+  `allocation` null), or a set of files left out before planning
+  (`already_shared`: they reference the same extents; `no_destination`:
+  none may be a destination; `shared`, for a set compared by size only:
+  every file that may be a destination by its role shows FIEMAP `SHARED`,
+  so unprivileged mode can't establish retirement). Planner reasons:
   `source_only` (with `detail`, the walk reason of `blocker`),
   `preallocated` (`blocker` references it as unwritten space or past EOF),
   `referenced_elsewhere` (the census lists references outside the
@@ -51,23 +57,38 @@ Nested records
   unknown, possibly the other copies listed, so whether separate copies
   remain is not established). Each allocation that still has equal data in
   another one once the plan is done is listed, including one others were
-  retired onto; data whose content was never compared is not (for example
-  equal files none of which may be a destination are not read). `files`
-  are the candidate files referencing it once the plan is done (as
-  simulated, not observed), or the equal files.
+  retired onto. `files` are the candidate files referencing it once the
+  plan is done (as simulated, not observed), or the set's files.
+  `equality` says how far the copies are known to be equal: `extents`
+  (exactly the `already_shared` sets), `csum` (equal checksums under a
+  collision-resistant algorithm, not read), `confirmed` (read and
+  compared), `unconfirmed` (equal checksums under a weak algorithm, not
+  read: a plan of these copies, taken as equal, could retire nothing, so
+  reading them would gain nothing), or `size_only` (same size and owner,
+  contents never compared: no file of the set may be a destination; only
+  with `no_destination` or `shared`, and no allocation). Data that is not
+  even the same size as another candidate's is never listed.
   `bytes` is the allocation size (`basis: allocation`, equal to
   `allocation.disk_num_bytes`), else logical bytes (`basis: logical`): the
-  file's data, or for a set of equal files all copies but one. An
-  allocation is never both unretired and a candidate's, nor unretired twice.
-  These records describe the plan: they precede operations.
+  file's data, or for a set all copies but one (for `size_only`, what
+  they would be if equal; for `already_shared`, copies that take no
+  space of their own). An allocation is never both unretired and a
+  candidate's, nor unretired twice. These records describe the plan: they
+  precede operations.
 * A path object has exactly one key: `path` for valid UTF-8, otherwise
   `path_b64` (standard RFC 4648 base64, with padding). Decode it to Unix bytes.
   A file has `identity` (or null) and the same path key, flattened. An identity
   has `subvolume`, `inode`, `generation`. A range has `file`, `offset`, `length`.
 * `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
   `cross_owner`, `include_nocow`. Unprivileged mode requires whole files.
-* `cache`: `status: disabled`; `status: ready` with `location`, `entries`; or
-  `status: unavailable` with nullable `location` and `reason`.
+* `cache`: `status: disabled` (`--no-cache`); `status: ready` with
+  `location` (the cache file) and `entries` (records loaded; 0 for a new or
+  a corrupt one, which a warning names); or `status: unavailable` with
+  nullable `location` and `reason` (`cache_untrusted`, `cache_locked`,
+  `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`,
+  `io_error`, `error`), detailed by a warning. Unavailable means the run
+  neither uses nor writes it. `progress.cache_hits` counts files whose
+  cached fingerprint or confirmation digest was used instead of reading.
 * `sampling`: `status: disabled`; or `status: enabled` with `policy`, `modulus`
   (M, positive), `bucket_limit` (positive), `pinned`. The policy name versions
   the algorithm; it never exposes a private hashing key.
@@ -111,6 +132,14 @@ Nested records
   the run total even when no work was found.
 * `completion`: `completed`, `fatal_error`, `interrupted`. `interruption` is
   null except for interrupted runs, when it contains a numeric `signal`.
+* `run_finished.cache`: `status: unused` exactly when `run_started.cache`
+  is not `ready`; otherwise `status: saved` with `entries` (records now in
+  the file) and the records dropped before writing, `expired` (unseen for
+  30 days), `invalid` (malformed) and `evicted` (the oldest, to fit 1 GiB);
+  or `status: failed` with `reason` and `message` (the cache file is
+  unchanged, or if the failure came after the atomic replacement, holds
+  this run's records without a durability guarantee). The cache only holds
+  hints, so neither outcome affects coverage, knowledge or the exit code.
 * `coverage` and `knowledge` each have `status: complete`, or
   `status: incomplete` and a nonempty `reasons` list. Coverage is relative to
   the requested scope and declared sampling policy, not a claim to find every

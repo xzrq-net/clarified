@@ -2,6 +2,7 @@
 //! `--apply` dedupe and verify (docs/design.md "Pipeline", "CLI").
 
 pub mod args;
+mod cache;
 mod report;
 mod signals;
 #[cfg(feature = "vm-tests")]
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use clarified::apply;
 use clarified::events::{
-    self, Cache, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions,
-    Intent, Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
+    self, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions, Intent,
+    Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
 };
 use clarified::lock::{LockError, RunLock};
 use clarified::plan;
@@ -121,6 +122,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     } else {
         None
     };
+    // Also before scanning: its own files must be left out of the walk.
+    let mut cache = cache::open(args.no_cache, &fs);
+    warnings.extend(cache.warning.take());
 
     // The walk needs a directory fd beyond what the scope holds (one per
     // PATH and --exclude) and its own transient ones.
@@ -175,11 +179,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             cross_owner: args.cross_owner,
             include_nocow: args.include_nocow,
         },
-        // The cache arrives in M3.
-        cache: Cache::Unavailable {
-            location: None,
-            reason: ReasonCode::NotImplemented,
-        },
+        cache: cache.status.clone(),
         sampling: Sampling::Disabled,
         warnings,
     };
@@ -206,7 +206,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         last_progress: None,
         error: None,
     };
-    let scanned = scan::scan_with(scope, fd_budget, options, &mut observer);
+    let hints = cache.state.hints();
+    let scanned = scan::scan_with(scope, fd_budget, options, &hints, &mut observer);
+    drop(hints);
     if let Some(fatal) = observer.error {
         return Err(fatal);
     }
@@ -239,6 +241,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         stream.tally.coverage()
     };
 
+    let mut rejections = Vec::new();
     let completion = match &lock {
         _ if interrupted_scan => Completion::Interrupted,
         None => Completion::Completed,
@@ -266,6 +269,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             for operation in report::operations(&applied, policy, root) {
                 stream.emit(Event::Operation(operation))?;
             }
+            rejections = applied.rejections;
             match applied.stopped {
                 Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
                 Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
@@ -273,19 +277,28 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             }
         }
     };
-    // A signal that came too late to stop a group (during verification, or
-    // while reporting) still interrupted the run: verification may be cut
-    // short, and the user asked to stop.
+    // Saved after interruption too: what was established stays established.
+    let cache_save = cache.state.save(&scan, &rejections);
+    // A signal that came too late to stop a group (during verification,
+    // while reporting, or while saving the cache) still interrupted the
+    // run: verification may be cut short, and the user asked to stop.
     let completion = match (completion, signals::received()) {
         (Completion::Completed, Some(_)) => Completion::Interrupted,
         (completion, _) => completion,
     };
-    let finished =
-        (stream.tally).finish(args.apply, root, coverage, completion, signals::received());
+    let finished = (stream.tally).finish(
+        args.apply,
+        root,
+        coverage,
+        completion,
+        signals::received(),
+        cache_save,
+    );
     let code = finished.exit_code();
     stream.emit(Event::RunFinished(finished))?;
     // Held through verify (inside apply) and reporting.
     drop(lock);
+    drop(cache);
     Ok(code)
 }
 

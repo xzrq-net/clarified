@@ -4,7 +4,8 @@
 //! different bytes could join a class by its block hashes, win the source
 //! rank, and turn every real dedupe into `EBADE`. Reading every member and
 //! comparing a keyed BLAKE3 hash of its bytes splits such a file off. The
-//! key is random per run, so collisions can't be precomputed.
+//! key is secret: random, kept only in the private cache (or for one run
+//! without it), so collisions can't be precomputed.
 
 use std::os::fd::BorrowedFd;
 
@@ -23,10 +24,19 @@ pub(super) fn needed(csum_type: CsumType) -> bool {
     }
 }
 
-pub(super) struct Key([u8; 32]);
+/// The secret key of confirmation digests. A cache keeps it with the
+/// digests it made, so that they stay comparable across runs; never print it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmKey(pub [u8; 32]);
 
-impl Key {
-    pub fn random() -> Key {
+impl std::fmt::Debug for ConfirmKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfirmKey(..)")
+    }
+}
+
+impl ConfirmKey {
+    pub fn random() -> ConfirmKey {
         let mut key = [0; 32];
         let mut filled = 0;
         while filled < key.len() {
@@ -41,7 +51,7 @@ impl Key {
                 }
             }
         }
-        Key(key)
+        ConfirmKey(key)
     }
 }
 
@@ -55,7 +65,7 @@ pub(super) fn content_digest(
     fd: BorrowedFd<'_>,
     size: u64,
     layout: &Layout,
-    key: &Key,
+    key: &ConfirmKey,
     bytes_read: &mut u64,
 ) -> Result<Digest, Problem> {
     let mut hasher = blake3::Hasher::new_keyed(&key.0);

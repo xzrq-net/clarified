@@ -29,26 +29,35 @@ const BIN: &str = env!("CARGO_BIN_EXE_clarified");
 /// A second unprivileged user, for cross-owner pairs.
 const OTHER: u32 = USER + 1;
 
-struct Output {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stderr: String,
+pub(crate) struct Output {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: String,
 }
 
 impl Output {
-    fn code(&self) -> i32 {
+    pub(crate) fn code(&self) -> i32 {
         self.status
             .code()
             .unwrap_or_else(|| panic!("killed by a signal: {:?}\n{}", self.status, self.stderr))
     }
 
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         std::str::from_utf8(&self.stdout).expect("human output is UTF-8")
     }
 }
 
-/// The binary with `args`, its environment reduced to PATH, as root.
-fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
+/// The binary with `args`, its environment reduced to PATH, as root. Root's
+/// cache lives in /var/cache/clarified, one file per filesystem uuid, and
+/// every test makes a filesystem of its own.
+pub(crate) fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
+    static VAR_CACHE: std::sync::Once = std::sync::Once::new();
+    VAR_CACHE.call_once(|| {
+        fs::create_dir_all("/var/cache").unwrap();
+        for dir in ["/var", "/var/cache"] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    });
     let mut command = Command::new(BIN);
     command
         .args(args)
@@ -61,18 +70,23 @@ fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
 }
 
 /// The same as [`USER`] (no supplementary groups: std drops them when
-/// root sets a uid), with its runtime directory for the run lock.
-fn user_command<S: AsRef<OsStr>>(args: &[S]) -> Command {
+/// root sets a uid), with its runtime directory for the run lock, and its
+/// cache under it (the tool creates it).
+pub(crate) fn user_command<S: AsRef<OsStr>>(args: &[S]) -> Command {
     let dir = PathBuf::from(format!("/run/user/{USER}"));
     fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::chown(&dir, Some(USER), Some(USER)).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let mut command = command(args);
-    command.uid(USER).gid(USER).env("XDG_RUNTIME_DIR", dir);
+    command
+        .uid(USER)
+        .gid(USER)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_RUNTIME_DIR", dir);
     command
 }
 
-fn output(mut command: Command) -> Output {
+pub(crate) fn output(mut command: Command) -> Output {
     let out = command.output().unwrap();
     Output {
         status: out.status,
@@ -81,12 +95,12 @@ fn output(mut command: Command) -> Output {
     }
 }
 
-fn clarified<S: AsRef<OsStr>>(args: &[S]) -> Output {
+pub(crate) fn clarified<S: AsRef<OsStr>>(args: &[S]) -> Output {
     output(command(args))
 }
 
 /// A parsed and checked JSONL stream.
-struct Stream {
+pub(crate) struct Stream {
     events: Vec<Value>,
 }
 
@@ -94,7 +108,7 @@ impl Stream {
     /// Checks the stream contract independently of the renderer: complete
     /// LF-terminated lines, one JSON object each, `run_started` first and
     /// `run_finished` last, and totals that add up.
-    fn parse(out: &Output) -> Stream {
+    pub(crate) fn parse(out: &Output) -> Stream {
         let stdout = &out.stdout;
         assert!(stdout.ends_with(b"\n"), "unterminated stream: {stdout:?}");
         let events: Vec<Value> = (stdout[..stdout.len() - 1].split(|&b| b == b'\n'))
@@ -148,32 +162,32 @@ impl Stream {
         stream
     }
 
-    fn of_type(&self, kind: &str) -> Vec<&Value> {
+    pub(crate) fn of_type(&self, kind: &str) -> Vec<&Value> {
         self.events.iter().filter(|e| e["type"] == kind).collect()
     }
 
-    fn started(&self) -> &Value {
+    pub(crate) fn started(&self) -> &Value {
         &self.events[0]
     }
 
-    fn finished(&self) -> &Value {
+    pub(crate) fn finished(&self) -> &Value {
         self.events.last().unwrap()
     }
 
-    fn candidates(&self) -> Vec<&Value> {
+    pub(crate) fn candidates(&self) -> Vec<&Value> {
         self.of_type("candidate")
     }
 
-    fn operations(&self) -> Vec<&Value> {
+    pub(crate) fn operations(&self) -> Vec<&Value> {
         self.of_type("operation")
     }
 
-    fn diagnostics(&self) -> Vec<&Value> {
+    pub(crate) fn diagnostics(&self) -> Vec<&Value> {
         self.of_type("diagnostic")
     }
 
     /// `(destination, source)` path bytes of every candidate action.
-    fn pairs(&self) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn pairs(&self) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
         (self.candidates().iter())
             .flat_map(|c| c["actions"].as_array().unwrap())
             .map(|a| {
@@ -184,7 +198,7 @@ impl Stream {
     }
 
     /// Diagnostics' `(reason, path)`.
-    fn reasons(&self) -> BTreeSet<(String, Vec<u8>)> {
+    pub(crate) fn reasons(&self) -> BTreeSet<(String, Vec<u8>)> {
         (self.diagnostics().iter())
             .map(|d| {
                 let reason = d["reason"].as_str().unwrap().to_owned();
@@ -199,14 +213,14 @@ impl Stream {
     }
 }
 
-fn u64_of(value: &Value) -> u64 {
+pub(crate) fn u64_of(value: &Value) -> u64 {
     value
         .as_u64()
         .unwrap_or_else(|| panic!("not an exact u64: {value}"))
 }
 
 /// A path object: exactly one of `path` and `path_b64`.
-fn path_bytes(file: &Value) -> Vec<u8> {
+pub(crate) fn path_bytes(file: &Value) -> Vec<u8> {
     match (file.get("path"), file.get("path_b64")) {
         (Some(path), None) => path.as_str().unwrap().as_bytes().to_vec(),
         (None, Some(b64)) => {
@@ -218,7 +232,7 @@ fn path_bytes(file: &Value) -> Vec<u8> {
     }
 }
 
-fn bytes_of(path: &Path) -> Vec<u8> {
+pub(crate) fn bytes_of(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
@@ -273,7 +287,7 @@ fn layout(file: &fs::File) -> Vec<(u64, u64, u64, bool)> {
 }
 
 /// Physical addresses of `rel`'s extents.
-fn physical(fs: &Btrfs, rel: &str) -> Vec<u64> {
+pub(crate) fn physical(fs: &Btrfs, rel: &str) -> Vec<u64> {
     layout(&fs.open(rel)).iter().map(|e| e.2).collect()
 }
 
@@ -648,14 +662,29 @@ fn readonly_snapshot_is_source_only_unless_opted_in() {
         snap["access"],
         serde_json::json!({"role": "source_only", "reasons": ["readonly_subvolume"]})
     );
-    // Neither file could be a destination, so they were never read: no
-    // explanation, and no cost.
-    assert!(stream.of_type("unretired").is_empty());
+    // Neither file could be a destination, so they were never read, only
+    // reported as same-size files not compared.
+    let unretired = stream.of_type("unretired");
+    assert_eq!(unretired.len(), 1, "{unretired:?}");
+    assert_eq!(unretired[0]["reason"], "no_destination");
+    assert_eq!(unretired[0]["equality"], "size_only");
+    assert_eq!(unretired[0]["files"].as_array().unwrap().len(), 2);
+    for progress in stream.of_type("progress") {
+        assert_eq!(progress["bytes_read"], 0, "{progress}");
+    }
     assert_eq!(u64_of(&stream.finished()["totals"]["candidate_bytes"]), 0);
     assert_eq!(state(&fs.path("snap/x")), snap_before);
     let human = clarified(&[fs.root()]);
     assert!(
         human.text().contains("read-only: source only"),
+        "{}",
+        human.text()
+    );
+    assert!(
+        human.text().contains(
+            "not compared: 1 set of same-size files (2 files): \
+             none may be a destination (source-only, preallocated or shared)\n"
+        ),
         "{}",
         human.text()
     );
@@ -1122,7 +1151,8 @@ fn a_second_signal_kills() {
 }
 
 /// Copies that a read-only snapshot taken afterwards also holds: nothing is
-/// retirable, and the run says why, per allocation and in a summary.
+/// retirable, so nothing is read to confirm them, and the run says why, per
+/// allocation and in a summary, as equal by checksum only.
 #[test]
 fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     let fs = Btrfs::new();
@@ -1144,6 +1174,7 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     for u in &unretired {
         assert_eq!(u["reason"], "source_only", "{u}");
         assert_eq!(u["detail"], "readonly_subvolume");
+        assert_eq!(u["equality"], "unconfirmed");
         assert_eq!(u["bytes"]["basis"], "allocation");
         assert_eq!(u64_of(&u["bytes"]["bytes"]), 64 * BLOCK);
         assert_eq!(u64_of(&u["allocation"]["disk_num_bytes"]), 64 * BLOCK);
@@ -1155,13 +1186,16 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
         .collect();
     assert_eq!(blockers, snapshot_copies);
     assert_eq!(stream.finished()["reason_counts"]["source_only"], 3);
+    for progress in stream.of_type("progress") {
+        assert_eq!(progress["bytes_read"], 0, "{progress}");
+    }
 
     let human = clarified(&[fs.root()]);
     let text = human.text();
     assert!(
         text.contains(concat!(
             "plan: nothing to dedupe\n",
-            "not retired, though equal data exists:\n",
+            "not retired; checksums match, but nothing could be retired, so contents were not compared:\n",
             "  768 KiB in 3 allocations: also referenced by source-only files (read-only subvolume)\n",
         )),
         "{text}"
@@ -1187,9 +1221,10 @@ fn reflinked_copies_are_already_shared() {
     assert_eq!(u64_of(&unretired[0]["bytes"]["bytes"]), 16 * BLOCK);
     let human = clarified(&[fs.root()]);
     assert!(
-        human
-            .text()
-            .contains("64 KiB in 1 set of equal files: already shared"),
+        human.text().contains(
+            "plan: nothing to dedupe\n\
+             already shared: 1 set of equal files (64 KiB of copies that take no extra space)\n"
+        ),
         "{}",
         human.text()
     );
@@ -1274,6 +1309,8 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
             assert!(stream.candidates().is_empty());
             let finished = stream.finished();
             assert_eq!(finished["completion"], "interrupted");
+            // What the scan established before the signal is kept.
+            assert_eq!(finished["cache"]["status"], "saved", "{finished}");
             assert_eq!(finished["interruption"]["signal"], libc::SIGINT);
             assert_eq!(
                 finished["coverage"],

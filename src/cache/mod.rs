@@ -11,8 +11,10 @@
 //! are created only beneath checked parents. Root requires /var/cache to exist. See [`crate::lock`] for the
 //! shared trust rules. Cache files additionally must have exactly one link.
 //!
-//! [`Cache::files`] supplies filesystem-qualified `(subvol, ino)` keys for
-//! the future walk hook: on the walk's superblock, classify these as Neither.
+//! [`Cache::hints`] gives a scan its hints and [`Cache::files`], the
+//! filesystem-qualified `(subvol, ino)` keys the walk classifies as neither
+//! source nor destination on its superblock; [`Data::record`] folds a run's
+//! observations back in (`merge.rs`).
 //! It includes the lock, initial cache inode and current cache inode (at most
 //! three). Initial pins live until drop; intermediate replacements are unpinned
 //! when superseded. Refresh keys after save. The cache's
@@ -23,6 +25,7 @@
 //! unknown versions/sections so they cannot silently erase a pinned policy.
 
 mod format;
+mod merge;
 mod storage;
 
 use std::fmt;
@@ -30,10 +33,11 @@ use std::path::{Path, PathBuf};
 
 use crate::apply::Rejection;
 use crate::lock::LockError;
-use crate::scan::Fingerprint;
+use crate::scan::{ConfirmKey, Digest, Fingerprint};
 use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
+pub use merge::Observed;
 pub use storage::Cache;
 
 /// Maximum serialized file size, including framing and BLAKE3 trailer.
@@ -42,10 +46,26 @@ pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 /// Entries unseen for this many seconds expire when saved.
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Data {
+    /// The key of every `FileFingerprint::confirmed` digest. Secret: it is
+    /// why the cache must be private. Chosen at random for a new cache.
+    pub confirm_key: ConfirmKey,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
+}
+
+impl Data {
+    /// No records, and a fresh random confirm key. (Deliberately no
+    /// `Default`: an empty cache's key must be secret, not a default value.)
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Data {
+        Data {
+            confirm_key: ConfirmKey::random(),
+            fingerprints: Vec::new(),
+            rejections: Vec::new(),
+        }
+    }
 }
 
 /// Records removed during save preparation. Report nonzero `invalid` and
@@ -72,6 +92,9 @@ pub struct Seen<T> {
 pub struct FileFingerprint {
     pub identity: Identity,
     pub fingerprint: Fingerprint,
+    /// The file's confirmation digest under [`Data::confirm_key`], if one
+    /// was taken. Holds while `fingerprint.marker` does.
+    pub confirmed: Option<Digest>,
 }
 
 /// A pinned inode of the cache infrastructure, on its *actual* filesystem.

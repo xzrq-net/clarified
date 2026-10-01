@@ -1,6 +1,6 @@
 //! From a walk to the planner's input, for whole-file dedupe
-//! (docs/design.md "Fingerprint", "Nominate", "Confirm", and "Plan":
-//! census input).
+//! (docs/design.md "Fingerprint", "Nominate", "Confirm", "Cache", and
+//! "Plan": census input).
 //!
 //! [`scan`] runs in passes, opening one file at a time:
 //!
@@ -14,18 +14,33 @@
 //!    inventory, its content marker ([`ContentMarker`]), extent layout and
 //!    `NODATASUM` flag. A group of one compatibility ([`Compat`]) goes on
 //!    only if it has two members, one a possible destination, and they
-//!    don't all reference the same bytes already.
+//!    don't all reference the same bytes already. Sets and groups that stop
+//!    here unread are reported ([`Unmodelled`], compared by size only).
 //! 3. **Fingerprint** the survivors' block hashes, ending with the content
 //!    marker again: a file whose marker changed since the survey (or since
-//!    the walk) is left out of this run, with a diagnostic. A file laid out
-//!    exactly like one already fingerprinted reuses its digest, where
-//!    `Layout::reuse_key` allows.
+//!    the walk) is left out of this run, with a diagnostic. A cached
+//!    fingerprint ([`Cached`]) of the same identity, marker and `NODATASUM`
+//!    flag is used instead of reading; so is the digest of a file laid out
+//!    exactly like one already fingerprinted, where `Layout::reuse_key`
+//!    allows.
 //! 4. **Nominate** classes: equal compatibility and block hash digest.
-//! 5. **Confirm** classes by reading, if the filesystem's csum is weak
-//!    (crc32c, xxhash64): the members the planner could use, split by
-//!    content.
-//! 6. **Model**: the classes' members, their extents and allocations, and
-//!    in root mode the census of each allocation that could be retired.
+//! 5. If the filesystem's csum is weak (crc32c, xxhash64): **plan
+//!    provisionally** on the model of every nominated class (in root mode,
+//!    taking the census of each allocation that could be retired), then
+//!    **confirm** by reading the members the planner could use, split by
+//!    content. A class whose every allocation the provisional plan finds
+//!    pinned (by a source-only or preallocated reference, or an incomplete
+//!    census) can't retire anything even if equal, so it is reported as
+//!    that plan explains it ([`Scan::unconfirmed`]), unread.
+//!    Cached confirmation digests of unchanged files are used instead of
+//!    reading.
+//! 6. **Model**: the (confirmed) classes' members, their extents and
+//!    allocations, in root mode the census of each allocation that could be
+//!    retired, and the cached rejections that still hold.
+//!
+//! Cached hints never establish anything: a fingerprint only nominates, a
+//! weak one is confirmed (by reading, or by a digest under the cache's
+//! secret key), and the kernel compares every byte before it remaps.
 
 mod census;
 mod confirm;
@@ -33,18 +48,21 @@ mod fingerprint;
 mod layout;
 mod model;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::Advice;
 
 pub use census::CensusGap;
+pub use confirm::ConfirmKey;
 pub use fingerprint::Digest;
 
+use crate::apply::Rejection;
+use crate::cache::{CacheFile, FileFingerprint};
 use crate::csum::UnsupportedCsumType;
 use crate::plan::{self, Compat, Role};
 use crate::sys::{self, CsumType, Errno, FsInfo, Stat, Timestamp};
-use crate::walk::{self, Event, Inventory, Reopen, Scope, Walk};
+use crate::walk::{self, Event, Identity, Inventory, Reopen, Scope, Walk};
 use layout::Layout;
 
 /// The user's opt-ins.
@@ -72,6 +90,24 @@ pub enum Stage {
     Confirm,
 }
 
+/// What a cache supplies to a scan. Hints only: each is used where this
+/// run observes the same identity and content marker, and none of them can
+/// make the kernel remap unequal bytes.
+#[derive(Debug, Default)]
+pub struct Cached {
+    /// The run's own cache and lock files: they take neither role.
+    pub own_files: Vec<CacheFile>,
+    /// Earlier fingerprints, by identity.
+    pub files: HashMap<Identity, FileFingerprint>,
+    /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
+    /// the recorded markers keep the planner from pairing the ranges again.
+    pub rejections: Vec<Rejection>,
+    /// The key of the `files`' confirmation digests, and of this run's. If
+    /// `None`, this run confirms under a random key of its own, reuses no
+    /// confirmation digest, and reports none ([`Scan::confirmed`]).
+    pub confirm_key: Option<ConfirmKey>,
+}
+
 /// What a scan found.
 pub struct Scan {
     /// Everything the walk admitted; reopens files for apply.
@@ -84,23 +120,29 @@ pub struct Scan {
     pub allocations: Vec<AllocIdentity>,
     /// How the model's equal runs were established.
     pub evidence: Evidence,
-    /// Every file fingerprinted, whether or not it ended up in a class: the
-    /// records a cache keeps.
+    /// Every file fingerprinted (or whose cached fingerprint was used),
+    /// whether or not it ended up in a class: the records a cache keeps.
     pub fingerprints: Vec<(walk::FileId, Fingerprint)>,
+    /// Confirmation digests established this run (read, or reused) under
+    /// [`Cached::confirm_key`], each for the file's fingerprint marker.
+    /// Empty without a cached key.
+    pub confirmed: Vec<(walk::FileId, Digest)>,
     /// The walk's diagnostics, in order.
     pub walk_diagnostics: Vec<walk::Diagnostic>,
     pub diagnostics: Vec<Diagnostic>,
-    /// Files found equal that the model leaves out, and why.
+    /// Sets of same-size files that the model leaves out, and why.
     pub unmodelled: Vec<Unmodelled>,
+    /// Classes left unconfirmed because every allocation of theirs is
+    /// pinned: why, per allocation, under their own indices.
+    pub unconfirmed: Unconfirmed,
     pub stats: Stats,
     /// [`Observer::cancelled`] ended the scan early: the inventory and
     /// diagnostics cover what was reached, and the model is empty.
     pub cancelled: bool,
 }
 
-/// Files of equal content (equal extents, or equal block hashes and
-/// confirmation) that the model leaves out, since no retirement can come of
-/// them.
+/// A set of same-size files that the model leaves out, since no retirement
+/// can come of them, and how far they were compared before that was clear.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unmodelled {
     /// In walk order.
@@ -108,15 +150,49 @@ pub struct Unmodelled {
     /// Each file's size.
     pub size: u64,
     pub why: NotModelled,
+    pub compared: Compared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotModelled {
     /// They all reference the same extents already.
     AlreadyShared,
-    /// None of them may be a destination: source-only, or (unprivileged)
-    /// showing shared or preallocated extents.
+    /// None of them may be a destination: all are source-only, or
+    /// (unprivileged) those that may be by their role show preallocated or
+    /// shared extents.
     NoDestination,
+    /// Unprivileged: every one that may be a destination by its role shows
+    /// `SHARED` extents, so whether separate copies exist can't be
+    /// established.
+    Shared,
+}
+
+/// What the files of an [`Unmodelled`] set are known to have in common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compared {
+    /// They reference the same extents: equal, without reading.
+    Extents,
+    /// Equal block hashes under a collision-resistant csum (sha256,
+    /// blake2b), not read.
+    Csum,
+    /// Equal block hashes under a weak csum, not read to confirm.
+    Unconfirmed,
+    /// Equal block hashes, then equal keyed BLAKE3 hashes of the bytes.
+    Confirmed,
+    /// Only their size (and owner): never compared.
+    Size,
+}
+
+/// The provisional plan's explanation of the allocations of classes whose
+/// every allocation is pinned, which were therefore not confirmed. Their
+/// equality rests on weak block hashes only. Indices are into `files` and
+/// `allocations`, not [`Scan::model`]'s.
+#[derive(Clone, Debug, Default)]
+pub struct Unconfirmed {
+    /// Index `i` is inventory file `files[i]`.
+    pub files: Vec<walk::FileId>,
+    pub allocations: Vec<AllocIdentity>,
+    pub unretired: Vec<plan::Unretired>,
 }
 
 /// What a scan reports while it runs, and how it is stopped. Called on the
@@ -237,6 +313,13 @@ pub struct Stats {
     /// Class members left out unread at confirmation, because the planner
     /// could neither retire their data nor use them as the class's source.
     pub confirm_skipped: u64,
+    /// Classes left unconfirmed (unread) because every allocation of theirs
+    /// is pinned.
+    pub unconfirmed_classes: u64,
+    /// Files whose cached fingerprint was used instead of reading.
+    pub fingerprint_cache_hits: u64,
+    /// Files whose cached confirmation digest was used instead of reading.
+    pub confirm_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
     /// (referenced by a source-only file or as prealloc).
     pub census_not_taken: u64,
@@ -252,7 +335,7 @@ pub enum Diagnostic {
     },
     /// An allocation that could otherwise be retired has no usable census.
     Census {
-        alloc: plan::AllocId,
+        alloc: AllocIdentity,
         gap: CensusGap,
     },
     /// Root mode: syncing the filesystem before the census failed, so data
@@ -344,17 +427,19 @@ const AMPLIFICATION_SLACK: u64 = 64 << 20;
 /// for the planner. The scan runs the walk itself, so it sees every file the
 /// walk admits. Reads credentials from the calling thread, like the walk.
 pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, ScanError> {
-    scan_with(scope, fd_budget, options, &mut Quiet)
+    scan_with(scope, fd_budget, options, &Cached::default(), &mut Quiet)
 }
 
-/// [`scan`], reporting to and cancellable by `observer`.
+/// [`scan`], using `cached` hints, reporting to and cancellable by
+/// `observer`.
 pub fn scan_with(
     scope: Scope,
     fd_budget: usize,
     options: Options,
+    cached: &Cached,
     observer: &mut dyn Observer,
 ) -> Result<Scan, ScanError> {
-    let mut walk = Walk::new(scope, options.policy, fd_budget);
+    let mut walk = Walk::reserving(scope, options.policy, fd_budget, &cached.own_files);
     let mut walk_diagnostics = Vec::new();
     let mut stats = Stats::default();
     let mut cancelled = false;
@@ -425,6 +510,8 @@ pub fn scan_with(
     {
         diagnostics.push(Diagnostic::Sync { errno });
     }
+    let confirm_key = (confirm::needed(fs.csum_type))
+        .then(|| cached.confirm_key.unwrap_or_else(ConfirmKey::random));
     let mut scanner = Scanner {
         inventory: &inventory,
         fs,
@@ -432,43 +519,71 @@ pub fn scan_with(
         options,
         observer,
         cancelled,
-        confirm_key: confirm::needed(fs.csum_type).then(confirm::Key::random),
+        cached,
+        confirm_key,
         fingerprints: Vec::new(),
+        confirmed: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
         stats,
     };
-    let mut classes = Vec::new();
+    // Passes 2 to 4, a candidate set at a time.
+    let mut nominated = Vec::new();
     for set in sets.into_values() {
         if scanner.cancelled {
             break;
         }
-        if set.len() < 2 || !set.iter().any(|s| s.role == Role::Both) {
+        if set.len() < 2 {
+            continue;
+        }
+        if !set.iter().any(|s| s.role == Role::Both) {
+            let (size, files) = (set[0].marker.size, set.iter().map(|s| s.id).collect());
+            scanner.leave_set(files, size, NotModelled::NoDestination, Compared::Size);
             continue;
         }
         for group in scanner.survey(set) {
             let scanned = scanner.fingerprint(group);
-            for class in scanner.nominate(scanned) {
-                classes.extend(scanner.confirm(class));
-            }
+            nominated.extend(scanner.nominate(scanned));
         }
     }
+
+    // Passes 5 and 6.
+    let block = u64::from(fs.sectorsize);
+    let mut builder = model::Builder::new(&inventory, block, nominated.iter().flatten());
+    let mut unconfirmed = Unconfirmed::default();
+    let classes = if scanner.cancelled || scanner.confirm_key.is_none() {
+        nominated
+    } else {
+        let provisional = builder.build(&nominated, &cached.rejections);
+        let (viable, skipped, explained) = triage(provisional, nominated);
+        scanner.stats.unconfirmed_classes = skipped as u64;
+        unconfirmed = explained;
+        let mut confirmed = Vec::new();
+        for class in viable {
+            confirmed.extend(scanner.confirm(class));
+        }
+        confirmed
+    };
     let Scanner {
         fingerprints,
+        confirmed,
         mut diagnostics,
         unmodelled,
-        mut stats,
-        confirm_key,
+        stats,
         cancelled,
         ..
     } = scanner;
 
-    let block = u64::from(fs.sectorsize);
     // A cancelled scan models nothing: its classes are a partial view.
     let classes = if cancelled { Vec::new() } else { classes };
-    let built = model::build(classes, &inventory, block);
-    diagnostics.extend(built.diagnostics);
-    stats.census_not_taken = built.census_not_taken;
+    let built = builder.build(&classes, &cached.rejections);
+    for (alloc, gap) in builder.census_gaps() {
+        diagnostics.push(Diagnostic::Census { alloc, gap });
+    }
+    let stats = Stats {
+        census_not_taken: built.census_not_taken,
+        ..stats
+    };
     Ok(Scan {
         model: built.model,
         files: built.files,
@@ -479,12 +594,67 @@ pub fn scan_with(
         },
         inventory,
         fingerprints,
+        confirmed,
         walk_diagnostics,
         diagnostics,
         unmodelled,
+        unconfirmed,
         stats,
         cancelled,
     })
+}
+
+/// Splits nominated classes into those worth confirming and those that
+/// can retire nothing even if equal, by the provisional plan of
+/// `provisional` (their model). Returns the former, the number of the
+/// latter, and the plan's account of the latter's allocations.
+///
+/// A class is left unconfirmed only if every allocation its members
+/// reference is pinned for reasons no choice of sources changes: a
+/// source-only or preallocated reference, or a census that doesn't account
+/// for all references. Confirmation can split a class, and a split class
+/// gets other hubs and so other pairings, so the provisional plan's
+/// sources (its groups, or `no_source` and `fragmentation`) prove nothing.
+fn triage(
+    provisional: model::Built,
+    nominated: Vec<Vec<Scanned>>,
+) -> (Vec<Vec<Scanned>>, usize, Unconfirmed) {
+    let Ok(plan) = plan::plan(&provisional.model) else {
+        // Not a model the planner takes: confirm everything, as without the
+        // provisional plan, and let the final plan report the error.
+        return (nominated, 0, Unconfirmed::default());
+    };
+    let pinned: HashSet<plan::AllocId> = (plan.unretired.iter())
+        .filter(|u| {
+            matches!(
+                u.obstacle,
+                plan::Obstacle::SourceOnly { .. }
+                    | plan::Obstacle::Prealloc { .. }
+                    | plan::Obstacle::Census(_)
+            )
+        })
+        .map(|u| u.alloc)
+        .collect();
+    let index: HashMap<walk::FileId, plan::FileId> = (provisional.files.iter())
+        .enumerate()
+        .map(|(i, &id)| (id, plan::FileId(i)))
+        .collect();
+    let all_pinned = |class: &Vec<Scanned>| {
+        (class.iter())
+            .flat_map(|s| &provisional.model.files[index[&s.id].0].extents)
+            .all(|e| pinned.contains(&e.alloc))
+    };
+    let (skipped, viable): (Vec<_>, Vec<_>) = nominated.into_iter().partition(all_pinned);
+    let left: HashSet<walk::FileId> = skipped.iter().flatten().map(|s| s.id).collect();
+    let unretired = (plan.unretired.into_iter())
+        .filter(|u| (u.files.iter()).all(|f| left.contains(&provisional.files[f.0])))
+        .collect();
+    let unconfirmed = Unconfirmed {
+        files: provisional.files,
+        allocations: provisional.allocations,
+        unretired,
+    };
+    (viable, skipped.len(), unconfirmed)
 }
 
 /// An admitted file that may take part, as the walk saw it.
@@ -518,9 +688,33 @@ struct Scanned {
     layout: Layout,
 }
 
+/// What [`Scanner::keep`] looks at in a member of a group or class.
+struct Member<'a> {
+    id: walk::FileId,
+    role: Role,
+    destination: bool,
+    layout: &'a Layout,
+}
+
+impl Surveyed {
+    fn member(&self) -> Member<'_> {
+        Member {
+            id: self.id,
+            role: self.role,
+            destination: self.destination,
+            layout: &self.layout,
+        }
+    }
+}
+
 impl Scanned {
-    fn member(&self) -> (walk::FileId, bool, &Layout) {
-        (self.id, self.destination, &self.layout)
+    fn member(&self) -> Member<'_> {
+        Member {
+            id: self.id,
+            role: self.role,
+            destination: self.destination,
+            layout: &self.layout,
+        }
     }
 }
 
@@ -540,14 +734,14 @@ enum Verdict {
     NoDestination,
 }
 
-fn verdict<'a>(members: impl IntoIterator<Item = (bool, &'a Layout)>, nodatasum: bool) -> Verdict {
+fn verdict<'a>(members: impl IntoIterator<Item = Member<'a>>, nodatasum: bool) -> Verdict {
     let mut count = 0;
     let mut destination = false;
     let mut keys = Vec::new();
-    for (is_destination, layout) in members {
+    for m in members {
         count += 1;
-        destination |= is_destination;
-        keys.push(layout.sharing_key(nodatasum));
+        destination |= m.destination;
+        keys.push(m.layout.sharing_key(nodatasum));
     }
     if count < 2 {
         Verdict::Single
@@ -568,10 +762,12 @@ struct Scanner<'a> {
     observer: &'a mut dyn Observer,
     /// Set once the observer cancels; every pass then stops.
     cancelled: bool,
+    cached: &'a Cached,
     unmodelled: Vec<Unmodelled>,
     /// Present when the csum is weak: classes are confirmed by reading.
-    confirm_key: Option<confirm::Key>,
+    confirm_key: Option<ConfirmKey>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
+    confirmed: Vec<(walk::FileId, Digest)>,
     diagnostics: Vec<Diagnostic>,
     stats: Stats,
 }
@@ -595,29 +791,59 @@ impl Scanner<'_> {
         self.cancelled
     }
 
-    /// Keeps the members of `group` worth going on with, recording equal
-    /// ones left out. `equal` says whether the members are known to be
-    /// equal (fingerprinted); before that, only identical extents tell.
+    /// The cached fingerprint of admitted file `id`, if any.
+    fn cached(&self, id: walk::FileId) -> Option<&FileFingerprint> {
+        self.cached.files.get(&self.inventory.file(id).identity)
+    }
+
+    fn leave_set(
+        &mut self,
+        files: Vec<walk::FileId>,
+        size: u64,
+        why: NotModelled,
+        compared: Compared,
+    ) {
+        self.unmodelled.push(Unmodelled {
+            files,
+            size,
+            why,
+            compared,
+        });
+    }
+
+    /// Keeps the members of `group` worth going on with, recording the
+    /// others with what they are known to have in common: `compared`, or
+    /// [`Compared::Extents`] if they all reference the same extents.
     fn keep<T>(
         &mut self,
         group: Vec<T>,
-        equal: bool,
-        member: impl Fn(&T) -> (walk::FileId, bool, &Layout),
+        compared: Compared,
+        member: impl Fn(&T) -> Member<'_>,
         size: u64,
         nodatasum: bool,
     ) -> Option<Vec<T>> {
-        let why = match verdict(group.iter().map(|m| (member(m).1, member(m).2)), nodatasum) {
+        let (why, compared) = match verdict(group.iter().map(&member), nodatasum) {
             Verdict::Worth => return Some(group),
             Verdict::Single => return None,
-            Verdict::AlreadyShared => NotModelled::AlreadyShared,
-            Verdict::NoDestination if equal => NotModelled::NoDestination,
-            Verdict::NoDestination => return None,
+            Verdict::AlreadyShared => (NotModelled::AlreadyShared, Compared::Extents),
+            Verdict::NoDestination => {
+                // Unprivileged, a file that may be a destination by its role
+                // may still not be one: its data shows as shared (or
+                // preallocated). Shared is the cause only if it is every
+                // such file's.
+                let mut eligible = (group.iter().map(&member)).filter(|m| m.role == Role::Both);
+                let shared = eligible.next().is_some_and(|first| first.layout.shared)
+                    && eligible.all(|m| m.layout.shared);
+                let why = if shared {
+                    NotModelled::Shared
+                } else {
+                    NotModelled::NoDestination
+                };
+                (why, compared)
+            }
         };
-        self.unmodelled.push(Unmodelled {
-            files: group.iter().map(|m| member(m).0).collect(),
-            size,
-            why,
-        });
+        let files = group.iter().map(|m| member(m).id).collect();
+        self.leave_set(files, size, why, compared);
         None
     }
 
@@ -628,13 +854,16 @@ impl Scanner<'_> {
             let key = (s.compat, s.fingerprint.digest);
             classes.entry(key).or_default().push(s);
         }
+        // Equal block hashes mean equal content only for a strong csum; weak
+        // ones are confirmed later.
+        let compared = match self.confirm_key {
+            Some(_) => Compared::Unconfirmed,
+            None => Compared::Csum,
+        };
         (classes.into_values())
             .filter_map(|c| {
                 let (size, nodatasum) = (c[0].fingerprint.marker.size, c[0].compat.nodatasum);
-                // Equal block hashes mean equal content only for a strong
-                // csum; weak ones are confirmed first.
-                let equal = self.confirm_key.is_none();
-                self.keep(c, equal, Scanned::member, size, nodatasum)
+                self.keep(c, compared, Scanned::member, size, nodatasum)
             })
             .collect()
     }
@@ -662,13 +891,7 @@ impl Scanner<'_> {
         (groups.into_values())
             .filter_map(|g| {
                 let (size, nodatasum) = (g[0].marker.size, g[0].compat.nodatasum);
-                self.keep(
-                    g,
-                    false,
-                    |s| (s.id, s.destination, &s.layout),
-                    size,
-                    nodatasum,
-                )
+                self.keep(g, Compared::Size, Surveyed::member, size, nodatasum)
             })
             .collect()
     }
@@ -743,17 +966,36 @@ impl Scanner<'_> {
     }
 
     /// The fingerprint of `s`, whose marker must not have changed since the
-    /// survey (which read its layout) until after its hashes are read.
+    /// survey (which read its layout) until after its hashes are read. A
+    /// cached fingerprint for the survey's marker is that file's
+    /// fingerprint as of the same content, so it is used without reading.
     fn fingerprint_one(
         &mut self,
         s: &Surveyed,
         by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
     ) -> Result<Fingerprint, Problem> {
+        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
+        let fingerprint = Fingerprint {
+            marker: s.marker,
+            nodatasum: s.compat.nodatasum,
+            digest: Digest([0; 32]),
+        };
+        // Opened, and the marker checked, after the survey read the layout:
+        // the layout is the file's as of this marker, cached digest or not.
         let fd = self.reopen_unchanged(s.id, s.marker)?;
         let fd = fd.as_fd();
+        let hit = self.cached(s.id).map(|c| c.fingerprint);
+        if let Some(hit) =
+            hit.filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum))
+        {
+            self.stats.fingerprint_cache_hits += 1;
+            if let Some(key) = reuse_key {
+                by_layout.entry(key.to_vec()).or_insert(hit.digest);
+            }
+            return Ok(hit);
+        }
         // Discovery reads shouldn't push useful pages out of the cache.
         rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
-        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
         let digest = match reuse_key.and_then(|key| by_layout.get(key)) {
             Some(&digest) => {
                 self.stats.layout_shortcuts += 1;
@@ -781,21 +1023,20 @@ impl Scanner<'_> {
             by_layout.entry(key.to_vec()).or_insert(digest);
         }
         Ok(Fingerprint {
-            marker: s.marker,
-            nodatasum: s.compat.nodatasum,
             digest,
+            ..fingerprint
         })
     }
 
-    /// Splits a nominated class by its members' content, if the csum is
-    /// weak. The planner treats a class as a star around its *hub*, the
-    /// member with the most written data (first in walk order on ties): its
-    /// destinations take data only from the hub, and the hub, if it may be a
-    /// destination, from any member. So only the hub and the possible
-    /// destinations are read, or every member if the hub is a possible
-    /// destination; the rest are left out of the class unread.
+    /// Splits a nominated class by its members' content. The planner treats
+    /// a class as a star around its *hub*, the member with the most written
+    /// data (first in walk order on ties): its destinations take data only
+    /// from the hub, and the hub, if it may be a destination, from any
+    /// member. So only the hub and the possible destinations are read, or
+    /// every member if the hub is a possible destination; the rest are left
+    /// out of the class unread.
     fn confirm(&mut self, class: Vec<Scanned>) -> Vec<Vec<Scanned>> {
-        let Some(key) = self.confirm_key.take() else {
+        let Some(key) = self.confirm_key else {
             return vec![class];
         };
         let end = class[0]
@@ -821,33 +1062,51 @@ impl Scanner<'_> {
             let confirmed = self.confirm_one(&s, &key, &mut by_layout);
             self.observer.progress(Phase::Confirm, &self.stats);
             match confirmed {
-                Ok(digest) => by_content.entry(digest).or_default().push(s),
+                Ok(digest) => {
+                    if self.cached.confirm_key.is_some() {
+                        self.confirmed.push((s.id, digest));
+                    }
+                    by_content.entry(digest).or_default().push(s);
+                }
                 Err(problem) => self.leave_out(s.id, problem),
             }
         }
-        self.confirm_key = Some(key);
         if self.cancelled {
             return Vec::new();
         }
         (by_content.into_values())
             .filter_map(|c| {
                 let (size, nodatasum) = (c[0].fingerprint.marker.size, c[0].compat.nodatasum);
-                self.keep(c, true, Scanned::member, size, nodatasum)
+                self.keep(c, Compared::Confirmed, Scanned::member, size, nodatasum)
             })
             .collect()
     }
 
+    /// The confirmation digest of `s`: cached under the cache's key for its
+    /// fingerprint, or read with its marker unchanged throughout.
     fn confirm_one(
         &mut self,
         s: &Scanned,
-        key: &confirm::Key,
+        key: &ConfirmKey,
         by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
     ) -> Result<Digest, Problem> {
+        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
         self.hook(Stage::Confirm, s.id);
         let marker = s.fingerprint.marker;
         let fd = self.reopen_unchanged(s.id, marker)?;
         let fd = fd.as_fd();
-        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
+        let hit = (self.cached.confirm_key.as_ref() == Some(key))
+            .then(|| self.cached(s.id))
+            .flatten()
+            .filter(|c| c.fingerprint == s.fingerprint)
+            .and_then(|c| c.confirmed);
+        if let Some(digest) = hit {
+            self.stats.confirm_cache_hits += 1;
+            if let Some(k) = reuse_key {
+                by_layout.entry(k.to_vec()).or_insert(digest);
+            }
+            return Ok(digest);
+        }
         if let Some(&digest) = reuse_key.and_then(|k| by_layout.get(k)) {
             self.stats.confirm_shortcuts += 1;
             return Ok(digest);

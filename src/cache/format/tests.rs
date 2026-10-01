@@ -23,6 +23,7 @@ fn example() -> Data {
         },
     };
     Data {
+        confirm_key: ConfirmKey([0x42; 32]),
         fingerprints: vec![Seen {
             last_seen: NOW,
             value: FileFingerprint {
@@ -32,6 +33,7 @@ fn example() -> Data {
                     nodatasum: true,
                     digest: Digest([0xab; 32]),
                 },
+                confirmed: Some(Digest([0xcd; 32])),
             },
         }],
         rejections: vec![Seen {
@@ -69,30 +71,53 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 357);
+    assert_eq!(bytes.len(), 422);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
     assert_eq!(&bytes[16..24], &[1, 0, 0, 0, 2, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID);
-    assert_eq!(&bytes[40..48], &357u64.to_le_bytes());
-    // One 93-byte fingerprint: explicit identity and signed timestamp bytes.
-    assert_eq!(&bytes[48..56], &[1, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[56..64], &93u64.to_le_bytes());
-    assert_eq!(&bytes[64..72], &1u64.to_le_bytes());
-    assert_eq!(&bytes[80..88], &256u64.to_le_bytes());
-    assert_eq!(&bytes[96..100], &13u32.to_le_bytes());
-    assert_eq!(&bytes[108..116], &(-123i64).to_le_bytes());
-    assert_eq!(bytes[132], 1);
-    assert_eq!(&bytes[133..165], &[0xab; 32]);
-    assert_eq!(&bytes[165..173], &[2, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[173..181], &136u64.to_le_bytes());
+    assert_eq!(&bytes[40..48], &422u64.to_le_bytes());
+    assert_eq!(&bytes[48..80], &[0x42; 32]);
+    // One 126-byte fingerprint: explicit identity and signed timestamp bytes.
+    assert_eq!(&bytes[80..88], &[1, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[88..96], &126u64.to_le_bytes());
+    assert_eq!(&bytes[96..104], &1u64.to_le_bytes());
+    assert_eq!(&bytes[112..120], &256u64.to_le_bytes());
+    assert_eq!(&bytes[128..132], &13u32.to_le_bytes());
+    assert_eq!(&bytes[140..148], &(-123i64).to_le_bytes());
+    assert_eq!(bytes[164], 1);
+    assert_eq!(&bytes[165..197], &[0xab; 32]);
+    assert_eq!(bytes[197], 1);
+    assert_eq!(&bytes[198..230], &[0xcd; 32]);
+    assert_eq!(&bytes[230..238], &[2, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[238..246], &136u64.to_le_bytes());
+}
+
+#[test]
+fn cache_unconfirmed_fingerprints_have_a_zero_digest() {
+    let mut data = example();
+    data.fingerprints[0].value.confirmed = None;
+    let bytes = encoded(&data);
+    assert_eq!(bytes[197], 0);
+    assert_eq!(&bytes[198..230], &[0; 32]);
+    assert_eq!(decode(&bytes, FSID), Ok(data));
+    // A digest without the flag is not canonical.
+    assert!(matches!(
+        decode(&change(&bytes, 198, &[1]), FSID),
+        Err(Invalid::Corrupt(_))
+    ));
 }
 
 #[test]
 fn cache_empty_format_and_expiry() {
-    let empty = encoded(&Data::default());
-    assert_eq!(empty.len(), 128);
-    assert_eq!(decode(&empty, FSID).unwrap(), Data::default());
+    let empty_data = Data {
+        fingerprints: Vec::new(),
+        rejections: Vec::new(),
+        ..example()
+    };
+    let empty = encoded(&empty_data);
+    assert_eq!(empty.len(), 160);
+    assert_eq!(decode(&empty, FSID).unwrap(), empty_data);
     let mut data = example();
     let entry = data.fingerprints[0];
     let rejection = data.rejections[0];
@@ -164,14 +189,15 @@ fn cache_rejects_resealed_bad_framing_and_values() {
     for (offset, value) in [
         (20, u32::MAX.to_le_bytes().to_vec()),          // section count
         (40, u64::MAX.to_le_bytes().to_vec()),          // file size
-        (56, u64::MAX.to_le_bytes().to_vec()),          // payload size
-        (64, u64::MAX.to_le_bytes().to_vec()),          // record count
-        (116, 1_000_000_000u32.to_le_bytes().to_vec()), // mtime nsec
-        (128, u32::MAX.to_le_bytes().to_vec()),         // ctime nsec
-        (132, vec![2]),                                 // boolean
-        (165, 1u32.to_le_bytes().to_vec()),             // duplicate section
-        (317, 0u64.to_le_bytes().to_vec()),             // empty rejection
-        (317, u64::MAX.to_le_bytes().to_vec()),         // overflowing rejection
+        (88, u64::MAX.to_le_bytes().to_vec()),          // payload size
+        (96, u64::MAX.to_le_bytes().to_vec()),          // record count
+        (148, 1_000_000_000u32.to_le_bytes().to_vec()), // mtime nsec
+        (160, u32::MAX.to_le_bytes().to_vec()),         // ctime nsec
+        (164, vec![2]),                                 // boolean
+        (197, vec![2]),                                 // confirmed boolean
+        (230, 1u32.to_le_bytes().to_vec()),             // duplicate section
+        (382, 0u64.to_le_bytes().to_vec()),             // empty rejection
+        (382, u64::MAX.to_le_bytes().to_vec()),         // overflowing rejection
     ] {
         assert!(
             matches!(
@@ -191,14 +217,14 @@ fn cache_unknown_versions_sections_and_filesystems() {
         Err(Invalid::Version(2))
     );
     assert_eq!(
-        decode(&change(&bytes, 48, &3u32.to_le_bytes()), FSID),
+        decode(&change(&bytes, 80, &3u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
             kind: 3,
             version: 1
         })
     );
     assert_eq!(
-        decode(&change(&bytes, 52, &2u32.to_le_bytes()), FSID),
+        decode(&change(&bytes, 84, &2u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
             kind: 1,
             version: 2
@@ -277,7 +303,7 @@ fn cache_capacity_evicts_oldest_across_record_types() {
         SaveReport::default()
     );
     assert_eq!(prepare(&mut data, NOW, OVERHEAD).evicted, 2);
-    assert_eq!(data, Data::default());
+    assert!(data.fingerprints.is_empty() && data.rejections.is_empty());
 }
 
 #[test]

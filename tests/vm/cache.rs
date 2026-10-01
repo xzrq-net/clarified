@@ -14,7 +14,7 @@ use clarified::cache::{
     Cache, Data, Error, FileFingerprint, Invalid, LoadStatus, MAX_AGE, MAX_FILE_BYTES, Seen,
 };
 use clarified::lock::LockError;
-use clarified::scan::{ContentMarker, Digest, Fingerprint};
+use clarified::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
 use clarified::sys::{self, FsInfo, Timestamp};
 use clarified::walk::Identity;
 
@@ -238,6 +238,7 @@ fn data() -> Data {
         .parse()
         .unwrap();
     Data {
+        confirm_key: ConfirmKey([3; 32]),
         fingerprints: vec![Seen {
             last_seen: now,
             value: FileFingerprint {
@@ -247,6 +248,7 @@ fn data() -> Data {
                     nodatasum: false,
                     digest: Digest([7; 32]),
                 },
+                confirmed: Some(Digest([6; 32])),
             },
         }],
         rejections: vec![Seen {
@@ -429,7 +431,7 @@ fn preserve(info: &FsInfo) {
             cache.load_status(),
             &LoadStatus::Ignored(Invalid::WrongMagic)
         );
-        assert_eq!(cache.data, Data::default());
+        assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
         cache.data = data();
         assert!(matches!(cache.save(), Err(Error::Preserve { .. })));
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -441,7 +443,7 @@ fn preserve(info: &FsInfo) {
     let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
-    for (offset, value) in [(16, 2u32), (48, 3), (52, 2)] {
+    for (offset, value) in [(16, 2u32), (80, 3), (84, 2)] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);
@@ -496,7 +498,7 @@ fn corruption(info: &FsInfo) {
         cache.load_status(),
         LoadStatus::Ignored(Invalid::Corrupt(_))
     ));
-    assert_eq!(cache.data, Data::default());
+    assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
     cache.data = data();
     let _ = cache.save().unwrap();
     drop(cache);

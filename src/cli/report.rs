@@ -8,10 +8,10 @@ use clarified::apply::{
     Retirement as Observed, Stop,
 };
 use clarified::events::{
-    Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, Candidate, Completeness,
-    Completion, Diagnostic, DiagnosticKind, Estimate, Event, EventPath, Evidence, File, FileRange,
-    Identity, Interruption, ObservedBytes, Operation, Outcome, Phase, Progress, ReasonCode,
-    Retirement, RunFinished, Severity, Subvolume, Totals, Unretired,
+    Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
+    Completeness, Completion, Diagnostic, DiagnosticKind, Equality, Estimate, Event, EventPath,
+    Evidence, File, FileRange, Identity, Interruption, ObservedBytes, Operation, Outcome, Phase,
+    Progress, ReasonCode, Retirement, RunFinished, Severity, Subvolume, Totals, Unretired,
 };
 use clarified::plan::{self, Obstacle, Plan, Shortfall};
 use clarified::scan::{self, AllocIdentity, CensusGap, Scan};
@@ -124,6 +124,7 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
     match reason {
         Reason::Excluded => ReasonCode::Excluded,
         Reason::Swapfile => ReasonCode::Swapfile,
+        Reason::Cache => ReasonCode::CacheFile,
         Reason::Nocow => ReasonCode::Nocow,
         Reason::Unreadable => ReasonCode::Unreadable,
         Reason::Unclassified => ReasonCode::Unclassified,
@@ -179,6 +180,7 @@ fn neither(
     let (severity, message) = match reason {
         Reason::Excluded => (Severity::Info, "excluded"),
         Reason::Swapfile => (Severity::Info, "active swapfile"),
+        Reason::Cache => (Severity::Info, "clarified's own cache or lock file"),
         Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
         Reason::Unreadable => (Severity::Warning, "not readable"),
         Reason::Unclassified => (Severity::Warning, "could not be classified"),
@@ -242,7 +244,7 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
                 CensusGap::Error(errno) => Some(errno),
                 _ => None,
             };
-            let at = match scan.allocations[alloc.0] {
+            let at = match alloc {
                 AllocIdentity::Extent {
                     disk_bytenr,
                     disk_num_bytes,
@@ -325,80 +327,64 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
         bytes_read: stats
             .fingerprint_bytes_read
             .saturating_add(stats.confirm_bytes_read),
-        cache_hits: 0,
+        cache_hits: stats
+            .fingerprint_cache_hits
+            .saturating_add(stats.confirm_cache_hits),
     }
 }
 
 /// Equal data the plan leaves duplicated: the planner's unretired
-/// allocations, then the equal files the scan left out of the model.
+/// allocations, those of classes left unconfirmed as the provisional plan
+/// explained them, then the sets the scan left out of the model.
 pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
-    let root = scan.inventory.scope().mode().is_root();
-    let policy = scan.inventory.policy();
+    let planned = match scan.evidence {
+        scan::Evidence::Csum => Equality::Csum,
+        scan::Evidence::Confirmed => Equality::Confirmed,
+    };
     let mut out = Vec::new();
     for u in &plan.unretired {
-        let blamed = |file: plan::FileId| Some(model_file(scan, file));
-        let (reason, detail, blocker) = match u.obstacle {
-            Obstacle::SourceOnly { file } => {
-                let record = scan.inventory.file(scan.files[file.0]);
-                let why = limiting(record.reasons, policy).map(reason_code);
-                (ReasonCode::SourceOnly, why, blamed(file))
-            }
-            Obstacle::Prealloc { file } => (ReasonCode::Preallocated, None, blamed(file)),
-            // Unprivileged, an unknown census means FIEMAP showed sharing
-            // (scan's model) with something unknown, possibly the very
-            // copies listed: separate copies aren't established.
-            Obstacle::Census(Shortfall::Unknown) if !root => (ReasonCode::Shared, None, None),
-            Obstacle::Census(Shortfall::Outside | Shortfall::Shared) => {
-                (ReasonCode::ReferencedElsewhere, None, None)
-            }
-            Obstacle::Census(Shortfall::Unknown | Shortfall::Mismatch) => {
-                (ReasonCode::CensusUnknown, None, None)
-            }
-            Obstacle::Census(Shortfall::Malformed) => (ReasonCode::Error, None, None),
-            Obstacle::NoSource => (ReasonCode::NoSource, None, None),
-            Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
-        };
-        let allocation = match scan.allocations[u.alloc.0] {
-            AllocIdentity::Extent {
-                disk_bytenr,
-                disk_num_bytes,
-                generation: Some(generation),
-            } => Some(Allocation {
-                disk_bytenr,
-                disk_num_bytes,
-                generation,
-            }),
-            _ => None,
-        };
-        let bytes = match &allocation {
-            Some(a) => Estimate {
-                bytes: a.disk_num_bytes,
-                basis: ByteBasis::Allocation,
-            },
-            None => Estimate {
-                bytes: u.logical_bytes,
-                basis: ByteBasis::Logical,
-            },
-        };
-        out.push(Unretired {
-            reason,
-            detail,
-            allocation,
-            bytes,
-            files: u.files.iter().map(|&f| model_file(scan, f)).collect(),
-            blocker,
-        });
+        out.push(planned_unretired(
+            scan,
+            &scan.files,
+            &scan.allocations,
+            u,
+            planned,
+        ));
+    }
+    let unconfirmed = &scan.unconfirmed;
+    for u in &unconfirmed.unretired {
+        let (files, allocations) = (&unconfirmed.files, &unconfirmed.allocations);
+        out.push(planned_unretired(
+            scan,
+            files,
+            allocations,
+            u,
+            Equality::Unconfirmed,
+        ));
     }
     for u in &scan.unmodelled {
+        let equality = match u.compared {
+            scan::Compared::Extents => Equality::Extents,
+            scan::Compared::Csum => Equality::Csum,
+            scan::Compared::Unconfirmed => Equality::Unconfirmed,
+            scan::Compared::Confirmed => Equality::Confirmed,
+            scan::Compared::Size => Equality::SizeOnly,
+        };
         let reason = match u.why {
             scan::NotModelled::AlreadyShared => ReasonCode::AlreadyShared,
-            scan::NotModelled::NoDestination => ReasonCode::NoDestination,
+            // `shared` names one file's data in the plan's records; a set
+            // is more specific only where nothing else was compared.
+            scan::NotModelled::Shared if equality == Equality::SizeOnly => ReasonCode::Shared,
+            scan::NotModelled::Shared | scan::NotModelled::NoDestination => {
+                ReasonCode::NoDestination
+            }
         };
-        // The duplicate bytes: all but one copy.
+        // The duplicate bytes (if equal): all but one copy.
         let copies = u.files.len() as u64 - 1;
         out.push(Unretired {
             reason,
             detail: None,
+            equality,
             allocation: None,
             bytes: Estimate {
                 bytes: u.size.saturating_mul(copies),
@@ -409,6 +395,72 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
         });
     }
     out
+}
+
+/// A planner's unretired allocation; `files` and `allocations` map the
+/// indices of the model it was planned from.
+fn planned_unretired(
+    scan: &Scan,
+    files: &[walk::FileId],
+    allocations: &[AllocIdentity],
+    u: &plan::Unretired,
+    equality: Equality,
+) -> Unretired {
+    let root = scan.inventory.scope().mode().is_root();
+    let policy = scan.inventory.policy();
+    let file = |f: plan::FileId| walk_file(scan, files[f.0]);
+    let (reason, detail, blocker) = match u.obstacle {
+        Obstacle::SourceOnly { file: f } => {
+            let record = scan.inventory.file(files[f.0]);
+            let why = limiting(record.reasons, policy).map(reason_code);
+            (ReasonCode::SourceOnly, why, Some(file(f)))
+        }
+        Obstacle::Prealloc { file: f } => (ReasonCode::Preallocated, None, Some(file(f))),
+        // Unprivileged, an unknown census means FIEMAP showed sharing
+        // (scan's model) with something unknown, possibly the very copies
+        // listed: separate copies aren't established.
+        Obstacle::Census(Shortfall::Unknown) if !root => (ReasonCode::Shared, None, None),
+        Obstacle::Census(Shortfall::Outside | Shortfall::Shared) => {
+            (ReasonCode::ReferencedElsewhere, None, None)
+        }
+        Obstacle::Census(Shortfall::Unknown | Shortfall::Mismatch) => {
+            (ReasonCode::CensusUnknown, None, None)
+        }
+        Obstacle::Census(Shortfall::Malformed) => (ReasonCode::Error, None, None),
+        Obstacle::NoSource => (ReasonCode::NoSource, None, None),
+        Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
+    };
+    let allocation = match allocations[u.alloc.0] {
+        AllocIdentity::Extent {
+            disk_bytenr,
+            disk_num_bytes,
+            generation: Some(generation),
+        } => Some(Allocation {
+            disk_bytenr,
+            disk_num_bytes,
+            generation,
+        }),
+        _ => None,
+    };
+    let bytes = match &allocation {
+        Some(a) => Estimate {
+            bytes: a.disk_num_bytes,
+            basis: ByteBasis::Allocation,
+        },
+        None => Estimate {
+            bytes: u.logical_bytes,
+            basis: ByteBasis::Logical,
+        },
+    };
+    Unretired {
+        reason,
+        detail,
+        equality,
+        allocation,
+        bytes,
+        files: u.files.iter().map(|&f| file(f)).collect(),
+        blocker,
+    }
 }
 
 /// Group `g` of the plan's id in the stream.
@@ -740,6 +792,7 @@ impl Tally {
         coverage: Completeness,
         completion: Completion,
         signal: Option<u64>,
+        cache: CacheSave,
     ) -> RunFinished {
         let retired_bytes = if !apply {
             ObservedBytes::NotApplicable {
@@ -801,6 +854,7 @@ impl Tally {
             },
             reason_counts: self.reason_counts.clone(),
             interruption,
+            cache,
         }
     }
 }
@@ -955,7 +1009,14 @@ mod tests {
                 .emit(event)
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
         }
-        let finished = tally.finish(true, root, Completeness::Complete, completion, Some(2));
+        let finished = tally.finish(
+            true,
+            root,
+            Completeness::Complete,
+            completion,
+            Some(2),
+            CacheSave::Unused,
+        );
         (jsonl.emit(&Event::RunFinished(finished.clone())))
             .unwrap_or_else(|e| panic!("{e}: {finished:?}"));
         (action, finished)

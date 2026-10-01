@@ -44,6 +44,8 @@ impl<W: Write> Jsonl<W> {
 pub(super) struct Session {
     pub poisoned: bool,
     start: Option<(Intent, Mode)>,
+    /// `run_started` reported a usable cache.
+    cache_ready: bool,
     finished: bool,
     applying: bool,
     // Retain IDs even after completion to reject duplicates. Pending groups
@@ -127,6 +129,7 @@ impl Session {
                 )?;
             }
             self.start = Some((start.intent, start.mode));
+            self.cache_ready = matches!(start.cache, Cache::Ready { .. });
             return Ok(());
         }
         let (intent, mode) = self.start.ok_or_else(|| {
@@ -157,6 +160,20 @@ impl Session {
                     unretired.detail.is_none() || unretired.reason == ReasonCode::SourceOnly,
                     "only source_only has a detail",
                 )?;
+                require(
+                    (unretired.equality == Equality::Extents)
+                        == (unretired.reason == ReasonCode::AlreadyShared),
+                    "exactly the already shared are equal by extents",
+                )?;
+                if unretired.equality == Equality::SizeOnly {
+                    require(
+                        matches!(
+                            unretired.reason,
+                            ReasonCode::NoDestination | ReasonCode::Shared
+                        ) && unretired.allocation.is_none(),
+                        "only sets without a destination go uncompared",
+                    )?;
+                }
                 match &unretired.allocation {
                     Some(allocation) => {
                         require(mode == Mode::Root, "allocation identity needs root mode")?;
@@ -404,6 +421,10 @@ impl Session {
                 require(
                     (finish.completion == Completion::Interrupted) == finish.interruption.is_some(),
                     "interruption disagrees with completion",
+                )?;
+                require(
+                    self.cache_ready != matches!(finish.cache, CacheSave::Unused),
+                    "cache outcome disagrees with run_started",
                 )?;
                 require(
                     totals.candidate_bytes == self.candidate_bytes,

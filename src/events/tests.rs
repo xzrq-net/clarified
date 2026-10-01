@@ -146,6 +146,12 @@ fn finished() -> RunFinished {
         },
         reason_counts: BTreeMap::from([(ReasonCode::Symlink, 1)]),
         interruption: None,
+        cache: CacheSave::Saved {
+            entries: 14,
+            expired: 0,
+            invalid: 0,
+            evicted: 0,
+        },
     }
 }
 
@@ -1313,6 +1319,7 @@ fn unretired_example() -> Unretired {
     Unretired {
         reason: ReasonCode::SourceOnly,
         detail: Some(ReasonCode::ReadonlySubvolume),
+        equality: Equality::Confirmed,
         allocation: Some(Allocation {
             disk_bytenr: 2_097_152,
             disk_num_bytes: 131_072,
@@ -1344,6 +1351,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     let shared = Unretired {
         reason: ReasonCode::AlreadyShared,
         detail: None,
+        equality: Equality::Extents,
         allocation: None,
         bytes: Estimate {
             bytes: 4096,
@@ -1363,31 +1371,74 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         pending_retired_bytes: 0,
         groups_failed: 0,
     };
+    finish.cache = CacheSave::Saved {
+        entries: 14,
+        expired: 1,
+        invalid: 0,
+        evicted: 2,
+    };
     let mut start = started();
     start.intent = Intent::ReportOnly;
+    let mut unconfirmed = unretired_example();
+    unconfirmed.equality = Equality::Unconfirmed;
+    unconfirmed.allocation.as_mut().unwrap().disk_bytenr = 3 << 20;
+    let mut uncompared = shared.clone();
+    uncompared.reason = ReasonCode::NoDestination;
+    uncompared.equality = Equality::SizeOnly;
     let events = [
         Event::RunStarted(start),
+        Event::Unretired(uncompared),
         Event::Unretired(unretired_example()),
         Event::Unretired(shared),
+        Event::Unretired(unconfirmed),
         Event::RunFinished(finish),
     ];
     let (out, _) = human_output(&events, false);
-    assert!(out.ends_with(concat!(
-        "plan: nothing to dedupe\n",
-        "not retired, though equal data exists:\n",
-        "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
-        "  4 KiB in 1 set of equal files: already shared\n",
-    )), "{out}");
-    let (out, _) = human_output(&events, true);
-    assert!(out.contains(concat!(
-        "    /data/vm/a, /data/.snapshots/base/a  128 KiB, because of /data/.snapshots/base/a\n",
-        "  4 KiB in 1 set of equal files: already shared\n",
-        "    /data/vm/a, /data/.snapshots/base/a  4 KiB\n",
-    )), "{out}");
-    let json = json_output(&events);
     assert!(
-        json.contains(r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume""#)
+        out.ends_with(concat!(
+            "plan: nothing to dedupe\n",
+            "not retired, though equal data exists:\n",
+            "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
+            "not retired; checksums match, but nothing could be retired, so contents were not compared:\n",
+            "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
+            "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
+            "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
+            "cache: 14 entries saved; dropped 1 unseen for 30 days, 2 oldest, to fit 1 GiB\n",
+        )),
+        "{out}"
     );
+    let (out, _) = human_output(&events, true);
+    assert!(
+        out.contains(concat!(
+            "    /data/vm/a, /data/.snapshots/base/a  128 KiB, because of /data/.snapshots/base/a\n",
+            "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
+            "    /data/vm/a, /data/.snapshots/base/a  4 KiB\n",
+            "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
+            "    /data/vm/a, /data/.snapshots/base/a\n",
+        )),
+        "{out}"
+    );
+    let json = json_output(&events);
+    assert!(json.contains(
+        r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume","equality":"confirmed""#
+    ));
+    assert!(json.contains(r#""reason":"no_destination","detail":null,"equality":"size_only""#));
+}
+
+#[test]
+fn cache_outcome_must_match_how_the_cache_began() {
+    let mut events = example();
+    let Event::RunFinished(finish) = events.last_mut().unwrap() else {
+        unreachable!()
+    };
+    finish.cache = CacheSave::Unused;
+    rejected(&events);
+    let mut events = example();
+    let Event::RunStarted(start) = &mut events[0] else {
+        unreachable!()
+    };
+    start.cache = Cache::Disabled;
+    rejected(&events);
 }
 
 #[test]
@@ -1419,6 +1470,14 @@ fn unretired_data_is_checked() {
     let mut empty = unretired_example();
     empty.files.clear();
     rejected(&with(empty));
+    // Equal by extents means already shared, and only that; a set compared
+    // by size alone is not an allocation's shortfall.
+    let mut extents = unretired_example();
+    extents.equality = Equality::Extents;
+    rejected(&with(extents));
+    let mut uncompared = unretired_example();
+    uncompared.equality = Equality::SizeOnly;
+    rejected(&with(uncompared));
     let mut start = started();
     start.mode = Mode::Unprivileged;
     rejected(&[

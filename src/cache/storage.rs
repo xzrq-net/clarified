@@ -90,7 +90,7 @@ impl Cache {
             temp_prefix: format!(".cache-{}-", fs.uuid()),
             status: LoadStatus::Missing,
             files: vec![(lock_pin, lock_key)],
-            data: Data::default(),
+            data: Data::new(),
         };
         cache.check_trust()?;
         cache.remove_stale_temps()?;

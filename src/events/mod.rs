@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 3;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -277,15 +277,17 @@ pub enum ByteBasis {
     Logical,
 }
 
-/// Data with an equal copy elsewhere that the plan leaves duplicated, and
-/// why: one destination-side allocation (root), one file's data
-/// (unprivileged), or a set of equal files left out before planning
-/// (`already_shared`, `no_destination`).
+/// Data with an equal copy elsewhere (or, per `equality`, possibly equal)
+/// that the plan leaves duplicated, and why: one destination-side
+/// allocation (root), one file's data (unprivileged), or a set of files
+/// left out before planning (`already_shared`, `no_destination`, `shared`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Unretired {
     pub reason: ReasonCode,
     /// For `source_only`: what makes `blocker` source-only.
     pub detail: Option<ReasonCode>,
+    /// How far the copies are known to be equal.
+    pub equality: Equality,
     /// The allocation (root mode), or null.
     pub allocation: Option<Allocation>,
     /// Its disk size (`allocation` basis), else the logical bytes of the
@@ -295,6 +297,25 @@ pub struct Unretired {
     pub files: Vec<File>,
     /// The file the reason is about (`source_only`, `preallocated`).
     pub blocker: Option<File>,
+}
+
+/// What establishes that the copies an [`Unretired`] record describes are
+/// equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Equality {
+    /// They reference the same extents (`already_shared`).
+    Extents,
+    /// Equal checksums under a collision-resistant algorithm; not read.
+    Csum,
+    /// Equal checksums under a weak algorithm; not read to confirm, because
+    /// nothing could be retired even if equal.
+    Unconfirmed,
+    /// Equal checksums, then read and compared (keyed BLAKE3).
+    Confirmed,
+    /// Same size (and owner) only; contents never compared, because no
+    /// copy could be a destination.
+    SizeOnly,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -361,6 +382,28 @@ pub struct RunFinished {
     /// Authoritative occurrence counts; includes diagnostics suppressed by -v.
     pub reason_counts: BTreeMap<ReasonCode, u64>,
     pub interruption: Option<Interruption>,
+    /// What became of the cache this run (`run_started` said how it began).
+    pub cache: CacheSave,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CacheSave {
+    /// No cache was in use: disabled, or unavailable at the start.
+    Unused,
+    /// Replaced atomically, holding `entries` records. Before writing,
+    /// `expired` records unseen for 30 days were dropped, `invalid` ones
+    /// (malformed) too, and `evicted` ones, the oldest, to fit 1 GiB.
+    Saved {
+        entries: u64,
+        expired: u64,
+        invalid: u64,
+        evicted: u64,
+    },
+    /// Not saved; the file on disk is as it was, or (if the failure came
+    /// after the replacement) holds this run's records without a durability
+    /// guarantee.
+    Failed { reason: ReasonCode, message: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -462,6 +505,9 @@ reason_codes! {
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
     NoSource => "no_source", Fragmentation => "fragmentation",
     NoDestination => "no_destination", Shared => "shared",
+    CacheFile => "cache_file", CacheLocked => "cache_locked",
+    CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
+    CacheLocation => "cache_location",
 }
 
 #[cfg(test)]

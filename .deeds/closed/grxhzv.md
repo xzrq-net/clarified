@@ -1,5 +1,5 @@
 ---
-blocked-by: [8smqf3]
+blocked-by: [hjgfq6]
 ---
 # M3: Cache
 
@@ -55,3 +55,5 @@ wrong magic and unknown versions remain preserved. `Cache` Debug prints
 counts, never hashes. Save preparation updates in-memory records before I/O;
 on save failure report the error and proceed uncached. docs/design.md's Cache
 section reflects these policies. Pipeline integration is still outstanding.
+
+Closed: Cache wired into walk/scan/apply/cli; schema v3.

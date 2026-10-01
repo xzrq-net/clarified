@@ -40,15 +40,41 @@ pub struct Human<O, E> {
     failed_reasons: BTreeSet<ReasonCode>,
     uncertain_reasons: BTreeSet<ReasonCode>,
     skips: BTreeMap<ReasonCode, u64>,
-    unretired: BTreeMap<(ReasonCode, Option<ReasonCode>), UnretiredSummary>,
+    unretired: BTreeMap<(Section, ReasonCode, Option<ReasonCode>), UnretiredSummary>,
 }
 
-/// Unretired records of one reason; the records themselves only if verbose.
+/// Unretired records of one section and reason; the records themselves
+/// only if verbose.
 #[derive(Default)]
 struct UnretiredSummary {
     count: u64,
     bytes: u64,
+    files: u64,
     records: Vec<Unretired>,
+}
+
+/// Where the plan shows an unretired record: by what is known of equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    /// Equal, and not retired: a shortfall with a reason.
+    Equal,
+    /// Equal checksums, not confirmed: nothing could be retired anyway.
+    Unconfirmed,
+    /// Already sharing their data: nothing to gain.
+    Shared,
+    /// Same size, never compared: nothing could be retired anyway.
+    NotCompared,
+}
+
+impl Section {
+    fn of(equality: Equality) -> Section {
+        match equality {
+            Equality::Csum | Equality::Confirmed => Section::Equal,
+            Equality::Unconfirmed => Section::Unconfirmed,
+            Equality::Extents => Section::Shared,
+            Equality::SizeOnly => Section::NotCompared,
+        }
+    }
 }
 
 impl<O: Write, E: Write> Human<O, E> {
@@ -140,10 +166,12 @@ impl<O: Write, E: Write> Human<O, E> {
                 writeln!(self.stdout)?;
             }
             Event::Unretired(unretired) => {
-                let key = (unretired.reason, unretired.detail);
+                let section = Section::of(unretired.equality);
+                let key = (section, unretired.reason, unretired.detail);
                 let entry = self.unretired.entry(key).or_default();
                 entry.count += 1;
                 entry.bytes = entry.bytes.saturating_add(unretired.bytes.bytes);
+                entry.files = entry.files.saturating_add(unretired.files.len() as u64);
                 if self.options.verbose {
                     entry.records.push(unretired.clone());
                 }
@@ -323,29 +351,66 @@ impl<O: Write, E: Write> Human<O, E> {
     }
 
     /// Why equal data stays duplicated, by reason; each case if verbose.
+    /// Data already shared and sets never compared are not shortfalls, so
+    /// they come after, on lines of their own.
     fn unretired_summary(&mut self) -> io::Result<()> {
-        if self.unretired.is_empty() {
-            return Ok(());
-        }
-        writeln!(self.stdout, "not retired, though equal data exists:")?;
         let mut reasons: Vec<_> = self.unretired.iter().collect();
-        reasons.sort_by_key(|(key, summary)| (std::cmp::Reverse(summary.bytes), **key));
-        for (&(code, detail), summary) in reasons {
+        reasons.sort_by_key(|((section, code, detail), summary)| {
+            (*section, std::cmp::Reverse(summary.bytes), *code, *detail)
+        });
+        let mut heading = None;
+        for (&(section, code, detail), summary) in reasons {
             let n = summary.count;
-            let what = match code {
-                ReasonCode::AlreadyShared | ReasonCode::NoDestination => {
-                    count(n, "set of equal files", "sets of equal files")
-                }
-                _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
-                _ => count(n, "file's data", "files' data"),
-            };
             let why = match (code, detail) {
                 (ReasonCode::SourceOnly, Some(detail)) => {
                     format!("also referenced by source-only files ({})", reason(detail))
                 }
                 _ => reason(code),
             };
-            writeln!(self.stdout, "  {} in {what}: {why}", bytes(summary.bytes))?;
+            // Sets left out before planning, or the plan's allocations.
+            let what = match code {
+                ReasonCode::NoDestination => count(n, "set of equal files", "sets of equal files"),
+                _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
+                _ => count(n, "file's data", "files' data"),
+            };
+            let title = match section {
+                Section::Equal => Some("not retired, though equal data exists:"),
+                Section::Unconfirmed => Some(
+                    "not retired; checksums match, but nothing could be retired, \
+                     so contents were not compared:",
+                ),
+                Section::Shared | Section::NotCompared => None,
+            };
+            if let Some(title) = title
+                && heading != Some(section)
+            {
+                writeln!(self.stdout, "{title}")?;
+                heading = Some(section);
+            }
+            match section {
+                Section::Equal | Section::Unconfirmed => {
+                    writeln!(self.stdout, "  {} in {what}: {why}", bytes(summary.bytes))?
+                }
+                Section::Shared => writeln!(
+                    self.stdout,
+                    "already shared: {} ({} of copies that take no extra space)",
+                    count(n, "set of equal files", "sets of equal files"),
+                    bytes(summary.bytes)
+                )?,
+                Section::NotCompared => writeln!(
+                    self.stdout,
+                    "not compared: {} ({}): {}",
+                    count(n, "set of same-size files", "sets of same-size files"),
+                    count(summary.files, "file", "files"),
+                    match code {
+                        ReasonCode::Shared => {
+                            "every one that may be a destination shares data with other \
+                             files, so unprivileged mode can't tell what deduping would free"
+                        }
+                        _ => "none may be a destination (source-only, preallocated or shared)",
+                    }
+                )?,
+            }
             for record in &summary.records {
                 let mut files: Vec<String> = (record.files.iter().take(4))
                     .map(|f| f.location.to_string())
@@ -353,12 +418,10 @@ impl<O: Write, E: Write> Human<O, E> {
                 if record.files.len() > 4 {
                     files.push(format!("… {} more", record.files.len() - 4));
                 }
-                write!(
-                    self.stdout,
-                    "    {}  {}",
-                    files.join(", "),
-                    bytes(record.bytes.bytes)
-                )?;
+                write!(self.stdout, "    {}", files.join(", "))?;
+                if section != Section::NotCompared {
+                    write!(self.stdout, "  {}", bytes(record.bytes.bytes))?;
+                }
                 if let Some(blocker) = &record.blocker {
                     write!(self.stdout, ", because of {}", blocker.location)?;
                 }
@@ -494,6 +557,35 @@ impl<O: Write, E: Write> Human<O, E> {
                 bytes(finish.totals.pending_retired_bytes)
             )?;
         }
+        match &finish.cache {
+            CacheSave::Saved {
+                entries,
+                expired,
+                invalid,
+                evicted,
+            } if expired + invalid + evicted != 0 => {
+                let mut dropped = Vec::new();
+                if *expired != 0 {
+                    dropped.push(format!("{expired} unseen for 30 days"));
+                }
+                if *invalid != 0 {
+                    dropped.push(format!("{invalid} invalid"));
+                }
+                if *evicted != 0 {
+                    dropped.push(format!("{evicted} oldest, to fit 1 GiB"));
+                }
+                writeln!(
+                    self.stdout,
+                    "cache: {} saved; dropped {}",
+                    count(*entries, "entry", "entries"),
+                    dropped.join(", ")
+                )?;
+            }
+            CacheSave::Failed { message, .. } => {
+                writeln!(self.stdout, "cache not saved: {}", escape_text(message))?
+            }
+            _ => {}
+        }
         for (label, completeness) in [
             ("coverage", &finish.coverage),
             ("knowledge", &finish.knowledge),
@@ -591,7 +683,7 @@ impl<O: Write, E: Write> Human<O, E> {
             writeln!(self.stdout, "exceptions  {}", exceptions.join("; "))?;
         }
         match &start.cache {
-            Cache::Disabled => writeln!(self.stdout, "cache       disabled")?,
+            Cache::Disabled => writeln!(self.stdout, "cache       disabled (--no-cache)")?,
             Cache::Ready { location, entries } => writeln!(
                 self.stdout,
                 "cache       {location} ({})",

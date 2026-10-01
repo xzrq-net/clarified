@@ -1,20 +1,26 @@
 //! Wire format v1. All integers are little endian, with no implicit padding.
 //!
-//! Header (48 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64. Exactly two sections follow, in order. Each has
-//! kind:u32, revision:u32, payload_bytes:u64, record_count:u64 (24 bytes).
-//! Section 1 rev 1: fingerprints, 93 bytes/record. Section 2 rev 1:
-//! rejections, 136 bytes/record. Trailer: BLAKE3 of every preceding byte.
+//! Header (80 bytes): magic[16], version:u32, section_count:u32, fsid[16],
+//! total_file_bytes:u64, confirm_key[32]. Exactly two sections follow, in
+//! order. Each has kind:u32, revision:u32, payload_bytes:u64,
+//! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
+//! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Trailer:
+//! BLAKE3 of every preceding byte.
 //!
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
 //! mtime:(sec:i64,nsec:u32), ctime:(sec:i64,nsec:u32). Fingerprint record:
-//! last_seen:u64, identity, marker, nodatasum:u8 (0/1), digest[32]. Rejection:
-//! last_seen:u64, src identity, src marker, src_offset:u64, dst identity,
-//! dst marker, dst_offset:u64, len:u64. Digest is scan's v1 sequence digest.
+//! last_seen:u64, identity, marker, nodatasum:u8 (0/1), digest[32],
+//! confirmed:u8 (0/1), confirm_digest[32] (all zero unless confirmed).
+//! Rejection: last_seen:u64, src identity, src marker, src_offset:u64, dst
+//! identity, dst marker, dst_offset:u64, len:u64. Digest is scan's v1
+//! sequence digest; confirm_digest is scan's keyed confirmation digest
+//! under confirm_key. (v1 gained the key and confirm digests before any
+//! release wrote a cache, so no reader of the shorter layout exists.)
 //!
 //! Section IDs 3 (pinned sampling policy) and 4 (per-file samples) are
 //! reserved for M4. Adding them, changing a field/domain/expiry semantics,
-//! or changing scan's fingerprint domain requires a file-version bump.
+//! or changing scan's fingerprint or confirmation domain requires a
+//! file-version bump.
 //! Unknown file/section versions are ignored AND write-protected. M4's new
 //! reader can explicitly migrate v1; it must choose and then persist the
 //! first sampling policy. No reader may silently drop an unknown section.
@@ -24,16 +30,16 @@
 
 use super::{Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen};
 use crate::apply::Rejection;
-use crate::scan::{ContentMarker, Digest, Fingerprint};
+use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::Timestamp;
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
 const VERSION: u32 = 1;
-const HEADER: usize = 48;
+const HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
-const FINGERPRINT: usize = 93;
+const FINGERPRINT: usize = 126;
 const REJECTION: usize = 136;
 const OVERHEAD: usize = HEADER + 2 * SECTION + TRAILER;
 
@@ -95,6 +101,7 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<&[u8], Invalid> {
 
 pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     let mut r = Reader(inspect(bytes, fsid)?);
+    let confirm_key = ConfirmKey(bytes[HEADER - 32..HEADER].try_into().unwrap());
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
     for _ in 0..count {
@@ -107,6 +114,11 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
             _ => return Err(corrupt("nodatasum boolean")),
         };
         let digest = Digest(files.array()?);
+        let confirmed = match (files.array::<1>()?[0], Digest(files.array()?)) {
+            (0, digest) if digest == Digest([0; 32]) => None,
+            (1, digest) => Some(digest),
+            _ => return Err(corrupt("confirm digest")),
+        };
         fingerprints.push(Seen {
             last_seen,
             value: FileFingerprint {
@@ -116,6 +128,7 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
                     nodatasum,
                     digest,
                 },
+                confirmed,
             },
         });
     }
@@ -139,6 +152,7 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
         return Err(corrupt("trailing data"));
     }
     Ok(Data {
+        confirm_key,
         fingerprints,
         rejections,
     })
@@ -216,17 +230,21 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
     w.u32(2);
     w.0.extend(fsid);
     w.u64(size as u64);
+    w.0.extend(data.confirm_key.0);
     w.section(1, data.fingerprints.len(), FINGERPRINT);
     for entry in &data.fingerprints {
         let FileFingerprint {
             identity,
             fingerprint,
+            confirmed,
         } = entry.value;
         w.u64(entry.last_seen);
         w.identity(identity);
         w.marker(fingerprint.marker);
         w.0.push(u8::from(fingerprint.nodatasum));
         w.0.extend(fingerprint.digest.0);
+        w.0.push(u8::from(confirmed.is_some()));
+        w.0.extend(confirmed.unwrap_or(Digest([0; 32])).0);
     }
     w.section(2, data.rejections.len(), REJECTION);
     for entry in &data.rejections {

@@ -226,10 +226,22 @@ impl Drop for Btrfs {
     fn drop(&mut self) {
         drop(self.root.take());
         // -R: also whatever a test mounted inside (bind mounts).
-        let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-        let status = Command::new("umount").arg("-R").arg(&self.mnt).status();
-        drop(loop_guard);
-        if !status.is_ok_and(|s| s.success()) {
+        // Another test's thread spawning a process copies every fd of
+        // ours into the child until it execs (which closes them, all being
+        // close-on-exec): a brief EBUSY. Retried for a second, so that only
+        // an fd really left open fails.
+        let mut unmounted = false;
+        for _ in 0..50 {
+            let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+            let status = Command::new("umount").arg("-R").arg(&self.mnt).status();
+            drop(loop_guard);
+            unmounted = status.is_ok_and(|s| s.success());
+            if unmounted {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !unmounted {
             // Leave the scratch dir behind; the VM is disposable anyway.
             let msg = format!("umount {} failed (fd still open?)", self.mnt.display());
             if std::thread::panicking() {
