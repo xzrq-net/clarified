@@ -83,7 +83,9 @@ In priority order. Each is a promise the tests check.
   and range pairings the kernel has already rejected are remembered (see Cache).
   With `--no-cache`, a rejected pairing is re-tried once per run.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
-  with different owners. Sharing is observable to each owner (FIEMAP `SHARED`,
+  with different owners. A file whose owner reads as the overflow uid (an
+  idmapped mount or user namespace with no mapping for its owner) takes no
+  part in dedupe, even with `--cross-owner` (`unknown_owner`). Sharing is observable to each owner (FIEMAP `SHARED`,
   physical address changes), which would confirm that someone else holds
   identical content. Allocations that are *already* shared across owners, for
   example by a reflink followed by a chown, are outside our control: we promise
@@ -556,23 +558,34 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
   path never expands to it. Unprivileged runs and anything other than exactly
   one PATH are usage errors (exit 2).
   - **Private mount copy.** The walk goes through
-    `open_tree(OPEN_TREE_CLONE)` of PATH's mount: the same superblock and
-    mount flags, but no submounts and no propagation (anonymous namespace,
-    `fs/pnode.c:268`). Nothing outside the filesystem can be admitted, no
-    mount is crossed, and directories hidden under other mounts are walked,
-    because they are part of the filesystem.
-  - **Listing.** Subvolumes are listed from the root tree (ROOT_ITEM,
-    ROOT_BACKREF, orphan items), and each root is opened by handle
-    (id, 256) through the copy.
-    - Deleted subvolumes (orphan item, refs == 0 or DEAD) are skipped with a
-      `pending_deletion` note.
-    - Subvolumes without a reliable location are skipped with an
-      `unlinked_subvolume` warning, making coverage incomplete. This happens
-      transiently during snapshot creation or a rename.
-  - **Locations** come from the ROOT_BACKREF and INODE_REF chain. They are
-    displayed as `fs:/@home/user/file`, or `fs:subvolid=N` in diagnostics.
-  - **Excludes.** Excluding a directory excludes every subvolume beneath it.
-  - Subvolumes created after listing are walked only if reached inline.
+    `open_tree_attr(OPEN_TREE_CLONE)` of PATH's mount with the idmap cleared:
+    the same superblock, but no submounts and no propagation (anonymous
+    namespace, `fs/pnode.c:268`), with real owners visible.
+  - **Walk by path.** The top-level subvolume's root (5, 256) is opened by
+    handle through the copy, and everything is walked *by path* from there with
+    the usual pin/classify/reopen rules. Nested subvolumes are reached as
+    directories, and excludes are checked when an entry is reached, exactly as
+    in path scope. Directories hidden by other mounts are part of the
+    filesystem, so they are walked.
+  - **Reporting.** The root-tree listing (ROOT_ITEM, ROOT_BACKREF, orphan
+    items) is used only for reporting:
+    - deleted subvolumes (orphan item or refs == 0) are `pending_deletion`
+      at start;
+    - after the walk, every subvolume whose root wasn't reached is reported
+      as `vanished` (deleted since), `excluded` (its links place it under an
+      exclude), or `unreached_subvolume` (a warning: coverage incomplete).
+
+    A torn read of the links can therefore only change how a subvolume is
+    reported, never what is admitted. INODE_REF chains are used only for the
+    `fs:/…` display paths.
+  - **Fixed mount flags.** The copy's flags are set at creation, so a later
+    `remount,bind,ro` of PATH's mount isn't seen. A subvolume mounted read-only
+    elsewhere is still a destination, as part of the grant.
+  - **Concurrent renames.** Reach-time semantics are not a guarantee against
+    them. A directory read through a held fd can have entries moved into it
+    from inside an excluded directory, the same as in path scope. Only someone
+    with write access inside the excluded directory can do that, and they
+    could just as well move the entry out.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles.
 
 ## Cache
