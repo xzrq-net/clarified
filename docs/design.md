@@ -383,6 +383,18 @@ does not close equality across separate classes.
     - Periodic data within one file becomes classes of tiles.
     - `--min-size` filters *maximal* matches. Slices the planner composes from
       them may be shorter; the planner's fragmentation bound governs those.
+  - **Gap bridging.** A run of at least `--min-size` anchors bridging along
+    its diagonal (file pair and offset delta) in both directions, across up
+    to `ceil(min_size / block)` consecutive mismatching blocks. Equal segments
+    between them enter the class output even when shorter than `--min-size`.
+    - This is what retires diverged clones: a VM image copied and then
+      rewritten in scattered places. A 512 MiB clone with 1% of its blocks
+      rewritten retires completely.
+    - A gap-limit stop is the documented boundary of the promise, not a loss.
+      Budget and capacity stops are losses (`work_limit`, `memory_limit`).
+    - Selection uncertainty is attributed only to divergence an emitted run
+      doesn't explain, so clean clones report none.
+    - Sampling policy v6.
   - **Work bounds.** Lookups are charged against an allowance proportional to
     *written* blocks (at most 24× written blocks), so holes and sparse files
     can't inflate the budget. Extension is round-robin. Buckets beyond a
@@ -424,12 +436,20 @@ does not close equality across separate classes.
       - up to 16 copies: one run, which the planner plans all-pairs;
       - up to 32 groups of copies referencing distinct bytes: linear pairwise
         links (mirrors don't count toward the limit);
-      - beyond that: one run, planned as *two* stars. The first hub is
-        chosen by a walk-order-independent key: a copy the fragmentation
-        bound accepts, then the most blocks in never-retirable allocations,
-        then the most written blocks, then retirement order. The second hub
-        is the best member sharing no allocation with the first, so copies of
-        the first hub's own allocation still get a source. Reported as `class_size_limit`, which
+      - beyond that: one run. The planner splits it by `Compat`; parts of up
+        to 16 members get all pairs. Larger parts are grouped by layout
+        (which allocation bytes each block references), so twins such as a
+        file and its reflink are always treated alike and file ids never
+        enter a choice.
+        - Two hub groups: the first is the best by a layout-only score (a
+          copy the fragmentation bound accepts, then the most blocks in
+          never-retirable allocations, then the most written blocks, then
+          retirement order). The second is the group whose written blocks
+          differ most from the first's.
+        - Every member takes both hub groups, other than its own, as
+          sources, through one representative each.
+        - Hubs are re-chosen every round, so a retirement in round 0 can't
+          leave copies sourceless. Reported as `class_size_limit`, which
         makes coverage *limited*; P5 is not promised there.
     - Files that become mirrors after apply stop being streamed. A mirror
       holds exactly its representative's bytes, so no equality is lost except
