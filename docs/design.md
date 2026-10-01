@@ -325,9 +325,9 @@ same stream.
   overwritten in place. Checksummed data never is (`can_nocow_file_extent`).
 - **Change bracketing.** We `statx` before and after fingerprinting and keep the
   result only if size, mtime and ctime are unchanged. Multigrain timestamps make
-  this sound for ordinary writes. Root mode also compares the inode transid,
-  but tree search sees it only after btrfs flushes delayed inode updates, so
-  ctime is the effective check.
+  this sound for ordinary writes. The inode transid is deliberately not part
+  of the marker: tree search sees it only after btrfs flushes delayed inode
+  updates, and our own dedupes change it.
   - Known limits:
     - **Direct-IO overwrites.** They stamp ctime before their data is flushed
       (`fs/btrfs/direct-io.c:874`, `file.c:1062`). A bracket that lands in that
@@ -536,15 +536,18 @@ authorization. A wrong entry costs a wasted compare, a missed opportunity, or a
 skipped retry.
 
 - **Location.** Root uses `/var/cache/clarified/`; users use
-  `$XDG_CACHE_HOME/clarified/`. There is one file per filesystem uuid. There is
+  `$XDG_CACHE_HOME/clarified/`, defaulting to `$HOME/.cache/clarified/`. There is one file per filesystem uuid. There is
   no path flag, so the tool can never be pointed at an arbitrary file to
   overwrite; `--no-cache` disables it.
 - **Trust check**, descriptor-based, applied before reading and before writing:
   - the cache directory and every ancestor are owned by root or the effective
     user and are not group- or world-writable (sticky-bit directories are not
     accepted);
-  - the cache directory is mode 0700 and files are mode 0600, because the cache
-    holds content hashes of other users' files;
+  - the cache directory is owned by the effective user with mode 0700, and its
+    files are regular, owned by the effective user, mode 0600, with a single
+    link, because the cache holds content hashes of other users' files;
+  - ancestors reached through different mounts are told apart by unique mount
+    id, so binding a directory onto its own child can't end the check early;
   - files are created with `O_EXCL` or `O_TMPFILE` and installed by rename.
 
   A failed check prints a warning and the run proceeds uncached. An existing
@@ -558,8 +561,7 @@ skipped retry.
     apply can run for hours, and waiting would just fail later.
 - **Per-file content.**
   - identity;
-  - content marker: size, mtime, ctime, and inode transid in root mode, taken
-    from the change bracketing;
+  - content marker: size, mtime and ctime, taken from the change bracketing;
   - whole-file block hash sequence digest;
   - sampled block hashes, with the sampling policy that produced them (entries
     sampled more coarsely than the current run needs are refreshed).
@@ -568,10 +570,16 @@ skipped retry.
   block pairing inside that window at that alignment, including equal
   sub-ranges (needed for convergence), and only while both markers are
   unchanged.
-- **Format.** A versioned header with a BLAKE3 trailer, which catches
-  corruption, not tampering; the trust check covers tampering. Parsing is
-  bounded: lengths are checked against the file size before allocating.
-  Corrupt files and wrong versions are discarded with a warning.
+- **Format** (`src/cache/format.rs` is the byte-level contract).
+  - Explicit little-endian fields and versioned sections, with a BLAKE3 trailer
+    that catches corruption, not tampering; the trust check covers tampering.
+  - Files are capped at 64 MiB, and every length is checked against the file
+    size before anything is allocated.
+  - A recognizable but corrupt cache is reported and may be replaced. A file of
+    an unknown version, or with unknown sections, is ignored and never
+    overwritten, so a newer tool's pinned policy survives an older one.
+  - M4 sections (pinned sampling policy, sampled hashes) require a version bump
+    with an explicit migration from v1.
 - **Expiry.** Entries not seen for 30 days are dropped on save.
 
 ## CLI
