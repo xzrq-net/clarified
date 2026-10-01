@@ -9,3 +9,5 @@ Unprivileged mode's census substitute (no SHARED, no UNWRITTEN, whole-file
 coverage) is a model input, not a planner special case, if that can be made
 clean. Fixed point (rule 7) and P5 tested by an independent remap simulator:
 plan → simulate → plan is empty. Property tests (proptest or similar).
+
+Closed: Pure planner (src/plan) with independent simulator, brute-force oracle, property and scale tests; reviewed by GPT (via implementer) and opus.

@@ -27,6 +27,8 @@ pub struct Config {
     pub features: Vec<&'static str>,
     /// `mount -o` items, e.g. `"compress-force=zstd"`, `"max_inline=0"`.
     pub mount_options: Vec<&'static str>,
+    /// `mkfs.btrfs -U`: a chosen filesystem uuid (e.g. to clone one).
+    pub uuid: Option<&'static str>,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             csum: "crc32c",
             features: Vec::new(),
             mount_options: Vec::new(),
+            uuid: None,
         }
     }
 }
@@ -73,6 +76,9 @@ impl Btrfs {
         let mut mkfs = vec!["-q", "--csum", config.csum];
         for feature in &config.features {
             mkfs.extend(["-O", feature]);
+        }
+        if let Some(uuid) = config.uuid {
+            mkfs.extend(["-U", uuid]);
         }
         mkfs.push(image.to_str().unwrap());
         let loop_guard = LOOP_DEVICES.lock().unwrap_or_else(|e| e.into_inner());

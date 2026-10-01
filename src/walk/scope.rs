@@ -1,0 +1,342 @@
+//! The PATH and `--exclude` arguments, resolved once (docs/design.md "Walk",
+//! "Scope").
+
+use std::ffi::OsStr;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+
+use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
+
+use super::{InodeKey, PIN, STRICT, open_dir, open_file};
+use crate::mode::Mode;
+use crate::sys::uapi::BTRFS_SUPER_MAGIC;
+use crate::sys::{self, Errno, FsInfo, Stat, Superblock};
+
+/// One PATH argument: a directory tree or a single file.
+#[derive(Debug)]
+pub struct Root {
+    /// The resolved inode, opened for real (directory, or read-only file):
+    /// the base for re-walking admission paths, the fd for ioctls, and the
+    /// mount fd for opening by handle.
+    pub(super) fd: OwnedFd,
+    pub(super) stat: Stat,
+    path: Vec<u8>,
+    readonly_mount: bool,
+}
+
+impl Root {
+    /// The resolved path, for display.
+    pub fn path(&self) -> &[u8] {
+        &self.path
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.stat.file_type == FileType::Directory
+    }
+
+    /// The mount the walk stays on (unique mount id).
+    pub fn mnt_id(&self) -> u64 {
+        self.stat.mnt_id
+    }
+
+    pub fn readonly_mount(&self) -> bool {
+        self.readonly_mount
+    }
+
+    pub(super) fn key(&self) -> InodeKey {
+        inode_key(&self.stat)
+    }
+}
+
+/// An `--exclude` path. The pin keeps the inode alive while the walk runs.
+#[derive(Debug)]
+pub(super) struct Exclude {
+    _pin: OwnedFd,
+    /// `None` if it is on another filesystem: it can match nothing.
+    pub(super) key: Option<InodeKey>,
+    pub(super) path: Vec<u8>,
+    pub(super) reached: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScopeError {
+    NoPaths,
+    /// Resolving, opening or examining the path failed.
+    Path {
+        path: Vec<u8>,
+        errno: Errno,
+    },
+    /// A PATH argument that is neither a directory nor a regular file.
+    NotDirectoryOrFile {
+        path: Vec<u8>,
+    },
+    NotBtrfs {
+        path: Vec<u8>,
+    },
+    /// Not on the same btrfs filesystem as the first PATH.
+    OtherFilesystem {
+        path: Vec<u8>,
+    },
+    /// A PATH argument is, or lies under, an excluded path.
+    RootExcluded {
+        root: Vec<u8>,
+        exclude: Vec<u8>,
+    },
+    /// Probing the mode failed (not with `EPERM`, which means unprivileged).
+    Probe(Errno),
+}
+
+/// The resolved arguments: what the walk may admit, and the mode it runs in.
+#[derive(Debug)]
+pub struct Scope {
+    roots: Vec<Root>,
+    pub(super) excludes: Vec<Exclude>,
+    fs: FsInfo,
+    /// The filesystem instance every root is on.
+    pub(super) superblock: Superblock,
+    mode: Mode,
+}
+
+impl Scope {
+    /// Resolves each path once, normally: symlinks in user-typed paths are
+    /// the user's choice. Every PATH must be a directory or regular file on
+    /// one btrfs filesystem; a PATH repeated (as the same inode) counts once.
+    /// An exclude may be anything; one the walk never reaches (say, on
+    /// another filesystem) is reported then. Probes the [`Mode`].
+    ///
+    /// Holds one fd per root and exclude for the run ([`Scope::held_fds`]).
+    /// The soft `RLIMIT_NOFILE` is left as it is; the CLI raises it to the
+    /// hard limit at startup.
+    pub fn resolve(
+        paths: &[impl AsRef<OsStr>],
+        excludes: &[impl AsRef<OsStr>],
+    ) -> Result<Scope, ScopeError> {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut parents = Vec::new();
+        let mut superblock = None;
+        for path in paths {
+            let path = path.as_ref().as_bytes();
+            let (root, parent, sb) = resolve_root(path)?;
+            if *superblock.get_or_insert(sb) != sb {
+                return Err(ScopeError::OtherFilesystem { path: path.into() });
+            }
+            if !roots.iter().any(|r| r.key() == root.key()) {
+                roots.push(root);
+                parents.push(parent);
+            }
+        }
+        let Some(superblock) = superblock else {
+            return Err(ScopeError::NoPaths);
+        };
+        let excludes = excludes
+            .iter()
+            .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (root, parent) in roots.iter().zip(&parents) {
+            if let Some(exclude) = excluded_ancestor(root, parent.as_ref(), &excludes)? {
+                return Err(ScopeError::RootExcluded {
+                    root: root.path.clone(),
+                    exclude: exclude.path.clone(),
+                });
+            }
+        }
+        let first = &roots[0];
+        let fs = sys::fs_info(first.fd.as_fd()).map_err(path_error(&first.path))?;
+        let mode = Mode::probe(first.fd.as_fd()).map_err(ScopeError::Probe)?;
+        Ok(Scope {
+            roots,
+            excludes,
+            fs,
+            superblock,
+            mode,
+        })
+    }
+
+    pub fn roots(&self) -> &[Root] {
+        &self.roots
+    }
+
+    pub fn fs_info(&self) -> &FsInfo {
+        &self.fs
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// An open (non-`O_PATH`) fd on the filesystem, for ioctls.
+    pub fn fs_fd(&self) -> BorrowedFd<'_> {
+        self.roots[0].fd.as_fd()
+    }
+
+    /// The fds the scope holds open for the run.
+    pub fn held_fds(&self) -> usize {
+        self.roots.len() + self.excludes.len()
+    }
+
+    pub(super) fn exclude_mut(&mut self, key: InodeKey) -> Option<&mut Exclude> {
+        self.excludes.iter_mut().find(|e| e.key == Some(key))
+    }
+}
+
+/// `(subvol, ino)` of a file statx found on btrfs.
+fn inode_key(stat: &Stat) -> InodeKey {
+    (stat.subvol.expect("btrfs reports subvolume ids"), stat.ino)
+}
+
+fn path_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
+    move |errno| ScopeError::Path {
+        path: path.into(),
+        errno,
+    }
+}
+
+/// Resolves a PATH argument: the root, a pin of the directory it was found
+/// in (file roots only, for the exclude check), and its filesystem.
+fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), ScopeError> {
+    let err = path_error(path);
+    let (parent, pin) = pin_path(path).map_err(&err)?;
+    let stat = sys::statx(pin.as_fd()).map_err(&err)?;
+    // Checked on the pin, before any open or ioctl.
+    let superblock = sys::superblock(stat.mnt_id).map_err(&err)?;
+    if superblock.magic != BTRFS_SUPER_MAGIC || stat.subvol.is_none() {
+        return Err(ScopeError::NotBtrfs { path: path.into() });
+    }
+    let (fd, parent) = match stat.file_type {
+        FileType::Directory => (open_dir(pin.as_fd()), None),
+        FileType::RegularFile => (open_file(pin.as_fd()), parent),
+        _ => return Err(ScopeError::NotDirectoryOrFile { path: path.into() }),
+    };
+    let fd = fd.map_err(&err)?;
+    let readonly_mount = rustix::fs::fstatvfs(&fd)
+        .map_err(&err)?
+        .f_flag
+        .contains(StatVfsMountFlags::RDONLY);
+    let root = Root {
+        path: sys::fd_path(fd.as_fd()).map_err(&err)?,
+        fd,
+        stat,
+        readonly_mount,
+    };
+    Ok((root, parent, superblock))
+}
+
+/// Pins what `path` names, following symlinks, together with the directory
+/// its final component was found in. Symlinks in the final component are
+/// followed here, one at a time, so that the directory is the one holding
+/// the actual file. `None` for the directory when the path ends in `/`,
+/// `.` or `..` (it names a directory then).
+fn pin_path(path: &[u8]) -> sys::Result<(Option<OwnedFd>, OwnedFd)> {
+    let (mut base, mut path) = (None::<OwnedFd>, path.to_vec());
+    // Linux's own limit on symlinks per resolution (MAXSYMLINKS).
+    for _ in 0..40 {
+        let base_fd = base.as_ref().map_or(CWD, |b| b.as_fd());
+        let Some((dir, name)) = split_last(&path) else {
+            let pin = sys::openat2(
+                base_fd,
+                path.as_slice(),
+                OFlags::PATH,
+                ResolveFlags::empty(),
+            )?;
+            return Ok((None, pin));
+        };
+        let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
+        let parent = sys::openat2(base_fd, dir, dir_flags, ResolveFlags::empty())?;
+        let pin = sys::openat2(parent.as_fd(), name, PIN, ResolveFlags::empty())?;
+        if sys::statx(pin.as_fd())?.file_type != FileType::Symlink {
+            return Ok((Some(parent), pin));
+        }
+        // A relative target resolves from the symlink's directory; an
+        // absolute one ignores the base.
+        path = rustix::fs::readlinkat(parent.as_fd(), name, Vec::new())?.into_bytes();
+        base = Some(parent);
+    }
+    Err(Errno::LOOP)
+}
+
+/// `path` split into its directory and final name; `None` if the final
+/// component is empty, `.` or `..`.
+fn split_last(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+    if trimmed.ends_with(b"/") {
+        return None; // "a//": treat as a directory path
+    }
+    let (dir, name) = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(0) => (&b"/"[..], &trimmed[1..]),
+        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+        None => (&b"."[..], trimmed),
+    };
+    let names_a_directory = trimmed.len() < path.len() || matches!(name, b"" | b"." | b"..");
+    (!names_a_directory).then_some((dir, name))
+}
+
+fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, ScopeError> {
+    let err = path_error(path);
+    let pin = sys::openat2(CWD, path, OFlags::PATH, ResolveFlags::empty()).map_err(&err)?;
+    let stat = sys::statx(pin.as_fd()).map_err(&err)?;
+    let same_fs =
+        stat.subvol.is_some() && sys::superblock(stat.mnt_id).map_err(&err)? == superblock;
+    Ok(Exclude {
+        path: sys::fd_path(pin.as_fd()).map_err(&err)?,
+        _pin: pin,
+        key: same_fs.then(|| inode_key(&stat)),
+        reached: false,
+    })
+}
+
+/// The exclude that `root` is or lies under, looking up through `..` from
+/// the root's directory (`parent` for a file root) until the root of its
+/// mount: the walk can't reach above that either. A file root whose
+/// directory is on another mount (the file is bind-mounted there) has no
+/// ancestors on its own mount to check.
+fn excluded_ancestor<'a>(
+    root: &Root,
+    parent: Option<&OwnedFd>,
+    excludes: &'a [Exclude],
+) -> Result<Option<&'a Exclude>, ScopeError> {
+    let find = |key: InodeKey| excludes.iter().find(|e| e.key == Some(key));
+    if let Some(exclude) = find(root.key()) {
+        return Ok(Some(exclude));
+    }
+    let err = path_error(&root.path);
+    let start = parent.map_or(root.fd.as_fd(), |p| p.as_fd());
+    if sys::statx(start).map_err(&err)?.mnt_id != root.mnt_id() {
+        return Ok(None);
+    }
+    let mut dir = rustix::io::dup(start).map_err(&err)?;
+    // Bounded: concurrent renames could otherwise keep `..` going forever.
+    for _ in 0..4096 {
+        let st = sys::statx(dir.as_fd()).map_err(&err)?;
+        // On the root's mount (RESOLVE_NO_XDEV below), so on btrfs.
+        let subvol = st.subvol.expect("btrfs reports subvolume ids");
+        if let Some(exclude) = find((subvol, st.ino)) {
+            return Ok(Some(exclude));
+        }
+        let parent = match sys::openat2(dir.as_fd(), "..", PIN, STRICT) {
+            Err(Errno::XDEV) => return Ok(None),
+            parent => parent.map_err(&err)?,
+        };
+        let parent_st = sys::statx(parent.as_fd()).map_err(&err)?;
+        if (parent_st.subvol, parent_st.ino) == (st.subvol, st.ino) {
+            return Ok(None); // "/"
+        }
+        dir = parent;
+    }
+    Err(err(Errno::LOOP))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_last;
+
+    #[test]
+    fn splits_the_final_component() {
+        assert_eq!(split_last(b"a/b"), Some((&b"a"[..], &b"b"[..])));
+        assert_eq!(split_last(b"/a"), Some((&b"/"[..], &b"a"[..])));
+        assert_eq!(split_last(b"a"), Some((&b"."[..], &b"a"[..])));
+        assert_eq!(split_last(b"/a/b/c"), Some((&b"/a/b"[..], &b"c"[..])));
+        for dir_path in [&b"/"[..], b"a/", b".", b"..", b"a/.", b"a/..", b"a//", b""] {
+            assert_eq!(split_last(dir_path), None, "{:?}", dir_path.escape_ascii());
+        }
+    }
+}

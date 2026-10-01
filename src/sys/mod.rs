@@ -17,8 +17,9 @@
 //! - ioctls need a real open file description: `O_PATH` fds fail with
 //!   `EBADF` (`fdget` skips them, fs/ioctl.c). statx and the handle calls
 //!   accept them.
-//! - Opens are read-only by construction: `openat2` and `open_by_handle`
-//!   refuse write access, `O_TRUNC`, `O_CREAT` and `O_TMPFILE`.
+//! - Opens are read-only by construction: `openat2`, `reopen` and
+//!   `open_by_handle` refuse write access, `O_TRUNC`, `O_CREAT` and
+//!   `O_TMPFILE`.
 //! - No policy: no chunking, retries or classification beyond what is needed
 //!   to make a call correct and its output complete.
 
@@ -28,6 +29,7 @@ mod fiemap;
 mod file;
 mod fs_info;
 mod logical_ino;
+mod mount;
 mod subvol;
 mod tree_search;
 pub mod uapi;
@@ -44,11 +46,12 @@ pub use csums::{CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_with_bu
 pub use dedupe::{DedupeDest, DedupeStatus, MAX_DEDUPE_DESTS, MAX_DEDUPE_LEN, dedupe_range};
 pub use fiemap::{FiemapExtent, FiemapFlags, fiemap};
 pub use file::{
-    BtrfsFid, FileHandle, Stat, Timestamp, inode_flags, name_to_handle, open_by_handle, openat2,
-    statx,
+    BtrfsFid, FileHandle, Stat, Timestamp, fd_path, inode_flags, name_to_handle, open_by_handle,
+    openat2, read_procfs, reopen, statx, write_access,
 };
 pub use fs_info::{CsumType, FsInfo, fs_info};
 pub use logical_ino::{ExtentRef, LogicalIno, logical_ino_v2};
+pub use mount::{Superblock, superblock};
 pub use subvol::{InoLookup, SubvolInfo, ino_lookup, subvol_info};
 pub use tree_search::{
     ExtentPtr, FileExtentItem, FileExtentKind, Key, SearchItem, TreeSearch, tree_search,

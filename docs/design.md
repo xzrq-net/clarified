@@ -52,13 +52,16 @@ In priority order. Each is a promise the tests check.
     mounts during the walk, and never trigger automounts.
   - We avoid atime updates where the kernel allows it (`O_NOATIME` needs
     ownership).
-  - Known unavoidable side effects of a successful dedupe, documented and shown
-    in the status block:
+  - Known unavoidable side effects of a successful dedupe, documented in the
+    user docs (the status block only shows mode, scope and enabled exceptions):
     - mtime and ctime are preserved;
     - `i_version` is bumped (NFS change attribute);
     - the inode item is rewritten, so the inode transid changes and
       incremental send / `find-new` see the file as changed;
     - a concurrent `btrfs send` of a destination subvolume fails with `EAGAIN`.
+  - Reading a file breaks a write lease held on it. `O_NONBLOCK` keeps us from
+    waiting, but the holder is still notified and must downgrade
+    (`__break_lease`, `fs/locks.c:1734`).
 - **P3 Retirement, not churn.**
   - We only plan dedupe that is predicted to *retire whole data allocations*:
     every reference to a destination allocation is redirected, and every such
@@ -79,10 +82,13 @@ In priority order. Each is a promise the tests check.
   unchanged tree plans nothing. Planning iterates to a fixed point within a run,
   and range pairings the kernel has already rejected are remembered (see Cache).
   With `--no-cache`, a rejected pairing is re-tried once per run.
-- **P6 Privacy.** By default we never make files of different owners share
-  data. Sharing is observable to each owner (FIEMAP `SHARED`, physical address
-  changes), which confirms that someone else holds identical content.
-  `--cross-owner` opts in.
+- **P6 Privacy.** By default no dedupe action pairs a source and a destination
+  with different owners. Sharing is observable to each owner (FIEMAP `SHARED`,
+  physical address changes), which would confirm that someone else holds
+  identical content. Allocations that are *already* shared across owners, for
+  example by a reflink followed by a chown, are outside our control: we promise
+  no new disclosure, not the absence of existing sharing. `--cross-owner` opts
+  in.
 
 ## Kernel facts that shape the design
 
@@ -173,8 +179,13 @@ described, never silently.
 ## Modes
 
 Chosen by probing, not by checking capabilities, because capabilities lie inside
-user namespaces. A trivial `TREE_SEARCH_V2` that succeeds means root mode;
-`EPERM` means unprivileged mode. The chosen mode is printed up front.
+user namespaces. Root mode needs both `CAP_SYS_ADMIN` (`TREE_SEARCH_V2`,
+`LOGICAL_INO_V2`) and `CAP_DAC_READ_SEARCH` (`open_by_handle_at` on regular
+files). The probe therefore runs a trivial tree search and also decodes a file
+handle through the same permission path that regular-file reopen uses (not the
+`O_DIRECTORY` route that namespaced `CAP_SYS_ADMIN` also unlocks,
+`fs/fhandle.c:301-346`). Root mode applies only if both succeed; anything else
+is unprivileged mode. The chosen mode is printed up front.
 
 | | root | unprivileged |
 |---|---|---|
@@ -231,6 +242,31 @@ same stream.
 - ioctls fail with `EBADF` on `O_PATH` fds. Flags (NOCOW), `GET_SUBVOL_INFO`
   and `GET_CSUMS` therefore run on the reopened regular-file fd, and
   classification completes after the reopen.
+- Walk details settled during implementation:
+  - **Directories** are reopened as `"."` relative to their pin rather than
+    through `/proc`. This needs search permission; a readable but unsearchable
+    directory yields one `permission_denied` diagnostic, and it loses nothing,
+    because its entries couldn't be pinned anyway.
+  - **Snapshot placeholders** (the empty stand-in directory left where a nested
+    subvolume was, ino 2, no `STATX_SUBVOL`) are skipped silently.
+  - **Excludes** match pinned inodes by `(subvol, ino)` on the scope's
+    filesystem (`sys::fs_key`), not by path prefix, so excluding a file
+    excludes all of its hardlinks. Excludes on another filesystem never
+    match. A PATH at or under an
+    exclude is an error. An exclude the walk never reaches produces an
+    `exclude_unreached` warning.
+  - **Swapfiles** are found via `/proc/swaps`, because no inode flag marks
+    them. A missed swapfile can only be NOCOW, so it needs `--include-nocow`,
+    and apply's `ETXTBSY` skip still catches it.
+  - **Unreadable files** take neither role (`unreadable`).
+  - A hardlinked inode takes the role of the first path it was reached
+    through.
+  - **Scope is evaluated when an entry is reached.** A directory renamed out of
+    scope mid-walk is still walked through its held fd, and its entries are
+    admitted. This is not an authorization boundary against the user doing the
+    renaming: anyone who can move an entry out of scope, or move a file into a
+    directory, can equally move it into scope. Data safety rests on P1, P6
+    (same owner by default) and roles, not on path scope.
 - `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
   to `FS_IOC_GETFLAGS`. It is detected from `GET_CSUMS` (one `NoDataSum` range)
   in both modes.
@@ -280,6 +316,11 @@ same stream.
   this sound for ordinary writes; for root we also check the inode transid.
 
 ### Nominate
+
+The planner does not close equality transitively. Nomination must hand it each
+equal group either as all pairs, or as a star whose hub has written data
+wherever the other members do. A chain A–B–C retires less, and a hub with holes
+can relay nothing.
 
 - **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
   then by the sequence of block hashes.
@@ -343,16 +384,25 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
    Unprivileged whole-file mode replaces the census with: no `SHARED`, no
    `UNWRITTEN` anywhere in the file, and the whole file covered.
 2. No allocation is both retired and used as a source within one plan round.
-3. Source choice maximizes retired bytes, with a fragmentation bound. The bound
-   is evaluated over each destination file's whole footprint in the group,
-   before the group is split into per-extent actions, so splitting can't
-   bypass it. The exact bound is open (see Open questions); it must not
-   penalize ordinary compressed sources, whose extents are at most 128 KiB.
-   Ties go to the lower `disk_bytenr`. This ranking also
-   stops an attacker from steering victims onto a deliberately fragmented copy.
+3. Source choice is greedy, not optimal.
+   - **Retirement order.** Allocations are tried for retirement least efficient
+     first: fewest logical blocks served per disk byte. Ties go to the larger
+     allocation, then the higher model index. Builders list allocations in
+     `disk_bytenr` order, so ties keep the lower address.
+   - **Source preference.** At each block, the planner prefers a source whose
+     allocation stays anyway, then the longest reach.
+   - **Fragmentation bound** (`src/plan/fragmentation.rs`). Each destination
+     file's whole footprint in a group may end up in at most
+     `max(current pieces, 1 + ceil((L − block) / 128 KiB))` source pieces.
+     Ordinary compressed sources therefore pass.
+   - The bound is evaluated before splitting into actions, so splitting can't
+     bypass it. When the bound refuses, the planner retries with the fewest
+     possible pieces. This also stops an attacker from steering victims onto a
+     deliberately fragmented copy. Ties between equal-savings retirements go to
+   the one that doesn't increase destination pieces.
 4. Ranges are block aligned, except a final range ending at both files' EOF.
 5. Ranges whose source and destination already map the same disk bytes are not
-   planned.
+   planned. This follows from rule 2.
 6. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
    content markers) are not planned.
 7. **Fixed point.** The planner applies its plan to an in-memory model and
@@ -375,7 +425,10 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
      Re-check policy attributes: owner, NOCOW, immutable, subvolume read-only,
      mount read-only. Any mismatch cancels the group, with a reason. Attribute
      changes in the window between preflight and the ioctl are not covered;
-     the docs state this.
+     the docs state this. Groups from round 1 onward may rely on sharing that
+     round 0 created. Preflight compares against the mappings the plan
+     expects, which include that sharing; it must not reject FIEMAP `SHARED`
+     that it caused itself.
   2. Issue `FIDEDUPERANGE` in chunks of at most 16 MiB and at most 64
      destinations per call.
   3. On the first failure, stop the group. Earlier actions in the group are
@@ -450,8 +503,10 @@ skipped retry.
   - sampled block hashes, with the sampling policy that produced them (entries
     sampled more coarsely than the current run needs are refreshed).
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
-  content markers, both offsets and the compared length. It suppresses only
-  that range pairing, and only while both markers are unchanged.
+  content markers, both offsets and the compared length. It suppresses every
+  block pairing inside that window at that alignment, including equal
+  sub-ranges (needed for convergence), and only while both markers are
+  unchanged.
 - **Format.** A versioned header with a BLAKE3 trailer, which catches
   corruption, not tampering; the trust check covers tampering. Parsing is
   bounded: lengths are checked against the file size before allocating.
@@ -564,9 +619,12 @@ Stage boundaries expose a test-only hook so tests can pause deterministically
     delta after sync).
   - **Convergence.** A second run plans nothing.
   - **Filesystem health.** Scrub and `btrfs check` are clean.
-  - **P2 observers.** fanotify `FAN_OPEN_PERM` sees open *attempts*, before any
-    driver handler runs; it must see none on special or out-of-scope files. A
-    FIFO with no writer also serves as a hang tripwire. Out-of-scope files'
+  - **P2 observers.** inotify `IN_OPEN` with a positive control, plus a FIFO
+    with no writer as a hang tripwire, plus a structural guard: `sys::reopen`
+    refuses any pin that isn't a regular file or directory. fanotify can't help
+    here: in 7.2 it only reports permission events for regular files and
+    directories (`fanotify.c:322`). Open attempts that fail inside a driver
+    remain unobserved; M5 considers strace or a BPF LSM probe. Out-of-scope files'
     layouts and metadata must be unchanged.
 - **Deterministic races:** test hooks pause the run at scan, preflight, before
   ioctl and before verify, while the test mutates the filesystem. A concurrent

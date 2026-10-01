@@ -1,0 +1,77 @@
+//! Scale smoke tests: shapes that were quadratic before. Each must finish
+//! well within a generous time bound even in a debug build, so a
+//! regression to quadratic behavior (100x slower at these sizes) fails.
+
+use std::time::{Duration, Instant};
+
+use clarified::plan::{AllocId, Plan, plan};
+
+use crate::world::{Kind, World, data};
+
+/// Plans `w` and checks it finished within `limit`.
+fn timed(w: &World, limit: Duration) -> Plan {
+    let model = w.model();
+    let start = Instant::now();
+    let p = plan(&model).unwrap();
+    let took = start.elapsed();
+    eprintln!("planned in {took:?}");
+    assert!(took < limit, "took {took:?}");
+    p
+}
+
+#[test]
+fn many_short_runs_into_one_file() {
+    // D's block i, each its own allocation, equals S's block 2i: N runs at N
+    // different alignments, all on D.
+    const N: u64 = 40_000;
+    let mut w = World::default();
+    let content: Vec<u32> = (0..2 * N as u32).collect();
+    let xs = w.plain(&content);
+    let d_exts: Vec<_> = (0..N)
+        .map(|i| data(i, 1, w.plain(&[2 * i as u32]), 0))
+        .collect();
+    let d = w.rw(N, &d_exts);
+    let s = w.rw(2 * N, &[data(0, 2 * N, xs, 0)]);
+    for i in 0..N {
+        w.equal(d, i, s, 2 * i, 1);
+    }
+    let p = timed(&w, Duration::from_secs(5));
+    assert_eq!(p.groups.len(), N as usize);
+}
+
+#[test]
+fn one_allocation_reflinked_into_many_files() {
+    // X is referenced by M files; Y holds the same block. X is bookended
+    // (huge on disk), so it is the one retired: one group, M actions.
+    const M: usize = 40_000;
+    let mut w = World::default();
+    let y = w.plain(&[7]);
+    let x = w.alloc(&[7], Some(1 << 30), Kind::Complete);
+    let mut files = vec![w.rw(1, &[data(0, 1, y, 0)])];
+    files.extend((0..M).map(|_| w.rw(1, &[data(0, 1, x, 0)])));
+    w.class(&files);
+    let p = timed(&w, Duration::from_secs(5));
+    assert_eq!(p.groups.len(), 1);
+    assert_eq!(p.groups[0].retires, x);
+    assert_eq!(p.groups[0].actions.len(), M);
+}
+
+#[test]
+fn large_class_of_identical_files() {
+    const N: usize = 40_000;
+    let mut w = World::default();
+    let files: Vec<_> = (0..N)
+        .map(|_| {
+            let a = w.plain(&[1, 2]);
+            w.rw(2, &[data(0, 2, a, 0)])
+        })
+        .collect();
+    w.class(&files);
+    let p = timed(&w, Duration::from_secs(5));
+    assert_eq!(p.groups.len(), N - 1);
+    assert!(
+        p.groups
+            .iter()
+            .all(|g| g.actions[0].src_alloc == AllocId(0))
+    );
+}

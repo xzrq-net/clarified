@@ -379,6 +379,42 @@ pub const AT_HANDLE_MNT_ID_UNIQUE: i32 = 0x001;
 pub const FILEID_BTRFS_WITHOUT_PARENT: i32 = 0x4d;
 
 // ---------------------------------------------------------------------------
+// statmount (include/uapi/linux/mount.h:157-216)
+
+/// `__NR_statmount`. Syscalls added since 5.1 share one number on every
+/// architecture but alpha (arch/x86/entry/syscalls/syscall_64.tbl:457).
+pub const SYS_STATMOUNT: libc::c_long = 457;
+pub const STATMOUNT_SB_BASIC: u64 = 0x1;
+pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+
+/// `struct mnt_id_req`, first published version (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MntIdReq {
+    pub size: u32,
+    pub mnt_fd: u32,
+    pub mnt_id: u64,
+    pub param: u64,
+}
+layout!(MntIdReq, size 24, size @ 0, mnt_fd @ 4, mnt_id @ 8, param @ 16);
+
+/// The head of `struct statmount` (512 bytes in all; strings follow), up to
+/// the `STATMOUNT_SB_BASIC` fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatmountHead {
+    pub size: u32,
+    pub mnt_opts: u32,
+    pub mask: u64,
+    pub sb_dev_major: u32,
+    pub sb_dev_minor: u32,
+    pub sb_magic: u64,
+}
+layout!(StatmountHead, size 32,
+    size @ 0, mnt_opts @ 4, mask @ 8, sb_dev_major @ 16, sb_dev_minor @ 20, sb_magic @ 24);
+pub const STATMOUNT_SIZE: usize = 512;
+
+// ---------------------------------------------------------------------------
 // statx (include/uapi/linux/stat.h)
 
 pub const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
@@ -388,7 +424,13 @@ pub const STATX_SUBVOL: u32 = 0x8000;
 // On-disk items returned by TREE_SEARCH (include/uapi/linux/btrfs_tree.h).
 // Little-endian and packed; parsed field by field, never transmuted.
 
+/// btrfs's superblock magic (include/uapi/linux/magic.h).
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+
 pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
+/// The inode number of the empty directory btrfs shows in place of a nested
+/// subvolume it can't resolve (`new_simple_dir`, fs/btrfs/inode.c).
+pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
 pub const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 

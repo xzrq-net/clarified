@@ -1,0 +1,307 @@
+//! What the walk admitted: one record per regular file identity, the paths
+//! they were reached by, and reopening them later (docs/design.md "Apply",
+//! step 1).
+
+use std::collections::HashMap;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use rustix::fs::{FileType, OFlags};
+
+use super::classify::{Reasons, Role};
+use super::scope::{Root, Scope};
+use super::{PIN, STRICT, open_file, with_noatime};
+use crate::sys::{self, BtrfsFid, Errno, FileHandle, Stat};
+
+/// A file's identity: stable across renames, never shared by two inodes
+/// (the generation tells apart inodes that reuse a number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Identity {
+    pub subvol: u64,
+    pub ino: u64,
+    pub generation: u32,
+}
+
+/// Index of a [`FileRecord`] in its [`Inventory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileId(u32);
+
+impl FileId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirId(u32);
+
+/// A name stored in the inventory's arena (one allocation for all names).
+#[derive(Clone, Copy, Debug)]
+struct Name {
+    start: usize,
+    len: u32,
+}
+
+/// An admitted regular file. Hardlinks share one record, under the first
+/// path the walk reached.
+#[derive(Clone, Debug)]
+pub struct FileRecord {
+    pub identity: Identity,
+    /// The owner, as statx reported it during the walk.
+    pub uid: u32,
+    pub role: Role,
+    /// What limited the role, including reasons the policy waived (so `Nocow`
+    /// is present whenever the file was NOCOW and opened). Checks that could
+    /// not lower the role further are skipped, so a `Neither` file may lack
+    /// reasons a fuller look would find.
+    pub reasons: Reasons,
+    dir: DirId,
+    /// Empty for a PATH argument that is itself a file.
+    name: Name,
+}
+
+/// A directory on an admission path. Roots have no parent and no name.
+struct DirNode {
+    parent: Option<DirId>,
+    root: usize,
+    name: Name,
+}
+
+/// Reopening an admitted file for apply.
+#[derive(Debug)]
+pub enum Reopen {
+    /// The admitted inode, open read-only (`O_NONBLOCK`). `stat` is current.
+    Opened { fd: OwnedFd, stat: Stat },
+    /// The inode no longer exists or has no links left, or (unprivileged)
+    /// is no longer reachable at its admission path by the walk's rules
+    /// (renamed, or a directory on the way replaced by a symlink, a
+    /// non-directory or a mount).
+    Gone,
+    /// Unprivileged: a different file now sits at the admission path.
+    Replaced,
+}
+
+pub struct Inventory {
+    scope: Scope,
+    dirs: Vec<DirNode>,
+    files: Vec<FileRecord>,
+    names: Vec<u8>,
+    /// `(subvol, ino)` → record, for hardlink collapse and for looking up
+    /// backrefs, which carry no generation.
+    index: HashMap<(u64, u64), FileId>,
+}
+
+impl Inventory {
+    pub(super) fn new(scope: Scope) -> Inventory {
+        Inventory {
+            scope,
+            dirs: Vec::new(),
+            files: Vec::new(),
+            names: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// The scope, including the [`crate::mode::Mode`] the walk ran in.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(super) fn scope_mut(&mut self) -> &mut Scope {
+        &mut self.scope
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn file(&self, id: FileId) -> &FileRecord {
+        &self.files[id.index()]
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (FileId, &FileRecord)> {
+        (0..).map(FileId).zip(&self.files)
+    }
+
+    /// The record for inode `ino` of subvolume `subvol`, if admitted. Callers
+    /// holding a generation compare it with the record's identity.
+    pub fn find(&self, subvol: u64, ino: u64) -> Option<FileId> {
+        self.index.get(&(subvol, ino)).copied()
+    }
+
+    /// The full display path the file was admitted under.
+    pub fn path(&self, id: FileId) -> Vec<u8> {
+        let record = self.file(id);
+        let mut path = self.root_of(record).path().to_vec();
+        for name in self.components(record) {
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name);
+        }
+        path
+    }
+
+    /// The names from the file's root down to the file; none for a file
+    /// root.
+    fn components(&self, record: &FileRecord) -> Vec<&[u8]> {
+        let mut names = vec![self.name(record.name)];
+        let mut dir = Some(record.dir);
+        while let Some(id) = dir {
+            let node = &self.dirs[id.0 as usize];
+            names.push(self.name(node.name));
+            dir = node.parent;
+        }
+        names.retain(|n| !n.is_empty());
+        names.reverse();
+        names
+    }
+
+    fn name(&self, name: Name) -> &[u8] {
+        &self.names[name.start..name.start + name.len as usize]
+    }
+
+    fn store_name(&mut self, name: &[u8]) -> Name {
+        let stored = Name {
+            start: self.names.len(),
+            len: u32::try_from(name.len()).expect("a file name fits in u32"),
+        };
+        self.names.extend_from_slice(name);
+        stored
+    }
+
+    fn root_of(&self, record: &FileRecord) -> &Root {
+        &self.scope.roots()[self.dirs[record.dir.0 as usize].root]
+    }
+
+    pub(super) fn push_dir(&mut self, parent: Option<DirId>, root: usize, name: &[u8]) -> DirId {
+        let id = DirId(u32::try_from(self.dirs.len()).expect("fewer than 2^32 directories"));
+        let name = self.store_name(name);
+        self.dirs.push(DirNode { parent, root, name });
+        id
+    }
+
+    /// Whether `identity`'s `(subvol, ino)` has a record already.
+    pub(super) fn contains(&self, identity: Identity) -> bool {
+        self.index.contains_key(&(identity.subvol, identity.ino))
+    }
+
+    pub(super) fn push_file(
+        &mut self,
+        identity: Identity,
+        uid: u32,
+        reasons: Reasons,
+        role: Role,
+        dir: DirId,
+        name: &[u8],
+    ) -> FileId {
+        let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
+        let previous = self.index.insert((identity.subvol, identity.ino), id);
+        assert!(previous.is_none(), "{identity:?} recorded twice");
+        let name = self.store_name(name);
+        self.files.push(FileRecord {
+            identity,
+            uid,
+            role,
+            reasons,
+            dir,
+            name,
+        });
+        id
+    }
+
+    /// Opens admitted file `id` again, read-only, for apply.
+    ///
+    /// - Root mode: by handle, through the root's mount. Admission
+    ///   authorized the inode, so where it lives now doesn't matter.
+    /// - Unprivileged: by re-walking the admission path from the root one
+    ///   component at a time, under the walk's rules (no symlinks, no mount
+    ///   crossing, directories only on the way), then checking the identity.
+    ///
+    /// Errors are failures other than the inode being gone or replaced, such
+    /// as `EACCES` after a permission change or `EAGAIN` from a write lease.
+    /// Credentials are the calling thread's.
+    pub fn reopen(&self, id: FileId) -> sys::Result<Reopen> {
+        let record = self.file(id);
+        let root = self.root_of(record);
+        if self.scope.mode().is_root() {
+            reopen_by_handle(record, root)
+        } else {
+            self.reopen_by_path(record, root)
+        }
+    }
+
+    fn reopen_by_path(&self, record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
+        let components = self.components(record);
+        let mut pin = rustix::io::dup(&root.fd)?;
+        for (i, name) in components.iter().enumerate() {
+            let dir = pin.as_fd();
+            pin = match sys::openat2(dir, *name, PIN, STRICT) {
+                // Missing, or reachable only through a symlink or mount now.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
+                    return Ok(Reopen::Gone);
+                }
+                next => next?,
+            };
+            let last = i + 1 == components.len();
+            if !last && sys::statx(pin.as_fd())?.file_type != FileType::Directory {
+                return Ok(Reopen::Gone);
+            }
+        }
+        let stat = sys::statx(pin.as_fd())?;
+        assert_eq!(stat.mnt_id, root.mnt_id(), "RESOLVE_NO_XDEV left the mount");
+        let wanted = record.identity;
+        if stat.file_type != FileType::RegularFile
+            || stat.subvol != Some(wanted.subvol)
+            || stat.ino != wanted.ino
+            || btrfs_fid(&sys::name_to_handle(pin.as_fd())?).generation != wanted.generation
+        {
+            return Ok(Reopen::Replaced);
+        }
+        if stat.nlink == 0 {
+            return Ok(Reopen::Gone); // deleted, still pinned (a file root)
+        }
+        let fd = open_file(pin.as_fd())?;
+        Ok(Reopen::Opened { fd, stat })
+    }
+}
+
+fn reopen_by_handle(record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
+    let wanted = record.identity;
+    let fid = BtrfsFid {
+        root: wanted.subvol,
+        ino: wanted.ino,
+        generation: wanted.generation,
+    };
+    let handle = FileHandle::btrfs(fid, root.mnt_id());
+    let mount_fd: BorrowedFd<'_> = root.fd.as_fd();
+    let opened = with_noatime(|noatime| {
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | noatime;
+        sys::open_by_handle(mount_fd, &handle, flags)
+    });
+    let fd = match opened {
+        // btrfs_get_dentry: no such root, inode, or generation.
+        Err(Errno::STALE | Errno::NOENT) => return Ok(Reopen::Gone),
+        fd => fd?,
+    };
+    let stat = sys::statx(fd.as_fd())?;
+    assert!(
+        stat.file_type == FileType::RegularFile
+            && (stat.subvol, stat.ino) == (Some(wanted.subvol), wanted.ino),
+        "open_by_handle returned another inode than {wanted:?}"
+    );
+    if stat.nlink == 0 {
+        return Ok(Reopen::Gone); // unlinked, but still open somewhere
+    }
+    Ok(Reopen::Opened { fd, stat })
+}
+
+/// The btrfs fid of a handle taken on the walk's filesystem.
+pub(super) fn btrfs_fid(handle: &FileHandle) -> BtrfsFid {
+    handle
+        .btrfs_fid()
+        .expect("files on btrfs have btrfs handles")
+}

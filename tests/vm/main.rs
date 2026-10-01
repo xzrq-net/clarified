@@ -15,3 +15,4 @@ mod fs_info;
 mod logical_ino;
 mod subvol;
 mod tree_search;
+mod walk;

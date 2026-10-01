@@ -1,0 +1,323 @@
+//! One plan round: choose allocations to retire and a source for every block
+//! of their references, without retiring any allocation the round reads from.
+
+use std::cmp::{Ordering, Reverse};
+
+use super::edges::Edge;
+use super::fragmentation;
+use super::model::{ExtentKind, Role};
+use super::state::{Seg, State};
+
+/// One allocation to retire and the remaps that do it.
+pub(super) struct Retirement {
+    pub alloc: usize,
+    /// In destination (file, block) order; together exactly the allocation's
+    /// references.
+    pub pieces: Vec<Piece>,
+}
+
+/// Remap `dst` blocks `dst_start..dst_start + len` (now referencing the
+/// retired allocation from `dst_alloc_off`) to what `src` blocks
+/// `src_start..` reference: `src_alloc` from `src_alloc_off`. In blocks.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Piece {
+    pub dst: usize,
+    pub dst_start: u64,
+    pub dst_alloc_off: u64,
+    pub len: u64,
+    pub src: usize,
+    pub src_start: u64,
+    pub src_alloc: usize,
+    pub src_alloc_off: u64,
+}
+
+/// Allocations as (file, segment index) references, per allocation.
+type Refs = [Vec<(usize, usize)>];
+
+pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
+    let refs = st.references();
+    let mut retired = vec![false; st.allocs.len()];
+    // Allocations that stay this round: they can't be retired even with
+    // nothing else retired, were tried and not retired, or are read from
+    // (rule 2). Using them as sources costs nothing, so marking the
+    // unretirable ones up front steers sources onto them, instead of onto
+    // allocations a later round would retire, remapping the same blocks
+    // again. (With nothing retired, the fewest pieces pass the bound
+    // whenever any choice does.)
+    let none_retired = retired.clone();
+    let mut kept: Vec<bool> = (0..st.allocs.len())
+        .map(|x| {
+            !redirectable(st, x, &refs)
+                || retire_with_fewest_pieces(st, x, &refs[x], &none_retired).is_none()
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut retire = |x: usize, pieces: Vec<Piece>, kept: &mut [bool], retired: &mut [bool]| {
+        retired[x] = true;
+        for p in &pieces {
+            kept[p.src_alloc] = true;
+        }
+        out.push(Retirement { alloc: x, pieces });
+    };
+    let mut deferred = Vec::new();
+    for x in retirement_order(st, &refs) {
+        if kept[x] {
+            continue;
+        }
+        match try_retire(st, x, &refs[x], &retired, &kept) {
+            Some(pieces) if worth_deferring(st, x, &refs[x], &pieces, &kept) => deferred.push(x),
+            Some(pieces) => retire(x, pieces, &mut kept, &mut retired),
+            None => kept[x] = true,
+        }
+    }
+    for x in deferred {
+        if kept[x] {
+            continue;
+        }
+        match try_retire(st, x, &refs[x], &retired, &kept) {
+            Some(pieces) => retire(x, pieces, &mut kept, &mut retired),
+            None => kept[x] = true,
+        }
+    }
+    out
+}
+
+/// Rule 3's tie-break: put off retiring `x` with `pieces` to the end of the
+/// round if it would make some destination file more fragmented, while the
+/// allocations it would newly keep as sources are together at least as
+/// large. Retiring those instead (typically onto `x`) frees as many bytes
+/// without the fragmentation. If they don't get retired, `x` is tried again.
+fn worth_deferring(
+    st: &State,
+    x: usize,
+    refs: &[(usize, usize)],
+    pieces: &[Piece],
+    kept: &[bool],
+) -> bool {
+    let by_file = pieces.chunk_by(|a, b| a.dst == b.dst);
+    let fragments = refs
+        .chunk_by(|a, b| a.0 == b.0)
+        .zip(by_file)
+        .any(|(dest_refs, dest_pieces)| dest_pieces.len() > dest_refs.len());
+    let Some(x_bytes) = st.allocs[x].disk_bytes else {
+        return false;
+    };
+    let mut newly_kept: Vec<usize> = pieces
+        .iter()
+        .map(|p| p.src_alloc)
+        .filter(|&y| !kept[y])
+        .collect();
+    newly_kept.sort();
+    newly_kept.dedup();
+    let their_bytes: Option<u128> = newly_kept
+        .iter()
+        .map(|&y| st.allocs[y].disk_bytes.map(u128::from))
+        .sum();
+    fragments && their_bytes.is_some_and(|b| b >= u128::from(x_bytes))
+}
+
+/// Rule 1, the part that doesn't depend on sources: the census accounts for
+/// exactly the model's references, and every reference may be redirected:
+/// it is in a file that may be a destination, is written data, and lies
+/// within EOF. (Coverage by runs also implies the last, since runs lie within
+/// EOF.)
+fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
+    st.allocs[x].complete
+        && !refs[x].is_empty()
+        && refs[x].iter().all(|&(d, i)| {
+            let file = &st.files[d];
+            let seg = &file.segs[i];
+            file.role == Role::Both && seg.kind == ExtentKind::Data && seg.end() <= file.blocks
+        })
+}
+
+/// The order in which allocations are tried. Each retirement keeps its
+/// sources for the round, so earlier means more likely to be retired; the
+/// order is how the greedy round maximizes retired bytes (rule 3):
+///
+/// 1. least efficient first: fewest logical bytes served (summed over all
+///    references) per disk byte. Copies that are compressed, referenced many
+///    times, or not partly overwritten (bookended) are kept;
+/// 2. then the larger first;
+/// 3. then the higher index first, so ties keep the lower `disk_bytenr`;
+/// 4. allocations of unknown size after all others, by 3.
+///
+/// This is a heuristic, not an optimum.
+fn retirement_order(st: &State, refs: &Refs) -> Vec<usize> {
+    struct Key {
+        alloc: usize,
+        /// (logical blocks served, disk bytes), if the disk size is known.
+        /// Products of the two fit in u128.
+        size: Option<(u128, u128)>,
+    }
+    let mut keys: Vec<Key> = (0..st.allocs.len())
+        .filter(|&x| !refs[x].is_empty())
+        .map(|x| Key {
+            alloc: x,
+            size: st.allocs[x].disk_bytes.map(|disk| {
+                let served = refs[x]
+                    .iter()
+                    .map(|&(f, i)| st.files[f].segs[i].len)
+                    .fold(0u64, u64::saturating_add);
+                (u128::from(served), u128::from(disk))
+            }),
+        })
+        .collect();
+    keys.sort_by(|a, b| {
+        let by_index = b.alloc.cmp(&a.alloc);
+        match (a.size, b.size) {
+            (Some((ra, da)), Some((rb, db))) => {
+                (ra * db).cmp(&(rb * da)).then(db.cmp(&da)).then(by_index)
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => by_index,
+        }
+    });
+    keys.into_iter().map(|k| k.alloc).collect()
+}
+
+/// How [`cover`] chooses among valid sources at a position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prefer {
+    /// Sources that stay anyway, so retiring `x` costs no other retirement;
+    /// then as for `FewestPieces`.
+    Kept,
+    /// The piece that reaches furthest, which needs the fewest pieces.
+    FewestPieces,
+}
+
+/// The pieces that retire `x`, or `None` if it can't be retired this round.
+/// `refs` are `x`'s references in (file, offset) order; `x` is redirectable.
+fn try_retire(
+    st: &State,
+    x: usize,
+    refs: &[(usize, usize)],
+    retired: &[bool],
+    kept: &[bool],
+) -> Option<Vec<Piece>> {
+    // Rule 1: every block has a source.
+    let pieces = cover_all(st, x, refs, retired, kept, Prefer::Kept)?;
+    if within_bound(st, refs, &pieces) {
+        return Some(pieces);
+    }
+    // Rule 3: if the cheapest sources fragment too much, the fewest pieces
+    // might not.
+    retire_with_fewest_pieces(st, x, refs, retired)
+}
+
+fn retire_with_fewest_pieces(
+    st: &State,
+    x: usize,
+    refs: &[(usize, usize)],
+    retired: &[bool],
+) -> Option<Vec<Piece>> {
+    let pieces = cover_all(st, x, refs, retired, &[], Prefer::FewestPieces)?;
+    within_bound(st, refs, &pieces).then_some(pieces)
+}
+
+fn cover_all(
+    st: &State,
+    x: usize,
+    refs: &[(usize, usize)],
+    retired: &[bool],
+    kept: &[bool],
+    prefer: Prefer,
+) -> Option<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    for &(d, i) in refs {
+        let seg = &st.files[d].segs[i];
+        pieces.extend(cover(st, d, seg, x, retired, kept, prefer)?);
+    }
+    Some(pieces)
+}
+
+/// The fragmentation bound, over each destination file's whole footprint.
+/// `refs` and `pieces` are both in destination file order.
+fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
+    let by_file = pieces.chunk_by(|a, b| a.dst == b.dst);
+    refs.chunk_by(|a, b| a.0 == b.0)
+        .zip(by_file)
+        .all(|(dest_refs, dest_pieces)| {
+            let d = dest_refs[0].0;
+            assert_eq!(d, dest_pieces[0].dst, "every reference has pieces");
+            let footprint = dest_refs
+                .iter()
+                .map(|&(_, i)| st.files[d].segs[i].len)
+                .sum();
+            fragmentation::acceptable(st.block_size, footprint, dest_refs.len(), dest_pieces.len())
+        })
+}
+
+/// Covers one reference with source pieces, choosing at each position by
+/// `prefer`. `None` if some block has no valid source.
+fn cover(
+    st: &State,
+    d: usize,
+    seg: &Seg,
+    x: usize,
+    retired: &[bool],
+    kept: &[bool],
+    prefer: Prefer,
+) -> Option<Vec<Piece>> {
+    let mut edges = Vec::new();
+    let mut pos = seg.start;
+    let mut out = Vec::new();
+    while pos < seg.end() {
+        st.edges[d].covering(pos, &mut edges);
+        let best = edges
+            .iter()
+            .filter_map(|e| piece_at(st, d, seg, x, retired, e, pos))
+            .min_by_key(|p| {
+                let costs = prefer == Prefer::Kept && !kept[p.src_alloc];
+                (costs, Reverse(p.len), p.src_alloc, p.src, p.src_start)
+            })?;
+        pos += best.len;
+        out.push(best);
+    }
+    Some(out)
+}
+
+/// The longest valid piece starting at destination block `pos` (within
+/// `seg`, which references `x`) whose source is given by edge `e`.
+fn piece_at(
+    st: &State,
+    d: usize,
+    seg: &Seg,
+    x: usize,
+    retired: &[bool],
+    e: &Edge,
+    pos: u64,
+) -> Option<Piece> {
+    debug_assert!(e.start <= pos && pos < e.end);
+    let s = e.src;
+    let s_block = e.src_start + (pos - e.start);
+    // Rule 1: pair compatible.
+    if st.files[s].compat != st.files[d].compat {
+        return None;
+    }
+    // Rule 1: no hole or prealloc source.
+    let src_seg = st.seg_at(s, s_block)?;
+    if src_seg.kind != ExtentKind::Data {
+        return None;
+    }
+    // Rule 2, which also implies rule 5: the destination references `x`, so
+    // a source outside `x` never maps the same bytes.
+    if src_seg.alloc == x || retired[src_seg.alloc] {
+        return None;
+    }
+    // The piece stays within `seg` and within `src_seg`. Those are different
+    // segments (different allocations), so ranges in the same file never
+    // overlap, as the kernel requires.
+    let len = e.end.min(seg.end()).min(pos + (src_seg.end() - s_block)) - pos;
+    Some(Piece {
+        dst: d,
+        dst_start: pos,
+        dst_alloc_off: seg.alloc_off + (pos - seg.start),
+        len,
+        src: s,
+        src_start: s_block,
+        src_alloc: src_seg.alloc,
+        src_alloc_off: src_seg.alloc_off + (s_block - src_seg.start),
+    })
+}

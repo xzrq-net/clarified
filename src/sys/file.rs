@@ -1,8 +1,10 @@
 //! Opening and identifying files: statx, openat2, file handles, inode flags.
 
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-use rustix::fs::{AtFlags, FileType, IFlags, OFlags, ResolveFlags, StatxAttributes, StatxFlags};
+use rustix::fs::{
+    AtFlags, FileType, IFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags,
+};
 
 use super::uapi::{self, Pod};
 use super::{Errno, Result, last_errno};
@@ -21,6 +23,11 @@ pub struct Stat {
     pub uid: u32,
     pub gid: u32,
     pub nlink: u32,
+    /// The device number. btrfs reports each subvolume's anonymous device
+    /// (`btrfs_getattr`), which is freed with the subvolume's in-memory root
+    /// and then reused, so it identifies nothing over time; within one
+    /// filesystem, `(subvol, ino)` does.
+    pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub mtime: Timestamp,
@@ -74,6 +81,7 @@ pub fn statx(fd: BorrowedFd<'_>) -> Result<Stat> {
         uid: st.stx_uid,
         gid: st.stx_gid,
         nlink: st.stx_nlink,
+        dev: rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor),
         ino: st.stx_ino,
         size: st.stx_size,
         mtime: timestamp(st.stx_mtime),
@@ -132,6 +140,106 @@ pub fn openat2(
 ) -> Result<OwnedFd> {
     let flags = read_only_open(flags);
     rustix::fs::openat2(dir, path, flags, rustix::fs::Mode::empty(), resolve)
+}
+
+/// Opens the regular file or directory `pin` refers to (typically an
+/// `O_PATH` fd), through its `/proc/thread-self/fd/N` magic link: no name is
+/// looked up again, so the result is exactly the pinned inode, which is
+/// checked. The open runs the usual permission checks (and, unlike an
+/// `O_PATH` pin, the filesystem's open handler). Accepts the same flags as
+/// [`openat2`] except `O_NOFOLLOW`.
+///
+/// `ENOENT` if `/proc` is not procfs.
+///
+/// # Panics
+///
+/// If `pin` is anything but a regular file or directory: opening a FIFO,
+/// device or socket runs its driver's open handler, which the tool never
+/// does. If `flags` aren't read-only (see [`openat2`]) or include
+/// `O_NOFOLLOW`, which would refuse the magic link itself. If the opened
+/// file is not the pinned one (the fd table changed under us).
+pub fn reopen(pin: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd> {
+    assert!(
+        !flags.contains(OFlags::NOFOLLOW),
+        "reopen follows a magic link; O_NOFOLLOW would refuse it"
+    );
+    let flags = read_only_open(flags);
+    let pinned = statx(pin)?;
+    assert!(
+        matches!(
+            pinned.file_type,
+            FileType::RegularFile | FileType::Directory
+        ),
+        "reopen of a {:?}: only regular files and directories are opened",
+        pinned.file_type
+    );
+    let dir = thread_fd_dir()?;
+    let name = pin.as_raw_fd().to_string();
+    let empty = ResolveFlags::empty();
+    let fd = rustix::fs::openat2(&dir, name.as_str(), flags, Mode::empty(), empty)?;
+    let opened = statx(fd.as_fd())?;
+    let same = |st: &Stat| (st.mnt_id, st.dev, st.ino);
+    assert_eq!(same(&opened), same(&pinned), "reopen reached another file");
+    Ok(fd)
+}
+
+/// The path of `fd`'s file as the kernel prints it (`/proc/thread-self/fd/N`):
+/// from this process's root, for display. It may be unreachable (another
+/// mount namespace) or end in `" (deleted)"`.
+pub fn fd_path(fd: BorrowedFd<'_>) -> Result<Vec<u8>> {
+    let dir = thread_fd_dir()?;
+    let name = fd.as_raw_fd().to_string();
+    Ok(rustix::fs::readlinkat(&dir, name.as_str(), Vec::new())?.into_bytes())
+}
+
+/// Reads a whole file under `/proc`, after checking it is on procfs.
+pub fn read_procfs(path: &str) -> Result<Vec<u8>> {
+    let fd = open_procfs(path, OFlags::RDONLY)?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut std::fs::File::from(fd), &mut out)
+        .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+    Ok(out)
+}
+
+/// Opens `path` (`O_CLOEXEC` added) and checks that it is on procfs;
+/// `ENOENT` if not.
+fn open_procfs(path: &str, flags: OFlags) -> Result<OwnedFd> {
+    let fd = rustix::fs::open(path, flags | OFlags::CLOEXEC, Mode::empty())?;
+    if rustix::fs::fstatfs(&fd)?.f_type != rustix::fs::PROC_SUPER_MAGIC {
+        return Err(Errno::NOENT);
+    }
+    Ok(fd)
+}
+
+/// The calling thread's fd directory, opened afresh for each use: a cached
+/// one could go stale after a fork (thread ids are per pid namespace, so a
+/// child can reuse its parent's) or be replaced in the fd table.
+/// `thread-self` resolves in the procfs instance's own pid namespace, which
+/// sees the caller, and names this thread's fd table even if unshared.
+fn thread_fd_dir() -> Result<OwnedFd> {
+    open_procfs("/proc/thread-self/fd", OFlags::PATH | OFlags::DIRECTORY)
+}
+
+/// `faccessat2(fd, "", W_OK, AT_EACCESS | AT_EMPTY_PATH)`: `Ok` if the
+/// caller's credentials may write the inode `fd` refers to. Works on `O_PATH`
+/// fds. This is the `inode_permission(MAY_WRITE)` test FIDEDUPERANGE applies
+/// to a destination the caller neither owns nor opened for writing
+/// (`may_dedupe_file`, fs/remap_range.c:416). Failures: `EACCES`, `EPERM`
+/// (immutable), `EROFS` (read-only mount or filesystem; fs/open.c:504-519).
+pub fn write_access(fd: BorrowedFd<'_>) -> Result<()> {
+    let flags = libc::AT_EACCESS | libc::AT_EMPTY_PATH;
+    // SAFETY: the path is a valid NUL-terminated string; the kernel reads
+    // nothing else. Integers are widened to long, the type syscall(2) reads.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_faccessat2,
+            libc::c_long::from(fd.as_raw_fd()),
+            c"".as_ptr(),
+            libc::c_long::from(libc::W_OK),
+            libc::c_long::from(flags),
+        )
+    };
+    if ret < 0 { Err(last_errno()) } else { Ok(()) }
 }
 
 /// The inode flags (`FS_IOC_GETFLAGS`): `IMMUTABLE`, `APPEND`, `NOCOW`, ...
@@ -195,6 +303,23 @@ impl FileHandle {
 
     pub fn bytes(&self) -> &[u8] {
         &self.raw.f_handle[..self.raw.handle_bytes as usize]
+    }
+
+    /// The handle btrfs issues for `fid` without a parent, as taken through
+    /// mount `mnt_id`: the inverse of [`FileHandle::btrfs_fid`], so callers
+    /// can keep the 20-byte fid instead of a whole handle.
+    pub fn btrfs(fid: BtrfsFid, mnt_id: u64) -> FileHandle {
+        let mut raw = uapi::FileHandle::zeroed();
+        raw.handle_type = uapi::FILEID_BTRFS_WITHOUT_PARENT;
+        let bytes = [
+            &fid.ino.to_ne_bytes()[..],
+            &fid.root.to_ne_bytes(),
+            &fid.generation.to_ne_bytes(),
+        ]
+        .concat();
+        raw.f_handle[..bytes.len()].copy_from_slice(&bytes);
+        raw.handle_bytes = bytes.len() as u32;
+        FileHandle { raw, mnt_id }
     }
 
     /// Decodes a btrfs handle. `None` for other handle types.
@@ -289,6 +414,19 @@ pub fn open_by_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn btrfs_handle_round_trip() {
+        let fid = BtrfsFid {
+            root: 257,
+            ino: 0x1234_5678_9abc,
+            generation: 0xdead_beef,
+        };
+        let handle = FileHandle::btrfs(fid, 42);
+        assert_eq!(handle.btrfs_fid(), Some(fid));
+        assert_eq!(handle.bytes().len(), 20);
+        assert_eq!(handle.mnt_id(), 42);
+    }
 
     #[test]
     fn read_only_open_flags() {
