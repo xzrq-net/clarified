@@ -11,4 +11,15 @@ If present, use the `deeds` tool and skill for task tracking.
 
 ## Key inter-session context, maintained by agents
 
--
+- Design: `docs/design.md` (properties P1–P5, kernel facts, pipeline). The
+  user's objective and decisions live in the objective-tier deeds issue.
+- Do not read other dedupe projects' source (duperemove, bees, …). Kernel
+  source (`~/src/linux-7.2.5`) and btrfs-progs are fine.
+- Host has no loop devices; real-btrfs tests run in a KVM guest via `vm CMD...`
+  (devshell; usage and limits in the header of `nix/vm/run.sh`). ~0.5 s per
+  boot; host-built binaries run unchanged. The project dir is 9p inside the
+  guest, so create scratch btrfs images under the guest's /tmp. Fixtures must
+  write data with write(), not `cp`/`cat` (they reflink on btrfs).
+- Work mode: one orchestrator session delegates implementation to opus
+  subagents and review to opus subagents + GPT (`ception`), committing at issue
+  boundaries.

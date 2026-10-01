@@ -1,0 +1,641 @@
+# clarified: design
+
+A btrfs deduplication tool. Status: design v2, pre-implementation, after
+adversarial review by GPT and a fresh Opus reviewer (findings folded in; the
+rejected ones are listed at the end). Living document: update it when the design
+changes.
+
+## Objective
+
+The user's bar: "a reasonably complete tool I'd use without asking wtf is this
+feature here for", built as a showcase of strictly correct software: "there
+should be no way to misuse it, given reasonable platform invariants."
+
+In scope: whole-file and partial (extent-level) dedupe; scope from a subtree up
+to a whole filesystem; root and unprivileged modes; a persistent cache; human
+and JSONL output; report-only by default.
+
+Out of scope: multiple filesystems per run, daemon/watch mode, scheduling,
+defrag/recompression, hardlinking or deleting files, saved/replayable plans,
+filesystems other than btrfs, converting zero-filled data to holes.
+
+## Platform invariants we rely on
+
+1. `FIDEDUPERANGE` remaps a range only after an in-kernel byte comparison done
+   while holding both inode locks and `i_mmap_lock` (`fs/btrfs/reflink.c:943`,
+   `fs/remap_range.c:334-352`, `-EBADE` on mismatch). **No bug in candidate
+   finding, hashing, caching or planning can change file contents.** Everything
+   else is optimization and policy layered over this ioctl.
+2. Kernel metadata (file extent items, csums, backrefs) is self-consistent when
+   read, and may be stale by the time we act. All metadata is a hint that
+   concurrent activity can invalidate.
+3. Root is not adversarial. Unprivileged users sharing the filesystem may be.
+   While we run, they can rename, replace, reflink, snapshot (their own
+   subvolumes), lease and modify files they control, and they can craft file
+   contents and names.
+
+## Properties
+
+In priority order. Each is a promise the tests check.
+
+- **P1 Content.** We never change file contents. Guaranteed by invariant 1: we
+  write file data in no other way.
+- **P2 Scope and side effects.**
+  - Dedupe destinations are inodes *admitted* during this run's walk. A file is
+    admitted when it is reached through the given paths, on the same mount,
+    and is not excluded. Admission authorizes the inode, so a later rename out
+    of scope does not revoke it. Hardlinks make path-based promises meaningless
+    anyway.
+  - Read-only subvolumes, read-only mounts and excluded paths are never
+    destinations unless opted in.
+  - We never open FIFOs, devices or sockets, never follow symlinks or cross
+    mounts during the walk, and never trigger automounts.
+  - We avoid atime updates where the kernel allows it (`O_NOATIME` needs
+    ownership).
+  - Known unavoidable side effects of a successful dedupe, documented and shown
+    in the status block:
+    - mtime and ctime are preserved;
+    - `i_version` is bumped (NFS change attribute);
+    - the inode item is rewritten, so the inode transid changes and
+      incremental send / `find-new` see the file as changed;
+    - a concurrent `btrfs send` of a destination subvolume fails with `EAGAIN`.
+- **P3 Retirement, not churn.**
+  - We only plan dedupe that is predicted to *retire whole data allocations*:
+    every reference to a destination allocation is redirected, and every such
+    reference is admitted, modifiable and kernel-compatible with its source.
+  - Before acting, we revalidate.
+  - We never turn holes or preallocated ranges into references.
+  - Races can still prevent retirement. When they do, we report it honestly; we
+    do not promise it cannot happen.
+- **P4 Truthful reporting.** We keep three quantities distinct:
+  - *candidate* bytes (nominated by fingerprints, not yet compared);
+  - *deduped* bytes (kernel compare succeeded and the remap was applied,
+    computed from our own request arithmetic, never from `bytes_deduped`);
+  - *retired* bytes (allocations observed to be gone afterwards; root only).
+
+  Estimates are labelled as such, and anything unknown is reported as unknown.
+- **P5 Convergence.** A second run with unchanged options and an unchanged
+  sampling policy (pinned in the cache, reported in `run_started`) over an
+  unchanged tree plans nothing. Planning iterates to a fixed point within a run,
+  and range pairings the kernel has already rejected are remembered (see Cache).
+  With `--no-cache`, a rejected pairing is re-tried once per run.
+- **P6 Privacy.** By default we never make files of different owners share
+  data. Sharing is observable to each owner (FIEMAP `SHARED`, physical address
+  changes), which confirms that someone else holds identical content.
+  `--cross-owner` opts in.
+
+## Kernel facts that shape the design
+
+Verified against `~/src/linux-7.2.5`. The minimum kernel is the one that
+introduced `BTRFS_IOC_GET_CSUMS`; we probe for features and degrade as
+described, never silently.
+
+**Dedupe ioctl**
+
+- `bytes_deduped` is not trustworthy. With `REMAP_FILE_CAN_SHORTEN` (always
+  set on the ioctl path), an unaligned length that doesn't end at destination
+  EOF is silently rounded down, yet `bytes_deduped` reports the requested length
+  (`generic_remap_check_len`, `remap_range.c:133`; `vfs_dedupe_file_range`).
+- One call is capped at 1 GiB of length (`remap_range.c:530`). btrfs loops in
+  16 MiB pieces internally (`reflink.c:20`, `:732`), committing between pieces.
+  A multi-piece call can fail midway with earlier pieces applied.
+- `dest_count` above about 127 fails with `ENOMEM` (`fs/ioctl.c:428`).
+  Per-destination status is separate from the top-level return; a source that
+  shrank yields a top-level `EINVAL`.
+- Alignment:
+  - offsets must be block aligned;
+  - the length must be block aligned unless both ranges end at their own EOF;
+  - ranges must lie within EOF;
+  - same-inode ranges must not overlap (`remap_range.c:40-100`).
+- Refusals:
+  - mismatched `NODATASUM` → `EINVAL` (`reflink.c:862`);
+  - swapfile → `ETXTBSY`;
+  - immutable destination → `EPERM`;
+  - different superblocks → `EXDEV`;
+  - destination mount read-only → `EROFS`;
+  - qgroup limit → `EDQUOT`.
+- Read-only subvolumes are *not* protected. The `EROFS` check skips dedupe
+  (`reflink.c:848`), and the only guard is `EAGAIN` while a send uses the
+  destination root (`reflink.c:720`).
+- Destination permission (`may_dedupe_file`, `remap_range.c:428`): any one of
+  `CAP_SYS_ADMIN`, opened for write, owner, or write permission. A read-only
+  open is enough for owners and root. Owners can therefore dedupe into their own
+  files inside read-only snapshots.
+- Inline source extents are copied into the destination, not shared
+  (`copy_inline_to_page`, `reflink.c:55`). This churns and saves nothing.
+
+**Checksums, extents and backrefs**
+
+- `BTRFS_IOC_GET_CSUMS` (`ioctl.c:5209`, uapi `btrfs.h:1103-1135`):
+  - needs only a readable fd;
+  - forces writeback of the range first;
+  - returns per-range types (has-csums, zeroed = hole or prealloc, inline,
+    compressed, nodatasum) plus native data csums for uncompressed regular
+    extents;
+  - csums the kernel can't find come back as zero bytes, indistinguishable
+    from a real zero csum.
+- Data csums are a function of the bytes only, with no address salt. The
+  algorithm and size come from `BTRFS_IOC_FS_INFO`; `fs/btrfs/fs.c:44` lists
+  them (crc32c, xxhash64, sha256, blake2b). crc32c and xxhash64 are not
+  collision resistant and can be crafted.
+- FIEMAP (unprivileged):
+  - merges entries that are contiguous both logically and physically,
+    regardless of extent boundaries (`fiemap.c:221`), so allocation identity is
+    not observable;
+  - `SHARED` is set when another inode or root, or the same inode at a
+    different backref offset, references the allocation;
+  - references with the same backref offset merge and do not set `SHARED`.
+    This happens with prealloc tails of a written extent (`backref.c:268-327`);
+  - for compressed extents it reports logical length, not allocation size;
+  - delalloc ranges carry no sharing info, so use `FIEMAP_FLAG_SYNC`.
+- `LOGICAL_INO_V2` (`CAP_SYS_ADMIN`):
+  - needs `IGNORE_OFFSET` to return all refs of an allocation;
+  - returns (inode, offset, root) only, with no lengths;
+  - truncates at 16 MiB of output (`bytes_missing`, `elem_missed`);
+  - returns `ENOENT` for allocations still in delayed refs, i.e. recent writes;
+  - omits refs from subvolumes pending deletion (`backref.c:620`).
+  - Truncated or `ENOENT` means *unknown*, never *complete*.
+- `TREE_SEARCH_V2` needs `CAP_SYS_ADMIN`. `open_by_handle_at` needs
+  `CAP_DAC_READ_SEARCH`. btrfs handles encode (root, inode, generation) and do
+  not validate ancestry (`export.c:79`).
+- `BTRFS_IOC_GET_SUBVOL_INFO` is unprivileged and reports read-only
+  subvolumes.
+- NOCOW (`FS_NOCOW_FL`, implies nodatasum): sharing forces later in-place
+  writes to COW (`inode.c:1857`), defeating the reason the file is NOCOW.
+- btrfs uses multigrain timestamps (`FS_MGTIME`, `super.c:2238`). Once ctime
+  has been observed, the next change gets a distinct ctime. The inode transid
+  is a transaction id, not a per-write counter (`inode.c:4307`).
+- An open can stall up to `lease_break_time` (45 s) on a user-held write lease
+  unless `O_NONBLOCK` is used (`fs/locks.c:1742`).
+- btrfs in 7.2 has no fscrypt wiring, so encrypted files don't exist yet. Treat
+  the `ENCRYPTED` csum type as unsupported if it ever appears.
+
+## Modes
+
+Chosen by probing, not by checking capabilities, because capabilities lie inside
+user namespaces. A trivial `TREE_SEARCH_V2` that succeeds means root mode;
+`EPERM` means unprivileged mode. The chosen mode is printed up front.
+
+| | root | unprivileged |
+|---|---|---|
+| extent layout | file extent items (`TREE_SEARCH_V2`) | `GET_CSUMS` ranges + FIEMAP (`SYNC`) |
+| reference census | `LOGICAL_INO_V2` + `IGNORE_OFFSET` | FIEMAP `SHARED` only |
+| fingerprints | `GET_CSUMS`, else read | same |
+| reopen for apply | `open_by_handle_at` | re-walk the admission path, verify identity |
+| destinations | admitted, same owner as source | admitted, same owner as source, and owned or writable by the user |
+| whole-file dedupe | yes | yes, if the destination has no `SHARED` and no `UNWRITTEN` range (including past EOF) |
+| extent-level dedupe | yes | no: allocation identity is unobservable |
+| retired bytes | observed | not observable; reported as unknown |
+
+## Pipeline
+
+```
+walk → classify → fingerprint → nominate → confirm → plan ⟲ → [apply → verify] → report
+                       ↕ cache
+```
+
+Every stage emits events (see Output). The human and JSONL renderers consume the
+same stream.
+
+### Walk
+
+- Resolve each PATH argument once, normally (symlinks in user-typed paths are
+  the user's choice), and print the resolved paths. All of them must be on one
+  btrfs filesystem (same fsid). `--filesystem` scope is described under Scope.
+- Walk the tree iteratively, keeping one directory fd per depth level. Directories
+  deeper than the fd budget are skipped with a diagnostic, never silently.
+- Pin every entry first with `openat2(parent, name, O_PATH | O_NOFOLLOW)` and
+  resolve flags `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`.
+  `O_PATH` bypasses the driver's open handler (`fs/open.c:898`); any other open
+  of a device would run the handler before we could check the type.
+- Classify the pinned fd with `statx`, for regular files too:
+  - the type;
+  - `STATX_MNT_ID_UNIQUE` equal to the walk's mount (bind-mounted files are not
+    admitted);
+  - attributes.
+
+  The initial PATH arguments get the same treatment.
+- Only then reopen the pinned inode for I/O:
+  - regular files through `/proc/self/fd/N` with
+    `O_RDONLY | O_NONBLOCK | O_NOATIME` (dropping `O_NOATIME` when we aren't
+    the owner). `O_NONBLOCK` avoids stalling on lease breaks;
+  - directories with `O_DIRECTORY`, which fails with `ENOTDIR` before any open
+    handler runs.
+
+  Anything else is never opened for I/O. Subvolume boundaries are crossed
+  freely.
+- Identity is (subvolume id, inode number, inode generation). Hardlinks collapse
+  to one identity, displayed under the first path seen.
+- Classification:
+  - **Neither role:**
+    - excluded paths;
+    - swapfiles;
+    - NOCOW files without `--include-nocow`;
+    - inline extents;
+    - the tool's own cache and lock files.
+  - **Source only:**
+    - immutable, append-only and fs-verity files;
+    - files in read-only subvolumes or on read-only mounts (without
+      `--modify-readonly` in the subvolume case);
+    - files not owned by and not writable by the user (unprivileged mode).
+  - **Pair compatibility:** source and destination must agree on `NODATASUM`,
+    and must have the same owner unless `--cross-owner` is given.
+
+### Fingerprint
+
+- **One block hash domain.** The native btrfs data csum of each logical block:
+  - from `GET_CSUMS` for uncompressed checksummed extents;
+  - computed by reading for everything else: compressed data (decompressed
+    bytes), nodatasum data, csums that came back zero, and kernels without
+    `GET_CSUMS`.
+
+  Compressed and uncompressed copies of the same data therefore match without
+  reading the uncompressed side.
+- **Block classes.**
+  - Holes and prealloc are marked as such and never matched.
+  - All-zero data blocks are ordinary data. They are only left out of the
+    sample index, where they would form a giant bucket.
+  - The EOF partial block is hashed by reading, because its csum covers padding.
+- **Shortcut for snapshot-heavy trees.** Files whose extent layout is identical
+  (same disk addresses) are already shared and are fingerprinted once.
+- **Change bracketing.** We `statx` before and after fingerprinting and keep the
+  result only if size, mtime and ctime are unchanged. Multigrain timestamps make
+  this sound for ordinary writes; for root we also check the inode transid.
+
+### Nominate
+
+- **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
+  then by the sequence of block hashes.
+- **Extent-level (root).**
+  - Use content-defined sampling: index only blocks whose native csum falls in
+    a deterministic 1-in-M sample, so runs are reproducible and P5 holds.
+  - Each index bucket seeds candidate pairs, which are extended in both
+    directions block by block while hashes match.
+  - Runs shorter than `--min-size` are dropped.
+  - Bucket size is capped (deterministic choice) so that hot blocks and crafted
+    repetition can't cause quadratic blowup. A capped bucket is reported as
+    coverage loss. Crafted collisions can starve genuine candidates of a
+    bucket, which is a missed opportunity, never a wrong action, and it is
+    reported.
+  - M is chosen on the first run from a memory budget and then pinned in the
+    cache, so it doesn't drift with free RAM. `run_started` reports it. If
+    memory can no longer hold the pinned M, the run reports incomplete
+    coverage instead of silently changing policy.
+  - The coverage figure is a probability for non-adversarial content, per
+    distinct sampled hash: repeated identical blocks share one sampling
+    decision, and crafted content gets no probabilistic guarantee.
+  - Within-file duplicates are found the same way.
+
+### Confirm
+
+Weak csums (crc32c, xxhash64) can be crafted to collide. A crafted member could
+then join a group, win the source rank, and turn every real dedupe into `EBADE`.
+
+- When the filesystem's csum algorithm is not collision resistant, nominated
+  ranges are confirmed by reading and comparing a keyed BLAKE3 hash before
+  planning. This reads only candidates, and the kernel compare that follows
+  then mostly hits the page cache.
+- sha256 and blake2b filesystems skip confirmation.
+- Report-only output marks unconfirmed candidates as such, if any remain.
+
+### Plan
+
+**Model.**
+
+- An *allocation* is identified by (disk_bytenr, disk_num_bytes, extent item
+  generation).
+- Its *references* are file ranges (root, inode, file offset, extent offset,
+  length). Root mode gets these from tree search; `LOGICAL_INO_V2` supplies the
+  census, and tree search the lengths.
+- An *action* redirects one destination file range to a source file range with
+  equal content.
+- A *retirement group* is the set of actions that together redirect every
+  reference to one destination allocation.
+
+**Rules.**
+
+1. A destination allocation is planned only if:
+   - its census is complete (not truncated, not `ENOENT`). References held by
+     subvolumes pending deletion are invisible to the census, and they don't
+     matter: they disappear when the cleaner finishes, so retirement is only
+     delayed. Verify reports that case as `pending`;
+   - every reference is admitted, a permitted destination and pair-compatible;
+   - every reference range is covered by confirmed runs, with no hole or
+     prealloc range on either side of any action.
+
+   Unprivileged whole-file mode replaces the census with: no `SHARED`, no
+   `UNWRITTEN` anywhere in the file, and the whole file covered.
+2. No allocation is both retired and used as a source within one plan round.
+3. Source choice maximizes retired bytes, with a fragmentation bound. The bound
+   is evaluated over each destination file's whole footprint in the group,
+   before the group is split into per-extent actions, so splitting can't
+   bypass it. The exact bound is open (see Open questions); it must not
+   penalize ordinary compressed sources, whose extents are at most 128 KiB.
+   Ties go to the lower `disk_bytenr`. This ranking also
+   stops an attacker from steering victims onto a deliberately fragmented copy.
+4. Ranges are block aligned, except a final range ending at both files' EOF.
+5. Ranges whose source and destination already map the same disk bytes are not
+   planned.
+6. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
+   content markers) are not planned.
+7. **Fixed point.** The planner applies its plan to an in-memory model and
+   replans until no new action appears, so a single run converges (P5).
+8. **Predicted retired bytes** are the sum of planned destination allocation
+   sizes. Unprivileged mode reports logical bytes, labelled as such, because
+   compressed allocation sizes aren't observable there.
+
+The planner is a pure function over the model. Property tests derive
+post-remap references independently, by simulating the remap, and check
+retirement, P5 (plan → simulate → plan is empty) and the rules.
+
+### Apply
+
+- Take the per-filesystem run lock (see Cache) for the duration of apply.
+- Process one retirement group at a time.
+  1. **Preflight the whole group.** Reopen every source and destination (by
+     handle, or by re-walking the admission path and verifying identity).
+     Re-read both sides' extent mappings. In root mode, re-run the census.
+     Re-check policy attributes: owner, NOCOW, immutable, subvolume read-only,
+     mount read-only. Any mismatch cancels the group, with a reason. Attribute
+     changes in the window between preflight and the ioctl are not covered;
+     the docs state this.
+  2. Issue `FIDEDUPERANGE` in chunks of at most 16 MiB and at most 64
+     destinations per call.
+  3. On the first failure, stop the group. Earlier actions in the group are
+     content-safe but won't retire the allocation; they are reported as
+     `partial`.
+- Outcomes:
+  - `FILE_DEDUPE_RANGE_DIFFERS` → reported as `different`, never as "file
+    changed", because inequality doesn't reveal its cause. Rejection evidence
+    is recorded.
+  - Skip the group, with a reason: `EAGAIN` (send in progress), `EPERM`,
+    `ETXTBSY`, `EINVAL`, `EDQUOT`.
+  - Stop the run: `EIO`, `ENOSPC`, `EROFS`, `ENOMEM`, and any errno not
+    listed.
+- SIGINT and SIGTERM: finish the current call, stop, verify what was done,
+  save the cache, report, exit 1. Interruption at any point is content-safe.
+
+### Verify
+
+- *Deduped* bytes come from the successful calls' request arithmetic, counting
+  only block-aligned requests. The kernel can silently shorten an EOF tail
+  request, even to zero, if the destination grew. Tails therefore count only
+  when verify observes the tail block shared; otherwise they are reported as
+  `uncertain`.
+- *Retired* bytes (root only) are planned destination allocations whose extent
+  item is gone, or whose generation changed because the address was reused.
+- Allocations held only by subvolumes pending deletion are reported as
+  `pending`.
+- Unprivileged mode reports retired bytes as unknown.
+- Later observations are reported separately from the ioctl outcome. For
+  example, a source rewritten after our remap does not turn a success into a
+  failure.
+
+## Scope
+
+- **Default.** The trees under the PATH arguments, crossing subvolumes but not
+  mounts.
+- **`--filesystem` (root only).** Every subvolume of the filesystem containing
+  the single PATH, including subvolumes that aren't mounted. Subvolume roots are
+  enumerated from the root tree and opened by handle, and their paths are
+  displayed via `INO_LOOKUP`. This is an explicit grant of filesystem-wide
+  destination authority, which is why a plain path never expands to it.
+- **`--exclude PATH`** (repeatable) removes a subtree from both roles.
+
+## Cache
+
+The cache holds hints only. It is never an input to correctness or
+authorization. A wrong entry costs a wasted compare, a missed opportunity, or a
+skipped retry.
+
+- **Location.** Root uses `/var/cache/clarified/`; users use
+  `$XDG_CACHE_HOME/clarified/`. There is one file per filesystem uuid. There is
+  no path flag, so the tool can never be pointed at an arbitrary file to
+  overwrite; `--no-cache` disables it.
+- **Trust check**, descriptor-based, applied before reading and before writing:
+  - the cache directory and every ancestor are owned by root or the effective
+    user and are not group- or world-writable (sticky-bit directories are not
+    accepted);
+  - the cache directory is mode 0700 and files are mode 0600, because the cache
+    holds content hashes of other users' files;
+  - files are created with `O_EXCL` or `O_TMPFILE` and installed by rename.
+
+  A failed check prints a warning and the run proceeds uncached. An existing
+  file without our magic header is never replaced.
+- **Locks.** A separate lock file, `<uuid>.lock`, is never renamed and is held
+  while reading and writing the cache. The run lock for apply lives at
+  `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/` (user).
+- **Per-file content.**
+  - identity;
+  - content marker: size, mtime, ctime, and inode transid in root mode, taken
+    from the change bracketing;
+  - whole-file block hash sequence digest;
+  - sampled block hashes, with the sampling policy that produced them (entries
+    sampled more coarsely than the current run needs are refreshed).
+- **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
+  content markers, both offsets and the compared length. It suppresses only
+  that range pairing, and only while both markers are unchanged.
+- **Format.** A versioned header with a BLAKE3 trailer, which catches
+  corruption, not tampering; the trust check covers tampering. Parsing is
+  bounded: lengths are checked against the file size before allocating.
+  Corrupt files and wrong versions are discarded with a warning.
+- **Expiry.** Entries not seen for 30 days are dropped on save.
+
+## CLI
+
+```
+clarified [OPTIONS] PATH...
+
+  --apply          perform dedupe (default: report only)
+  --json           JSONL events on stdout instead of human output
+  --whole-files    skip extent-level matching
+  --min-size SIZE  smallest partial match (default 128K)
+  --filesystem     scope is the entire filesystem containing PATH (root)
+  --exclude PATH   leave a subtree untouched (repeatable)
+  --modify-readonly  allow modifying files in read-only subvolumes
+  --cross-owner      allow sharing data between files of different owners
+  --include-nocow    include NOCOW files (sharing makes their writes COW)
+  --no-cache       neither read nor write the cache
+  -v               list per-file skips and reasons
+```
+
+The human output starts with a status block:
+
+- `REPORT ONLY` or `APPLYING`;
+- the filesystem uuid and csum algorithm;
+- the mode and what it implies;
+- the scope: paths, subvolumes, which ones are source-only and why;
+- the active policies;
+- the cache path and entry count;
+- notable warnings, such as qgroups being enabled (each dedupe has an
+  accounting cost) or `GET_CSUMS` being unavailable.
+
+Then progress on stderr, the plan, and the results. Filenames are printed with
+control characters escaped.
+
+Discovery reads use `posix_fadvise(NOREUSE)`, so streaming through the
+filesystem doesn't push useful pages out of the cache. Confirmed candidates are
+left cached for the kernel compare during apply.
+
+Exit codes:
+
+- 0: success, including nothing to do;
+- 1: fatal error or interrupted;
+- 2: usage error;
+- 3: completed, but some groups failed or coverage was incomplete.
+
+## Output events (JSONL)
+
+One JSON object per line with a `type` field; stdout carries nothing else.
+
+| type | contents |
+|---|---|
+| `run_started` | schema and tool version, mode, report/apply, capabilities, scope, policies, cache status |
+| `progress` | phase, files and bytes scanned, bytes read, cache hits (rate-limited) |
+| `diagnostic` | stable reason code, severity, identity/path, errno; repetitive skips aggregated |
+| `candidate` | retirement group: source and destination ranges, allocations, evidence (`csum`, `confirmed`), predicted retired bytes |
+| `operation` | group id, per-action outcome (`ok`, `different`, `partial`, `skipped`, `error`), errno, deduped bytes |
+| `run_finished` | completion and coverage status, totals (candidate / deduped / retired / unknown), counts by reason, interruption |
+
+- **Paths** appear as a `path` string when they are valid UTF-8, and as
+  `path_b64` otherwise.
+- All integers are JSON numbers holding exact u64 values. The docs tell
+  consumers to parse them as such; jq ≥1.7 and Python do.
+- A missing `run_finished`, or a `candidate` with no `operation` in apply mode,
+  means the knowledge is incomplete.
+
+## Code shape
+
+A library crate plus a thin binary. Rough modules:
+
+- `sys`: raw ioctls and structs, size-asserted against the kernel headers;
+- `walk`;
+- `layout`: the extent model, from tree search or `GET_CSUMS`/FIEMAP;
+- `csum`: native algorithms;
+- `nominate`;
+- `confirm`;
+- `plan`;
+- `apply`;
+- `verify`;
+- `cache`;
+- `events` plus the renderers;
+- `cli`.
+
+Dependencies stay few: `rustix` or `libc`, `blake3`, `clap`, `serde` and
+`serde_json`, and crates for the native csum algorithms.
+
+Stage boundaries expose a test-only hook so tests can pause deterministically
+(see Testing).
+
+## Testing
+
+- **Host unit and property tests:**
+  - planner (independent simulator, fixed point, retirement);
+  - nomination (sampling determinism, bucket caps);
+  - cache format (bounded parsing, corruption);
+  - native csum implementations against kernel-produced csums;
+  - struct layouts.
+- **VM tests:** a pinned kernel under KVM shares the host `/nix/store` and the
+  project directory. Cargo-built test binaries run as root against fresh btrfs
+  filesystems inside the guest, and unprivileged scenarios switch to test uids.
+  Runner details are in the M0 issue until documented.
+- **Oracles are per scenario,** not global:
+  - **Content.** Files that no test writer touched keep their content hash;
+    files a writer touched end with exactly what the writer wrote.
+  - **Retirement.** The expected retirement outcome is derived independently,
+    for example from btrfs's own view (`btrfs inspect-internal`, free-space
+    delta after sync).
+  - **Convergence.** A second run plans nothing.
+  - **Filesystem health.** Scrub and `btrfs check` are clean.
+  - **P2 observers.** fanotify `FAN_OPEN_PERM` sees open *attempts*, before any
+    driver handler runs; it must see none on special or out-of-scope files. A
+    FIFO with no writer also serves as a hang tripwire. Out-of-scope files'
+    layouts and metadata must be unchanged.
+- **Deterministic races:** test hooks pause the run at scan, preflight, before
+  ioctl and before verify, while the test mutates the filesystem. A concurrent
+  writer alone doesn't guarantee that a particular race happened.
+- **Scenarios:**
+  - **Basic matching:**
+    - copies;
+    - one-byte differences at start, middle and end;
+    - hardlinks;
+    - files already reflinked;
+    - within-file duplicates;
+    - header-plus-copy files (tail retirement);
+    - sub-block regular files;
+    - inline files.
+  - **Snapshots:**
+    - read-only snapshots with and without `--modify-readonly`;
+    - an owner's own read-only snapshot in unprivileged mode;
+    - subvolumes pending deletion;
+    - concurrent send;
+    - `--filesystem` with unmounted subvolumes.
+  - **Holes, zeros and preallocation:**
+    - sparse files vs zero-filled files;
+    - zero blocks inside extents;
+    - prealloc inside EOF and past EOF (`fallocate --keep-size`);
+    - bookend extents (overwritten middle).
+  - **Csums and data layout:**
+    - nodatasum or NOCOW mixed with datasum;
+    - compressed vs uncompressed copies;
+    - every csum algorithm;
+    - crafted crc32c collisions.
+  - **Special files and tree shape:**
+    - swapfiles;
+    - immutable and append-only files;
+    - symlinks, FIFOs and device nodes;
+    - bind-mounted files and directories;
+    - mount points inside the tree;
+    - deep trees;
+    - write leases;
+    - filenames with escape sequences and non-UTF-8 bytes.
+  - **Owners and namespaces:**
+    - a user vs other owners' files;
+    - `--cross-owner`;
+    - root inside a user namespace.
+  - **Races:**
+    - a reflink or snapshot taken between plan and apply;
+    - a file renamed out of scope after admission;
+    - a source remapped between plan and apply;
+    - a file grown between scan and apply.
+  - **Cache:**
+    - trust-check violations;
+    - corruption;
+    - a non-cache file placed at the cache path;
+    - concurrent runs.
+  - **Errors:**
+    - `ENOSPC`, `EDQUOT` (qgroup limit);
+    - signals at every stage.
+
+## Milestones
+
+0. Test harness: the VM runner and in-guest btrfs fixture helpers.
+1. Primitives: ioctl wrappers, native csums, the safe walker, identity and
+   reopen.
+2. Whole-file dedupe end to end in both modes, with both output formats.
+3. Cache.
+4. Extent-level dedupe (root) and `--filesystem` scope.
+5. Hardening: race scenarios via hooks, error injection, signals, a scale test,
+   and user docs.
+
+## Review outcomes not adopted
+
+- *"Ship `--format human|jsonl`"*: `--json` is shorter, and there are only two
+  formats.
+- *"`--reference PATH` for source-only material"*: read-only snapshots cover
+  the common case. It can be added if a real use appears.
+- *"`--files-from FILE --null`"*: cut for minimalism; directory walking is the
+  interface.
+- *"`--cache PATH` / `--rebuild-cache`"*: the path flag was a misuse vector
+  (overwriting arbitrary files), and rebuilding is `rm` of the printed path.
+
+- *"Encode byte counts and offsets as decimal strings"*: all integers are
+  exact JSON numbers. Agents consume this output with jq or Python, which keep
+  u64 exactly. Strings would make every consumer convert.
+
+## Open questions
+
+- Default memory budget and M for the sample index; to be decided in M4 with
+  measurements.
+- The exact fragmentation bound in plan rule 3; to be validated in M4 against
+  realistic layouts.
