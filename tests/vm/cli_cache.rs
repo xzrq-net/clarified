@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clarified::cache::{Cache, LoadStatus, MAX_AGE};
@@ -18,6 +19,42 @@ use crate::fixture::{BLOCK_USIZE, Btrfs, Config, USER, random_bytes, run};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
+
+/// Scenarios opening Cache themselves run alone in a child. Otherwise an
+/// unrelated test's fork can inherit their lock fd until exec, keeping the
+/// cache locked after its owner drops it. All spawns in a scenario are waited
+/// for before the next cache open/drop.
+fn isolated(case: &str) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cli_cache::cache_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CLARIFIED_CLI_CACHE_CASE", case)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cache_child() {
+    let Ok(case) = std::env::var("CLARIFIED_CLI_CACHE_CASE") else {
+        return;
+    };
+    match case.as_str() {
+        "poisoned" => poisoned_fingerprint(),
+        "rejected" => rejected_pair(),
+        "expiry" => hint_expiry(),
+        _ => panic!("unknown scenario {case}"),
+    }
+}
 
 /// A root run with `args` and the filesystem's root as PATH; exits `code`.
 fn json(fs: &Btrfs, args: &[&str], code: i32) -> Stream {
@@ -35,8 +72,12 @@ fn reads(stream: &Stream) -> (u64, u64) {
     (u64_of(&last["bytes_read"]), u64_of(&last["cache_hits"]))
 }
 
-/// Root's cache of `fs`, opened (and locked) by the test itself.
+/// Root's cache of `fs`, opened (and locked) only in an isolated scenario.
 fn cache(fs: &Btrfs) -> Cache {
+    assert!(
+        std::env::var_os("CLARIFIED_CLI_CACHE_CASE").is_some(),
+        "tests opening Cache must run through isolated()"
+    );
     let cache = Cache::open(&sys::fs_info(fs.root_fd()).unwrap()).unwrap();
     assert_eq!(cache.load_status(), &LoadStatus::Loaded);
     cache
@@ -178,6 +219,10 @@ fn no_cache_leaves_the_cache_alone() {
 /// nothing.
 #[test]
 fn a_poisoned_fingerprint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
+    isolated("poisoned");
+}
+
+fn poisoned_fingerprint() {
     let fs = Btrfs::with(Config {
         csum: "sha256",
         ..Config::default()
@@ -235,6 +280,10 @@ fn a_poisoned_fingerprint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
 /// changes, the pair is compared again, and once really equal, deduped.
 #[test]
 fn a_rejected_pair_is_not_retried_until_a_file_changes() {
+    isolated("rejected");
+}
+
+fn rejected_pair() {
     let fs = Btrfs::new();
     let a = random_bytes(205, 256 * BLOCK_USIZE);
     let forged: Vec<u8> = (a.chunks(BLOCK_USIZE))
@@ -302,6 +351,10 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
 /// whatever their whole-file hints say.)
 #[test]
 fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
+    isolated("expiry");
+}
+
+fn hint_expiry() {
     let fs = Btrfs::new();
     let data = random_bytes(207, 256 * BLOCK_USIZE);
     fs.write("a", &data);
