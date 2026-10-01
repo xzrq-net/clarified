@@ -5,13 +5,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::BorrowedFd;
 
-use super::layout::Place;
-use super::{AllocIdentity, Diagnostic, Scanned, census};
+use super::census::{self, CensusGap};
+use super::layout::{self, AllocKey, Place};
+use super::{AllocIdentity, Diagnostic, Scanned};
 use crate::plan::{
     self, AllocId, Allocation, Census, CensusRef, EqualRun, Extent, ExtentKind, FilePos, Model,
     Role,
 };
-use crate::sys::{self, ExtentRef};
 use crate::walk::{self, Inventory};
 
 pub(super) struct Built {
@@ -19,6 +19,8 @@ pub(super) struct Built {
     pub files: Vec<walk::FileId>,
     pub allocations: Vec<AllocIdentity>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Allocations that couldn't be retired anyway, so had no census taken.
+    pub census_not_taken: u64,
 }
 
 /// Builds the model. Root mode takes the census of every allocation that
@@ -61,6 +63,7 @@ pub(super) fn build(classes: Vec<Vec<Scanned>>, inventory: &Inventory, block: u6
         files: members.iter().map(|s| s.id).collect(),
         allocations: Vec::new(),
         diagnostics: Vec::new(),
+        census_not_taken: 0,
     };
     if inventory.scope().mode().is_root() {
         add_extent_items(&mut built, &members, inventory, &index);
@@ -87,56 +90,38 @@ fn kind(prealloc: bool) -> ExtentKind {
     }
 }
 
-/// Root mode: one allocation per extent item key, in `disk_bytenr` order.
+/// Root mode: one allocation per [`AllocKey`], in `disk_bytenr` order. Keys
+/// include the generation, so layouts read before and after an address was
+/// reused don't merge.
 fn add_extent_items(
     built: &mut Built,
     members: &[Scanned],
     inventory: &Inventory,
     index: &HashMap<walk::FileId, plan::FileId>,
 ) {
-    // Per allocation, whether every model reference to it could be
-    // redirected: written data in a file that may be a destination. Only
-    // then can it be retired, and only then is its census worth taking.
-    let mut retirable: BTreeMap<(u64, u64), bool> = BTreeMap::new();
-    for s in members {
+    // Per allocation, the model files' extents referencing it.
+    let mut refs: BTreeMap<AllocKey, Vec<(plan::FileId, &layout::Extent)>> = BTreeMap::new();
+    for (i, s) in members.iter().enumerate() {
         for e in &s.layout.extents {
-            let Place::Item {
-                disk_bytenr,
-                disk_num_bytes,
-                ..
-            } = e.place
-            else {
-                unreachable!("root mode layouts are extent items")
-            };
-            let redirectable = !e.prealloc && s.role == Role::Both;
-            *retirable
-                .entry((disk_bytenr, disk_num_bytes))
-                .or_insert(true) &= redirectable;
+            refs.entry(item(e).0)
+                .or_default()
+                .push((plan::FileId(i), e));
         }
     }
-    let ids: HashMap<(u64, u64), AllocId> = (retirable.keys())
+    let ids: HashMap<AllocKey, AllocId> = (refs.keys())
         .enumerate()
         .map(|(i, &key)| (key, AllocId(i)))
         .collect();
-
     for s in members {
         let extents = (s.layout.extents.iter())
             .map(|e| {
-                let Place::Item {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    offset,
-                    ..
-                } = e.place
-                else {
-                    unreachable!("root mode layouts are extent items")
-                };
+                let (alloc, alloc_offset) = item(e);
                 Extent {
                     offset: e.offset,
                     len: e.len,
                     kind: kind(e.prealloc),
-                    alloc: ids[&(disk_bytenr, disk_num_bytes)],
-                    alloc_offset: offset,
+                    alloc: ids[&alloc],
+                    alloc_offset,
                 }
             })
             .collect();
@@ -144,51 +129,88 @@ fn add_extent_items(
     }
 
     let fd = inventory.scope().fs_fd();
-    let resolve = |r: ExtentRef| match inventory
-        .find(r.root, r.inode)
-        .and_then(|id| index.get(&id))
-    {
-        Some(&file) => CensusRef::File {
-            file,
-            offset: r.offset,
-        },
-        None => CensusRef::Outside,
-    };
-    for (i, (&(disk_bytenr, disk_num_bytes), &retirable)) in retirable.iter().enumerate() {
-        let (generation, census) = census_of(fd, disk_bytenr, disk_num_bytes, retirable, resolve)
-            .unwrap_or_else(|errno| {
+    for (i, (&key, refs)) in refs.iter().enumerate() {
+        // Only an allocation whose every model reference could be redirected
+        // (written data in a file that may be a destination) can be retired,
+        // and only then is its census worth taking.
+        let retirable = (refs.iter()).all(|&(f, e)| !e.prealloc && members[f.0].role == Role::Both);
+        let census = if retirable {
+            take_census(fd, inventory, index, key, refs).unwrap_or_else(|gap| {
                 built.diagnostics.push(Diagnostic::Census {
                     alloc: AllocId(i),
-                    errno,
+                    gap,
                 });
-                (None, Census::Unknown)
-            });
+                Census::Unknown
+            })
+        } else {
+            built.census_not_taken += 1;
+            Census::Unknown
+        };
         built.model.allocations.push(Allocation {
-            disk_bytes: Some(disk_num_bytes),
+            disk_bytes: Some(key.disk_num_bytes),
             census,
         });
         built.allocations.push(AllocIdentity::Extent {
-            disk_bytenr,
-            disk_num_bytes,
-            generation,
+            disk_bytenr: key.disk_bytenr,
+            disk_num_bytes: key.disk_num_bytes,
+            generation: key.generation,
         });
     }
 }
 
-/// The allocation's generation, and its census if it could be retired.
-fn census_of(
-    fd: BorrowedFd<'_>,
-    disk_bytenr: u64,
-    disk_num_bytes: u64,
-    retirable: bool,
-    resolve: impl Fn(ExtentRef) -> CensusRef,
-) -> sys::Result<(Option<u64>, Census)> {
-    let generation = census::generation(fd, disk_bytenr, disk_num_bytes)?;
-    if !retirable {
-        return Ok((generation, Census::Unknown));
+/// A root mode extent's allocation and offset into it.
+fn item(e: &layout::Extent) -> (AllocKey, u64) {
+    match e.place {
+        Place::Item { alloc, offset } => (alloc, offset),
+        Place::Unidentified { .. } => unreachable!("root mode layouts are extent items"),
     }
-    let census = census::take(fd, disk_bytenr, disk_num_bytes, generation, resolve)?;
-    Ok((generation, census))
+}
+
+/// The census of allocation `key`, referenced in the model by `refs`, with
+/// each reference to a model file resolved to it. A reference matching one
+/// of `refs` by file and offset is read again, so that `Listed` means the
+/// model's extent is still current: same allocation, offset and length.
+/// (Whether the file's other extents and content are current is apply's
+/// preflight to check.)
+fn take_census(
+    fd: BorrowedFd<'_>,
+    inventory: &Inventory,
+    index: &HashMap<walk::FileId, plan::FileId>,
+    key: AllocKey,
+    refs: &[(plan::FileId, &layout::Extent)],
+) -> Result<Census, CensusGap> {
+    let mut listed = Vec::new();
+    for r in census::references(fd, key)? {
+        let file = inventory
+            .find(r.root, r.inode)
+            .and_then(|id| index.get(&id));
+        let Some(&file) = file else {
+            listed.push(CensusRef::Outside);
+            continue;
+        };
+        let modelled = refs
+            .iter()
+            .find(|&&(f, e)| f == file && e.offset == r.offset);
+        if let Some(&(_, e)) = modelled {
+            let found = layout::regular_item_at(fd, r.root, r.inode, r.offset);
+            let current = found.map_err(CensusGap::Error)?.is_some_and(|ptr| {
+                (
+                    ptr.disk_bytenr,
+                    ptr.disk_num_bytes,
+                    ptr.offset,
+                    ptr.num_bytes,
+                ) == (key.disk_bytenr, key.disk_num_bytes, item(e).1, e.len)
+            });
+            if !current {
+                return Err(CensusGap::Stale);
+            }
+        }
+        listed.push(CensusRef::File {
+            file,
+            offset: r.offset,
+        });
+    }
+    Ok(Census::Listed(listed))
 }
 
 /// Unprivileged mode: each file's data is one allocation of unknown size,

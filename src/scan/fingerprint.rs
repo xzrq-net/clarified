@@ -3,10 +3,11 @@
 
 use std::os::fd::BorrowedFd;
 
-use super::Problem;
-use super::layout::Layout;
+use super::layout::{Layout, Span};
+use super::{Code, Problem};
 use crate::csum::{self, Checksum};
-use crate::sys::{self, CsumRangeKind, CsumType, Errno};
+use crate::sys::uapi::BtrfsIoctlGetCsumsEntry;
+use crate::sys::{self, CsumRangeKind, Errno, FsInfo};
 
 /// Bytes read per call when hashing by reading, and when confirming.
 pub(super) const READ_CHUNK: usize = 1 << 20;
@@ -76,52 +77,52 @@ impl SequenceHasher {
     }
 }
 
-/// Calls `each` with the hashes of the blocks of `[0, size)`, in order, and
-/// returns whether the file is `NODATASUM`.
+/// Calls `each` with the hashes of the blocks of `[0, size)`, in order.
 ///
 /// `layout` says which blocks are data. For those, stored csums come from
 /// GET_CSUMS; blocks are read and hashed instead when it has none
 /// (compressed or `NODATASUM` data), when a csum came back as zero bytes
 /// (also what a missing csum looks like), and for a partial EOF block, whose
-/// stored csum covers the whole sector. GET_CSUMS calling layout data a hole
-/// means a concurrent change. `size` must be nonzero, `block` the sector
-/// size and `csum_type` supported.
+/// stored csum covers the whole sector. GET_CSUMS disagreeing with `layout`
+/// (a hole where it has data) or with `nodatasum` means a concurrent change.
+/// `size` must be nonzero and `fs`'s csum type supported.
 pub(super) fn block_hashes(
     fd: BorrowedFd<'_>,
     size: u64,
     layout: &Layout,
-    block: u64,
-    csum_type: CsumType,
+    nodatasum: bool,
+    fs: &FsInfo,
     bytes_read: &mut u64,
     mut each: impl FnMut(BlockHash),
-) -> Result<bool, Problem> {
+) -> Result<(), Problem> {
+    use CsumRangeKind::{Csums, Encoded, Inline, NoDataSum, Unknown, Zeroed};
+    let block = u64::from(fs.sectorsize);
     let end = size.next_multiple_of(block);
     let mut reader = Reader::new(fd, size, bytes_read);
-    let mut nodatasum = None;
     let mut hashed_to = 0;
-    for (start, stop) in layout.data_spans(end) {
-        each(BlockHash::Zeroed((start - hashed_to) / block));
-        let mut ranges = sys::get_csums(fd, start, stop - start)?;
+    for span in layout.data_spans(end) {
+        each(BlockHash::Zeroed((span.start - hashed_to) / block));
+        let len = span.end - span.start;
+        let mut ranges = sys::get_csums_with_buffer(fd, span.start, len, buffer_len(&span, fs))?;
         while let Some(range) = ranges.next()? {
-            use CsumRangeKind::{Csums, Encoded, Inline, NoDataSum, Unknown, Zeroed};
             match range.kind {
                 Csums
                 | Encoded {
                     encrypted: false, ..
-                } => {}
-                NoDataSum => {}
-                Zeroed => return Err(Problem::Changed),
-                Inline { .. } => return Err(Problem::Inline),
+                }
+                | NoDataSum => {}
+                Zeroed => return Err(Code::Changed.into()),
+                Inline { .. } => return Err(Code::Inline.into()),
                 Encoded {
                     encrypted: true, ..
                 }
-                | Unknown(_) => return Err(Problem::Unsupported),
+                | Unknown(_) => {
+                    return Err(Code::Unsupported.into());
+                }
             }
-            // NODATASUM is per inode: GET_CSUMS says so for every range or
-            // none (it only changes while a file has no data).
-            let this = range.kind == NoDataSum;
-            if *nodatasum.get_or_insert(this) != this {
-                return Err(Problem::Changed);
+            // NODATASUM is per inode, and only changes while it has no data.
+            if (range.kind == NoDataSum) != nodatasum {
+                return Err(Code::Changed.into());
             }
             let range_end = range.offset + range.length;
             let mut stored = range.csums();
@@ -131,27 +132,45 @@ pub(super) fn block_hashes(
                 let hash = match stored.next() {
                     Some(sum) if whole && sum.iter().any(|&b| b != 0) => Checksum::from_stored(sum),
                     _ => {
-                        let bytes = reader.block(offset, block, range_end)?;
-                        csum::compute(csum_type, bytes).expect("scan checks the csum type first")
+                        // Read ahead only where no block has a csum.
+                        let ahead = if range.kind == Csums {
+                            offset + block
+                        } else {
+                            range_end
+                        };
+                        let bytes = reader.block(offset, block, ahead)?;
+                        let sum = csum::compute(fs.csum_type, bytes);
+                        sum.expect("scan checks the csum type first")
                     }
                 };
                 each(BlockHash::Data(hash));
                 offset += block;
             }
         }
-        hashed_to = stop;
+        hashed_to = span.end;
     }
     each(BlockHash::Zeroed((end - hashed_to) / block));
-    match nodatasum {
-        Some(nodatasum) => Ok(nodatasum),
-        None => is_nodatasum(fd, block),
-    }
+    Ok(())
 }
+
+/// Room for GET_CSUMS to describe `span` in one call: an entry per extent
+/// and a csum per block, at most the default buffer. (Any size works; a
+/// short one only takes more calls.)
+fn buffer_len(span: &Span, fs: &FsInfo) -> usize {
+    let blocks = (span.end - span.start) / u64::from(fs.sectorsize);
+    let csums = blocks.saturating_mul(u64::from(fs.csum_size));
+    let entries = (span.pieces as u64).saturating_mul(BtrfsIoctlGetCsumsEntry::SIZE as u64);
+    let wanted = csums.saturating_add(entries);
+    usize::try_from(wanted).map_or(MAX_CSUMS_BUFFER, |len| len.min(MAX_CSUMS_BUFFER))
+}
+
+/// The largest GET_CSUMS buffer a span gets.
+const MAX_CSUMS_BUFFER: usize = 256 << 10;
 
 /// Whether the file is `NODATASUM`: GET_CSUMS reports any range of such a
 /// file as `NoDataSum`.
 pub(super) fn is_nodatasum(fd: BorrowedFd<'_>, block: u64) -> Result<bool, Problem> {
-    let mut ranges = sys::get_csums(fd, 0, block)?;
+    let mut ranges = sys::get_csums_with_buffer(fd, 0, block, 0)?;
     let first = ranges.next()?.expect("a nonempty request yields a range");
     Ok(first.kind == CsumRangeKind::NoDataSum)
 }
@@ -207,10 +226,10 @@ pub(super) fn read_exact_at(
     let mut done = 0;
     while done < buf.len() {
         match rustix::io::pread(fd, &mut buf[done..], offset + done as u64) {
-            Ok(0) => return Err(Problem::Changed),
+            Ok(0) => return Err(Code::Changed.into()),
             Ok(n) => done += n,
             Err(Errno::INTR) => {}
-            Err(errno) => return Err(Problem::Io(errno)),
+            Err(errno) => return Err(errno.into()),
         }
     }
     Ok(())

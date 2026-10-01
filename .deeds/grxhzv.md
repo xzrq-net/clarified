@@ -18,3 +18,10 @@ bump it if the encoding changes. Root-mode `transid` is read from the inode
 item via tree search and lags the inode until delayed inode updates are
 flushed, so a cached marker can match a file whose layout (not content)
 changed by dedupe.
+
+From apply (skxnxh): `Applied::rejections` carries each kernel `DIFFERS` as
+`apply::Rejection { src, src_marker, src_offset, dst, dst_marker, dst_offset,
+len }` (identities and the scan's content markers, which preflight verified
+on size/mtime/ctime; root-mode `transid` is the scan's and may lag). The
+run-lock trust check lives in `src/lock.rs` (`check_ancestors`,
+`open_private_dir`); the cache directory check can reuse it.

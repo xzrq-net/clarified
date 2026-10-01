@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{FileType, OFlags};
 
-use super::classify::{Reasons, Role};
+use super::classify::{Policy, Reasons, Role};
 use super::scope::{Root, Scope};
 use super::{PIN, STRICT, open_file, with_noatime};
 use crate::sys::{self, BtrfsFid, Errno, FileHandle, Stat};
@@ -82,6 +82,8 @@ pub enum Reopen {
 
 pub struct Inventory {
     scope: Scope,
+    /// The role opt-ins the walk classified with.
+    policy: Policy,
     dirs: Vec<DirNode>,
     files: Vec<FileRecord>,
     names: Vec<u8>,
@@ -91,9 +93,10 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    pub(super) fn new(scope: Scope) -> Inventory {
+    pub(super) fn new(scope: Scope, policy: Policy) -> Inventory {
         Inventory {
             scope,
+            policy,
             dirs: Vec::new(),
             files: Vec::new(),
             names: Vec::new(),
@@ -104,6 +107,12 @@ impl Inventory {
     /// The scope, including the [`crate::mode::Mode`] the walk ran in.
     pub fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// The role opt-ins the walk classified with, so later stages can
+    /// classify again under the same policy.
+    pub fn policy(&self) -> Policy {
+        self.policy
     }
 
     pub(super) fn scope_mut(&mut self) -> &mut Scope {

@@ -6,6 +6,7 @@
 
 mod fixture;
 
+mod apply;
 mod csum;
 mod csums;
 mod dedupe;

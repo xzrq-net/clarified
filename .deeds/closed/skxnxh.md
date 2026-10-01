@@ -18,3 +18,13 @@ From scan (ma8jzw/2byn9b): `scan::Scan` carries what apply needs: `files`
 `alloc_offset`s are synthetic and not checkable at preflight), and per-file
 `Fingerprint.marker` to compare at preflight. Unprivileged FIEMAP SHARED must be
 re-checked at preflight (scan's assertion is only as of the scan).
+
+Implemented in src/apply/ (preflight, calls, verify, layout) and src/lock.rs;
+VM tests in tests/vm/apply.rs. Not covered by tests: `Retirement::Pending`
+(the cleaner can't be held back deterministically), a later round relying on
+an earlier round's sharing (whole-file plans don't produce one; preflight
+checks the actions' expected mappings, which include it), and ENOSPC (dedupe
+succeeded on a filesystem filled to data and metadata ENOSPC, so the
+classification is tested only on host).
+
+Closed: src/apply + src/lock; GPT-reviewed twice via implementer.

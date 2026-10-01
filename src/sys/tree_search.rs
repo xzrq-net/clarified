@@ -285,35 +285,6 @@ impl FileExtentItem {
     }
 }
 
-/// The fields of an `INODE_ITEM` (`struct btrfs_inode_item`,
-/// btrfs_tree.h:881-908) that this crate reads.
-///
-/// Read through tree search, an inode item can lag the inode: btrfs queues
-/// inode updates as delayed items (`btrfs_update_inode`, fs/btrfs/inode.c)
-/// and writes them into the tree at transaction commit or when the queue
-/// grows, and tree search doesn't flush them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InodeItem {
-    /// The NFS generation (`i_generation`), as in file handles.
-    pub generation: u64,
-    /// The transaction that last updated the item.
-    pub transid: u64,
-}
-
-impl InodeItem {
-    /// Parses the data of an `INODE_ITEM` item; `None` if it is too short.
-    pub fn parse(data: &[u8]) -> Option<InodeItem> {
-        if data.len() < uapi::BTRFS_INODE_ITEM_SIZE {
-            return None;
-        }
-        let u64_at = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-        Some(InodeItem {
-            generation: u64_at(0),
-            transid: u64_at(8),
-        })
-    }
-}
-
 /// An `EXTENT_ITEM` of the extent tree (`struct btrfs_extent_item`,
 /// btrfs_tree.h:792-796), keyed `(bytenr, EXTENT_ITEM, num_bytes)`; inline
 /// backrefs follow it and are not parsed.
@@ -350,14 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_inode_and_extent_items() {
-        let mut inode = vec![0u8; uapi::BTRFS_INODE_ITEM_SIZE];
-        inode[..8].copy_from_slice(&7u64.to_le_bytes());
-        inode[8..16].copy_from_slice(&42u64.to_le_bytes());
-        let parsed = InodeItem::parse(&inode).unwrap();
-        assert_eq!((parsed.generation, parsed.transid), (7, 42));
-        assert_eq!(InodeItem::parse(&inode[..159]), None);
-
+    fn parse_extent_item() {
         let extent: Vec<u8> = [2u64, 9, uapi::BTRFS_EXTENT_FLAG_DATA]
             .iter()
             .flat_map(|v| v.to_le_bytes())

@@ -11,8 +11,10 @@ use std::path::PathBuf;
 
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
-use clarified::scan::{self, AllocIdentity, Code, Diagnostic, Evidence, Options, Scan};
-use clarified::sys::{CsumRangeKind, CsumType, get_csums};
+use clarified::scan::{
+    self, AllocIdentity, CensusGap, Code, Diagnostic, Evidence, Options, Scan, Stage,
+};
+use clarified::sys::{CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums};
 use clarified::walk::{self, Inventory, Scope, default_fd_budget};
 
 use crate::fixture::{
@@ -197,6 +199,16 @@ fn identical_files_form_one_class() {
     dsts.sort();
     assert!(planned.iter().all(|g| g.len() == 1 && &g[0].1 == source));
     assert!(!dsts.contains(&source.as_str()) && dsts.len() == 2);
+    let bytenr = |alloc: plan::AllocId| match s.scan.allocations[alloc.0] {
+        AllocIdentity::Extent { disk_bytenr, .. } => disk_bytenr,
+        other => panic!("{other:?}"),
+    };
+    let kept = bytenr(plan.groups[0].actions[0].src_alloc);
+    let lowest = (0..s.scan.allocations.len())
+        .map(|i| bytenr(plan::AllocId(i)))
+        .min()
+        .unwrap();
+    assert_eq!(kept, lowest);
 }
 
 #[test]
@@ -411,23 +423,23 @@ fn reflinked_files_are_fingerprinted_once() {
     fs.write("a", &data);
     fs.reflink("a", "b");
     fs.sync();
+    // Both reference the same bytes: nothing to do, nothing read.
     let s = scan(&fs, &["."]);
-    assert_eq!(s.classes(), strings(&[&["a", "b"]]));
-    assert_eq!(s.scan.stats.layout_shortcuts, 1);
-    assert_eq!(s.scan.stats.confirm_shortcuts, 1);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 16 * BLOCK);
-    // Both reference one allocation: nothing to retire it onto.
-    assert_eq!(
-        s.listed(s.census("a", 0)),
-        [(Some("a".into()), 0), (Some("b".into()), 0)]
-    );
-    assert_eq!(s.plan().groups, []);
+    assert_eq!(s.classes(), [] as [Vec<String>; 0]);
+    assert_eq!(s.scan.stats.fingerprinted, 0);
 
     // An independent copy is retired onto the shared allocation.
     fs.write("c", &data);
     fs.sync();
     let s = scan(&fs, &["."]);
     assert_eq!(s.classes(), strings(&[&["a", "b", "c"]]));
+    assert_eq!(s.scan.stats.layout_shortcuts, 1);
+    assert_eq!(s.scan.stats.confirm_shortcuts, 1);
+    assert_eq!(s.scan.stats.confirm_bytes_read, 2 * 16 * BLOCK);
+    assert_eq!(
+        s.listed(s.census("a", 0)),
+        [(Some("a".into()), 0), (Some("b".into()), 0)]
+    );
     let planned = s.planned();
     assert_eq!(planned.len(), 1);
     assert_eq!(planned[0][0].0, "c");
@@ -482,10 +494,15 @@ fn unprivileged_asserts_unshared_only_without_shared_or_unwritten() {
 
     let s = as_user(USER, USER, || scan(&fs, &["u"]));
     assert!(!s.scan.inventory.scope().mode().is_root());
-    assert_eq!(
-        s.classes(),
-        strings(&[&["u/a", "u/b", "u/c", "u/p", "u/r"]])
-    );
+    // Only b and c may be destinations. Confirmation reads them and the
+    // class's hub (the first walked: all have equal data); if the hub isn't
+    // b or c, the other two sources are left out unread.
+    let classes = s.classes();
+    assert_eq!(classes.len(), 1);
+    let class = &classes[0];
+    assert!(class.contains(&"u/b".into()) && class.contains(&"u/c".into()));
+    let skipped = s.scan.stats.confirm_skipped;
+    assert!(class.len() + skipped as usize == 5 && (skipped == 0 || skipped == 2));
     // FIEMAP can't tell an address from its reuse: no layout shortcuts.
     assert_eq!(s.scan.stats.layout_shortcuts, 0);
     assert_eq!(s.scan.stats.confirm_shortcuts, 0);
@@ -550,17 +567,24 @@ fn stale_bytes_past_eof_dont_split_a_class() {
     assert_eq!(plan.groups[0].logical_bytes(), len as u64);
 }
 
+fn crc32c(data: &[u8]) -> u32 {
+    let sum = compute(CsumType::Crc32c, data).unwrap();
+    u32::from_le_bytes(sum.as_bytes().try_into().unwrap())
+}
+
 /// `block` with byte `at` changed and four bytes from `fix` chosen so its
-/// crc32c is unchanged. CRC is affine over GF(2), so the 32 bits at `fix`
-/// can cancel any change.
+/// crc32c is unchanged.
 fn forge_crc32c(block: &[u8], at: usize, fix: usize) -> Vec<u8> {
-    let crc = |data: &[u8]| {
-        let sum = compute(CsumType::Crc32c, data).unwrap();
-        u32::from_le_bytes(sum.as_bytes().try_into().unwrap())
-    };
-    let target = crc(block);
     let mut out = block.to_vec();
     out[at] ^= 0x5a;
+    with_crc32c(&out, fix, crc32c(block))
+}
+
+/// `data` with four bytes from `fix` chosen so its crc32c is `target`. CRC
+/// is affine over GF(2), so 32 bits can produce any change.
+fn with_crc32c(data: &[u8], fix: usize, target: u32) -> Vec<u8> {
+    let crc = crc32c;
+    let mut out = data.to_vec();
     let base = crc(&out);
     let flip = |data: &mut [u8], bit: usize| data[fix + bit / 8] ^= 1 << (bit % 8);
     // basis[b]: a combination of bit flips (mask) whose crc effect has
@@ -623,21 +647,36 @@ fn crafted_crc32c_collision_is_split_off_by_confirm() {
     assert_eq!(s.plan().groups.len(), 1);
 }
 
-/// The test hook: rewrites one byte of `victim` with its own value, which
-/// changes nothing but mtime and ctime.
-fn touch_victim(inventory: &Inventory, id: walk::FileId) {
-    let path = inventory.path(id);
-    if !path.ends_with(b"/victim") {
-        return;
-    }
+/// Rewrites one byte of `path` with its own value, which changes nothing
+/// but mtime and ctime.
+fn touch(path: &[u8]) {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(OsStr::from_bytes(&path))
+        .open(OsStr::from_bytes(path))
         .unwrap();
     let mut byte = [0];
     file.read_exact_at(&mut byte, 0).unwrap();
     file.write_all_at(&byte, 0).unwrap();
+}
+
+/// A test hook: at `stage`, touches the file named `victim` and deletes the
+/// one named `gone`.
+fn hook_at(stage: Stage, at: Stage, inventory: &Inventory, id: walk::FileId) {
+    let path = inventory.path(id);
+    if stage != at {
+    } else if path.ends_with(b"/victim") {
+        touch(&path);
+    } else if path.ends_with(b"/gone") {
+        fs::remove_file(OsStr::from_bytes(&path)).unwrap();
+    }
+}
+
+fn with_hook(hook: fn(Stage, &Inventory, walk::FileId)) -> Options {
+    Options {
+        hook: Some(hook),
+        ..Options::default()
+    }
 }
 
 #[test]
@@ -647,11 +686,8 @@ fn file_changed_while_fingerprinted_is_left_out() {
     fs.write("victim", &data);
     fs.write("twin", &data);
     fs.sync();
-    let options = Options {
-        in_bracket: Some(touch_victim),
-        ..Options::default()
-    };
-    let s = scan_with(&fs, &["."], options);
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Fingerprint, inventory, id);
+    let s = scan_with(&fs, &["."], with_hook(hook));
     assert_eq!(
         s.file_diagnostics(),
         [("victim".to_string(), Code::Changed)]
@@ -740,4 +776,347 @@ fn huge_sparse_files_cost_only_their_data() {
         let groups = if unprivileged { 1 } else { 2 };
         assert_eq!(s.plan().groups.len(), groups, "{unprivileged}");
     }
+}
+
+#[test]
+fn nodatasum_files_never_reuse_digests() {
+    // NODATASUM data can be overwritten in place, so an identical layout
+    // doesn't mean identical bytes over time.
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["nodatasum"],
+        ..Config::default()
+    });
+    let data = random_bytes(20, 4 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.reflink("a", "b");
+    fs.write("c", &data);
+    fs.sync();
+    let s = scan(&fs, &["."]);
+    assert_eq!(s.classes(), strings(&[&["a", "b", "c"]]));
+    assert_eq!(s.scan.stats.layout_shortcuts, 0);
+    assert_eq!(s.scan.stats.confirm_shortcuts, 0);
+    assert_eq!(s.scan.stats.fingerprint_bytes_read, 3 * data.len() as u64);
+}
+
+#[test]
+fn bookends_are_two_references_to_one_allocation() {
+    let fs = Btrfs::new();
+    let data = random_bytes(21, 4 * BLOCK_USIZE);
+    fs.write("f", &data);
+    fs.sync();
+    // Overwriting block 1 leaves [0, 1) and [2, 4) referencing the
+    // original allocation, at alloc offsets 0 and 2 blocks.
+    let middle = random_bytes(22, BLOCK_USIZE);
+    fs.write_at("f", BLOCK, &middle);
+    let mut copy = data.clone();
+    copy[BLOCK_USIZE..2 * BLOCK_USIZE].copy_from_slice(&middle);
+    fs.write("g", &copy);
+    fs.sync();
+
+    let s = scan(&fs, &["."]);
+    assert_eq!(s.classes(), strings(&[&["f", "g"]]));
+    let model = &s.scan.model;
+    let f = &model.files[s.file("f").0];
+    let mut extents: Vec<_> = (f.extents.iter())
+        .map(|e| {
+            (
+                e.offset / BLOCK,
+                e.len / BLOCK,
+                e.alloc,
+                e.alloc_offset / BLOCK,
+            )
+        })
+        .collect();
+    extents.sort();
+    let original = extents[0].2;
+    assert_eq!(extents[0], (0, 1, original, 0));
+    assert_eq!(extents[2], (2, 2, original, 2));
+    assert_eq!(
+        s.listed(s.census("f", 0)),
+        [(Some("f".into()), 0), (Some("f".into()), 2 * BLOCK)]
+    );
+    // The bookended allocation serves 3 of its 4 blocks: least efficient,
+    // retired first, and its reuse of "g" leaves "f"'s new block next.
+    let plan = s.plan();
+    assert!(plan.groups.iter().any(|g| g.retires == original));
+    assert!(
+        s.planned()
+            .iter()
+            .flatten()
+            .all(|(dst, src)| (dst.as_str(), src.as_str()) == ("f", "g"))
+    );
+}
+
+#[test]
+fn compressed_bookends_reference_into_the_allocation() {
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    });
+    // One compressed extent of 32 blocks; overwriting block 10 leaves
+    // references at alloc offsets 0 and 11 blocks of its decoded data.
+    let data = compressible_bytes(32 * BLOCK_USIZE);
+    fs.write("f", &data);
+    fs.sync();
+    let middle = random_bytes(23, BLOCK_USIZE);
+    fs.write_at("f", 10 * BLOCK, &middle);
+    let mut copy = data.clone();
+    copy[10 * BLOCK_USIZE..11 * BLOCK_USIZE].copy_from_slice(&middle);
+    fs.write("g", &copy);
+    fs.sync();
+
+    let s = scan(&fs, &["."]);
+    assert_eq!(s.classes(), strings(&[&["f", "g"]]));
+    let f = &s.scan.model.files[s.file("f").0];
+    let mut extents: Vec<_> = (f.extents.iter())
+        .map(|e| {
+            (
+                e.offset / BLOCK,
+                e.len / BLOCK,
+                e.alloc,
+                e.alloc_offset / BLOCK,
+            )
+        })
+        .collect();
+    extents.sort();
+    let original = extents[0].2;
+    assert_eq!(extents[0], (0, 10, original, 0));
+    assert_eq!(extents[2], (11, 21, original, 11));
+    let plan = s.plan();
+    assert!(plan.groups.iter().any(|g| g.retires == original));
+    for group in &plan.groups {
+        for action in group.actions.iter().filter(|a| a.dst_alloc_offset != 0) {
+            assert_eq!(action.dst_alloc_offset, action.dst_offset);
+        }
+    }
+}
+
+#[test]
+fn census_sees_writes_the_scan_found_uncommitted() {
+    // Nothing commits on its own during the test.
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["commit=300"],
+        ..Config::default()
+    });
+    let data = random_bytes(24, 4 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    let s = scan(&fs, &["."]);
+    for name in ["a", "b"] {
+        assert_eq!(s.listed(s.census(name, 0)), [(Some(name.to_string()), 0)]);
+    }
+    assert_eq!(s.plan().groups.len(), 1);
+}
+
+#[test]
+fn file_changed_before_confirm_is_left_out() {
+    let fs = Btrfs::new();
+    let data = random_bytes(25, 4 * BLOCK_USIZE);
+    for name in ["victim", "twin", "triplet"] {
+        fs.write(name, &data);
+    }
+    fs.sync();
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Confirm, inventory, id);
+    let s = scan_with(&fs, &["."], with_hook(hook));
+    assert_eq!(
+        s.file_diagnostics(),
+        [("victim".to_string(), Code::Changed)]
+    );
+    assert_eq!(s.classes(), strings(&[&["triplet", "twin"]]));
+}
+
+#[test]
+fn file_changed_since_the_walk_is_left_out() {
+    let fs = Btrfs::new();
+    let data = random_bytes(26, 4 * BLOCK_USIZE);
+    fs.write("victim", &data);
+    fs.write("twin", &data);
+    fs.sync();
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
+    let s = scan_with(&fs, &["."], with_hook(hook));
+    assert_eq!(
+        s.file_diagnostics(),
+        [("victim".to_string(), Code::Changed)]
+    );
+    assert_eq!(s.scan.stats.fingerprinted, 0);
+}
+
+#[test]
+fn unprivileged_changed_and_vanished_files_are_left_out() {
+    let fs = Btrfs::new();
+    fs.mkdir("u");
+    fs.chown("u", USER, USER);
+    let data = random_bytes(27, 4 * BLOCK_USIZE);
+    for name in ["u/victim", "u/gone", "u/twin", "u/triplet"] {
+        fs.write(name, &data);
+        fs.chown(name, USER, USER);
+    }
+    fs.sync();
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
+    let s = as_user(USER, USER, || scan_with(&fs, &["u"], with_hook(hook)));
+    assert_eq!(
+        s.file_diagnostics(),
+        [
+            ("u/gone".to_string(), Code::Vanished),
+            ("u/victim".to_string(), Code::Changed)
+        ]
+    );
+    assert_eq!(s.classes(), strings(&[&["u/triplet", "u/twin"]]));
+}
+
+#[test]
+fn zero_stored_csums_are_read_again() {
+    // A block whose crc32c is 0 looks like a missing csum.
+    let fs = Btrfs::new();
+    let mut data = random_bytes(28, 4 * BLOCK_USIZE);
+    let zero = with_crc32c(&data[..BLOCK_USIZE], 200, 0);
+    data[..BLOCK_USIZE].copy_from_slice(&zero);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let file = fs.open("a");
+    let mut ranges = get_csums(file.as_fd(), 0, BLOCK).unwrap();
+    let first = ranges
+        .next()
+        .unwrap()
+        .unwrap()
+        .csums()
+        .next()
+        .unwrap()
+        .to_vec();
+    assert_eq!(first, [0; 4]);
+    let s = scan(&fs, &["."]);
+    assert_eq!(s.classes(), strings(&[&["a", "b"]]));
+    assert_eq!(s.scan.stats.fingerprint_bytes_read, 2 * BLOCK);
+}
+
+#[test]
+fn relocation_gives_allocations_new_identities() {
+    let fs = Btrfs::new();
+    let data = random_bytes(29, 4 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let identities = |s: &Scanned| {
+        let mut ids: Vec<_> = s.scan.allocations.clone();
+        ids.sort_by_key(|a| format!("{a:?}"));
+        ids
+    };
+    let before = scan(&fs, &["."]);
+    crate::fixture::run(
+        "btrfs",
+        &["balance", "start", "-d", fs.root().to_str().unwrap()],
+    );
+    fs.sync();
+    let after = scan(&fs, &["."]);
+    let digests = |s: &Scanned| {
+        s.scan
+            .fingerprints
+            .iter()
+            .map(|(_, f)| f.digest)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(digests(&before), digests(&after));
+    let (old, new) = (identities(&before), identities(&after));
+    assert_eq!(new.len(), 2);
+    assert!(old.iter().all(|a| !new.contains(a)), "{old:?} {new:?}");
+    for name in ["a", "b"] {
+        assert_eq!(
+            after.listed(after.census(name, 0)),
+            [(Some(name.to_string()), 0)]
+        );
+    }
+    assert_eq!(after.plan().groups.len(), 1);
+}
+
+/// A test hook: before `victim` is surveyed, writes a copy of it to
+/// `fresh` and dedupes `victim` onto that: its content and marker stay,
+/// but its data now lives in an allocation the extent tree doesn't have yet.
+fn move_victim_to_fresh(stage: Stage, inventory: &Inventory, id: walk::FileId) {
+    let path = inventory.path(id);
+    if stage != Stage::Survey || !path.ends_with(b"/victim") {
+        return;
+    }
+    let victim = fs::File::open(OsStr::from_bytes(&path)).unwrap();
+    let data = fs::read(OsStr::from_bytes(&path)).unwrap();
+    let fresh_path = [&path[..path.len() - b"victim".len()], b"fresh"].concat();
+    fs::write(OsStr::from_bytes(&fresh_path), &data).unwrap();
+    let fresh = fs::File::open(OsStr::from_bytes(&fresh_path)).unwrap();
+    let dest = DedupeDest {
+        fd: victim.as_fd(),
+        offset: 0,
+    };
+    let len = data.len() as u64;
+    assert_eq!(
+        dedupe_range(fresh.as_fd(), 0, len, &[dest]).unwrap(),
+        [DedupeStatus::Same]
+    );
+}
+
+#[test]
+fn census_gaps_are_reported() {
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["commit=300"],
+        ..Config::default()
+    });
+    let data = random_bytes(30, 4 * BLOCK_USIZE);
+    fs.write("victim", &data);
+    fs.write("twin", &data);
+    // A read-only snapshot's copy: its allocation can't be retired.
+    fs.subvolume("sv");
+    fs.write("sv/c", &data);
+    fs.snapshot("sv", "ro", true);
+    fs.sync();
+    let s = scan_with(&fs, &["."], with_hook(move_victim_to_fresh));
+    assert_eq!(s.classes(), strings(&[&["ro/c", "sv/c", "twin", "victim"]]));
+    let victim_alloc = s.scan.model.files[s.file("victim").0].extents[0].alloc;
+    assert_eq!(
+        s.scan.diagnostics,
+        [Diagnostic::Census {
+            alloc: victim_alloc,
+            gap: CensusGap::Delayed
+        }]
+    );
+    assert_eq!(
+        s.scan.model.allocations[victim_alloc.0].census,
+        Census::Unknown
+    );
+    assert_eq!(s.scan.stats.census_not_taken, 1);
+}
+
+#[test]
+fn files_amplified_by_reflinks_are_skipped() {
+    let fs = Btrfs::new();
+    // One 512 KiB allocation referenced 300 times: 150 MiB to read for
+    // 512 KiB on disk, past the bound of 64 times the disk bytes plus 64 MiB.
+    let chunk = random_bytes(31, 128 * BLOCK_USIZE);
+    let chunks = 300u64;
+    let len = chunk.len() as u64;
+    fs.write("x", &chunk);
+    fs.sync();
+    for i in 1..chunks {
+        fs.write_at("x", i * len, &chunk);
+    }
+    let x = fs.open("x");
+    for i in 1..chunks {
+        let dest = DedupeDest {
+            fd: x.as_fd(),
+            offset: i * len,
+        };
+        let status = dedupe_range(x.as_fd(), 0, len, &[dest]).unwrap();
+        assert_eq!(status, [DedupeStatus::Same]);
+    }
+    drop(x);
+    // A same-sized file, so "x" is a candidate.
+    fs.write("y", b"");
+    OpenOptions::new()
+        .write(true)
+        .open(fs.path("y"))
+        .unwrap()
+        .set_len(chunks * len)
+        .unwrap();
+    fs.sync();
+    let s = scan_with(&fs, &["."], Options::default());
+    assert_eq!(s.file_diagnostics(), [("x".to_string(), Code::Amplified)]);
+    assert_eq!(s.scan.stats.fingerprinted, 0);
 }

@@ -227,7 +227,7 @@ impl Walk {
             .map(|r| r.key())
             .collect();
         Walk {
-            inventory: Inventory::new(scope),
+            inventory: Inventory::new(scope, policy),
             policy,
             max_depth: fd_budget - reserved,
             euid: geteuid(),

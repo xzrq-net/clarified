@@ -2,54 +2,46 @@
 
 use std::os::fd::BorrowedFd;
 
-use crate::plan::{Census, CensusRef};
-use crate::sys::uapi::{BTRFS_EXTENT_ITEM_KEY, BTRFS_EXTENT_TREE_OBJECTID};
-use crate::sys::{self, Errno, ExtentItem, ExtentRef, Key, LogicalIno, Tree};
+use super::layout::{AllocKey, alloc_generation};
+use crate::sys::{self, Errno, ExtentRef, LogicalIno};
 
-/// The generation of the data allocation `(disk_bytenr, disk_num_bytes)` in
-/// the extent tree, or `None` if there is none (freed, or still a delayed
-/// ref).
-pub(super) fn generation(
-    fd: BorrowedFd<'_>,
-    disk_bytenr: u64,
-    disk_num_bytes: u64,
-) -> sys::Result<Option<u64>> {
-    let key = Key {
-        objectid: disk_bytenr,
-        item_type: BTRFS_EXTENT_ITEM_KEY,
-        offset: disk_num_bytes,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(BTRFS_EXTENT_TREE_OBJECTID), key, key);
-    let Some(item) = search.next()? else {
-        return Ok(None);
-    };
-    Ok(ExtentItem::parse(item.data)
-        .filter(ExtentItem::is_data)
-        .map(|e| e.generation))
+/// Why an allocation that could otherwise be retired has no usable census
+/// ([`crate::plan::Census::Unknown`]): it is not retired this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CensusGap {
+    /// More references than `LOGICAL_INO_V2` returns (16 MiB of output).
+    Truncated,
+    /// The extent tree doesn't have the allocation yet: its references are
+    /// still delayed refs (written since the scan's commit).
+    Delayed,
+    /// The allocation was freed and its address reused since the layout was
+    /// read.
+    Reallocated,
+    /// A listed reference no longer matches the extent the model has for it.
+    Stale,
+    Error(Errno),
 }
 
-/// The census of the allocation, which has generation `generation` (from
-/// [`generation`], taken before): `LOGICAL_INO_V2` with `IGNORE_OFFSET`,
-/// each reference resolved by `resolve`. Unknown if the call is truncated or
-/// finds nothing (a delayed ref), or if the extent item isn't the same one
-/// afterwards (freed, and the address reused).
-pub(super) fn take(
-    fd: BorrowedFd<'_>,
-    disk_bytenr: u64,
-    disk_num_bytes: u64,
-    generation_before: Option<u64>,
-    resolve: impl Fn(ExtentRef) -> CensusRef,
-) -> sys::Result<Census> {
-    if generation_before.is_none() {
-        return Ok(Census::Unknown);
-    }
-    let refs = match sys::logical_ino_v2(fd, disk_bytenr, true) {
-        Ok(LogicalIno::Complete(refs)) => refs,
-        Ok(LogicalIno::Truncated { .. }) | Err(Errno::NOENT) => return Ok(Census::Unknown),
-        Err(errno) => return Err(errno),
+/// The references to `alloc` (`LOGICAL_INO_V2` with `IGNORE_OFFSET`), as
+/// long as the extent tree holds the allocation `alloc` identifies before
+/// and after the call.
+pub(super) fn references(fd: BorrowedFd<'_>, alloc: AllocKey) -> Result<Vec<ExtentRef>, CensusGap> {
+    let Some(generation) = alloc.generation else {
+        return Err(CensusGap::Delayed);
     };
-    if generation(fd, disk_bytenr, disk_num_bytes)? != generation_before {
-        return Ok(Census::Unknown);
-    }
-    Ok(Census::Listed(refs.into_iter().map(resolve).collect()))
+    let still_there = || match alloc_generation(fd, alloc.disk_bytenr, alloc.disk_num_bytes) {
+        Ok(Some(g)) if g == generation => Ok(()),
+        Ok(Some(_)) => Err(CensusGap::Reallocated),
+        Ok(None) => Err(CensusGap::Delayed),
+        Err(errno) => Err(CensusGap::Error(errno)),
+    };
+    still_there()?;
+    let refs = match sys::logical_ino_v2(fd, alloc.disk_bytenr, true) {
+        Ok(LogicalIno::Complete(refs)) => refs,
+        Ok(LogicalIno::Truncated { .. }) => return Err(CensusGap::Truncated),
+        Err(Errno::NOENT) => return Err(CensusGap::Delayed),
+        Err(errno) => return Err(CensusGap::Error(errno)),
+    };
+    still_there()?;
+    Ok(refs)
 }

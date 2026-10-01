@@ -17,7 +17,7 @@
 //! 3. Retired bytes are maximized greedily. Allocations are tried least
 //!    efficient first, then larger first (`round::retirement_order`). Each
 //!    block prefers a source whose allocation stays anyway, then the one that
-//!    needs the fewest pieces. The [`fragmentation`] bound is checked over
+//!    needs the fewest pieces. The `fragmentation` bound is checked over
 //!    each destination file's whole footprint in the group; if the preferred
 //!    sources exceed it, the fewest-pieces choice is tried. A retirement that
 //!    would fragment a destination file is put off to the end of the round

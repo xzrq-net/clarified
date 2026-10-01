@@ -34,6 +34,19 @@ pub struct FsInfo {
     pub generation: u64,
 }
 
+impl FsInfo {
+    /// The filesystem uuid (`fsid`) as `blkid` and `btrfs filesystem show`
+    /// print it: lowercase hex, `8-4-4-4-12`.
+    pub fn uuid(&self) -> String {
+        let hex: String = self.fsid.iter().map(|b| format!("{b:02x}")).collect();
+        let (a, rest) = hex.split_at(8);
+        let (b, rest) = rest.split_at(4);
+        let (c, rest) = rest.split_at(4);
+        let (d, e) = rest.split_at(4);
+        format!("{a}-{b}-{c}-{d}-{e}")
+    }
+}
+
 /// Queries the filesystem `fd` lives on. Unprivileged.
 ///
 /// Kernels too old to report the csum algorithm (before 5.5; they also lack

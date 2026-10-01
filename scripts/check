@@ -7,5 +7,6 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --quiet
 cargo test
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=vm cargo test --features vm-tests --test vm -- "$@"

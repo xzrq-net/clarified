@@ -54,8 +54,7 @@ pub use logical_ino::{ExtentRef, LogicalIno, logical_ino_v2};
 pub use mount::{Superblock, superblock};
 pub use subvol::{InoLookup, SubvolInfo, ino_lookup, subvol_info};
 pub use tree_search::{
-    ExtentItem, ExtentPtr, FileExtentItem, FileExtentKind, InodeItem, Key, SearchItem, TreeSearch,
-    tree_search,
+    ExtentItem, ExtentPtr, FileExtentItem, FileExtentKind, Key, SearchItem, TreeSearch, tree_search,
 };
 
 /// Which btrfs tree an ioctl addresses.

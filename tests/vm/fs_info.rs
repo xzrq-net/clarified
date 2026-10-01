@@ -45,6 +45,7 @@ fn fsid_matches_superblock() {
         .unwrap();
     let hex: String = info.fsid.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(uuid.replace('-', ""), hex);
+    assert_eq!(info.uuid(), uuid);
 }
 
 #[test]

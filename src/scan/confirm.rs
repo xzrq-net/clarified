@@ -46,7 +46,7 @@ impl Key {
 }
 
 /// The keyed BLAKE3 hash of the file's data below `size`: each data span
-/// of `layout` (its offset, length, then its bytes). The rest is holes and
+/// of `layout` (its start, end, then its bytes). The rest is holes and
 /// prealloc, which read as zeros, and fingerprinting already showed that
 /// every member of a class has them at the same blocks. Reading only data
 /// keeps a huge sparse file cheap. Pages read here stay cached (no
@@ -60,13 +60,12 @@ pub(super) fn content_digest(
 ) -> Result<Digest, Problem> {
     let mut hasher = blake3::Hasher::new_keyed(&key.0);
     let mut buf = Vec::new();
-    for (start, stop) in layout.data_spans(size) {
-        hasher
-            .update(&start.to_le_bytes())
-            .update(&stop.to_le_bytes());
-        let mut offset = start;
-        while offset < stop {
-            let len = (stop - offset).min(READ_CHUNK as u64) as usize;
+    for span in layout.data_spans(size) {
+        hasher.update(&span.start.to_le_bytes());
+        hasher.update(&span.end.to_le_bytes());
+        let mut offset = span.start;
+        while offset < span.end {
+            let len = (span.end - offset).min(READ_CHUNK as u64) as usize;
             buf.resize(len, 0);
             read_exact_at(fd, &mut buf, offset)?;
             hasher.update(&buf);

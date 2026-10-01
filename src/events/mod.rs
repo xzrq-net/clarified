@@ -1,6 +1,6 @@
 //! Producer-independent output records and streaming renderers.
 //!
-//! The wire contract and examples are in [`schema`](self::schema).
+//! The wire contract and examples are in [`schema`].
 //! Producers supply observations; these records confer no filesystem authority.
 
 mod human;

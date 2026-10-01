@@ -427,8 +427,14 @@ pub const STATX_SUBVOL: u32 = 0x8000;
 /// btrfs's superblock magic (include/uapi/linux/magic.h).
 pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
+pub const BTRFS_ROOT_TREE_OBJECTID: u64 = 1;
 pub const BTRFS_EXTENT_TREE_OBJECTID: u64 = 2;
 pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
+/// Objectid of orphan items. In the root tree, `(ORPHAN, ORPHAN_ITEM, id)`
+/// marks subvolume `id` as deleted and waiting for the cleaner
+/// (`btrfs_delete_subvolume`, fs/btrfs/inode.c).
+pub const BTRFS_ORPHAN_OBJECTID: u64 = -5i64 as u64;
+pub const BTRFS_ORPHAN_ITEM_KEY: u8 = 48;
 /// The inode number of the empty directory btrfs shows in place of a nested
 /// subvolume it can't resolve (`new_simple_dir`, fs/btrfs/inode.c).
 pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;

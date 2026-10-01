@@ -50,7 +50,8 @@
   # Uncompressed cpio: a static busybox, the module closure above (decompressed,
   # in load order), and /init, which mounts /nix/store and hands off to
   # guestInit. The store path reference keeps guestInit alive as a runtime dep
-  # of the initrd without copying its closure in.
+  # of the initrd without copying its closure in. Entries are owned by root, as
+  # on a real system (the build user's uid would own `/` otherwise).
   initrd = pkgs.runCommand "vm-initrd" {nativeBuildInputs = [pkgs.cpio pkgs.xz];} ''
     mkdir -p root/bin root/modules
     cp ${pkgs.pkgsStatic.busybox}/bin/busybox root/bin/busybox
@@ -61,7 +62,7 @@
     done < ${initrdModules}/insmod-list
     substitute ${./initrd-init.sh} root/init --subst-var-by guestInit ${lib.getExe guestInit}
     chmod +x root/init
-    (cd root && find . | sort | cpio --quiet -o -H newc --reproducible) > $out
+    (cd root && find . | sort | cpio --quiet -o -H newc --reproducible --owner=0:0) > $out
   '';
 in
   pkgs.writeShellApplication {

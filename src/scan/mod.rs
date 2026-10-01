@@ -6,20 +6,25 @@
 //!
 //! 1. **Walk.** Each admitted file that may take part is noted with its size
 //!    and owner. Nothing is read: a whole-file class needs two files of one
-//!    size (and one owner, unless `--cross-owner`), one of them a possible
-//!    destination, so most files go no further.
-//! 2. **Fingerprint** each file of such a *candidate set*, reopened through
-//!    the inventory, between two observations of its content marker
-//!    ([`ContentMarker`]): its extent layout, then its block hashes. A file
-//!    whose marker changed (or that changed since the walk) is left out of
-//!    this run, with a diagnostic. In root mode, a file with data csums laid
-//!    out exactly like one already fingerprinted references the same bytes,
-//!    so it reuses that digest (see `reuse_key`).
-//! 3. **Nominate** classes: equal [`Compat`] and equal block hash digest,
-//!    at least two members, one of them a possible destination.
-//! 4. **Confirm** each class by reading, if the filesystem's csum is weak,
-//!    splitting it by content.
-//! 5. **Model**: the classes' members, their extents and allocations, and
+//!    size (and one owner, unless `--cross-owner`), so most files go no
+//!    further. In root mode, the filesystem is then synced once, so that the
+//!    extent tree has every allocation written so far (the census and
+//!    allocation identities need it).
+//! 2. **Survey** each file of such a *candidate set*: reopened through the
+//!    inventory, its content marker ([`ContentMarker`]), extent layout and
+//!    `NODATASUM` flag. A group of one compatibility ([`Compat`]) goes on
+//!    only if it has two members, one a possible destination, and they
+//!    don't all reference the same bytes already.
+//! 3. **Fingerprint** the survivors' block hashes, ending with the content
+//!    marker again: a file whose marker changed since the survey (or since
+//!    the walk) is left out of this run, with a diagnostic. A file laid out
+//!    exactly like one already fingerprinted reuses its digest, where
+//!    `Layout::reuse_key` allows.
+//! 4. **Nominate** classes: equal compatibility and block hash digest.
+//! 5. **Confirm** classes by reading, if the filesystem's csum is weak
+//!    (crc32c, xxhash64): the members the planner could use, split by
+//!    content.
+//! 6. **Model**: the classes' members, their extents and allocations, and
 //!    in root mode the census of each allocation that could be retired.
 
 mod census;
@@ -29,16 +34,16 @@ mod layout;
 mod model;
 
 use std::collections::{BTreeMap, HashMap};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::Advice;
 
+pub use census::CensusGap;
 pub use fingerprint::Digest;
 
 use crate::csum::UnsupportedCsumType;
 use crate::plan::{self, Compat, Role};
-use crate::sys::uapi::BTRFS_INODE_ITEM_KEY;
-use crate::sys::{self, CsumType, Errno, InodeItem, Key, Stat, Timestamp, Tree};
+use crate::sys::{self, CsumType, Errno, FsInfo, Stat, Timestamp};
 use crate::walk::{self, Event, Inventory, Reopen, Scope, Walk};
 use layout::Layout;
 
@@ -49,11 +54,22 @@ pub struct Options {
     pub policy: walk::Policy,
     /// `--cross-owner`: files of different owners may share data.
     pub cross_owner: bool,
-    /// Test hook: called for each file fingerprinted, after its layout and
-    /// hashes are read and before the closing content marker.
+    /// Test hook, called at each [`Stage`] of each file.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
-    pub in_bracket: Option<fn(&Inventory, walk::FileId)>,
+    pub hook: Option<fn(Stage, &Inventory, walk::FileId)>,
+}
+
+/// Where the test hook is called.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Before the file is reopened to survey it.
+    Survey,
+    /// After its layout and hashes are read, before the closing marker.
+    Fingerprint,
+    /// Before it is reopened to confirm it.
+    Confirm,
 }
 
 /// What a scan found.
@@ -105,22 +121,39 @@ pub enum Evidence {
 
 /// A file's content as of a moment: equal markers taken before and after
 /// reading mean nothing changed in between. Multigrain timestamps give a
-/// write after an observed ctime a new ctime (docs/design.md "Kernel facts").
+/// write after an observed ctime a new ctime (docs/design.md "Kernel
+/// facts").
+///
+/// Not sound against direct-IO overwrites: they stamp mtime and ctime when
+/// they start (`btrfs_direct_write`, fs/btrfs/direct-io.c:874, via
+/// `file_modified`), before the data lands, and hold the inode lock only
+/// shared, as reads do. A marker taken after the stamp and a hash taken
+/// before the data landed agree with a later marker. Only someone who can
+/// write the file can do that, so at worst a file they control joins a
+/// class it doesn't belong to, and the kernel's compare refuses the dedupe
+/// (`EBADE`). On weak csums, confirmation reads the file again later, which
+/// narrows the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ContentMarker {
     pub size: u64,
     pub mtime: Timestamp,
     pub ctime: Timestamp,
-    /// Root mode: the inode item's transid, read through tree search, so it
-    /// may lag the inode until btrfs flushes delayed inode updates
-    /// ([`sys::InodeItem`]).
-    pub transid: Option<u64>,
+}
+
+impl ContentMarker {
+    fn of(stat: &Stat) -> ContentMarker {
+        ContentMarker {
+            size: stat.size,
+            mtime: stat.mtime,
+            ctime: stat.ctime,
+        }
+    }
 }
 
 /// One file's fingerprint: what a cache keeps per identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fingerprint {
-    /// Taken after reading; the fingerprint holds while the marker does.
+    /// The fingerprint holds while the marker does.
     pub marker: ContentMarker,
     pub nodatasum: bool,
     /// The digest of the file's block hash sequence.
@@ -141,6 +174,12 @@ pub struct Stats {
     /// Files whose confirmation was reused from an identically laid out
     /// member of their class.
     pub confirm_shortcuts: u64,
+    /// Class members left out unread at confirmation, because the planner
+    /// could neither retire their data nor use them as the class's source.
+    pub confirm_skipped: u64,
+    /// Allocations without a census because they can't be retired anyway
+    /// (referenced by a source-only file or as prealloc).
+    pub census_not_taken: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,8 +190,14 @@ pub enum Diagnostic {
         code: Code,
         errno: Option<Errno>,
     },
-    /// An allocation whose census failed: it is not retired.
-    Census { alloc: plan::AllocId, errno: Errno },
+    /// An allocation that could otherwise be retired has no usable census.
+    Census {
+        alloc: plan::AllocId,
+        gap: CensusGap,
+    },
+    /// Root mode: syncing the filesystem before the census failed, so data
+    /// written before the scan may be missing from it.
+    Sync { errno: Errno },
 }
 
 /// Why a file was left out. The codes are stable: they appear in the event
@@ -169,6 +214,10 @@ pub enum Code {
     Inline,
     /// An extent encoding or layout this tool doesn't handle (encryption).
     Unsupported,
+    /// Its data spans far more bytes than it occupies on disk (one
+    /// allocation referenced many times over within the file), so reading
+    /// it would cost out of proportion. Skipped to bound the scan's work.
+    Amplified,
     /// Another failure; `errno` says which.
     Error,
 }
@@ -180,6 +229,7 @@ impl Code {
             Code::Changed => "changed",
             Code::Inline => "inline",
             Code::Unsupported => "unsupported",
+            Code::Amplified => "amplified",
             Code::Error => "error",
         }
     }
@@ -187,7 +237,9 @@ impl Code {
     pub fn severity(self) -> walk::Severity {
         match self {
             Code::Vanished | Code::Inline => walk::Severity::Info,
-            Code::Changed | Code::Unsupported | Code::Error => walk::Severity::Warning,
+            Code::Changed | Code::Unsupported | Code::Amplified | Code::Error => {
+                walk::Severity::Warning
+            }
         }
     }
 }
@@ -199,21 +251,33 @@ pub enum ScanError {
     UnsupportedCsum(UnsupportedCsumType),
 }
 
-/// Why one file was left out; becomes a [`Diagnostic`].
+/// Why one file was left out: a [`Diagnostic::File`] without the file.
 #[derive(Clone, Copy, Debug)]
-enum Problem {
-    Vanished,
-    Changed,
-    Inline,
-    Unsupported,
-    Io(Errno),
+struct Problem {
+    code: Code,
+    errno: Option<Errno>,
+}
+
+impl From<Code> for Problem {
+    fn from(code: Code) -> Problem {
+        Problem { code, errno: None }
+    }
 }
 
 impl From<Errno> for Problem {
     fn from(errno: Errno) -> Problem {
-        Problem::Io(errno)
+        Problem {
+            code: Code::Error,
+            errno: Some(errno),
+        }
     }
 }
+
+/// A file's data may cost this many times its disk bytes to read, plus
+/// [`AMPLIFICATION_SLACK`]. Compression alone stays under it (at most 128
+/// KiB of data per 4 KiB block), and so do bookends.
+const AMPLIFICATION_LIMIT: u64 = 64;
+const AMPLIFICATION_SLACK: u64 = 64 << 20;
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
 /// fingerprints, nominates and confirms whole-file classes and models them
@@ -246,9 +310,7 @@ pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, Sc
             id: file.id,
             role,
             uid: stat.uid,
-            size: stat.size,
-            mtime: stat.mtime,
-            ctime: stat.ctime,
+            marker: ContentMarker::of(stat),
         });
     }
     let inventory = walk.into_inventory();
@@ -257,38 +319,48 @@ pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, Sc
     if let CsumType::Other(id) = fs.csum_type {
         return Err(ScanError::UnsupportedCsum(UnsupportedCsumType(id)));
     }
-    let confirm_key = confirm::needed(fs.csum_type).then(confirm::Key::random);
+    let root = inventory.scope().mode().is_root();
+    let mut diagnostics = Vec::new();
+    // Data written before now reaches the extent tree, so its allocations
+    // can be identified and their census taken (otherwise LOGICAL_INO_V2
+    // sees delayed refs as nothing). This writes back all of the
+    // filesystem's dirty data, like `sync`.
+    if root && let Err(errno) = rustix::fs::syncfs(inventory.scope().fs_fd()) {
+        diagnostics.push(Diagnostic::Sync { errno });
+    }
     let mut scanner = Scanner {
         inventory: &inventory,
-        block: u64::from(fs.sectorsize),
-        csum_type: fs.csum_type,
+        fs,
+        root,
         options,
+        confirm_key: confirm::needed(fs.csum_type).then(confirm::Key::random),
         fingerprints: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics,
         stats: Stats::default(),
     };
     let mut classes = Vec::new();
     for set in sets.into_values() {
-        if !viable(&set, |s| s.role) {
+        if set.len() < 2 || !set.iter().any(|s| s.role == Role::Both) {
             continue;
         }
-        let scanned = scanner.fingerprint_set(&set);
-        for class in nominate(scanned) {
-            match &confirm_key {
-                Some(key) => classes.extend(scanner.confirm(class, key)),
-                None => classes.push(class),
+        for group in scanner.survey(set) {
+            let scanned = scanner.fingerprint(group);
+            for class in nominate(scanned) {
+                classes.extend(scanner.confirm(class));
             }
         }
     }
     let Scanner {
         fingerprints,
         mut diagnostics,
-        stats,
+        mut stats,
+        confirm_key,
         ..
     } = scanner;
 
     let built = model::build(classes, &inventory, u64::from(fs.sectorsize));
     diagnostics.extend(built.diagnostics);
+    stats.census_not_taken = built.census_not_taken;
     Ok(Scan {
         model: built.model,
         files: built.files,
@@ -310,16 +382,20 @@ struct Seen {
     id: walk::FileId,
     role: Role,
     uid: u32,
-    size: u64,
-    mtime: Timestamp,
-    ctime: Timestamp,
+    marker: ContentMarker,
 }
 
-impl Seen {
-    fn unchanged(&self, stat: &Stat) -> bool {
-        (self.size, self.uid, self.mtime, self.ctime)
-            == (stat.size, stat.uid, stat.mtime, stat.ctime)
-    }
+/// A file surveyed: its marker, layout and compatibility.
+struct Surveyed {
+    id: walk::FileId,
+    role: Role,
+    compat: Compat,
+    marker: ContentMarker,
+    layout: Layout,
+    /// The planner could retire this file's data: it may be a destination,
+    /// and (unprivileged) FIEMAP showed nothing shared and no prealloc, so
+    /// its census is asserted complete.
+    destination: bool,
 }
 
 /// A fingerprinted file.
@@ -327,168 +403,246 @@ struct Scanned {
     id: walk::FileId,
     role: Role,
     compat: Compat,
+    destination: bool,
     fingerprint: Fingerprint,
     layout: Layout,
 }
 
-/// The key under which a file's digest or confirmation may be reused for an
-/// identically laid out file: root mode only, and only for data with csums,
-/// whose bytes are fixed while referenced ([`Layout::shortcut_key`]).
-/// Unprivileged layouts can't identify bytes over time, and `NODATASUM`
-/// data may be overwritten in place.
-fn reuse_key(layout: &Layout, nodatasum: bool) -> Option<&[layout::Extent]> {
-    if nodatasum {
-        None
-    } else {
-        layout.shortcut_key()
+/// Whether a group or class of one size and compatibility can lead to a
+/// retirement: two members, one a possible destination, and not every one
+/// of them referencing the same bytes (then there is nothing to share).
+fn worth_it<'a>(members: impl IntoIterator<Item = (bool, &'a Layout)>, nodatasum: bool) -> bool {
+    let mut count = 0;
+    let mut destination = false;
+    let mut keys = Vec::new();
+    for (is_destination, layout) in members {
+        count += 1;
+        destination |= is_destination;
+        keys.push(layout.reuse_key(nodatasum));
     }
+    let all_shared = keys[0].is_some() && keys.windows(2).all(|w| w[0] == w[1]);
+    count >= 2 && destination && !all_shared
 }
 
-/// Whether a candidate set or class can lead to a dedupe: two members, one
-/// of which may be a destination.
-fn viable<T>(members: &[T], role: impl Fn(&T) -> Role) -> bool {
-    members.len() >= 2 && members.iter().any(|m| role(m) == Role::Both)
-}
-
-/// Whole-file classes of one candidate set: equal compatibility and equal
-/// block hash digest.
+/// Whole-file classes of one group: equal block hash digest.
 fn nominate(scanned: Vec<Scanned>) -> Vec<Vec<Scanned>> {
     let mut classes: BTreeMap<(Compat, Digest), Vec<Scanned>> = BTreeMap::new();
     for s in scanned {
         let key = (s.compat, s.fingerprint.digest);
         classes.entry(key).or_default().push(s);
     }
-    let classes = classes.into_values();
-    classes.filter(|c| viable(c, |s| s.role)).collect()
+    (classes.into_values())
+        .filter(|c| {
+            worth_it(
+                c.iter().map(|s| (s.destination, &s.layout)),
+                c[0].compat.nodatasum,
+            )
+        })
+        .collect()
 }
 
 struct Scanner<'a> {
     inventory: &'a Inventory,
-    block: u64,
-    csum_type: CsumType,
+    fs: FsInfo,
+    root: bool,
     options: Options,
+    /// Present when the csum is weak: classes are confirmed by reading.
+    confirm_key: Option<confirm::Key>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
     diagnostics: Vec<Diagnostic>,
     stats: Stats,
 }
 
 impl Scanner<'_> {
+    fn block(&self) -> u64 {
+        u64::from(self.fs.sectorsize)
+    }
+
+    #[cfg_attr(not(feature = "vm-tests"), allow(unused_variables))]
+    fn hook(&self, stage: Stage, id: walk::FileId) {
+        #[cfg(feature = "vm-tests")]
+        if let Some(hook) = self.options.hook {
+            hook(stage, self.inventory, id);
+        }
+    }
+
     fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
-        let (code, errno) = match problem {
-            Problem::Vanished => (Code::Vanished, None),
-            Problem::Changed => (Code::Changed, None),
-            Problem::Inline => (Code::Inline, None),
-            Problem::Unsupported => (Code::Unsupported, None),
-            Problem::Io(errno) => (Code::Error, Some(errno)),
-        };
+        let Problem { code, errno } = problem;
         self.diagnostics
             .push(Diagnostic::File { file, code, errno });
     }
 
-    fn fingerprint_set(&mut self, set: &[Seen]) -> Vec<Scanned> {
-        // Layouts fingerprinted so far in this set (only files of one size
-        // can share a layout's digest anyway).
-        let mut by_layout: HashMap<Vec<layout::Extent>, Digest> = HashMap::new();
-        let mut scanned = Vec::with_capacity(set.len());
+    /// Surveys a candidate set and groups it by compatibility, keeping the
+    /// groups worth fingerprinting.
+    fn survey(&mut self, set: Vec<Seen>) -> Vec<Vec<Surveyed>> {
+        let mut groups: BTreeMap<Compat, Vec<Surveyed>> = BTreeMap::new();
         for seen in set {
-            match self.fingerprint(seen, &mut by_layout) {
-                Ok(s) => scanned.push(s),
+            match self.survey_one(&seen) {
+                Ok(s) => groups.entry(s.compat).or_default().push(s),
                 Err(problem) => self.leave_out(seen.id, problem),
             }
         }
-        scanned
+        (groups.into_values())
+            .filter(|g| {
+                worth_it(
+                    g.iter().map(|s| (s.destination, &s.layout)),
+                    g[0].compat.nodatasum,
+                )
+            })
+            .collect()
     }
 
-    fn fingerprint(
-        &mut self,
-        seen: &Seen,
-        by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
-    ) -> Result<Scanned, Problem> {
+    fn survey_one(&mut self, seen: &Seen) -> Result<Surveyed, Problem> {
+        self.hook(Stage::Survey, seen.id);
         let (fd, stat) = self.reopen(seen.id)?;
         let fd = fd.as_fd();
-        if !seen.unchanged(&stat) {
-            return Err(Problem::Changed);
+        let marker = ContentMarker::of(&stat);
+        if (marker, stat.uid) != (seen.marker, seen.uid) {
+            return Err(Code::Changed.into());
         }
-        let before = self.marker(fd, &stat, seen.id)?;
-        // Discovery reads shouldn't push useful pages out of the cache.
-        rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
-
-        let identity = self.inventory.file(seen.id).identity;
-        let layout = if self.inventory.scope().mode().is_root() {
-            Layout::from_items(fd, identity.subvol, identity.ino, self.block)?
+        let block = self.block();
+        let layout = if self.root {
+            let identity = self.inventory.file(seen.id).identity;
+            Layout::from_items(fd, identity.subvol, identity.ino, block)?
         } else {
-            Layout::from_fiemap(fd, self.block)?
+            Layout::from_fiemap(fd, block)?
         };
-        // Only digests of files with data csums are kept, and only reused
-        // for one.
-        let reusable = match layout.shortcut_key().and_then(|key| by_layout.get(key)) {
-            Some(&digest) if !fingerprint::is_nodatasum(fd, self.block)? => Some(digest),
-            _ => None,
-        };
-        let (digest, nodatasum) = match reusable {
-            Some(digest) => {
-                self.stats.layout_shortcuts += 1;
-                (digest, false)
-            }
-            None => {
-                let mut sequence = fingerprint::SequenceHasher::new();
-                let nodatasum = fingerprint::block_hashes(
-                    fd,
-                    stat.size,
-                    &layout,
-                    self.block,
-                    self.csum_type,
-                    &mut self.stats.fingerprint_bytes_read,
-                    |hash| sequence.push(&hash),
-                )?;
-                (sequence.finish(), nodatasum)
-            }
-        };
-        #[cfg(feature = "vm-tests")]
-        if let Some(hook) = self.options.in_bracket {
-            hook(self.inventory, seen.id);
+        let end = stat.size.next_multiple_of(block);
+        let data = layout.data_bytes(end);
+        let disk = layout.data_disk_bytes(end);
+        if data
+            > disk
+                .saturating_mul(AMPLIFICATION_LIMIT)
+                .saturating_add(AMPLIFICATION_SLACK)
+        {
+            return Err(Code::Amplified.into());
         }
-        let after = self.marker(fd, &sys::statx(fd)?, seen.id)?;
-        if after != before {
-            return Err(Problem::Changed);
-        }
-
-        if let Some(key) = reuse_key(&layout, nodatasum) {
-            by_layout.entry(key.to_vec()).or_insert(digest);
-        }
-        let fingerprint = Fingerprint {
-            marker: after,
-            nodatasum,
-            digest,
-        };
-        self.stats.fingerprinted += 1;
-        self.fingerprints.push((seen.id, fingerprint));
-        Ok(Scanned {
+        let nodatasum = fingerprint::is_nodatasum(fd, block)?;
+        let unshared = self.root || !(layout.shared || layout.has_prealloc());
+        Ok(Surveyed {
             id: seen.id,
             role: seen.role,
             compat: Compat {
                 owner: (!self.options.cross_owner).then_some(stat.uid),
                 nodatasum,
             },
-            fingerprint,
+            marker,
+            destination: seen.role == Role::Both && unshared,
             layout,
         })
     }
 
-    /// Splits a nominated class by the members' content.
-    fn confirm(&mut self, class: Vec<Scanned>, key: &confirm::Key) -> Vec<Vec<Scanned>> {
+    /// Fingerprints a surveyed group.
+    fn fingerprint(&mut self, group: Vec<Surveyed>) -> Vec<Scanned> {
+        let mut by_layout: HashMap<Vec<layout::Extent>, Digest> = HashMap::new();
+        let mut scanned = Vec::with_capacity(group.len());
+        for s in group {
+            match self.fingerprint_one(&s, &mut by_layout) {
+                Ok(fingerprint) => {
+                    self.stats.fingerprinted += 1;
+                    self.fingerprints.push((s.id, fingerprint));
+                    scanned.push(Scanned {
+                        id: s.id,
+                        role: s.role,
+                        compat: s.compat,
+                        destination: s.destination,
+                        fingerprint,
+                        layout: s.layout,
+                    });
+                }
+                Err(problem) => self.leave_out(s.id, problem),
+            }
+        }
+        scanned
+    }
+
+    /// The fingerprint of `s`, whose marker must not have changed since the
+    /// survey (which read its layout) until after its hashes are read.
+    fn fingerprint_one(
+        &mut self,
+        s: &Surveyed,
+        by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
+    ) -> Result<Fingerprint, Problem> {
+        let fd = self.reopen_unchanged(s.id, s.marker)?;
+        let fd = fd.as_fd();
+        // Discovery reads shouldn't push useful pages out of the cache.
+        rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
+        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
+        let digest = match reuse_key.and_then(|key| by_layout.get(key)) {
+            Some(&digest) => {
+                self.stats.layout_shortcuts += 1;
+                digest
+            }
+            None => {
+                let mut sequence = fingerprint::SequenceHasher::new();
+                fingerprint::block_hashes(
+                    fd,
+                    s.marker.size,
+                    &s.layout,
+                    s.compat.nodatasum,
+                    &self.fs,
+                    &mut self.stats.fingerprint_bytes_read,
+                    |hash| sequence.push(&hash),
+                )?;
+                sequence.finish()
+            }
+        };
+        self.hook(Stage::Fingerprint, s.id);
+        if ContentMarker::of(&sys::statx(fd)?) != s.marker {
+            return Err(Code::Changed.into());
+        }
+        if let Some(key) = reuse_key {
+            by_layout.entry(key.to_vec()).or_insert(digest);
+        }
+        Ok(Fingerprint {
+            marker: s.marker,
+            nodatasum: s.compat.nodatasum,
+            digest,
+        })
+    }
+
+    /// Splits a nominated class by its members' content, if the csum is
+    /// weak. The planner treats a class as a star around its *hub*, the
+    /// member with the most written data (first in walk order on ties): its
+    /// destinations take data only from the hub, and the hub, if it may be a
+    /// destination, from any member. So only the hub and the possible
+    /// destinations are read, or every member if the hub is a possible
+    /// destination; the rest are left out of the class unread.
+    fn confirm(&mut self, class: Vec<Scanned>) -> Vec<Vec<Scanned>> {
+        let Some(key) = self.confirm_key.take() else {
+            return vec![class];
+        };
+        let end = class[0]
+            .fingerprint
+            .marker
+            .size
+            .next_multiple_of(self.block());
+        let hub = (class.iter())
+            .max_by_key(|s| (s.layout.data_bytes(end), std::cmp::Reverse(s.id)))
+            .map(|s| (s.id, s.destination))
+            .expect("classes are not empty");
         let mut by_content: BTreeMap<Digest, Vec<Scanned>> = BTreeMap::new();
-        // Members confirmed so far, by layout: an identically laid out
-        // member references the same bytes, so it needn't be read again.
+        // Members confirmed so far, by layout.
         let mut by_layout: HashMap<Vec<layout::Extent>, Digest> = HashMap::new();
         for s in class {
-            match self.confirm_one(&s, key, &mut by_layout) {
+            if !(hub.1 || s.id == hub.0 || s.destination) {
+                self.stats.confirm_skipped += 1;
+                continue;
+            }
+            match self.confirm_one(&s, &key, &mut by_layout) {
                 Ok(digest) => by_content.entry(digest).or_default().push(s),
                 Err(problem) => self.leave_out(s.id, problem),
             }
         }
-        let classes = by_content.into_values();
-        classes.filter(|c| viable(c, |s| s.role)).collect()
+        self.confirm_key = Some(key);
+        (by_content.into_values())
+            .filter(|c| {
+                worth_it(
+                    c.iter().map(|s| (s.destination, &s.layout)),
+                    c[0].compat.nodatasum,
+                )
+            })
+            .collect()
     }
 
     fn confirm_one(
@@ -497,69 +651,45 @@ impl Scanner<'_> {
         key: &confirm::Key,
         by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
     ) -> Result<Digest, Problem> {
-        let (fd, stat) = self.reopen(s.id)?;
+        self.hook(Stage::Confirm, s.id);
+        let marker = s.fingerprint.marker;
+        let fd = self.reopen_unchanged(s.id, marker)?;
         let fd = fd.as_fd();
-        let fingerprinted = s.fingerprint.marker;
-        if self.marker(fd, &stat, s.id)? != fingerprinted {
-            return Err(Problem::Changed);
-        }
-        let layout_key = reuse_key(&s.layout, s.compat.nodatasum);
-        if let Some(&digest) = layout_key.and_then(|k| by_layout.get(k)) {
+        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
+        if let Some(&digest) = reuse_key.and_then(|k| by_layout.get(k)) {
             self.stats.confirm_shortcuts += 1;
             return Ok(digest);
         }
-        let size = fingerprinted.size;
-        let digest =
-            confirm::content_digest(fd, size, &s.layout, key, &mut self.stats.confirm_bytes_read)?;
-        if self.marker(fd, &sys::statx(fd)?, s.id)? != fingerprinted {
-            return Err(Problem::Changed);
+        let read = &mut self.stats.confirm_bytes_read;
+        let digest = confirm::content_digest(fd, marker.size, &s.layout, key, read)?;
+        if ContentMarker::of(&sys::statx(fd)?) != marker {
+            return Err(Code::Changed.into());
         }
-        if let Some(k) = layout_key {
+        if let Some(k) = reuse_key {
             by_layout.insert(k.to_vec(), digest);
         }
         Ok(digest)
+    }
+
+    /// Opens admitted file `id` again, if its content marker is still
+    /// `marker`.
+    fn reopen_unchanged(
+        &self,
+        id: walk::FileId,
+        marker: ContentMarker,
+    ) -> Result<OwnedFd, Problem> {
+        let (fd, stat) = self.reopen(id)?;
+        if ContentMarker::of(&stat) != marker {
+            return Err(Code::Changed.into());
+        }
+        Ok(fd)
     }
 
     /// Opens admitted file `id` again, with its current stat.
     fn reopen(&self, id: walk::FileId) -> Result<(OwnedFd, Stat), Problem> {
         match self.inventory.reopen(id)? {
             Reopen::Opened { fd, stat } => Ok((fd, stat)),
-            Reopen::Gone | Reopen::Replaced => Err(Problem::Vanished),
+            Reopen::Gone | Reopen::Replaced => Err(Code::Vanished.into()),
         }
     }
-
-    /// The content marker of file `id`, open as `fd`, whose stat is `stat`.
-    fn marker(
-        &self,
-        fd: BorrowedFd<'_>,
-        stat: &Stat,
-        id: walk::FileId,
-    ) -> Result<ContentMarker, Problem> {
-        let transid = if self.inventory.scope().mode().is_root() {
-            let identity = self.inventory.file(id).identity;
-            Some(inode_transid(fd, identity.subvol, identity.ino)?)
-        } else {
-            None
-        };
-        Ok(ContentMarker {
-            size: stat.size,
-            mtime: stat.mtime,
-            ctime: stat.ctime,
-            transid,
-        })
-    }
-}
-
-/// The transid of inode `ino`'s item in subvolume `subvol` (root only).
-fn inode_transid(fd: BorrowedFd<'_>, subvol: u64, ino: u64) -> Result<u64, Problem> {
-    let key = Key {
-        objectid: ino,
-        item_type: BTRFS_INODE_ITEM_KEY,
-        offset: 0,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(subvol), key, key);
-    // We hold the inode open, so its item exists unless it was deleted.
-    let item = search.next()?.ok_or(Problem::Vanished)?;
-    let item = InodeItem::parse(item.data).ok_or(Problem::Unsupported)?;
-    Ok(item.transid)
 }
