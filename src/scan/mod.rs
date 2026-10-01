@@ -69,7 +69,7 @@ pub use fingerprint::Digest;
 pub use memo::BlockHashes;
 
 use crate::apply::Rejection;
-use crate::cache::{CacheFile, FileFingerprint, FileHashes, RangeDigest};
+use crate::cache::{CacheFile, FileFingerprint, FileHashes, ObservedHashes, RangeDigest};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Compat, Role};
@@ -219,7 +219,7 @@ pub struct Scan {
     /// Block hashes this run read, for the cache: the files partial
     /// matching streamed by reading some blocks (not those it had all from
     /// the cache).
-    pub block_hashes: Vec<FileHashes>,
+    pub block_hashes: Vec<ObservedHashes>,
     /// The walk's diagnostics, in order.
     pub walk_diagnostics: Vec<walk::Diagnostic>,
     pub diagnostics: Vec<Diagnostic>,
@@ -1060,7 +1060,7 @@ struct Scanner<'a> {
     hinted: HashSet<walk::FileId>,
     confirmed: Vec<(walk::FileId, Digest)>,
     range_digests: Vec<RangeDigest>,
-    block_hashes: Vec<FileHashes>,
+    block_hashes: Vec<ObservedHashes>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.

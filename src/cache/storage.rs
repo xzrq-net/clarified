@@ -25,7 +25,7 @@ pub struct Cache {
     path: PathBuf,
     lock_path: PathBuf,
     euid: u32,
-    fsid: [u8; 16],
+    owner: format::Owner,
     temp_prefix: String,
     status: LoadStatus,
     /// Lock, initial cache inode, latest replacement: at most three pins.
@@ -86,7 +86,7 @@ impl Cache {
             path,
             lock_path,
             euid,
-            fsid: fs.fsid,
+            owner: format::Owner::of(fs),
             temp_prefix: format!(".cache-{}-", fs.uuid()),
             status: LoadStatus::Missing,
             files: vec![(lock_pin, lock_key)],
@@ -97,7 +97,7 @@ impl Cache {
         if let Some(loaded) = cache.read()? {
             cache.status = match loaded
                 .bytes
-                .and_then(|bytes| format::decode(&bytes, cache.fsid))
+                .and_then(|bytes| format::decode(&bytes, cache.owner))
             {
                 Ok(data) => {
                     cache.data = data;
@@ -163,7 +163,7 @@ impl Cache {
         self.check_trust()?;
         let existing = self.replaceable()?;
         let report = format::prepare(&mut self.data, now, MAX_FILE_BYTES);
-        let bytes = format::encode(&self.data, self.fsid);
+        let bytes = format::encode(&self.data, self.owner);
         let mut temp = Temp::create(self.dir.as_fd(), &self.dir_path, &self.temp_prefix)?;
         let mut file = File::from(temp.file);
         file.write_all(&bytes)
@@ -276,7 +276,7 @@ impl Cache {
         };
         if let Err(reason) = loaded
             .bytes
-            .and_then(|bytes| format::inspect(&bytes, self.fsid).map(|_| ()))
+            .and_then(|bytes| format::inspect(&bytes, self.owner).map(|_| ()))
             && !matches!(reason, Invalid::Corrupt(_))
         {
             return Err(Error::Preserve {

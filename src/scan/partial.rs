@@ -51,8 +51,8 @@ use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes, Phase,
-    Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
+    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes,
+    ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
 };
 use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
@@ -1090,6 +1090,7 @@ fn native_digest(
             known: None,
             learned: None,
             read: 0,
+            known_used: 0,
         };
         source.hashes(at, count, bytes_read, &mut out)?;
         for hash in &out {
@@ -1118,8 +1119,9 @@ struct HashSource<'a> {
     /// Where to keep the hashes of every block that needs reading, read or
     /// known, in block order.
     learned: Option<&'a mut BlockHashes>,
-    /// Blocks that needed reading and weren't known.
+    /// Blocks that needed reading and weren't known, and that were.
     read: u64,
+    known_used: u64,
 }
 
 impl HashSource<'_> {
@@ -1169,7 +1171,10 @@ impl HashSource<'_> {
         let index = offset / block;
         let len = block.min(self.size - offset);
         let sum = match self.known.and_then(|k| k.get(index)) {
-            Some(sum) => sum,
+            Some(sum) => {
+                self.known_used += 1;
+                sum
+            }
             None => {
                 self.read += 1;
                 // With hashes known, the next blocks likely are too.
@@ -1417,15 +1422,16 @@ struct Source<'s, 'a> {
 enum Memo<'c> {
     /// All from the cache.
     Cached(&'c BlockHashes),
-    /// Some read this run: the whole set, for the cache too.
-    Learned(BlockHashes),
+    /// Some read this run: the whole set, for the cache too, and whether
+    /// cached ones completed it.
+    Learned(BlockHashes, bool),
 }
 
 impl Memo<'_> {
     fn hashes(&self) -> &BlockHashes {
         match self {
             Memo::Cached(hashes) => hashes,
-            Memo::Learned(hashes) => hashes,
+            Memo::Learned(hashes, _) => hashes,
         }
     }
 }
@@ -1447,6 +1453,7 @@ impl<'a> Source<'_, 'a> {
             known,
             learned,
             read: 0,
+            known_used: 0,
         }
     }
 
@@ -1456,13 +1463,17 @@ impl<'a> Source<'_, 'a> {
         let cached: &'a Cached<'a> = self.scanner.cached;
         let identity = self.scanner.inventory.file(entry.id).identity;
         let hashes = cached.hashes.get(&identity)?;
-        ((hashes.marker, hashes.nodatasum) == (entry.marker, entry.compat.nodatasum))
-            .then_some(&hashes.hashes)
+        // The same content; and csums of this filesystem's width (the cache
+        // file says which algorithm it holds, this is belt and braces).
+        let width = u8::try_from(self.scanner.fs.csum_size).ok();
+        let usable = (hashes.marker, hashes.nodatasum) == (entry.marker, entry.compat.nodatasum)
+            && (hashes.hashes.is_empty() || Some(hashes.hashes.width()) == width);
+        usable.then_some(&hashes.hashes)
     }
 
     /// The learned hashes of the files that read some blocks and stayed
     /// unchanged throughout, for the cache.
-    fn learned(self) -> Vec<FileHashes> {
+    fn learned(self) -> Vec<ObservedHashes> {
         let Source {
             scanner,
             entries,
@@ -1473,13 +1484,17 @@ impl<'a> Source<'_, 'a> {
         (memos.into_iter().enumerate())
             .filter(|(i, _)| !failed.contains_key(i))
             .filter_map(|(i, memo)| match memo? {
-                Memo::Learned(hashes) if !hashes.is_empty() => {
+                Memo::Learned(hashes, reused) if !hashes.is_empty() => {
                     let entry = entries[i];
-                    Some(FileHashes {
+                    let value = FileHashes {
                         identity: scanner.inventory.file(entry.id).identity,
                         marker: entry.marker,
                         nodatasum: entry.compat.nodatasum,
                         hashes,
+                    };
+                    Some(ObservedHashes {
+                        value,
+                        derived: !reused,
                     })
                 }
                 _ => None,
@@ -1516,8 +1531,10 @@ impl<'a> Source<'_, 'a> {
         let mut out = Vec::new();
         let mut at = 0;
         let known = self.cached_hashes(entry);
+        // Kept while it fits the budget, checked as it grows.
         let mut learned = BlockHashes::default();
-        let mut misses = 0;
+        let mut learning = true;
+        let (mut misses, mut hits) = (0, 0);
         for data in layout.data_spans(end) {
             spans.push(BlockHash::Unwritten, (data.start - at) / block);
             let (mut first, stop) = (data.start / block, data.end / block);
@@ -1528,11 +1545,16 @@ impl<'a> Source<'_, 'a> {
                 let count = STREAM_CHUNK.min(stop - first);
                 out.clear();
                 let mut read = 0;
-                let mut source = self.hash_source(fd, entry, known, Some(&mut learned));
+                let keep = learning.then_some(&mut learned);
+                let mut source = self.hash_source(fd, entry, known, keep);
                 let hashed = source.hashes(first, count, &mut read, &mut out);
-                misses += source.read;
+                (misses, hits) = (misses + source.read, hits + source.known_used);
                 self.scanner.stats.extent_bytes_read += read;
                 hashed?;
+                if learning && self.memo_bytes + learned.bytes() > MEMO_BUDGET {
+                    learning = false;
+                    learned = BlockHashes::default();
+                }
                 for &hash in &out {
                     spans.push(hash, 1);
                 }
@@ -1546,14 +1568,14 @@ impl<'a> Source<'_, 'a> {
         if ContentMarker::of(&sys::statx(fd).map_err(Problem::from)?) != entry.marker {
             return Err(Code::Changed.into());
         }
+        if hits > 0 {
+            self.scanner.stats.extent_cache_hits += 1;
+        }
         self.memos[i] = match known {
-            Some(known) if misses == 0 => {
-                self.scanner.stats.extent_cache_hits += 1;
-                Some(Memo::Cached(known))
-            }
-            _ if self.memo_bytes + learned.bytes() <= MEMO_BUDGET => {
+            Some(known) if misses == 0 => Some(Memo::Cached(known)),
+            _ if learning => {
                 self.memo_bytes += learned.bytes();
-                Some(Memo::Learned(learned))
+                Some(Memo::Learned(learned, hits > 0))
             }
             _ => None,
         };

@@ -35,13 +35,17 @@ impl BlockHashes {
         let blocks: u128 = spans.iter().map(|&(_, count)| u128::from(count)).sum();
         let fits = blocks * u128::from(width) == csums.len() as u128;
         let width_ok = matches!(width, 4 | 8 | 32) || (width == 0 && spans.is_empty());
+        if !(sorted && nonempty && fits && width_ok) {
+            return None;
+        }
+        // Validated: the counts sum to at most the csums' length.
         let mut before = Vec::with_capacity(spans.len());
         let mut total = 0;
         for &(_, count) in &spans {
             before.push(total);
             total += count;
         }
-        (sorted && nonempty && fits && width_ok).then_some(BlockHashes {
+        Some(BlockHashes {
             spans,
             csums,
             width,
@@ -65,9 +69,10 @@ impl BlockHashes {
         self.spans.is_empty()
     }
 
-    /// Bytes held (spans and csums), for budgets.
+    /// Bytes allocated (spans, their index and csums, with spare capacity),
+    /// for budgets.
     pub fn bytes(&self) -> usize {
-        self.spans.len() * 16 + self.csums.len()
+        self.spans.capacity() * 16 + self.before.capacity() * 8 + self.csums.capacity()
     }
 
     /// The csum of `block`, if held.

@@ -23,8 +23,11 @@
 //! Format and upgrade policy are documented in `format.rs`. Version 2 added
 //! the pinned sampling policy ([`Data::sampling`]), version 3 range
 //! confirmation digests ([`Data::ranges`]), version 4 per-file block
-//! hashes ([`Data::hashes`]); older versions are read as "none yet". Old readers refuse to save unknown versions/sections, so
-//! they cannot silently erase what a newer build wrote.
+//! hashes ([`Data::hashes`]), version 5 the checksum algorithm and sector
+//! size those are made for; older versions are read as "none yet" (and
+//! their checksum-derived records dropped). Old readers refuse to save
+//! unknown versions/sections, so they cannot silently erase what a newer
+//! build wrote.
 
 mod format;
 mod merge;
@@ -40,7 +43,7 @@ use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
-pub use merge::Observed;
+pub use merge::{Observed, ObservedHashes};
 pub use storage::Cache;
 
 /// Maximum serialized file size, including framing and BLAKE3 trailer.
@@ -62,6 +65,9 @@ pub struct Data {
     /// build replaces (an older algorithm's), so the run can say it chose
     /// again.
     pub superseded_policy: Option<u32>,
+    /// Not stored: why the file's checksum-derived records (fingerprints,
+    /// range digests, block hashes) were dropped on load, if they were.
+    pub dropped_derived: Option<Dropped>,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
     /// Confirmation digests of ranges partial matching read.
@@ -79,6 +85,7 @@ impl Data {
             confirm_key: ConfirmKey::random(),
             sampling: None,
             superseded_policy: None,
+            dropped_derived: None,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
             ranges: Vec::new(),
@@ -140,6 +147,17 @@ pub struct FileHashes {
     pub marker: ContentMarker,
     pub nodatasum: bool,
     pub hashes: BlockHashes,
+}
+
+/// Why a cache file's checksum-derived records were not used: they could
+/// be in another checksum algorithm or sector size than the filesystem's
+/// now (`btrfstune --csum` keeps the uuid and every file's marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// Written by a version that didn't record them (formats 1 to 4).
+    OlderFormat,
+    /// Made for another checksum algorithm or sector size.
+    OtherChecksum,
 }
 
 /// A pinned inode of the cache infrastructure, on its *actual* filesystem.

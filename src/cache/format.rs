@@ -1,7 +1,10 @@
-//! Wire format v4. All integers are little endian, with no implicit padding.
+//! Wire format v5. All integers are little endian, with no implicit padding.
 //!
-//! Header (80 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, confirm_key[32]. Exactly seven sections follow, in
+//! Header (88 bytes): magic[16], version:u32, section_count:u32, fsid[16],
+//! total_file_bytes:u64, confirm_key[32], csum_type:u32, sector_size:u32
+//! (the filesystem's, when the file was written: what the checksum-derived
+//! records, fingerprints, range digests and block hashes, are made of; see
+//! [`Owner`]). Exactly seven sections follow, in
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
 //! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
 //! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
@@ -24,7 +27,7 @@
 //! expires and is never evicted: P5 rests on it. Range digest: last_seen:u64,
 //! identity, marker, offset:u64, len:u64, digest[32]: scan's confirmation
 //! digest of that range (keyed under confirm_key on a weak csum, of its
-//! native block hashes on a strong one; the cache's filesystem fixes which).
+//! native block hashes on a strong one; the header's csum_type fixes which).
 //! Block hash entry: last_seen:u64, identity, marker, nodatasum:u8 (0/1),
 //! width:u8 (csum bytes: 4, 8 or 32), span_count:u64, block_count:u64.
 //! Its spans (first_block:u64, count:u64; sorted, disjoint, nonempty) and
@@ -36,7 +39,19 @@
 //! Older versions are read explicitly. Version 1 is version 2 without
 //! section 3, version 2 version 3 without section 5, version 3 version 4
 //! without sections 4, 6 and 7: no policy pinned yet, no range digests, no
-//! block hashes. Every save writes version 4; that is the migration.
+//! block hashes. Version 4 is version 5 without csum_type and sector_size
+//! (an 80-byte header). Every save writes version 5; that is the migration.
+//!
+//! The fsid survives `btrfstune --csum`, the checksum algorithm doesn't. So
+//! checksum-derived records are kept only if the header's csum_type and
+//! sector_size are the filesystem's now: from an older version (which
+//! doesn't say) or another algorithm they are dropped on load
+//! ([`Data::dropped_derived`]), costing one re-read; rejections, the pinned
+//! policy and the confirm key stay.
+//!
+//! Over the size limit, block hashes are evicted first (bulky, and cheap to
+//! learn again), then fingerprints and range digests oldest first,
+//! rejections last (each saves a failed kernel compare).
 //! Changing a field/domain/expiry semantics, or changing scan's
 //! fingerprint, confirmation or block hash domain, requires a file-version
 //! bump.
@@ -52,18 +67,21 @@
 //! Validate the byte budget and exact section lengths before allocating.
 
 use super::{
-    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport,
-    Seen,
+    Data, Dropped, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest,
+    SaveReport, Seen,
 };
 use crate::apply::Rejection;
 use crate::extent::{self, SamplingPolicy};
 use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
-use crate::sys::Timestamp;
+use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 4;
-const HEADER: usize = 80;
+const VERSION: u32 = 5;
+/// The header of version 5; versions 1 to 4 end it after the confirm key
+/// ([`OLD_HEADER`]).
+const HEADER: usize = 88;
+const OLD_HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
 const FINGERPRINT: usize = 126;
@@ -80,7 +98,7 @@ fn sections_of(version: u32) -> Option<&'static [u32]> {
         1 => Some(&[1, 2]),
         2 => Some(&[1, 2, 3]),
         3 => Some(&[1, 2, 3, 5]),
-        4 => Some(&[1, 2, 3, 4, 5, 6, 7]),
+        4 | 5 => Some(&[1, 2, 3, 4, 5, 6, 7]),
         _ => None,
     }
 }
@@ -105,7 +123,7 @@ fn corrupt(problem: &'static str) -> Invalid {
 /// which are migrated) from a format whose semantics this writer does not
 /// own.
 /// Returns the version and the sections.
-pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Invalid> {
+pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Invalid> {
     if !bytes.starts_with(MAGIC) {
         return Err(Invalid::WrongMagic);
     }
@@ -122,19 +140,30 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Inva
     if r.u64()? != bytes.len() as u64 {
         return Err(corrupt("file length"));
     }
-    if bytes.len() < HEADER + kinds.len() * SECTION + TRAILER {
+    let header = if version >= 5 { HEADER } else { OLD_HEADER };
+    if bytes.len() < header + kinds.len() * SECTION + TRAILER {
         return Err(corrupt("truncated file"));
     }
     let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
     if blake3::hash(body).as_bytes() != trailer {
         return Err(corrupt("BLAKE3 mismatch"));
     }
-    if stored_fsid != fsid {
+    if stored_fsid != owner.fsid {
         return Err(Invalid::Filesystem);
     }
+    // Versions 1 to 4 didn't record what their checksum-derived records
+    // were made with.
+    let made_for = (version >= 5).then(|| {
+        let mut r = Reader(&bytes[OLD_HEADER..HEADER]);
+        Owner {
+            fsid: stored_fsid,
+            csum_type: r.u32().unwrap_or(u32::MAX),
+            sector_size: r.u32().unwrap_or(0),
+        }
+    });
     // A future section must not be dropped even if the writer forgot to bump
     // the enclosing version. Check every framed section before interpretation.
-    let mut sections_reader = Reader(&body[HEADER..]);
+    let mut sections_reader = Reader(&body[header..]);
     if sections as usize > sections_reader.0.len() / SECTION {
         return Err(corrupt("section count"));
     }
@@ -167,13 +196,58 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Inva
             });
         }
     }
-    Ok((version, &body[HEADER..]))
+    Ok(Inspected {
+        version,
+        made_for,
+        sections: &body[header..],
+    })
 }
 
-pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
-    let (version, sections) = inspect(bytes, fsid)?;
+/// A cache file's framing, checked.
+pub(super) struct Inspected<'a> {
+    pub version: u32,
+    /// What its checksum-derived records were made for (version 5 on).
+    pub made_for: Option<Owner>,
+    pub sections: &'a [u8],
+}
+
+/// What a cache file belongs to: the filesystem, and the checksum algorithm
+/// and sector size its checksum-derived records (fingerprints, range
+/// digests, block hashes) are in. `btrfstune --csum` changes the algorithm
+/// under the same filesystem uuid, without touching any file's marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub fsid: [u8; 16],
+    /// The kernel's `BTRFS_CSUM_TYPE_*`.
+    pub csum_type: u32,
+    pub sector_size: u32,
+}
+
+impl Owner {
+    pub fn of(fs: &FsInfo) -> Owner {
+        let csum_type = match fs.csum_type {
+            CsumType::Crc32c => 0,
+            CsumType::XxHash64 => 1,
+            CsumType::Sha256 => 2,
+            CsumType::Blake2b => 3,
+            CsumType::Other(id) => u32::from(id),
+        };
+        Owner {
+            fsid: fs.fsid,
+            csum_type,
+            sector_size: fs.sectorsize,
+        }
+    }
+}
+
+pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
+    let Inspected {
+        version,
+        made_for,
+        sections,
+    } = inspect(bytes, owner)?;
     let mut r = Reader(sections);
-    let confirm_key = ConfirmKey(bytes[HEADER - 32..HEADER].try_into().unwrap());
+    let confirm_key = ConfirmKey(bytes[OLD_HEADER - 32..OLD_HEADER].try_into().unwrap());
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
     for _ in 0..count {
@@ -321,10 +395,24 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     if !r.0.is_empty() {
         return Err(corrupt("trailing data"));
     }
+    // Checksum-derived records are kept only where the file says they are
+    // in this filesystem's checksum algorithm and sector size; the rest
+    // (rejections, the policy, the key) don't depend on them.
+    let dropped_derived = match made_for {
+        Some(made) if made == owner => None,
+        Some(_) => Some(Dropped::OtherChecksum),
+        None => Some(Dropped::OlderFormat),
+    };
+    if dropped_derived.is_some() {
+        fingerprints.clear();
+        ranges.clear();
+        hashes.clear();
+    }
     Ok(Data {
         confirm_key,
         sampling,
         superseded_policy,
+        dropped_derived,
         fingerprints,
         rejections,
         ranges,
@@ -332,10 +420,12 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     })
 }
 
-/// Normalize in place, then evict oldest-first across the record types. A
-/// tie evicts block hashes, fingerprints, then range digests, before
-/// rejections, preserving retry suppression. Sorting only occurs on
-/// overflow and uses no proportional scratch allocation.
+/// Normalize in place, then evict until the file fits: block hashes first,
+/// oldest first (they are the bulk, and the cheapest to derive again);
+/// then fingerprints and range digests, oldest first across both; and
+/// rejections last, since a lost one would let a rejected pairing be
+/// planned again (P5). Sorting only occurs on overflow and uses no
+/// proportional scratch allocation.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     assert!((OVERHEAD + SAMPLING..=MAX_FILE_BYTES).contains(&limit));
     let mut report = SaveReport::default();
@@ -352,38 +442,41 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
         valid_marker(h.marker) && !h.hashes.is_empty()
     });
     let mut size = encoded_size(data);
-    if size > limit as u128 {
-        data.hashes.sort_unstable_by_key(|v| v.last_seen);
-        data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
-        data.ranges.sort_unstable_by_key(|v| v.last_seen);
-        data.rejections.sort_unstable_by_key(|v| v.last_seen);
-        let (mut nh, mut nf, mut ng, mut nr) = (0, 0, 0, 0);
-        while size > limit as u128 {
-            let age = |seen: Option<u64>| seen.unwrap_or(u64::MAX);
-            let h = age(data.hashes.get(nh).map(|v| v.last_seen));
-            let f = age(data.fingerprints.get(nf).map(|v| v.last_seen));
-            let g = age(data.ranges.get(ng).map(|v| v.last_seen));
-            let r = age(data.rejections.get(nr).map(|v| v.last_seen));
-            if nh < data.hashes.len() && h <= f && h <= g && h <= r {
-                size -= hashes_size(&data.hashes[nh].value);
-                nh += 1;
-            } else if nf < data.fingerprints.len() && f <= g && f <= r {
-                nf += 1;
-                size -= FINGERPRINT as u128;
-            } else if ng < data.ranges.len() && g <= r {
-                ng += 1;
-                size -= RANGE as u128;
-            } else {
-                nr += 1;
-                size -= REJECTION as u128;
-            }
-        }
-        data.hashes.drain(..nh);
-        data.fingerprints.drain(..nf);
-        data.ranges.drain(..ng);
-        data.rejections.drain(..nr);
-        report.evicted = nh + nf + ng + nr;
+    if size <= limit as u128 {
+        return report;
     }
+    data.hashes.sort_unstable_by_key(|v| v.last_seen);
+    let mut nh = 0;
+    while size > limit as u128 && nh < data.hashes.len() {
+        size -= hashes_size(&data.hashes[nh].value);
+        nh += 1;
+    }
+    data.hashes.drain(..nh);
+    data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
+    data.ranges.sort_unstable_by_key(|v| v.last_seen);
+    let (mut nf, mut ng) = (0, 0);
+    while size > limit as u128 && (nf < data.fingerprints.len() || ng < data.ranges.len()) {
+        let age = |seen: Option<u64>| seen.unwrap_or(u64::MAX);
+        let f = age(data.fingerprints.get(nf).map(|v| v.last_seen));
+        let g = age(data.ranges.get(ng).map(|v| v.last_seen));
+        if nf < data.fingerprints.len() && f <= g {
+            nf += 1;
+            size -= FINGERPRINT as u128;
+        } else {
+            ng += 1;
+            size -= RANGE as u128;
+        }
+    }
+    data.fingerprints.drain(..nf);
+    data.ranges.drain(..ng);
+    data.rejections.sort_unstable_by_key(|v| v.last_seen);
+    let mut nr = 0;
+    while size > limit as u128 && nr < data.rejections.len() {
+        nr += 1;
+        size -= REJECTION as u128;
+    }
+    data.rejections.drain(..nr);
+    report.evicted = nh + nf + ng + nr;
     report
 }
 
@@ -426,7 +519,7 @@ fn encoded_size(data: &Data) -> u128 {
 }
 
 /// Only called on the data just returned by prepare, under an exclusive borrow.
-pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
+pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
     let size = encoded_size(data);
     assert!(size <= MAX_FILE_BYTES as u128);
     let size = size as usize;
@@ -434,9 +527,11 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
     w.0.extend(MAGIC);
     w.u32(VERSION);
     w.u32(7);
-    w.0.extend(fsid);
+    w.0.extend(owner.fsid);
     w.u64(size as u64);
     w.0.extend(data.confirm_key.0);
+    w.u32(owner.csum_type);
+    w.u32(owner.sector_size);
     w.section(1, data.fingerprints.len(), FINGERPRINT);
     for entry in &data.fingerprints {
         let FileFingerprint {

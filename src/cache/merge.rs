@@ -15,6 +15,14 @@ use crate::apply::Rejection;
 use crate::scan::{Cached, ContentMarker, Digest, Fingerprint};
 use crate::walk::Identity;
 
+/// One file's block hashes as a run established them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedHashes {
+    pub value: FileHashes,
+    /// The run read every one of them, taking none from the cache.
+    pub derived: bool,
+}
+
 /// One file's fingerprint as a run established it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observed {
@@ -53,7 +61,7 @@ impl Data {
     pub fn hints(&self, now: u64) -> Cached<'_> {
         Cached {
             own_files: Vec::new(),
-            files: latest(&self.fingerprints)
+            files: latest(&self.fingerprints, |f| f.identity)
                 .into_iter()
                 .map(|(identity, index)| (identity, &self.fingerprints[index]))
                 .filter(|(_, seen)| live(now, seen.last_seen))
@@ -63,16 +71,17 @@ impl Data {
                 .filter(|r| live(now, r.last_seen))
                 .map(|r| r.value)
                 .collect(),
-            ranges: (self.ranges.iter())
-                .filter(|r| live(now, r.last_seen))
-                .map(|r| {
-                    let v = r.value;
-                    ((v.identity, v.offset, v.len), (v.marker, v.digest))
-                })
+            ranges: latest(&self.ranges, |r| (r.identity, r.offset, r.len))
+                .into_iter()
+                .map(|(key, index)| (key, &self.ranges[index]))
+                .filter(|(_, seen)| live(now, seen.last_seen))
+                .map(|(key, seen)| (key, (seen.value.marker, seen.value.digest)))
                 .collect(),
-            hashes: (self.hashes.iter())
-                .filter(|h| live(now, h.last_seen))
-                .map(|h| (h.value.identity, &h.value))
+            hashes: latest(&self.hashes, |h| h.identity)
+                .into_iter()
+                .map(|(identity, index)| (identity, &self.hashes[index]))
+                .filter(|(_, seen)| live(now, seen.last_seen))
+                .map(|(identity, seen)| (identity, &seen.value))
                 .collect(),
             confirm_key: Some(self.confirm_key),
         }
@@ -95,17 +104,17 @@ impl Data {
         now: u64,
         observed: &[Observed],
         ranges: &[RangeDigest],
-        hashes: &[FileHashes],
+        hashes: &[ObservedHashes],
         rejections: &[Rejection],
     ) {
-        let mut files: HashMap<_, _> = latest(&self.fingerprints)
+        let mut files: HashMap<_, _> = latest(&self.fingerprints, |f| f.identity)
             .into_iter()
             .map(|(identity, index)| (identity, self.fingerprints[index]))
             .collect();
         let markers: HashMap<Identity, ContentMarker> = (observed.iter())
             .map(|o| (o.identity, o.fingerprint.marker))
             .chain(ranges.iter().map(|r| (r.identity, r.marker)))
-            .chain(hashes.iter().map(|h| (h.identity, h.marker)))
+            .chain(hashes.iter().map(|h| (h.value.identity, h.value.marker)))
             .collect();
         for o in observed {
             let entry = if o.derived {
@@ -196,7 +205,10 @@ impl Data {
         ranges.sort_by_key(|r| (r.value.identity, r.value.offset, r.value.len));
         self.ranges = ranges;
 
-        // Block hashes likewise, one entry per identity.
+        // Block hashes likewise, one entry per identity. A set the run
+        // read entirely is dated now; one it completed from the cached entry
+        // keeps that entry's date (using a hint never renews it), and is
+        // dropped with it.
         let mut kept: HashMap<Identity, Seen<FileHashes>> = HashMap::new();
         for entry in std::mem::take(&mut self.hashes) {
             let v = &entry.value;
@@ -211,17 +223,21 @@ impl Data {
                 }
             }
         }
-        for value in hashes {
-            if !rejected.contains(&value.identity) {
-                let value = value.clone();
-                kept.insert(
-                    value.identity,
-                    Seen {
-                        last_seen: now,
-                        value,
-                    },
-                );
+        for observed in hashes {
+            let identity = observed.value.identity;
+            if rejected.contains(&identity) {
+                continue;
             }
+            let last_seen = if observed.derived {
+                now
+            } else {
+                match kept.get(&identity) {
+                    Some(old) => old.last_seen,
+                    None => continue,
+                }
+            };
+            let value = observed.value.clone();
+            kept.insert(identity, Seen { last_seen, value });
         }
         let mut hashes: Vec<_> = kept.into_values().collect();
         hashes.sort_by_key(|h| h.value.identity);
@@ -230,15 +246,21 @@ impl Data {
 }
 
 /// Indexes fingerprints in place by identity; the latest seen of duplicates.
-fn latest(entries: &[Seen<FileFingerprint>]) -> HashMap<Identity, usize> {
-    let mut files = HashMap::new();
+/// Per key, the index of its latest entry (the first of equally late
+/// ones): only a damaged writer leaves several, and every use of the cache
+/// resolves them alike.
+fn latest<T, K: std::hash::Hash + Eq>(
+    entries: &[Seen<T>],
+    key: impl Fn(&T) -> K,
+) -> HashMap<K, usize> {
+    let mut latest = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        let slot = files.entry(entry.value.identity).or_insert(index);
+        let slot = latest.entry(key(&entry.value)).or_insert(index);
         if entry.last_seen > entries[*slot].last_seen {
             *slot = index;
         }
     }
-    files
+    latest
 }
 
 #[cfg(test)]
@@ -308,6 +330,7 @@ mod tests {
             rejections: Vec::new(),
             ranges: Vec::new(),
             hashes: Vec::new(),
+            dropped_derived: None,
         }
     }
 
@@ -480,16 +503,18 @@ mod tests {
     fn block_hashes_follow_their_files_markers_and_are_not_renewed_by_use() {
         use crate::csum::Checksum;
         use crate::scan::BlockHashes;
-        let hashes = |ino, t| {
+        let observed = |ino, t, derived| {
             let mut blocks = BlockHashes::default();
             blocks.push(7, Checksum::from_stored(&[ino as u8; 4]));
-            FileHashes {
+            let value = FileHashes {
                 identity: identity(ino),
                 marker: marker(t),
                 nodatasum: false,
                 hashes: blocks,
-            }
+            };
+            ObservedHashes { value, derived }
         };
+        let hashes = |ino, t| observed(ino, t, true);
         let at = |data: &Data, ino| {
             (data.hashes.iter())
                 .find(|h| h.value.identity == identity(ino))
@@ -503,6 +528,17 @@ mod tests {
         data.record(20, &[], &[], &[hashes(1, 2)], &[]);
         assert_eq!(at(&data, 1), Some((20, marker(2))));
         assert_eq!(at(&data, 2), Some((10, marker(1))));
+        // Rebuilt partly from cached hashes: as old as the entry it came
+        // from, not renewed; without such an entry, nothing to record.
+        data.record(
+            25,
+            &[],
+            &[],
+            &[observed(2, 1, false), observed(3, 1, false)],
+            &[],
+        );
+        assert_eq!(at(&data, 2), Some((10, marker(1))));
+        assert_eq!(at(&data, 3), None);
         assert!(
             data.hints(10 + MAX_AGE)
                 .hashes

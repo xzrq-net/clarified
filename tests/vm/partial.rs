@@ -642,18 +642,20 @@ fn cache_path(fs: &Btrfs) -> std::path::PathBuf {
     format!("/var/cache/clarified/{uuid}.cache").into()
 }
 
-/// Rewrites a version 4 cache file as version 1: the same fingerprints and
-/// rejections, without the policy and range digest sections, resealed.
+/// Rewrites a version 5 cache file as version 1: the same fingerprints and
+/// rejections, without the checksum type and sector size header fields or
+/// the later sections, resealed.
 fn downgrade_to_v1(path: &std::path::Path) {
-    let v2 = fs::read(path).unwrap();
-    assert_eq!(&v2[16..24], &[4, 0, 0, 0, 7, 0, 0, 0]);
-    let mut at = 80;
+    let v5 = fs::read(path).unwrap();
+    assert_eq!(&v5[16..24], &[5, 0, 0, 0, 7, 0, 0, 0]);
+    let mut at = 88;
     for _ in 0..2 {
-        let len = u64::from_le_bytes(v2[at + 8..at + 16].try_into().unwrap());
+        let len = u64::from_le_bytes(v5[at + 8..at + 16].try_into().unwrap());
         at += 24 + len as usize;
     }
-    assert_eq!(&v2[at..at + 4], &3u32.to_le_bytes());
-    let mut v1 = v2[..at].to_vec();
+    assert_eq!(&v5[at..at + 4], &3u32.to_le_bytes());
+    let mut v1 = v5[..80].to_vec();
+    v1.extend(&v5[88..at]);
     v1[16..24].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
     let len = (v1.len() + 32) as u64;
     v1[40..48].copy_from_slice(&len.to_le_bytes());
@@ -668,8 +670,9 @@ fn downgrade_to_v1(path: &std::path::Path) {
 /// The first run that samples chooses M for its memory and pins it; later
 /// runs keep it whatever their memory, and say so. Without the cache, M is
 /// chosen anew each run, and isn't pinned. A version 1 cache keeps its
-/// records, has no policy pinned yet, and is written back as version 4
-/// with the run's choice.
+/// rejections (its fingerprints are of an unrecorded checksum algorithm),
+/// has no policy pinned yet, and is written back as version 5 with the
+/// run's choice.
 #[test]
 fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let fs = Btrfs::new();
@@ -712,13 +715,13 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     assert_eq!(sampling(&second), (m, true));
     let unpinned = run(&["--no-cache"], ample);
     assert_eq!(sampling(&unpinned), (1, false));
-    let entries = 2; // c1 and c2's fingerprints: what a version 1 file keeps
-    assert!(u64_of(&second.finished()["cache"]["entries"]) >= entries);
+    // c1 and c2's fingerprints; a version 1 file has them, but they go.
+    assert!(u64_of(&second.finished()["cache"]["entries"]) >= 2);
 
     downgrade_to_v1(&cache_path(&fs));
     let migrated = run(&[], ample);
     assert_eq!(migrated.started()["cache"]["status"], "ready");
-    assert_eq!(u64_of(&migrated.started()["cache"]["entries"]), entries);
+    assert_eq!(u64_of(&migrated.started()["cache"]["entries"]), 0);
     assert_eq!(
         sampling(&migrated),
         (1, false),
@@ -728,8 +731,8 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let bytes = fs::read(cache_path(&fs)).unwrap();
     assert_eq!(
         &bytes[16..20],
-        &4u32.to_le_bytes(),
-        "written back as version 4"
+        &5u32.to_le_bytes(),
+        "written back as version 5"
     );
     assert_eq!(sampling(&run(&[], tiny)), (1, true));
 
@@ -738,7 +741,7 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let path = cache_path(&fs);
     let mut bytes = fs::read(&path).unwrap();
     // Past the fingerprint and rejection sections: section 3's record.
-    let mut at = 80;
+    let mut at = 88;
     for _ in 0..2 {
         let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
         at += 24 + len as usize;
@@ -1130,7 +1133,7 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     // block hashes still hold.
     let path = cache_path(&fs);
     let mut bytes = fs::read(&path).unwrap();
-    let mut at = 80;
+    let mut at = 88;
     for _ in 0..2 {
         let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
         at += 24 + len as usize;
