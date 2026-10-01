@@ -407,13 +407,29 @@ separate classes.
     - Whole-file classes stay in the same model as an exact special case (no
       sampling, no minimum size). Retirement is counted per allocation, so a
       twice-stated equality never double-counts.
-    - Runs handed to the planner are pairwise for classes of up to 32 copies,
-      grouped links for up to 16 distinct copies, and a star beyond that. P5
-      is not promised for classes past those limits.
-  - **Memory budget** (provisional). M comes from 1/8 of RAM (256 MiB–8 GiB)
-    and the filesystem's used bytes. The caps are pinned with M. `--min-size`
-    is not pinned: it is a user option, and P5 already assumes unchanged
-    options.
+    - **Runs handed to the planner** (`runs_of`) depend on class size:
+      - up to 16 copies: one run, which the planner plans all-pairs;
+      - up to 32 groups of copies referencing distinct bytes: linear pairwise
+        links (mirrors don't count toward the limit);
+      - beyond that: one run, planned as a star with a hub the planner picks
+        independently of walk order. Reported as `class_size_limit`, which
+        makes coverage *limited*; P5 is not promised there.
+    - Files that become mirrors after apply stop being streamed. A mirror
+      holds exactly its representative's bytes, so no equality is lost except
+      under caps, which already make coverage limited.
+    - The matcher extends each pair up to 256 steps per turn, so the lookup
+      window cache doesn't thrash with thousands of concurrently extending
+      pairs.
+  - **Memory budget.** A quarter of the smaller of RAM and the cgroup's
+    `memory.max`, clamped to 256 MiB–16 GiB, at a measured 256 B per index
+    entry (123–163 B observed at peak). Member layouts count against it at
+    256 B per extent; files past the budget are left out with a
+    `memory_limit` warning. M follows from the budget and the filesystem's
+    used bytes, and is pinned with the caps (sampling policy v5).
+    - `--min-size` is not pinned: it is a user option, and P5 already assumes
+      unchanged options.
+    - The status block states the detection probability, for example "a
+      128 KiB match of distinct blocks is found with ≥ 64%".
 
 ### Confirm
 
@@ -677,9 +693,14 @@ skipped retry.
     an unknown version, or with unknown sections, is ignored and never
     overwritten, so a newer tool's pinned policy survives an older one.
   - Format v2 adds section 3, the pinned sampling policy (version, M and the
-    caps). A v1 file reads as "no policy pinned yet" and is written back as
-    v2. A pinned policy of another version or other caps leaves the cache
-    untouched and never overwritten (`Invalid::Policy`).
+    caps). Format v3 adds section 5, range confirmation digests keyed by
+    (identity, marker, offset, length). These are used only under the same
+    marker and key, and dropped when a file is seen with a new marker or named
+    in a rejection.
+  - Older formats are read and migrated.
+  - An older pinned policy, or this version with other caps, is superseded and
+    re-pinned with a notice. Only a *newer* policy write-protects the cache,
+    and the warning says to use that version or delete the file.
 - **Expiry and hint lifetime.**
   - `last_seen` is the time a run last *derived* a record: it read the file to
     fingerprint it, or recorded a kernel verdict.
@@ -740,6 +761,15 @@ Exit codes:
 - 1: fatal error or interrupted;
 - 2: usage error;
 - 3: completed, but some groups failed or coverage was incomplete.
+
+Coverage is `complete`, `limited` or `incomplete`:
+- **limited** (exit 0): stable consequences of the pinned sampling policy.
+  These are hot-content caps (`bucket_capped`), the work limit (`work_limit`)
+  and class-size limits (`class_size_limit`). Rerunning won't change them, and
+  the limits are listed.
+- **incomplete** (exit 3): transient or actionable causes, such as an
+  interruption, unreadable files, an unreached subvolume, an unknown census, a
+  file changed during the scan, or the memory limit.
 
 ## Output events (JSONL)
 
