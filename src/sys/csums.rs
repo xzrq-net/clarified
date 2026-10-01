@@ -55,7 +55,9 @@ const DEFAULT_BUFFER_LEN: usize = 256 << 10;
 /// Iterates over the ranges of `[offset, offset + length)` of the regular
 /// file `fd` (opened for reading). The ranges tile the request in order, with
 /// no gaps; past EOF the file reads as `Zeroed` (unless `NoDataSum`), and the
-/// sector holding EOF carries the csum of the whole sector (zero padded).
+/// sector holding EOF carries the csum of the whole sector, including bytes
+/// beyond EOF. Fresh writes zero-pad that tail; truncating a persisted extent
+/// can leave old nonzero bytes there (see `tests/vm/csum.rs`).
 ///
 /// Each call forces writeback of the range first (ioctl.c:5262-5272), so
 /// fresh writes are reported as extents, not missed. No snapshot is promised:

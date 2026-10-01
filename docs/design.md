@@ -265,7 +265,14 @@ same stream.
     also reveals prealloc past EOF.
   - All-zero data blocks are ordinary data. They are only left out of the
     sample index, where they would form a giant bucket.
-  - The EOF partial block is hashed by reading, because its csum covers padding.
+  - The EOF partial block is hashed by reading exactly the bytes before EOF,
+    without padding. Its stored csum covers the entire sector: fresh writes
+    zero-pad it, but shrinking a persisted regular extent can retain old nonzero
+    bytes beyond EOF. Identical readable files can therefore have different
+    stored EOF csums. Rewriting that sector zero-pads its tail again. Verified
+    for all four algorithms by `tests/vm/csum.rs`; see `extent_writepage` in
+    `fs/btrfs/extent_io.c` and `btrfs_truncate_inode_items` in
+    `fs/btrfs/inode-item.c` (kernel 7.2.5).
 - **Shortcut for snapshot-heavy trees.** Files whose extent layout is identical
   (same disk addresses) are already shared and are fingerprinted once.
 - **Change bracketing.** We `statx` before and after fingerprinting and keep the
