@@ -129,11 +129,17 @@ pub(crate) fn geteuid() -> u32 {
 
 /// Owned by root or `euid`, and not writable by group or others (which also
 /// rules out sticky world-writable directories like /tmp).
-fn trusted_owner_and_mode(stat: &rustix::fs::Stat, euid: u32) -> Result<(), &'static str> {
+fn trusted_owner_and_mode(
+    stat: &rustix::fs::Stat,
+    euid: u32,
+    allowed_group: Option<u32>,
+) -> Result<(), &'static str> {
     if stat.st_uid != 0 && stat.st_uid != euid {
         return Err("owned by another user");
     }
-    if stat.st_mode & 0o022 != 0 {
+    if stat.st_mode & 0o002 != 0
+        || (stat.st_mode & 0o020 != 0 && allowed_group != Some(stat.st_gid))
+    {
         return Err("writable by group or others");
     }
     Ok(())
@@ -147,6 +153,26 @@ pub(crate) fn check_ancestors(
     dir: BorrowedFd<'_>,
     path: &Path,
     euid: u32,
+) -> Result<(), LockError> {
+    check_ancestors_impl(dir, path, euid, None)
+}
+
+/// User-cache exception only: the effective group may write ancestors.
+/// Root and the run lock always use the strict policy above.
+pub(crate) fn check_user_cache_ancestors(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+    egid: u32,
+) -> Result<(), LockError> {
+    check_ancestors_impl(dir, path, euid, (euid != 0).then_some(egid))
+}
+
+fn check_ancestors_impl(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    euid: u32,
+    allowed_group: Option<u32>,
 ) -> Result<(), LockError> {
     let mut current = rustix::io::fcntl_dupfd_cloexec(dir, 0).map_err(|errno| LockError::Io {
         path: path.to_owned(),
@@ -164,7 +190,8 @@ pub(crate) fn check_ancestors(
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return Err(untrusted(&shown, "not a directory"));
         }
-        trusted_owner_and_mode(&stat, euid).map_err(|problem| untrusted(&shown, problem))?;
+        trusted_owner_and_mode(&stat, euid, allowed_group)
+            .map_err(|problem| untrusted(&shown, problem))?;
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let parent = rustix::fs::openat(&current, "..", flags, Mode::empty()).map_err(io)?;
         let parent_stat = rustix::fs::fstat(&parent).map_err(io)?;

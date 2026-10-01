@@ -151,6 +151,7 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
         Reason::ReadonlySubvolume => ReasonCode::ReadonlySubvolume,
         Reason::ReadonlyMount => ReasonCode::ReadonlyMount,
         Reason::NotWritable => ReasonCode::NotWritable,
+        Reason::ReadonlyMountElsewhere => ReasonCode::ReadonlyMountElsewhere,
         Reason::UnknownOwner => ReasonCode::UnknownOwner,
     }
 }
@@ -470,16 +471,20 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
 /// A subvolume as the walk entered it. Read-only mounts are per PATH, not
 /// per subvolume, so they are notices in `run_started` instead.
 pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
-    let reason = match s.readonly {
+    let subvolume = match s.readonly {
         Some(false) => None,
         Some(true) => Some(ReasonCode::ReadonlySubvolume),
         None => Some(ReasonCode::Error),
     };
-    let access = match reason {
-        Some(reason) if !policy.modify_readonly => Access::SourceOnly {
-            reasons: vec![reason],
-        },
-        _ => Access::SourceAndDestination,
+    let elsewhere = s
+        .readonly_mount_elsewhere
+        .then_some(ReasonCode::ReadonlyMountElsewhere);
+    // Both are waived by --modify-readonly.
+    let reasons: Vec<ReasonCode> = subvolume.into_iter().chain(elsewhere).collect();
+    let access = if reasons.is_empty() || policy.modify_readonly {
+        Access::SourceAndDestination
+    } else {
+        Access::SourceOnly { reasons }
     };
     Subvolume {
         id: s.id,

@@ -831,6 +831,69 @@ fn human_escape_distinguishes_invalid_utf8_controls_and_literal_escapes() {
     assert_eq!(decode_display(&out), controls.as_bytes());
 }
 
+#[test]
+fn nonprinting_unicode_paths_golden() {
+    use std::fmt::Write;
+
+    // Representatives of each requested category, the format-character
+    // families, invisible fillers, and default-ignorable non-Cf characters.
+    let codepoints = [
+        0x0000, 0x007f, 0x0085, 0x00ad, 0x034f, 0x0378, 0x0600, 0x061c, 0x115f, 0x1160, 0x17b4,
+        0x180f, 0x200b, 0x200c, 0x200d, 0x2028, 0x2029, 0x202e, 0x2060, 0x2061, 0x2062, 0x2063,
+        0x2064, 0x2800, 0x3164, 0xe000, 0xfdd0, 0xfe0f, 0xfeff, 0xffa0, 0xe0000, 0xe0001, 0xe0020,
+        0xe007f, 0xe0100, 0xf0000, 0x100000, 0x10ffff,
+    ];
+    let mut output = String::new();
+    for codepoint in codepoints {
+        let c = char::from_u32(codepoint).unwrap();
+        let original = format!("/data/a{c}b");
+        let displayed = escape(original.as_bytes());
+        // In particular, alphanumeric fillers must not take the bare path.
+        assert!(displayed.is_ascii(), "U+{codepoint:04X}");
+        assert_eq!(decode_display(&displayed), original.as_bytes());
+        writeln!(output, "U+{codepoint:04X} {displayed}").unwrap();
+    }
+    assert_eq!(output, include_str!("testdata/nonprinting-paths.txt"));
+    // Tags include both assigned format characters and unassigned scalars.
+    for c in '\u{e0000}'..='\u{e007f}' {
+        assert!(escape(format!("a{c}b").as_bytes()).is_ascii());
+    }
+}
+
+#[test]
+fn paths_embedded_in_notices_are_escaped_exactly_once() {
+    let readonly = b"/data/line\nliteral\\x0a-\xff";
+    let cache = path(b"/cache/non-utf8-\xff\n\\x0a");
+    let mut start = started();
+    start.cache = Cache::Ready {
+        location: cache.clone(),
+        entries: 12,
+    };
+    start.warnings = vec![
+        Notice {
+            reason: ReasonCode::ReadonlyMount,
+            // Same composition as the CLI's read-only-mount warning.
+            message: format!(
+                "{} is on a read-only mount: files under it are source only",
+                escape(readonly)
+            ),
+        },
+        Notice {
+            reason: ReasonCode::CacheCorrupt,
+            message: format!("cache {cache}: invalid header; starting it over"),
+        },
+        Notice {
+            reason: ReasonCode::Error,
+            // Raw controls in prose must still be escaped, even beside a path
+            // whose display form already contains literal backslashes.
+            message: format!("{cache}: diagnostic\nwith\u{200b}format\u{3164}characters"),
+        },
+    ];
+    let (out, err) = human_output(&[Event::RunStarted(start)], false);
+    assert_eq!(out, include_str!("testdata/notice-paths.stdout"));
+    assert!(err.is_empty());
+}
+
 // Independent decoder for the documented display grammar, used to detect
 // collisions/loss across arbitrary invalid byte sequences and valid Unicode.
 fn decode_display(text: &str) -> Vec<u8> {
@@ -871,6 +934,14 @@ proptest! {
             STANDARD.decode(value["path_b64"].as_str().unwrap()).unwrap()
         };
         prop_assert_eq!(recovered, bytes);
+    }
+
+    #[test]
+    fn unicode_paths_round_trip_through_display_and_prose(chars in proptest::collection::vec(any::<char>(), 0..100)) {
+        let original: String = chars.into_iter().collect();
+        let displayed = escape(original.as_bytes());
+        prop_assert_eq!(decode_display(&displayed), original.as_bytes());
+        prop_assert_eq!(super::path::escape_text(&displayed), displayed);
     }
 }
 

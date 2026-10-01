@@ -385,6 +385,16 @@ pub const FILEID_BTRFS_WITHOUT_PARENT: i32 = 0x4d;
 /// architecture but alpha (arch/x86/entry/syscalls/syscall_64.tbl:457).
 pub const SYS_STATMOUNT: libc::c_long = 457;
 pub const STATMOUNT_SB_BASIC: u64 = 0x1;
+pub const STATMOUNT_MNT_BASIC: u64 = 0x2;
+pub const STATMOUNT_MNT_POINT: u64 = 0x10;
+/// `__NR_listmount` (syscall_64.tbl:458; the same on every architecture
+/// but alpha).
+pub const SYS_LISTMOUNT: libc::c_long = 458;
+/// listmount's "list from the caller's root" parent id
+/// (include/uapi/linux/mount.h:237).
+pub const LSMT_ROOT: u64 = u64::MAX;
+/// `mount_attr` flag: a read-only mount (include/uapi/linux/mount.h:118).
+pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
 /// `open_tree(2)` flag (include/uapi/linux/mount.h:64): a detached copy of
@@ -421,7 +431,7 @@ pub struct MntIdReq {
 layout!(MntIdReq, size 24, size @ 0, mnt_fd @ 4, mnt_id @ 8, param @ 16);
 
 /// The head of `struct statmount` (512 bytes in all; strings follow), up to
-/// the `STATMOUNT_SB_BASIC` fields.
+/// the `STATMOUNT_MNT_POINT` string offset (include/uapi/linux/mount.h:157-176).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatmountHead {
@@ -431,9 +441,27 @@ pub struct StatmountHead {
     pub sb_dev_major: u32,
     pub sb_dev_minor: u32,
     pub sb_magic: u64,
+    pub sb_flags: u32,
+    pub fs_type: u32,
+    pub mnt_id: u64,
+    pub mnt_parent_id: u64,
+    pub mnt_id_old: u32,
+    pub mnt_parent_id_old: u32,
+    pub mnt_attr: u64,
+    pub mnt_propagation: u64,
+    pub mnt_peer_group: u64,
+    pub mnt_master: u64,
+    pub propagate_from: u64,
+    pub mnt_root: u32,
+    /// Offset of the mount point string in `str[]`, which starts at
+    /// [`STATMOUNT_SIZE`].
+    pub mnt_point: u32,
 }
-layout!(StatmountHead, size 32,
-    size @ 0, mnt_opts @ 4, mask @ 8, sb_dev_major @ 16, sb_dev_minor @ 20, sb_magic @ 24);
+layout!(StatmountHead, size 112,
+    size @ 0, mnt_opts @ 4, mask @ 8, sb_dev_major @ 16, sb_dev_minor @ 20, sb_magic @ 24,
+    sb_flags @ 32, fs_type @ 36, mnt_id @ 40, mnt_parent_id @ 48, mnt_id_old @ 56,
+    mnt_parent_id_old @ 60, mnt_attr @ 64, mnt_propagation @ 72, mnt_peer_group @ 80,
+    mnt_master @ 88, propagate_from @ 96, mnt_root @ 104, mnt_point @ 108);
 pub const STATMOUNT_SIZE: usize = 512;
 
 // ---------------------------------------------------------------------------

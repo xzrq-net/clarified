@@ -41,6 +41,7 @@ mod classify;
 mod diag;
 mod filesystem;
 mod inventory;
+mod readonly;
 mod scope;
 mod swaps;
 
@@ -53,6 +54,7 @@ use rustix::fs::{Dir, FileType, IFlags, OFlags, ResolveFlags, StatxAttributes};
 pub use classify::{Policy, Reason, Reasons, Role};
 pub use diag::{Code, Diagnostic, Severity};
 pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
+pub use readonly::ReadonlyMounts;
 pub use scope::{Filesystem, Root, Scope, ScopeError};
 
 use crate::cache::CacheFile;
@@ -146,6 +148,8 @@ struct Frame {
     id: DirId,
     /// Length of [`Walk::path`] before this directory's name was appended.
     parent_path_len: usize,
+    /// At or under the root of a read-only mount elsewhere.
+    readonly_elsewhere: bool,
 }
 
 /// What [`Walk::poll`] found.
@@ -501,13 +505,14 @@ impl Walk {
             }
         };
         let subvol = stat.subvol.expect("resolved roots have subvolume ids");
-        self.note_subvol(subvol, fd.as_fd());
+        let readonly_elsewhere = root.readonly_elsewhere || self.readonly_mount_root(root.key());
+        self.note_subvol(subvol, fd.as_fd(), readonly_elsewhere);
         if stat.file_type == FileType::Directory {
-            self.enter_dir(fd, &stat, subvol, None, b"", 0);
+            self.enter_dir(fd, &stat, subvol, None, b"", 0, readonly_elsewhere);
             Step::Continue
         } else {
             let dir_id = self.inventory.push_dir(None, self.root, b"");
-            self.visit_file(fd, stat, dir_id, b"")
+            self.visit_file(fd, stat, dir_id, b"", readonly_elsewhere)
         }
     }
 
@@ -515,6 +520,7 @@ impl Walk {
         let name = name.as_c_str();
         let parent = self.stack.last().expect("inside a directory");
         let parent_id = parent.id;
+        let readonly_elsewhere = parent.readonly_elsewhere;
         let parent_fd = parent.dir.fd().expect("Dir::fd can't fail");
         let pinned = sys::openat2(parent_fd, name, PIN, STRICT);
         let name = name.to_bytes();
@@ -541,9 +547,11 @@ impl Walk {
         let root_mnt_id = self.inventory.scope().roots()[self.root].mnt_id();
         assert_eq!(stat.mnt_id, root_mnt_id, "RESOLVE_NO_XDEV left the mount");
         let code = match stat.file_type {
-            FileType::RegularFile => return self.visit_file(pin, stat, parent_id, name),
+            FileType::RegularFile => {
+                return self.visit_file(pin, stat, parent_id, name, readonly_elsewhere);
+            }
             FileType::Directory => {
-                self.visit_dir(pin, &stat, parent_id, name);
+                self.visit_dir(pin, &stat, parent_id, name, readonly_elsewhere);
                 return Step::Continue;
             }
             FileType::Symlink => Code::Symlink,
@@ -557,7 +565,15 @@ impl Walk {
         Step::Continue
     }
 
-    fn visit_dir(&mut self, pin: OwnedFd, stat: &Stat, parent: DirId, name: &[u8]) {
+    /// `readonly_elsewhere`: the parent's [`Frame::readonly_elsewhere`].
+    fn visit_dir(
+        &mut self,
+        pin: OwnedFd,
+        stat: &Stat,
+        parent: DirId,
+        name: &[u8],
+        readonly_elsewhere: bool,
+    ) {
         let path = self.path_of(name);
         let Some(subvol) = stat.subvol else {
             // The empty stand-in btrfs shows for a nested subvolume with no
@@ -590,13 +606,24 @@ impl Walk {
             self.diagnose(Code::TooDeep, path, None);
             return;
         }
+        let readonly_elsewhere = readonly_elsewhere || self.readonly_mount_root(key);
         let parent_path_len = self.path.len();
         self.path = path;
-        self.enter_dir(pin, stat, subvol, Some(parent), name, parent_path_len);
+        let parent = Some(parent);
+        self.enter_dir(
+            pin,
+            stat,
+            subvol,
+            parent,
+            name,
+            parent_path_len,
+            readonly_elsewhere,
+        );
     }
 
     /// Opens the pinned directory and pushes it; `self.path` is already its
     /// path, and is restored to `parent_path_len` if it can't be entered.
+    #[allow(clippy::too_many_arguments)]
     fn enter_dir(
         &mut self,
         pin: OwnedFd,
@@ -605,6 +632,7 @@ impl Walk {
         parent: Option<DirId>,
         name: &[u8],
         parent_path_len: usize,
+        readonly_elsewhere: bool,
     ) {
         let fd = match open_dir(pin.as_fd()) {
             Ok(fd) => fd,
@@ -620,20 +648,31 @@ impl Walk {
             }
         };
         self.visited.insert((subvol, stat.ino));
-        self.note_subvol(subvol, fd.as_fd());
+        self.note_subvol(subvol, fd.as_fd(), readonly_elsewhere);
         let dir = Dir::new(fd).expect("Dir::new only takes ownership");
         let id = self.inventory.push_dir(parent, self.root, name);
         self.stack.push(Frame {
             dir,
             id,
             parent_path_len,
+            readonly_elsewhere,
         });
+    }
+
+    /// Whether `key` is the root of a read-only mount other than the one
+    /// the walk goes through ([`ReadonlyMounts::root_elsewhere`]).
+    fn readonly_mount_root(&self, key: InodeKey) -> bool {
+        let scope = self.inventory.scope();
+        let via = scope.roots()[self.root].mnt_id();
+        scope.readonly_mounts().root_elsewhere(key, via)
     }
 
     /// Learns whether `subvol` is read-only, from `fd` inside it, unless
     /// known. Every file's subvolume is noted before the file is visited:
     /// it is its directory's (or, for a file root, noted by `start_root`).
-    fn note_subvol(&mut self, subvol: u64, fd: BorrowedFd<'_>) {
+    /// `readonly_elsewhere`: `fd` is at or under the root of a read-only
+    /// mount elsewhere, as reported for the subvolume.
+    fn note_subvol(&mut self, subvol: u64, fd: BorrowedFd<'_>, readonly_elsewhere: bool) {
         self.reached_subvols.insert(subvol);
         if self.readonly_subvols.contains_key(&subvol) {
             return;
@@ -652,6 +691,7 @@ impl Walk {
             id: subvol,
             path: self.path.clone(),
             readonly,
+            readonly_mount_elsewhere: readonly_elsewhere,
         });
         // Fail closed: unknown counts as read-only.
         self.readonly_subvols
@@ -659,8 +699,16 @@ impl Walk {
     }
 
     /// Admits and classifies a regular file, unless it was admitted already
-    /// (a hardlink) or can't be identified.
-    fn visit_file(&mut self, pin: OwnedFd, stat: Stat, dir: DirId, name: &[u8]) -> Step {
+    /// (a hardlink) or can't be identified. `readonly_elsewhere`: its
+    /// directory's [`Frame::readonly_elsewhere`] (or a file root's).
+    fn visit_file(
+        &mut self,
+        pin: OwnedFd,
+        stat: Stat,
+        dir: DirId,
+        name: &[u8],
+        readonly_elsewhere: bool,
+    ) -> Step {
         let fid = match sys::name_to_handle(pin.as_fd()) {
             Ok(handle) => btrfs_fid(&handle),
             Err(errno) => {
@@ -716,6 +764,10 @@ impl Walk {
         }
         if self.readonly_subvols[&identity.subvol] {
             reasons.insert(Reason::ReadonlySubvolume);
+        }
+        // A file can be a mount's root too (a bind-mounted file).
+        if readonly_elsewhere || self.readonly_mount_root(key) {
+            reasons.insert(Reason::ReadonlyMountElsewhere);
         }
 
         // Open only files that could take part.

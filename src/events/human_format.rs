@@ -46,6 +46,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
     let text = match code {
         ReadonlySubvolume => "read-only subvolume",
         ReadonlyMount => "read-only mount",
+        ReadonlyMountElsewhere => "under a read-only mount elsewhere",
         Unprivileged => "unprivileged mode",
         UncertainTail => "EOF tail sharing could not be verified",
         VerificationIncomplete => "verification incomplete",

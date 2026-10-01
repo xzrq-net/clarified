@@ -608,7 +608,7 @@ reason_codes! {
     CacheFile => "cache_file", CacheLocked => "cache_locked",
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
-    UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
+    UnknownOwner => "unknown_owner", ReadonlyMountElsewhere => "readonly_mount_elsewhere", WorkLimit => "work_limit",
     UncertainMatches => "uncertain_matches", ClassSizeLimit => "class_size_limit",
 }
 

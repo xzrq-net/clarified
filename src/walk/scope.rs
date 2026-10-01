@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
 use super::filesystem::{self, Listing};
+use super::readonly::{self, ReadonlyMounts};
 use super::{Code, Diagnostic, InodeKey, PIN, STRICT, open_dir, open_file};
 use crate::mode::Mode;
 use crate::sys::uapi::{BTRFS_FIRST_FREE_OBJECTID, BTRFS_FS_TREE_OBJECTID, BTRFS_SUPER_MAGIC};
@@ -26,6 +27,9 @@ pub struct Root {
     /// For display: the resolved PATH, or `fs:/`.
     path: Vec<u8>,
     readonly_mount: bool,
+    /// It, or a directory above it on its mount, is the root of a
+    /// read-only mount elsewhere ([`ReadonlyMounts`]).
+    pub(super) readonly_elsewhere: bool,
 }
 
 impl Root {
@@ -63,9 +67,9 @@ impl Root {
 /// mount propagates into. Every pin is resolved with `RESOLVE_NO_XDEV` from
 /// a directory on the copy (asserted), so no other mount is crossed and
 /// nothing outside the filesystem is reachable. Directories that other
-/// mounts hide are walked: they are part of the filesystem. So is a
-/// subvolume mounted read-only somewhere else: its files may be
-/// destinations, which is part of the filesystem-wide grant. The copy's
+/// mounts hide are walked: they are part of the filesystem. Files at or
+/// under the root of a read-only mount of the filesystem in this mount
+/// namespace are source only all the same ([`ReadonlyMounts`]). The copy's
 /// mount flags are the PATH mount's when the scope was resolved; a later
 /// `remount,bind,ro` of that mount reaches neither the walk nor apply.
 ///
@@ -137,6 +141,12 @@ pub enum ScopeError {
         path: Vec<u8>,
         errno: Errno,
     },
+    /// A syscall the tool requires failed in a way that means it is
+    /// unavailable here (missing, or refused by a seccomp filter).
+    Unsupported {
+        syscall: &'static str,
+        errno: Errno,
+    },
 }
 
 /// The resolved arguments: what the walk may admit, and the mode it runs in.
@@ -150,9 +160,10 @@ pub struct Scope {
     mode: Mode,
     /// `Some` in `--filesystem` scope.
     filesystem: Option<Filesystem>,
-    /// What resolving left out (subvolumes deleted, excluded, or not
-    /// located), for the walk to report.
+    /// What resolving left out (subvolumes deleted), for the walk to
+    /// report.
     pub(super) skipped: Vec<Diagnostic>,
+    pub(super) readonly_mounts: ReadonlyMounts,
 }
 
 impl Scope {
@@ -190,13 +201,19 @@ impl Scope {
             .iter()
             .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
             .collect::<Result<Vec<_>, _>>()?;
-        for (root, parent) in roots.iter().zip(&parents) {
-            if let Some(exclude) = excluded_ancestor(root, parent.as_ref(), &excludes)? {
+        let readonly_mounts = find_readonly_mounts(superblock)?;
+        for (root, parent) in roots.iter_mut().zip(&parents) {
+            let ancestors = ancestors(root, parent.as_ref())?;
+            let excluded = |key| excludes.iter().find(|e| e.key == Some(key));
+            if let Some(exclude) = ancestors.iter().find_map(|&key| excluded(key)) {
                 return Err(ScopeError::RootExcluded {
                     root: root.path.clone(),
                     exclude: exclude.path.clone(),
                 });
             }
+            let via = root.mnt_id();
+            root.readonly_elsewhere =
+                (ancestors.iter()).any(|&key| readonly_mounts.root_elsewhere(key, via));
         }
         let first = roots[0].fd.as_fd();
         let fs = sys::fs_info(first).map_err(path_error(&roots[0].path))?;
@@ -209,6 +226,7 @@ impl Scope {
             mode,
             filesystem: None,
             skipped: Vec::new(),
+            readonly_mounts,
         })
     }
 
@@ -250,8 +268,12 @@ impl Scope {
             .collect();
         let live = listing.live.clone();
         drop(listing);
+        let readonly_mounts = find_readonly_mounts(superblock)?;
+        let stat = sys::statx(top.as_fd()).map_err(&err)?;
         let root = Root {
-            stat: sys::statx(top.as_fd()).map_err(&err)?,
+            // The walk sees everything below; nothing is above.
+            readonly_elsewhere: readonly_mounts.root_elsewhere(inode_key(&stat), stat.mnt_id),
+            stat,
             fd: top,
             path: filesystem::top_level_path(),
             readonly_mount,
@@ -269,12 +291,19 @@ impl Scope {
                 live,
             }),
             skipped,
+            readonly_mounts,
         })
     }
 
     /// `Some` in `--filesystem` scope.
     pub fn filesystem(&self) -> Option<&Filesystem> {
         self.filesystem.as_ref()
+    }
+
+    /// The read-only mounts of this filesystem in this mount namespace,
+    /// whose files are source only.
+    pub fn readonly_mounts(&self) -> &ReadonlyMounts {
+        &self.readonly_mounts
     }
 
     pub fn roots(&self) -> &[Root] {
@@ -316,6 +345,29 @@ fn inode_key(stat: &Stat) -> InodeKey {
     (stat.subvol.expect("btrfs reports subvolume ids"), stat.ino)
 }
 
+/// For statmount about the mount of a path just resolved: `ENOSYS` means
+/// the syscall is missing or filtered (`EPERM` can't otherwise happen for a
+/// mount reachable from the caller's root).
+fn statmount_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
+    move |errno| match errno {
+        Errno::NOSYS | Errno::PERM => ScopeError::Unsupported {
+            syscall: "statmount",
+            errno,
+        },
+        errno => ScopeError::Path {
+            path: path.into(),
+            errno,
+        },
+    }
+}
+
+/// [`readonly::find`], its failures being [`ScopeError::Unsupported`]:
+/// listing mounts reachable from one's root has no other way to fail.
+fn find_readonly_mounts(superblock: Superblock) -> Result<ReadonlyMounts, ScopeError> {
+    readonly::find(superblock)
+        .map_err(|(syscall, errno)| ScopeError::Unsupported { syscall, errno })
+}
+
 fn path_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
     move |errno| ScopeError::Path {
         path: path.into(),
@@ -329,9 +381,15 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let err = path_error(path);
     let (parent, pin) = pin_path(path).map_err(&err)?;
     let stat = sys::statx(pin.as_fd()).map_err(&err)?;
-    // Checked on the pin, before any open or ioctl.
-    let superblock = sys::superblock(stat.mnt_id).map_err(&err)?;
-    if superblock.magic != BTRFS_SUPER_MAGIC || stat.subvol.is_none() {
+    // Checked on the pin, before any open or ioctl; first with fstatfs,
+    // which every kernel has, so that a missing statmount isn't reported
+    // for a path that isn't on btrfs anyway.
+    let magic = rustix::fs::fstatfs(&pin).map_err(&err)?.f_type;
+    if magic as u64 != BTRFS_SUPER_MAGIC || stat.subvol.is_none() {
+        return Err(ScopeError::NotBtrfs { path: path.into() });
+    }
+    let superblock = sys::superblock(stat.mnt_id).map_err(statmount_error(path))?;
+    if superblock.magic != BTRFS_SUPER_MAGIC {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
     let (fd, parent) = match stat.file_type {
@@ -343,6 +401,7 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let root = Root {
         path: sys::fd_path(fd.as_fd()).map_err(&err)?,
         readonly_mount: mount_readonly(fd.as_fd()).map_err(&err)?,
+        readonly_elsewhere: false, // known once the mounts are listed
         fd,
         stat,
     };
@@ -437,8 +496,8 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
     let err = path_error(path);
     let pin = sys::openat2(CWD, path, OFlags::PATH, ResolveFlags::empty()).map_err(&err)?;
     let stat = sys::statx(pin.as_fd()).map_err(&err)?;
-    let same_fs =
-        stat.subvol.is_some() && sys::superblock(stat.mnt_id).map_err(&err)? == superblock;
+    let same_fs = stat.subvol.is_some()
+        && sys::superblock(stat.mnt_id).map_err(statmount_error(path))? == superblock;
     Ok(Exclude {
         path: sys::fd_path(pin.as_fd()).map_err(&err)?,
         _pin: pin,
@@ -447,41 +506,33 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
     })
 }
 
-/// The exclude that `root` is or lies under, looking up through `..` from
-/// the root's directory (`parent` for a file root) until the root of its
-/// mount: the walk can't reach above that either. A file root whose
+/// `root` and the directories above it, nearest first, looking up through
+/// `..` from the root's directory (`parent` for a file root) until the root
+/// of its mount: the walk can't reach above that either. A file root whose
 /// directory is on another mount (the file is bind-mounted there) has no
-/// ancestors on its own mount to check.
-fn excluded_ancestor<'a>(
-    root: &Root,
-    parent: Option<&OwnedFd>,
-    excludes: &'a [Exclude],
-) -> Result<Option<&'a Exclude>, ScopeError> {
-    let find = |key: InodeKey| excludes.iter().find(|e| e.key == Some(key));
-    if let Some(exclude) = find(root.key()) {
-        return Ok(Some(exclude));
-    }
+/// ancestors on its own mount.
+fn ancestors(root: &Root, parent: Option<&OwnedFd>) -> Result<Vec<InodeKey>, ScopeError> {
+    let mut keys = vec![root.key()];
     let err = path_error(&root.path);
     let start = parent.map_or(root.fd.as_fd(), |p| p.as_fd());
     if sys::statx(start).map_err(&err)?.mnt_id != root.mnt_id() {
-        return Ok(None);
+        return Ok(keys);
     }
     let mut dir = rustix::io::dup(start).map_err(&err)?;
     // Bounded: concurrent renames could otherwise keep `..` going forever.
     for _ in 0..4096 {
         let st = sys::statx(dir.as_fd()).map_err(&err)?;
         // On the root's mount (RESOLVE_NO_XDEV below), so on btrfs.
-        let subvol = st.subvol.expect("btrfs reports subvolume ids");
-        if let Some(exclude) = find((subvol, st.ino)) {
-            return Ok(Some(exclude));
+        let key = inode_key(&st);
+        if keys.last() != Some(&key) {
+            keys.push(key);
         }
         let parent = match sys::openat2(dir.as_fd(), "..", PIN, STRICT) {
-            Err(Errno::XDEV) => return Ok(None),
+            Err(Errno::XDEV) => return Ok(keys),
             parent => parent.map_err(&err)?,
         };
-        let parent_st = sys::statx(parent.as_fd()).map_err(&err)?;
-        if (parent_st.subvol, parent_st.ino) == (st.subvol, st.ino) {
-            return Ok(None); // "/"
+        if inode_key(&sys::statx(parent.as_fd()).map_err(&err)?) == key {
+            return Ok(keys); // "/"
         }
         dir = parent;
     }

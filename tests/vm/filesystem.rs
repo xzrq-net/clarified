@@ -696,3 +696,195 @@ fn idmapped_mounts_never_pair_different_owners() {
         .collect();
     assert_eq!(pair, [BTreeSet::from(["fs:/q1", "fs:/q2"])]);
 }
+
+/// A subvolume an administrator mounted read-only somewhere is source only
+/// in `--filesystem` scope, though the walk reaches it through a writable
+/// mount copy; `--modify-readonly` waives it.
+#[test]
+fn readonly_mount_elsewhere_is_source_only() {
+    let fs = Btrfs::new();
+    for subvol in ["@data", "@home"] {
+        fs.subvolume(subvol);
+    }
+    let data = random_bytes(981, 16 * BLOCK_USIZE);
+    fs.write("@data/big", &data);
+    fs.write("@home/copy", &data);
+    fs.write("@data/other", &random_bytes(982, 16 * BLOCK_USIZE));
+    fs.write("@home/other", &random_bytes(982, 16 * BLOCK_USIZE));
+    fs.sync();
+    let ro = Mount::subvol_with(&fs, "@data", ",ro");
+    let home = Mount::subvol(&fs, "@home");
+    let data_id = subvol_id(&fs.path("@data"));
+    let before = physical(&fs, "@data/big");
+
+    let stream = json(&[OsStr::new("--apply"), home.0.as_os_str()], 0);
+    let warnings = stream.started()["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["reason"] == "readonly_mount_elsewhere"
+                && w["message"].as_str().unwrap().contains(to_str(&ro.0))),
+        "{warnings:?}"
+    );
+    let elsewhere = serde_json::json!(
+        {"role": "source_only", "reasons": ["readonly_mount_elsewhere"]}
+    );
+    assert_eq!(subvolumes(&stream)[&data_id].1, elsewhere);
+    // Each pair's only possible destination is @home's copy.
+    assert_eq!(
+        pairs(&stream),
+        BTreeSet::from([
+            ("fs:/@home/copy".to_owned(), "fs:/@data/big".to_owned()),
+            ("fs:/@home/other".to_owned(), "fs:/@data/other".to_owned()),
+        ])
+    );
+    assert_eq!(physical(&fs, "@data/big"), before);
+
+    let human = clarified(&[OsStr::new("--filesystem"), home.0.as_os_str()]);
+    assert!(
+        human
+            .text()
+            .contains("fs:/@data  under a read-only mount elsewhere: source only"),
+        "{}",
+        human.text()
+    );
+
+    // Opted in: @data's files may be destinations again.
+    let stream = json(&[OsStr::new("--modify-readonly"), home.0.as_os_str()], 0);
+    assert_eq!(subvolumes(&stream)[&data_id].1, read_write());
+}
+
+/// In path scope too: a directory that is the root of a read-only bind
+/// mount elsewhere makes its files source only.
+#[test]
+fn path_scope_honors_readonly_bind_mounts_elsewhere() {
+    let fs = Btrfs::new();
+    fs.mkdir("kept");
+    let data = random_bytes(991, 16 * BLOCK_USIZE);
+    fs.write("kept/a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let ro = Mount::at(
+        &Mount::point(),
+        &["--bind", "-o", "ro", to_str(&fs.path("kept"))],
+    );
+    assert!(fs::write(ro.path("probe"), b"").is_err(), "not read-only");
+
+    let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let kept = crate::cli::bytes_of(&fs.path("kept/a"));
+    let b = crate::cli::bytes_of(&fs.path("b"));
+    assert_eq!(stream.pairs(), BTreeSet::from([(b, kept)]));
+}
+
+/// A read-only mount of the filesystem whose root can't be identified
+/// (another mount hides it) makes every file source only.
+#[test]
+fn hidden_readonly_mount_makes_everything_source_only() {
+    let fs = Btrfs::new();
+    fs.subvolume("ro");
+    let data = random_bytes(995, 16 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let ro = Mount::subvol_with(&fs, "ro", ",ro");
+    let hiding = Mount::at(&ro.0, &["-t", "tmpfs", "tmpfs"]);
+
+    let stream = json(&[fs.root().as_os_str()], 0);
+    assert!(stream.candidates().is_empty(), "{:?}", pairs(&stream));
+    let warnings = stream.started()["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["reason"] == "readonly_mount_elsewhere"
+                && w["message"].as_str().unwrap().contains("every file")),
+        "{warnings:?}"
+    );
+    let stream = json(&[OsStr::new("--modify-readonly"), fs.root().as_os_str()], 0);
+    assert_eq!(pairs(&stream).len(), 1);
+    drop(hiding);
+}
+
+/// With statmount or listmount refused (as some seccomp profiles do), a
+/// PATH not on btrfs is still a usage error, and otherwise the missing
+/// syscall is named.
+#[test]
+fn missing_mount_syscalls_are_named() {
+    let fs = Btrfs::new();
+    let refusing = |nr: u32, args: &[&OsStr]| {
+        let mut cmd = command(args);
+        // SAFETY: only prctl, which is async-signal-safe, runs in the child.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || refuse_syscall(nr));
+        }
+        output(cmd)
+    };
+    let statmount = 457;
+    let out = refusing(statmount, &[OsStr::new("/proc")]);
+    assert_eq!(out.code(), 2, "{}", out.stderr);
+    assert!(out.stderr.contains("not on btrfs"), "{}", out.stderr);
+    let out = refusing(statmount, &[fs.root().as_os_str()]);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("statmount(2) is unavailable"),
+        "{}",
+        out.stderr
+    );
+    let listmount = 458;
+    let out = refusing(listmount, &[fs.root().as_os_str()]);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("listmount(2) is unavailable"),
+        "{}",
+        out.stderr
+    );
+}
+
+/// Installs a seccomp filter failing syscall `nr` with `ENOSYS`.
+fn refuse_syscall(nr: u32) -> std::io::Result<()> {
+    // struct sock_filter: code, jt, jf, k.
+    const LD_NR: libc::sock_filter = libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: 0, // offsetof(struct seccomp_data, nr)
+    };
+    let program = [
+        LD_NR,
+        libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: nr,
+        },
+        libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        },
+        libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: libc::SECCOMP_RET_ALLOW,
+        },
+    ];
+    let prog = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_ptr().cast_mut(),
+    };
+    // SAFETY: prog points at a valid filter for the duration of the call.
+    let ret = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const prog,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

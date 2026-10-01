@@ -300,11 +300,19 @@ and ANSI erase-line sequences. It defaults to false: redirected stderr has no
 progress or terminal controls. Progress is cleared before diagnostics or plan/
 results output. Diagnostics still go to stderr in both modes.
 
-Safe paths print bare; other paths use shell-style `$'…'` quoting. C0/C1, DEL,
-Unicode line separators, bidi controls and invalid UTF-8 are escaped as their
-original bytes (`\xNN`). Backslashes and single quotes escape themselves within
-quoted paths. Thus raw `0x80`, UTF-8 U+0080 (`\xc2\x80`) and literal text
-`\x80` remain distinct. Prose is escaped for controls without quoting spaces.
+Safe paths print bare; other paths use shell-style `$'…'` quoting. Nonprinting
+characters and invalid UTF-8 are escaped as their original bytes (`\xNN`).
+Classification uses the Rust toolchain's Unicode tables through `escape_debug`:
+Cc/Cf/Co/Cn/Zl/Zp, non-ASCII spaces, grapheme extenders and default-ignorable
+characters. Blank Hangul fillers and BRAILLE PATTERN BLANK are also explicitly
+escaped, including in the bare-path shortcut. Backslashes and single quotes
+escape themselves within quoted paths. Thus raw `0x80`, UTF-8 U+0080
+(`\xc2\x80`) and literal text `\x80` remain distinct.
+
+Prose escapes nonprinting characters without quoting spaces or doubling literal
+backslashes. Producers embedding paths in messages must first render them with
+`EventPath`/`escape`, never lossy `Path::display()`. The human renderer preserves
+those path escapes exactly once; it cannot recover bytes lost by a producer.
 
 Host golden fixtures under `testdata/` show a small apply run in both formats.
 They form part of the versioned field-name and rendering contract.
