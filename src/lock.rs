@@ -127,8 +127,9 @@ pub(crate) fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Owned by root or `euid`, and not writable by group or others (which also
-/// rules out sticky world-writable directories like /tmp).
+/// Owned by root or `euid`, never writable by others. Group write is allowed
+/// only for the user-cache exception; strict callers pass None. Sticky
+/// world-writable directories like /tmp are refused under either policy.
 fn trusted_owner_and_mode(
     stat: &rustix::fs::Stat,
     euid: u32,
@@ -286,7 +287,7 @@ fn chmod_pinned_dir(fd: BorrowedFd<'_>) -> Result<(), Errno> {
 /// Another first opener may see the interval between creation with a
 /// restrictive umask and the creator's chmod. Retry once for a strictly
 /// narrower mode; never repair a pre-existing object or accept wider modes.
-fn private_stat(fd: BorrowedFd<'_>, mode: u32) -> Result<rustix::fs::Stat, Errno> {
+pub(crate) fn private_stat(fd: BorrowedFd<'_>, mode: u32) -> Result<rustix::fs::Stat, Errno> {
     let stat = rustix::fs::fstat(fd)?;
     let actual = stat.st_mode & 0o7777;
     if actual != mode && actual & !mode == 0 {

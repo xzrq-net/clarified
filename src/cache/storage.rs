@@ -1,13 +1,15 @@
-use std::ffi::OsString;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags};
 
 use super::{
     CacheFile, Data, Error, Invalid, LoadStatus, MAX_FILE_BYTES, SaveReport, format, io, untrusted,
@@ -25,6 +27,7 @@ pub struct Cache {
     path: PathBuf,
     lock_path: PathBuf,
     euid: u32,
+    egid: u32,
     owner: format::Owner,
     temp_prefix: String,
     status: LoadStatus,
@@ -56,16 +59,34 @@ impl Cache {
     /// Locate, trust-check, exclusively lock (nonblocking), then load.
     /// An invalid cache returns a handle with empty data and an `Ignored`
     /// status; a trust or I/O failure returns an error. Report either.
+    /// An empty, otherwise trusted regular file is an explicit reset:
+    /// it loads as Missing with fresh data and may be replaced on save.
+    /// User-cache paths accept root/user-owned symlinks and ancestors writable
+    /// by the effective group; root cache and run-lock paths remain strict.
     pub fn open(fs: &FsInfo) -> Result<Self, Error> {
         let euid = lock::geteuid();
+        let egid = getegid();
         let base = location(
             euid,
             std::env::var_os("XDG_CACHE_HOME"),
             std::env::var_os("HOME"),
         )?;
-        let parent = create_base(&base, euid)?;
+        let parent = create_base(&base, euid, egid)?;
         let dir_path = base.join("clarified");
-        let dir = lock::open_private_dir(parent.as_fd(), &dir_path, euid)?;
+        let dir = if euid == 0 {
+            lock::open_private_dir(parent.as_fd(), &dir_path, euid)?
+        } else {
+            let pin = user_cache_dir(&dir_path, euid, egid, true)?;
+            let stat = rustix::fs::fstat(&pin).map_err(|e| io(&dir_path, e))?;
+            if stat.st_uid != euid {
+                return Err(untrusted(&dir_path, "owned by another user"));
+            }
+            if stat.st_mode & 0o7777 != 0o700 {
+                return Err(untrusted(&dir_path, "mode is not 0700"));
+            }
+            sys::reopen(pin.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)
+                .map_err(|e| io(&dir_path, e))?
+        };
         sync_dir(parent.as_fd()).map_err(|errno| io(&base, errno))?;
         let path = dir_path.join(format!("{}.cache", fs.uuid()));
         let lock_path = dir_path.join(format!("{}.cache.lock", fs.uuid()));
@@ -86,6 +107,7 @@ impl Cache {
             path,
             lock_path,
             euid,
+            egid,
             owner: format::Owner::of(fs),
             temp_prefix: format!(".cache-{}-", fs.uuid()),
             status: LoadStatus::Missing,
@@ -95,15 +117,15 @@ impl Cache {
         cache.check_trust()?;
         cache.remove_stale_temps()?;
         if let Some(loaded) = cache.read()? {
-            cache.status = match loaded
-                .bytes
-                .and_then(|bytes| format::decode(&bytes, cache.owner))
-            {
-                Ok(data) => {
-                    cache.data = data;
-                    LoadStatus::Loaded
-                }
-                Err(reason) => LoadStatus::Ignored(reason),
+            cache.status = match loaded.bytes {
+                Ok(bytes) if bytes.is_empty() => LoadStatus::Missing,
+                bytes => match bytes.and_then(|bytes| format::decode(&bytes, cache.owner)) {
+                    Ok(data) => {
+                        cache.data = data;
+                        LoadStatus::Loaded
+                    }
+                    Err(reason) => LoadStatus::Ignored(reason),
+                },
             };
             cache.remember(loaded.file)?;
         }
@@ -133,7 +155,8 @@ impl Cache {
     /// Expire unseen entries and atomically replace the cache, while holding
     /// its lock. Rechecks trust and existing magic on every save.
     /// Refuses wrong magic, other filesystems, unknown formats
-    /// and oversized files. A recognized corrupt v1 file is replaceable.
+    /// and oversized files. An empty trusted file or recognizable corrupt
+    /// cache is replaceable; nonempty files without our magic are preserved.
     ///
     /// Writes an O_EXCL/0600 temporary file in the checked directory, fsyncs
     /// it, renames it, then fsyncs the directory. Failure before rename leaves
@@ -236,11 +259,18 @@ impl Cache {
         if lock::geteuid() != self.euid {
             return Err(untrusted(&self.dir_path, "effective user changed"));
         }
+        if self.euid != 0 && getegid() != self.egid {
+            return Err(untrusted(&self.dir_path, "effective group changed"));
+        }
         let stat = rustix::fs::fstat(&self.dir).map_err(|e| io(&self.dir_path, e))?;
         if stat.st_uid != self.euid || stat.st_mode & 0o7777 != 0o700 {
             return Err(untrusted(&self.dir_path, "directory owner or mode changed"));
         }
-        let named = lock::open_trusted_dir(&self.dir_path, self.euid)?;
+        let named = if self.euid == 0 {
+            lock::open_trusted_dir(&self.dir_path, self.euid)?
+        } else {
+            user_cache_dir(&self.dir_path, self.euid, self.egid, false)?
+        };
         if !same(self.dir.as_fd(), named.as_fd()).map_err(|e| io(&self.dir_path, e))? {
             return Err(untrusted(&self.dir_path, "directory was replaced"));
         }
@@ -274,10 +304,13 @@ impl Cache {
         let Some(loaded) = self.read()? else {
             return Ok(None);
         };
-        if let Err(reason) = loaded
-            .bytes
-            .and_then(|bytes| format::inspect(&bytes, self.owner).map(|_| ()))
-            && !matches!(reason, Invalid::Corrupt(_))
+        if let Err(reason) = loaded.bytes.and_then(|bytes| {
+            if bytes.is_empty() {
+                Ok(())
+            } else {
+                format::inspect(&bytes, self.owner).map(|_| ())
+            }
+        }) && !matches!(reason, Invalid::Corrupt(_))
         {
             return Err(Error::Preserve {
                 path: self.path.clone(),
@@ -302,14 +335,31 @@ fn location(euid: u32, xdg: Option<OsString>, home: Option<OsString>) -> Result<
     Ok(home.join(".cache"))
 }
 
-/// Walk back to an existing, trusted parent, then create each missing
-/// component relative to its checked fd. No create_dir_all/path-based writes.
-fn create_base(path: &Path, euid: u32) -> Result<OwnedFd, Error> {
-    // System cache parents are administrator-managed. Never create /var or
-    // /var/cache with a user's private-directory policy.
+fn getegid() -> u32 {
+    // SAFETY: getegid has no preconditions; no NSS/database lookup.
+    unsafe { libc::getegid() }
+}
+
+/// Root's parents are administrator-managed and strict. User paths use the
+/// q3rxng fallback: gid == egid, without trying to enumerate NSS membership.
+/// This is not proof of a private group: a shared primary group can affect
+/// hints, causing extra work/missed opportunities, never authorizing dedupe.
+/// Only non-root caches use this exception. Their final directory/files stay
+/// private (0700/0600); no group's members can read the confirmation key.
+fn create_base(path: &Path, euid: u32, egid: u32) -> Result<OwnedFd, Error> {
     if euid == 0 {
         return lock::open_trusted_dir(path, euid).map_err(Into::into);
     }
+    user_cache_dir(path, euid, egid, true)
+}
+
+/// Resolve user-cache directories one component at a time. A symlink is
+/// pinned without following it, owner-checked, then read through its fd.
+/// Relative targets start at the held parent; absolute targets restart at
+/// the process root. Every target directory and its actual ancestor chain
+/// passes the same checks, including .. in symlink targets and bind aliases.
+/// User-supplied paths still cannot contain ..; only resolved links may.
+fn user_cache_dir(path: &Path, euid: u32, egid: u32, create: bool) -> Result<OwnedFd, Error> {
     if !path.is_absolute()
         || !path
             .components()
@@ -317,30 +367,85 @@ fn create_base(path: &Path, euid: u32) -> Result<OwnedFd, Error> {
     {
         return Err(untrusted(path, "not an absolute path without .."));
     }
-    let mut existing = path;
-    let mut missing = Vec::new();
-    let mut parent = loop {
-        match lock::open_trusted_dir(existing, euid) {
-            Ok(fd) => break fd,
-            Err(lock::LockError::Io {
-                errno: Errno::NOENT,
-                ..
-            }) if missing.len() < 4096 => {
-                missing.push(existing);
-                existing = existing
-                    .parent()
-                    .ok_or_else(|| untrusted(path, "no existing ancestor"))?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
-    for child in missing.into_iter().rev() {
-        let fd = lock::open_private_dir(parent.as_fd(), child, euid)?;
-        sync_dir(parent.as_fd()).map_err(|e| io(child, e))?;
-        lock::check_ancestors(fd.as_fd(), child, euid)?;
-        parent = fd;
+    const MAX_PATH: usize = libc::PATH_MAX as usize;
+    if path.as_os_str().len() >= MAX_PATH {
+        return Err(io(path, Errno::NAMETOOLONG));
     }
-    Ok(parent)
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    let root =
+        rustix::fs::open("/", flags | OFlags::DIRECTORY, Mode::empty()).map_err(|e| io(path, e))?;
+    let mut dir = rustix::io::fcntl_dupfd_cloexec(&root, 0).map_err(|e| io(path, e))?;
+    let mut shown = PathBuf::from("/");
+    lock::check_user_cache_ancestors(dir.as_fd(), &shown, euid, egid)?;
+    let mut pending: VecDeque<OsString> = path
+        .components()
+        .filter(|c| !matches!(c, Component::RootDir))
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        if name == OsStr::new("/") {
+            dir = rustix::io::fcntl_dupfd_cloexec(&root, 0).map_err(|e| io(path, e))?;
+            shown = PathBuf::from("/");
+            lock::check_user_cache_ancestors(dir.as_fd(), &shown, euid, egid)?;
+            continue;
+        }
+        let next_path = shown.join(&name);
+        let next = match rustix::fs::openat2(&dir, &name, flags, Mode::empty(), resolve) {
+            Ok(pin) => pin,
+            Err(Errno::NOENT) if create => {
+                // Parent is already checked. Reuse the shared creation and
+                // umask handling; only create a normal directory component.
+                let created = lock::open_private_dir(dir.as_fd(), &next_path, euid)?;
+                sync_dir(dir.as_fd()).map_err(|e| io(&shown, e))?;
+                created
+            }
+            Err(e) => return Err(io(&next_path, e)),
+        };
+        let stat = if create {
+            // Another first opener may have just mkdir'd this component
+            // under a restrictive umask. Keep the shared one-retry policy.
+            lock::private_stat(next.as_fd(), 0o700)
+        } else {
+            rustix::fs::fstat(&next)
+        }
+        .map_err(|e| io(&next_path, e))?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                lock::check_user_cache_ancestors(next.as_fd(), &next_path, euid, egid)?;
+                dir = next;
+                shown = next_path;
+            }
+            FileType::Symlink => {
+                if stat.st_uid != 0 && stat.st_uid != euid {
+                    return Err(untrusted(&next_path, "symlink owned by another user"));
+                }
+                links += 1;
+                if links > 40 {
+                    return Err(io(&next_path, Errno::LOOP));
+                }
+                let mut target = [0u8; MAX_PATH];
+                let len = rustix::fs::readlinkat_raw(&next, "", &mut target[..])
+                    .map_err(|e| io(&next_path, e))?;
+                if len == 0 {
+                    return Err(io(&next_path, Errno::NOENT));
+                }
+                if len == MAX_PATH {
+                    return Err(io(&next_path, Errno::NAMETOOLONG));
+                }
+                let target = Path::new(OsStr::from_bytes(&target[..len]));
+                for component in target.components().rev() {
+                    pending.push_front(component.as_os_str().to_owned());
+                }
+                if pending.iter().map(|n| n.len() + 1).sum::<usize>() >= MAX_PATH {
+                    return Err(io(&next_path, Errno::NAMETOOLONG));
+                }
+            }
+            _ => return Err(untrusted(&next_path, "not a directory")),
+        }
+    }
+    Ok(dir)
 }
 
 fn sync_dir(dir: BorrowedFd<'_>) -> Result<(), Errno> {
@@ -412,6 +517,15 @@ fn errno(e: std::io::Error) -> Errno {
 /// length then probe one extra byte, so growth cannot cause an unbounded read.
 fn read_bytes(file: &mut File) -> std::io::Result<Result<Vec<u8>, Invalid>> {
     let size = file.metadata()?.len();
+    if size == 0 {
+        // A checked private regular file at EOF is an explicit cache reset.
+        // If it grew meanwhile, preserve it rather than calling it corrupt.
+        return Ok(if file.read(&mut [0])? == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(Invalid::WrongMagic)
+        });
+    }
     let mut magic = [0; 16];
     if let Err(e) = file.read_exact(&mut magic) {
         return if e.kind() == std::io::ErrorKind::UnexpectedEof {

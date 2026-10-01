@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -112,6 +112,7 @@ fn cache_child() {
         || case == "user_refused"
         || case == "parked"
         || case == "crash_save"
+        || case == "user_policy"
     {
         let info = sys::fs_info(File::open("/var/cache").unwrap().as_fd()).unwrap();
         match case.as_str() {
@@ -153,6 +154,10 @@ fn cache_child() {
                 if case == "user_refused" {
                     let problem = std::env::var("CLARIFIED_CACHE_PROBLEM").unwrap();
                     trust(Cache::open(&info), &problem);
+                    return;
+                }
+                if case == "user_policy" {
+                    user_policy(&info);
                     return;
                 }
                 rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o377));
@@ -216,6 +221,9 @@ fn cache_child() {
         "cloexec" => cloexec(&info),
         "root_parent" => root_parent(&info),
         "changes" => changes(&info),
+        "user_symlinks" => user_symlinks(&info),
+        "user_groups" => user_groups(&info),
+        "empty" => empty(&info),
         other => panic!("unknown case {other}"),
     }
 }
@@ -428,7 +436,7 @@ fn unsafe_files(info: &FsInfo) {
 
 fn preserve(info: &FsInfo) {
     let (path, _) = paths(info);
-    for bytes in [b"user data".as_slice(), b"CLARIFIED-CAC", b""] {
+    for bytes in [b"user data".as_slice(), b"CLARIFIED-CAC"] {
         private_file(&path, bytes);
         let ino = fs::metadata(&path).unwrap().ino();
         let mut cache = Cache::open(info).unwrap();
@@ -450,7 +458,12 @@ fn preserve(info: &FsInfo) {
     let valid = fs::read(&path).unwrap();
     // Another format version, an unknown section, another section revision,
     // and a pinned sampling policy of another algorithm version.
-    for (offset, value) in [(16, 6u32), (88, 8), (92, 2), (422, 6)] {
+    for (offset, value) in [
+        (16, 6u32),
+        (88, 8),
+        (92, 2),
+        (422, clarified::extent::SamplingPolicy::VERSION + 1),
+    ] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);
@@ -614,10 +627,12 @@ fn xdg(_info: &FsInfo) {
         .env("CLARIFIED_CACHE_PROBLEM", "owned by another user");
     success(cmd);
     symlink("/var/user", "/var/link").unwrap();
+    lchown("/var/link", Some(USER + 1), None).unwrap();
     let mut cmd = child("user_refused");
     cmd.env("XDG_CACHE_HOME", "/var/link/new")
-        .env("CLARIFIED_CACHE_PROBLEM", "a symlink on the path");
+        .env("CLARIFIED_CACHE_PROBLEM", "symlink owned by another user");
     success(cmd);
+    chown("/var/user", None, Some(USER + 1)).unwrap();
     perms("/var/user", 0o775);
     let mut cmd = child("user_refused");
     cmd.env("XDG_CACHE_HOME", "/var/user/new/cache")
@@ -845,4 +860,217 @@ fn changes(info: &FsInfo) {
     assert_eq!(cache.save().unwrap().invalid, 1);
     drop(cache);
     assert_eq!(Cache::open(info).unwrap().data.rejections.len(), 1);
+}
+
+#[test]
+fn cache_user_owned_symlinks_and_target_chains() {
+    case("user_symlinks");
+}
+#[test]
+fn cache_user_effective_group_exception_is_scoped() {
+    case("user_groups");
+}
+#[test]
+fn cache_empty_owned_regular_file_can_be_reset() {
+    case("empty");
+}
+
+fn user_dir(path: &str, mode: u32) {
+    fs::create_dir_all(path).unwrap();
+    chown(path, Some(USER), Some(USER)).unwrap();
+    perms(path, mode);
+}
+fn policy_command() -> Command {
+    let mut cmd = child("user_policy");
+    cmd.env("HOME", "/var/policy-home");
+    cmd
+}
+fn user_policy(info: &FsInfo) {
+    let action = std::env::var("CLARIFIED_CACHE_ACTION").unwrap_or_default();
+    if action == "loop" {
+        assert!(matches!(
+            Cache::open(info),
+            Err(Error::Io {
+                errno: rustix::io::Errno::LOOP,
+                ..
+            })
+        ));
+        return;
+    }
+    let mut cache = Cache::open(info).unwrap();
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    if action == "retarget" {
+        let original = fs::read(cache.path()).unwrap();
+        trust(
+            cache.save_with_hook(|| {
+                fs::remove_file("/var/policy-home/.cache").unwrap();
+                symlink("/var/policy-other", "/var/policy-home/.cache").unwrap();
+            }),
+            "directory was replaced",
+        );
+        assert_eq!(
+            fs::read(
+                Path::new("/var/policy-data/clarified").join(cache.path().file_name().unwrap())
+            )
+            .unwrap(),
+            original
+        );
+        return;
+    }
+    if action == "empty" {
+        let path = cache.path().to_owned();
+        drop(cache);
+        private_file(&path, b"");
+        let inode = fs::metadata(&path).unwrap().ino();
+        cache = Cache::open(info).unwrap();
+        assert_eq!(cache.load_status(), &LoadStatus::Missing);
+        assert!(cache.data.fingerprints.is_empty());
+        cache.data = data();
+        let _ = cache.save().unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
+    }
+    let path = cache.path().to_owned();
+    drop(cache);
+    let cache = Cache::open(info).unwrap();
+    assert_eq!(cache.load_status(), &LoadStatus::Loaded);
+    assert_eq!(cache.data, data());
+    assert_eq!(
+        fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o7777,
+        0o700
+    );
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!((meta.uid(), meta.mode() & 0o7777), (USER, 0o600));
+}
+
+fn user_symlinks(info: &FsInfo) {
+    user_dir("/var/policy-home", 0o700);
+    user_dir("/var/policy-data", 0o700);
+    let link = Path::new("/var/policy-home/.cache");
+    symlink("/var/policy-data", link).unwrap();
+    lchown(link, Some(USER), Some(USER)).unwrap();
+    success(policy_command());
+    assert!(Path::new("/var/policy-data/clarified").exists());
+    // Root-owned symlinks and relative targets with .. are also accepted.
+    fs::remove_file(link).unwrap();
+    symlink("../policy-data", link).unwrap();
+    success(policy_command());
+    // Every link is checked, including links inside another link's target.
+    symlink("policy-data", "/var/policy-alias").unwrap();
+    fs::remove_file(link).unwrap();
+    symlink("/var/policy-alias", link).unwrap();
+    lchown(link, Some(USER), Some(USER)).unwrap();
+    success(policy_command());
+    lchown("/var/policy-alias", Some(USER + 1), None).unwrap();
+    let mut cmd = child("user_refused");
+    cmd.env("HOME", "/var/policy-home")
+        .env("CLARIFIED_CACHE_PROBLEM", "symlink owned by another user");
+    success(cmd);
+    // A trusted link never excuses an unsafe target's ancestors.
+    fs::remove_file(link).unwrap();
+    fs::create_dir_all("/var/unsafe-target/private").unwrap();
+    perms("/var/unsafe-target", 0o777);
+    chown("/var/unsafe-target/private", Some(USER), Some(USER)).unwrap();
+    perms("/var/unsafe-target/private", 0o700);
+    symlink("/var/unsafe-target/private", link).unwrap();
+    let mut cmd = child("user_refused");
+    cmd.env("HOME", "/var/policy-home")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
+    success(cmd);
+    assert!(!Path::new("/var/unsafe-target/private/clarified").exists());
+    // Owned links still have a finite resolution budget.
+    fs::remove_file(link).unwrap();
+    symlink(".cache", link).unwrap();
+    lchown(link, Some(USER), Some(USER)).unwrap();
+    let mut cmd = policy_command();
+    cmd.env("CLARIFIED_CACHE_ACTION", "loop");
+    success(cmd);
+    // Owned dangling links may name a new cache tree, created through checked fds.
+    fs::remove_file(link).unwrap();
+    symlink("missing/cache", link).unwrap();
+    lchown(link, Some(USER), Some(USER)).unwrap();
+    success(policy_command());
+    for p in ["/var/policy-home/missing", "/var/policy-home/missing/cache"] {
+        let stat = fs::metadata(p).unwrap();
+        assert_eq!((stat.uid(), stat.mode() & 0o7777), (USER, 0o700));
+    }
+    // The final clarified directory can itself be an owned symlink; its
+    // target must still be private and owned by the effective user.
+    fs::remove_file(link).unwrap();
+    symlink("/var/policy-data", link).unwrap();
+    fs::rename("/var/policy-data/clarified", "/var/policy-data/store").unwrap();
+    symlink("store", "/var/policy-data/clarified").unwrap();
+    lchown("/var/policy-data/clarified", Some(USER), Some(USER)).unwrap();
+    success(policy_command());
+    // A link retargeted after load must not redirect a save.
+    user_dir("/var/policy-other", 0o700);
+    user_dir("/var/policy-other/clarified", 0o700);
+    let mut cmd = policy_command();
+    cmd.env("CLARIFIED_CACHE_ACTION", "retarget");
+    success(cmd);
+    // The run lock retains its strict symlink policy even for owned links.
+    as_user(USER, USER, || {
+        assert!(matches!(
+            RunLock::acquire_in(link, info),
+            Err(LockError::Untrusted {
+                problem: "a symlink on the path",
+                ..
+            })
+        ));
+    });
+}
+
+fn user_groups(info: &FsInfo) {
+    user_dir("/var/policy-home", 0o775);
+    user_dir("/var/policy-home/.cache", 0o775);
+    success(policy_command());
+    // The final private directory is not covered by the ancestor exception.
+    perms("/var/policy-home/.cache/clarified", 0o775);
+    let mut cmd = child("user_refused");
+    cmd.env("HOME", "/var/policy-home")
+        .env("CLARIFIED_CACHE_PROBLEM", "mode is not 0700");
+    success(cmd);
+    perms("/var/policy-home/.cache/clarified", 0o700);
+    // A shared/secondary group is not accepted merely because the user owns
+    // the directory or could access it through supplementary memberships.
+    chown("/var/policy-home", None, Some(USER + 1)).unwrap();
+    let mut cmd = child("user_refused");
+    cmd.env("HOME", "/var/policy-home")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
+    success(cmd);
+    chown("/var/policy-home", None, Some(USER)).unwrap();
+    as_user(USER, USER, || {
+        assert!(matches!(
+            RunLock::acquire_in(Path::new("/var/policy-home/.cache"), info),
+            Err(LockError::Untrusted {
+                problem: "writable by group or others",
+                ..
+            })
+        ));
+    });
+    // Root is strict even when the writable group is root's own egid.
+    chown("/var/cache", None, Some(0)).unwrap();
+    perms("/var/cache", 0o775);
+    trust(Cache::open(info), "writable by group or others");
+    perms("/var/cache", 0o755);
+}
+
+fn empty(info: &FsInfo) {
+    user_dir("/var/policy-home", 0o700);
+    let mut cmd = policy_command();
+    cmd.env("CLARIFIED_CACHE_ACTION", "empty");
+    success(cmd);
+    // Root-owned empty cache files can also be reset; ownership/mode/type
+    // checks still run first and nonempty wrong-magic files stay preserved.
+    let (path, _) = paths(info);
+    private_file(&path, b"");
+    let mut cache = Cache::open(info).unwrap();
+    assert_eq!(cache.load_status(), &LoadStatus::Missing);
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    drop(cache);
+    assert_eq!(Cache::open(info).unwrap().data, data());
+    private_file(&path, b"");
+    chown(&path, Some(USER), None).unwrap();
+    trust(Cache::open(info), "owned by another user");
 }
