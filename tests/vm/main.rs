@@ -16,6 +16,7 @@ mod csums;
 mod dedupe;
 mod fiemap;
 mod file;
+mod filesystem;
 mod fs_info;
 mod logical_ino;
 mod scan;

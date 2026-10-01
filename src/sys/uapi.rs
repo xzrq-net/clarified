@@ -387,6 +387,10 @@ pub const SYS_STATMOUNT: libc::c_long = 457;
 pub const STATMOUNT_SB_BASIC: u64 = 0x1;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
+/// `open_tree(2)` flag (include/uapi/linux/mount.h:64): a detached copy of
+/// the mount, without its submounts unless `AT_RECURSIVE` is also given.
+pub const OPEN_TREE_CLONE: libc::c_uint = 1;
+
 /// `struct mnt_id_req`, first published version (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -430,6 +434,9 @@ pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 pub const BTRFS_ROOT_TREE_OBJECTID: u64 = 1;
 pub const BTRFS_EXTENT_TREE_OBJECTID: u64 = 2;
 pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
+/// The highest id a subvolume (or inode) can have; the special trees above
+/// it (reloc trees, the data reloc tree, orphans) are not subvolumes.
+pub const BTRFS_LAST_FREE_OBJECTID: u64 = -256i64 as u64;
 /// Objectid of orphan items. In the root tree, `(ORPHAN, ORPHAN_ITEM, id)`
 /// marks subvolume `id` as deleted and waiting for the cleaner
 /// (`btrfs_delete_subvolume`, fs/btrfs/inode.c).
@@ -440,6 +447,18 @@ pub const BTRFS_ORPHAN_ITEM_KEY: u8 = 48;
 pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
 pub const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
+/// `(inode, INODE_REF, parent directory)`: the inode's names in that
+/// directory (`struct btrfs_inode_ref` + name, repeated).
+pub const BTRFS_INODE_REF_KEY: u8 = 12;
+/// In the root tree, `(subvolume, ROOT_ITEM, 0 or creating transid)`:
+/// `struct btrfs_root_item`.
+pub const BTRFS_ROOT_ITEM_KEY: u8 = 132;
+/// In the root tree, `(subvolume, ROOT_BACKREF, parent subvolume)`: where it
+/// is linked (`struct btrfs_root_ref` + name).
+pub const BTRFS_ROOT_BACKREF_KEY: u8 = 144;
+/// Root item flag: deletion of the subvolume has started
+/// (`btrfs_delete_subvolume`).
+pub const BTRFS_ROOT_SUBVOL_DEAD: u64 = 1 << 48;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 /// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
 pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;

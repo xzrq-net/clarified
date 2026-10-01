@@ -211,6 +211,24 @@ pub enum Obstacle {
     Fragmentation,
 }
 
+impl Obstacle {
+    /// Whether no choice of equal runs (none, fewer, or others) could remove
+    /// it: a source-only or preallocated reference, or census evidence that
+    /// doesn't account for the references as given. Those refer to the
+    /// model's input, and remaps never add such references. (`Shared` may
+    /// come of remaps planned in earlier rounds, `NoSource` and
+    /// `Fragmentation` of the runs, so they are not.) An allocation with a
+    /// structural obstacle is retired by no plan of the same files and
+    /// allocations, whatever their runs and rejections.
+    pub fn is_structural(self) -> bool {
+        match self {
+            Obstacle::SourceOnly { .. } | Obstacle::Prealloc { .. } => true,
+            Obstacle::Census(shortfall) => shortfall != Shortfall::Shared,
+            Obstacle::NoSource | Obstacle::Fragmentation => false,
+        }
+    }
+}
+
 /// Why an allocation's census is incomplete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortfall {

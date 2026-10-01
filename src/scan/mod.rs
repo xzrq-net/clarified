@@ -123,9 +123,14 @@ pub struct Scan {
     /// Every file fingerprinted (or whose cached fingerprint was used),
     /// whether or not it ended up in a class: the records a cache keeps.
     pub fingerprints: Vec<(walk::FileId, Fingerprint)>,
-    /// Confirmation digests established this run (read, or reused) under
-    /// [`Cached::confirm_key`], each for the file's fingerprint marker.
-    /// Empty without a cached key.
+    /// The files of `fingerprints` whose fingerprint came from a cached
+    /// hint (directly, or from a file laid out the same way) rather than
+    /// from what this run read.
+    pub hinted: HashSet<walk::FileId>,
+    /// Confirmation digests this run derived by reading (directly, or from
+    /// a file laid out the same way) under [`Cached::confirm_key`], each for
+    /// the file's fingerprint marker. Cached digests used are not repeated
+    /// here; empty without a cached key.
     pub confirmed: Vec<(walk::FileId, Digest)>,
     /// The walk's diagnostics, in order.
     pub walk_diagnostics: Vec<walk::Diagnostic>,
@@ -318,7 +323,8 @@ pub struct Stats {
     pub unconfirmed_classes: u64,
     /// Files whose cached fingerprint was used instead of reading.
     pub fingerprint_cache_hits: u64,
-    /// Files whose cached confirmation digest was used instead of reading.
+    /// Files whose cached confirmation digest was used instead of reading
+    /// (a file can count here and in `fingerprint_cache_hits`).
     pub confirm_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
     /// (referenced by a source-only file or as prealloc).
@@ -522,6 +528,7 @@ pub fn scan_with(
         cached,
         confirm_key,
         fingerprints: Vec::new(),
+        hinted: HashSet::new(),
         confirmed: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
@@ -566,6 +573,7 @@ pub fn scan_with(
     };
     let Scanner {
         fingerprints,
+        hinted,
         confirmed,
         mut diagnostics,
         unmodelled,
@@ -594,6 +602,7 @@ pub fn scan_with(
         },
         inventory,
         fingerprints,
+        hinted,
         confirmed,
         walk_diagnostics,
         diagnostics,
@@ -610,11 +619,11 @@ pub fn scan_with(
 /// latter, and the plan's account of the latter's allocations.
 ///
 /// A class is left unconfirmed only if every allocation its members
-/// reference is pinned for reasons no choice of sources changes: a
-/// source-only or preallocated reference, or a census that doesn't account
-/// for all references. Confirmation can split a class, and a split class
-/// gets other hubs and so other pairings, so the provisional plan's
-/// sources (its groups, or `no_source` and `fragmentation`) prove nothing.
+/// reference is pinned for reasons no choice of sources changes
+/// ([`plan::Obstacle::is_structural`]). Confirmation can split a class, and
+/// a split class gets other hubs and so other pairings, so the provisional
+/// plan's sources (its groups, or `no_source` and `fragmentation`) prove
+/// nothing.
 fn triage(
     provisional: model::Built,
     nominated: Vec<Vec<Scanned>>,
@@ -625,14 +634,7 @@ fn triage(
         return (nominated, 0, Unconfirmed::default());
     };
     let pinned: HashSet<plan::AllocId> = (plan.unretired.iter())
-        .filter(|u| {
-            matches!(
-                u.obstacle,
-                plan::Obstacle::SourceOnly { .. }
-                    | plan::Obstacle::Prealloc { .. }
-                    | plan::Obstacle::Census(_)
-            )
-        })
+        .filter(|u| u.obstacle.is_structural())
         .map(|u| u.alloc)
         .collect();
     let index: HashMap<walk::FileId, plan::FileId> = (provisional.files.iter())
@@ -687,6 +689,10 @@ struct Scanned {
     fingerprint: Fingerprint,
     layout: Layout,
 }
+
+/// Digests by layout ([`Layout::reuse_key`]), for files laid out the same
+/// way, and whether each came from a cached hint.
+type ByLayout = HashMap<Vec<layout::Extent>, (Digest, bool)>;
 
 /// What [`Scanner::keep`] looks at in a member of a group or class.
 struct Member<'a> {
@@ -767,6 +773,7 @@ struct Scanner<'a> {
     /// Present when the csum is weak: classes are confirmed by reading.
     confirm_key: Option<ConfirmKey>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
+    hinted: HashSet<walk::FileId>,
     confirmed: Vec<(walk::FileId, Digest)>,
     diagnostics: Vec<Diagnostic>,
     stats: Stats,
@@ -938,7 +945,7 @@ impl Scanner<'_> {
 
     /// Fingerprints a surveyed group.
     fn fingerprint(&mut self, group: Vec<Surveyed>) -> Vec<Scanned> {
-        let mut by_layout: HashMap<Vec<layout::Extent>, Digest> = HashMap::new();
+        let mut by_layout = ByLayout::new();
         let mut scanned = Vec::with_capacity(group.len());
         for s in group {
             if self.cancel_now() {
@@ -947,9 +954,12 @@ impl Scanner<'_> {
             let fingerprinted = self.fingerprint_one(&s, &mut by_layout);
             self.observer.progress(Phase::Fingerprint, &self.stats);
             match fingerprinted {
-                Ok(fingerprint) => {
+                Ok((fingerprint, hinted)) => {
                     self.stats.fingerprinted += 1;
                     self.fingerprints.push((s.id, fingerprint));
+                    if hinted {
+                        self.hinted.insert(s.id);
+                    }
                     scanned.push(Scanned {
                         id: s.id,
                         role: s.role,
@@ -966,66 +976,56 @@ impl Scanner<'_> {
     }
 
     /// The fingerprint of `s`, whose marker must not have changed since the
-    /// survey (which read its layout) until after its hashes are read. A
-    /// cached fingerprint for the survey's marker is that file's
-    /// fingerprint as of the same content, so it is used without reading.
+    /// survey (which read its layout) until after its hashes are read, and
+    /// whether it came from a hint. A cached fingerprint for this marker is
+    /// the file's fingerprint as of the same content, so it is used without
+    /// reading.
     fn fingerprint_one(
         &mut self,
         s: &Surveyed,
-        by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
-    ) -> Result<Fingerprint, Problem> {
+        by_layout: &mut ByLayout,
+    ) -> Result<(Fingerprint, bool), Problem> {
         let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
-        let fingerprint = Fingerprint {
-            marker: s.marker,
-            nodatasum: s.compat.nodatasum,
-            digest: Digest([0; 32]),
-        };
         // Opened, and the marker checked, after the survey read the layout:
         // the layout is the file's as of this marker, cached digest or not.
         let fd = self.reopen_unchanged(s.id, s.marker)?;
         let fd = fd.as_fd();
-        let hit = self.cached(s.id).map(|c| c.fingerprint);
-        if let Some(hit) =
-            hit.filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum))
-        {
+        let hit = (self.cached(s.id).map(|c| c.fingerprint))
+            .filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum));
+        let (digest, hinted) = if let Some(hit) = hit {
             self.stats.fingerprint_cache_hits += 1;
-            if let Some(key) = reuse_key {
-                by_layout.entry(key.to_vec()).or_insert(hit.digest);
-            }
-            return Ok(hit);
-        }
-        // Discovery reads shouldn't push useful pages out of the cache.
-        rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
-        let digest = match reuse_key.and_then(|key| by_layout.get(key)) {
-            Some(&digest) => {
-                self.stats.layout_shortcuts += 1;
-                digest
-            }
-            None => {
-                let mut sequence = fingerprint::SequenceHasher::new();
-                fingerprint::block_hashes(
-                    fd,
-                    s.marker.size,
-                    &s.layout,
-                    s.compat.nodatasum,
-                    &self.fs,
-                    &mut self.stats.fingerprint_bytes_read,
-                    |hash| sequence.push(&hash),
-                )?;
-                sequence.finish()
-            }
+            (hit.digest, true)
+        } else if let Some(&derived) = reuse_key.and_then(|key| by_layout.get(key)) {
+            self.stats.layout_shortcuts += 1;
+            derived
+        } else {
+            // Discovery reads shouldn't push useful pages out of the cache.
+            rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
+            let mut sequence = fingerprint::SequenceHasher::new();
+            fingerprint::block_hashes(
+                fd,
+                s.marker.size,
+                &s.layout,
+                s.compat.nodatasum,
+                &self.fs,
+                &mut self.stats.fingerprint_bytes_read,
+                |hash| sequence.push(&hash),
+            )?;
+            (sequence.finish(), false)
         };
         self.hook(Stage::Fingerprint, s.id);
         if ContentMarker::of(&sys::statx(fd)?) != s.marker {
             return Err(Code::Changed.into());
         }
         if let Some(key) = reuse_key {
-            by_layout.entry(key.to_vec()).or_insert(digest);
+            by_layout.entry(key.to_vec()).or_insert((digest, hinted));
         }
-        Ok(Fingerprint {
+        let fingerprint = Fingerprint {
+            marker: s.marker,
+            nodatasum: s.compat.nodatasum,
             digest,
-            ..fingerprint
-        })
+        };
+        Ok((fingerprint, hinted))
     }
 
     /// Splits a nominated class by its members' content. The planner treats
@@ -1050,7 +1050,7 @@ impl Scanner<'_> {
             .expect("classes are not empty");
         let mut by_content: BTreeMap<Digest, Vec<Scanned>> = BTreeMap::new();
         // Members confirmed so far, by layout.
-        let mut by_layout: HashMap<Vec<layout::Extent>, Digest> = HashMap::new();
+        let mut by_layout = ByLayout::new();
         for s in class {
             if self.cancel_now() {
                 break;
@@ -1062,8 +1062,8 @@ impl Scanner<'_> {
             let confirmed = self.confirm_one(&s, &key, &mut by_layout);
             self.observer.progress(Phase::Confirm, &self.stats);
             match confirmed {
-                Ok(digest) => {
-                    if self.cached.confirm_key.is_some() {
+                Ok((digest, hinted)) => {
+                    if !hinted && self.cached.confirm_key.is_some() {
                         self.confirmed.push((s.id, digest));
                     }
                     by_content.entry(digest).or_default().push(s);
@@ -1082,14 +1082,15 @@ impl Scanner<'_> {
             .collect()
     }
 
-    /// The confirmation digest of `s`: cached under the cache's key for its
-    /// fingerprint, or read with its marker unchanged throughout.
+    /// The confirmation digest of `s` and whether it came from a hint:
+    /// cached under the cache's key for its fingerprint, or read with its
+    /// marker unchanged throughout.
     fn confirm_one(
         &mut self,
         s: &Scanned,
         key: &ConfirmKey,
-        by_layout: &mut HashMap<Vec<layout::Extent>, Digest>,
-    ) -> Result<Digest, Problem> {
+        by_layout: &mut ByLayout,
+    ) -> Result<(Digest, bool), Problem> {
         let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
         self.hook(Stage::Confirm, s.id);
         let marker = s.fingerprint.marker;
@@ -1100,26 +1101,24 @@ impl Scanner<'_> {
             .flatten()
             .filter(|c| c.fingerprint == s.fingerprint)
             .and_then(|c| c.confirmed);
-        if let Some(digest) = hit {
+        let derived = if let Some(digest) = hit {
             self.stats.confirm_cache_hits += 1;
-            if let Some(k) = reuse_key {
-                by_layout.entry(k.to_vec()).or_insert(digest);
-            }
-            return Ok(digest);
-        }
-        if let Some(&digest) = reuse_key.and_then(|k| by_layout.get(k)) {
+            (digest, true)
+        } else if let Some(&derived) = reuse_key.and_then(|k| by_layout.get(k)) {
             self.stats.confirm_shortcuts += 1;
-            return Ok(digest);
-        }
-        let read = &mut self.stats.confirm_bytes_read;
-        let digest = confirm::content_digest(fd, marker.size, &s.layout, key, read)?;
-        if ContentMarker::of(&sys::statx(fd)?) != marker {
-            return Err(Code::Changed.into());
-        }
+            derived
+        } else {
+            let read = &mut self.stats.confirm_bytes_read;
+            let digest = confirm::content_digest(fd, marker.size, &s.layout, key, read)?;
+            if ContentMarker::of(&sys::statx(fd)?) != marker {
+                return Err(Code::Changed.into());
+            }
+            (digest, false)
+        };
         if let Some(k) = reuse_key {
-            by_layout.insert(k.to_vec(), digest);
+            by_layout.entry(k.to_vec()).or_insert(derived);
         }
-        Ok(digest)
+        Ok(derived)
     }
 
     /// Opens admitted file `id` again, if its content marker is still

@@ -96,6 +96,15 @@ fn walk_diagnostic(d: &walk::Diagnostic) -> Diagnostic {
             ReasonCode::ExcludeUnreached,
             "--exclude path not reached by the walk; it excluded nothing",
         ),
+        Code::DeletedSubvolume => (
+            ReasonCode::PendingDeletion,
+            "deleted subvolume waiting for the cleaner; not walked",
+        ),
+        Code::UnlinkedSubvolume => (
+            ReasonCode::UnlinkedSubvolume,
+            "subvolume whose location in the filesystem could not be established (so \
+             whether --exclude covers it is unknown); not walked",
+        ),
         Code::Error => (ReasonCode::Error, "walk error"),
     };
     let kind = match d.code {

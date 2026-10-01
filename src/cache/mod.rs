@@ -78,10 +78,12 @@ pub struct SaveReport {
     pub evicted: usize,
 }
 
-/// `last_seen` is UTC seconds since the Unix epoch. Integration should refresh
-/// it only after observing the entry's identity and content marker(s) again.
-/// Future timestamps are clamped to the save time (clock rollback cannot
-/// make an entry immortal); an age of exactly 30 days expires.
+/// `last_seen` is UTC seconds since the Unix epoch at which a run last
+/// derived the record (read the file, or recorded the kernel's verdict);
+/// using a record as a hint doesn't renew it (`merge.rs`). Future
+/// timestamps are clamped to the save time (clock rollback cannot make an
+/// entry immortal); an age of exactly 30 days expires, and such a record
+/// is no longer a hint even before a save drops it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen<T> {
     pub last_seen: u64,

@@ -503,6 +503,7 @@ fn displayed_lower_bounds_never_round_up() {
 fn report_only_does_not_claim_retirement_or_require_operations() {
     let mut start = started();
     start.intent = Intent::ReportOnly;
+    start.filesystem.checksum = "sha256".into();
     let mut candidate = candidate();
     candidate.actions[0].evidence = Evidence::Csum;
     let mut finish = finished();
@@ -1478,6 +1479,19 @@ fn unretired_data_is_checked() {
     let mut uncompared = unretired_example();
     uncompared.equality = Equality::SizeOnly;
     rejected(&with(uncompared));
+    // Evidence must fit the filesystem's checksum (crc32c here).
+    let mut strong = unretired_example();
+    strong.equality = Equality::Csum;
+    rejected(&with(strong));
+    let mut csum = candidate();
+    csum.actions[0].evidence = Evidence::Csum;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(csum)]);
+    let mut start = started();
+    start.filesystem.checksum = "sha256".into();
+    rejected(&[
+        Event::RunStarted(start),
+        Event::Unretired(unretired_example()),
+    ]);
     let mut start = started();
     start.mode = Mode::Unprivileged;
     rejected(&[
@@ -1488,4 +1502,35 @@ fn unretired_data_is_checked() {
     let mut late = example();
     late.insert(7, Event::Unretired(unretired_example()));
     rejected(&late[..8]);
+}
+
+#[test]
+fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
+    let mut start = started();
+    start.scope = Scope {
+        kind: ScopeKind::Filesystem,
+        paths: vec![path(b"/")],
+        exclusions: vec![],
+    };
+    let subvolume = Event::Subvolume(Subvolume {
+        id: 256,
+        location: path(b"fs:/@home"),
+        access: Access::SourceAndDestination,
+    });
+    let (out, _) = human_output(&[Event::RunStarted(start.clone()), subvolume], false);
+    assert!(
+        out.contains(
+            "scope       entire filesystem of /, including unmounted subvolumes\n\
+             \x20           (paths start at its top-level subvolume, fs:/)\n"
+        ),
+        "{out}"
+    );
+    // The prefix is safe to print bare.
+    assert!(out.contains("subvolume   256    fs:/@home\n"), "{out}");
+
+    let mut two = start.clone();
+    two.scope.paths.push(path(b"/home"));
+    rejected(&[Event::RunStarted(two)]);
+    start.mode = Mode::Unprivileged;
+    rejected(&[Event::RunStarted(start)]);
 }

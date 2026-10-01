@@ -426,6 +426,48 @@ fn recut(model: &Model, ch: &mut Choices) -> Model {
     m
 }
 
+/// `model` with runs dropped or split into two classes of their members
+/// (each of at least two), and rejections dropped, at random.
+fn split_runs(model: &Model, ch: &mut Choices) -> Model {
+    let mut m = model.clone();
+    m.equal = Vec::new();
+    for run in &model.equal {
+        match ch.next() % 4 {
+            0 => {}
+            1 if run.members.len() >= 4 => {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for &member in &run.members {
+                    if ch.next().is_multiple_of(2) {
+                        a.push(member);
+                    } else {
+                        b.push(member);
+                    }
+                }
+                for members in [a, b].into_iter().filter(|c| c.len() >= 2) {
+                    m.equal.push(EqualRun {
+                        members,
+                        len: run.len,
+                    });
+                }
+            }
+            1 if run.members.len() == 3 => {
+                let skip = (ch.next() % 3) as usize;
+                let members = (run.members.iter().enumerate())
+                    .filter(|&(i, _)| i != skip)
+                    .map(|(_, &member)| member)
+                    .collect();
+                m.equal.push(EqualRun {
+                    members,
+                    len: run.len,
+                });
+            }
+            _ => m.equal.push(run.clone()),
+        }
+    }
+    m.rejected.retain(|_| !ch.next().is_multiple_of(3));
+    m
+}
+
 /// `world` with allocations renumbered at random and unreferenced ones
 /// dropped, as a fresh scan after apply would list them.
 fn renumber(world: &World, ch: &mut Choices) -> World {
@@ -473,6 +515,33 @@ proptest! {
         let renumbered = renumber(&after, &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan(&renumbered.model()).unwrap();
         prop_assert!(replan.groups.is_empty(), "{replan:#?}");
+    }
+
+    /// A structural obstacle holds whatever the equal runs: no plan of the
+    /// same model with runs dropped or classes split (as confirmation
+    /// splits them) and rejections dropped retires an allocation the full
+    /// model's plan found structurally pinned, nor remaps a file all of
+    /// whose allocations are. This is what lets a scan leave such classes
+    /// unconfirmed.
+    #[test]
+    fn structural_obstacles_hold_whatever_the_runs(spec in spec()) {
+        let m = build(&spec).model();
+        let full = plan(&m).unwrap();
+        let pinned: std::collections::BTreeSet<usize> = (full.unretired.iter())
+            .filter(|u| u.obstacle.is_structural())
+            .map(|u| u.alloc.0)
+            .collect();
+        let all_pinned = |f: clarified::plan::FileId| {
+            let extents = &m.files[f.0].extents;
+            !extents.is_empty() && extents.iter().all(|e| pinned.contains(&e.alloc.0))
+        };
+        let split = split_runs(&m, &mut Choices { v: &spec.choices, i: 11 });
+        for g in plan(&split).unwrap().groups {
+            prop_assert!(!pinned.contains(&g.retires.0), "{g:?} retires a pinned allocation");
+            for a in &g.actions {
+                prop_assert!(!all_pinned(a.dst), "{a:?} remaps a pinned file");
+            }
+        }
     }
 
     /// Splitting and reordering the input changes nothing.

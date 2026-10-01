@@ -938,3 +938,32 @@ fn fragmentation_bound_is_reported() {
     );
     assert_eq!(p.unretired[1].logical_bytes, 3 * B);
 }
+
+/// A class whose hub is a fragmented source-only copy retires nothing: the
+/// fragmentation bound refuses every destination's only source. Split the
+/// hub off (as confirming a crafted collision with it would) and the rest
+/// retire. So `Fragmentation` is not a structural obstacle, and a scan
+/// must confirm such a class rather than leave it unread.
+#[test]
+fn a_fragmented_hub_hides_a_retirement_until_its_class_splits() {
+    let mut w = World::default();
+    let pieces: Vec<AllocId> = (0..4).map(|i| w.plain(&[i])).collect();
+    let hub_extents: Vec<_> = (0..4).map(|i| data(i, 1, pieces[i as usize], 0)).collect();
+    let hub = w.file(4 * B, Role::SourceOnly, owner(0), &hub_extents);
+    let b_alloc = w.plain(&[0, 1, 2, 3]);
+    let c_alloc = w.plain(&[0, 1, 2, 3]);
+    let b = w.rw(4, &[data(0, 4, b_alloc, 0)]);
+    let c = w.rw(4, &[data(0, 4, c_alloc, 0)]);
+    w.class(&[hub, b, c]);
+    let whole = check(&w);
+    assert!(whole.groups.is_empty(), "{whole:#?}");
+    for alloc in [b_alloc, c_alloc] {
+        let u = whole.unretired.iter().find(|u| u.alloc == alloc).unwrap();
+        assert_eq!(u.obstacle, Obstacle::Fragmentation);
+        assert!(!u.obstacle.is_structural());
+    }
+    w.model.equal.clear();
+    w.class(&[b, c]);
+    let split = check(&w);
+    assert_eq!(split.groups.len(), 1, "{split:#?}");
+}

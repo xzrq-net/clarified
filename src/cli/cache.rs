@@ -155,6 +155,7 @@ impl State {
             .map(|&(id, fingerprint)| Observed {
                 identity: scan.inventory.file(id).identity,
                 fingerprint,
+                derived: !scan.hinted.contains(&id),
                 confirmed: confirmed.get(&id).copied(),
             })
             .collect();

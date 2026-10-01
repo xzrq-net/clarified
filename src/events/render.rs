@@ -46,6 +46,9 @@ pub(super) struct Session {
     start: Option<(Intent, Mode)>,
     /// `run_started` reported a usable cache.
     cache_ready: bool,
+    /// `run_started`'s checksum is collision resistant (`Some(true)`), weak
+    /// (`Some(false)`), or unknown: what the evidence for equality can be.
+    strong_checksum: Option<bool>,
     finished: bool,
     applying: bool,
     // Retain IDs even after completion to reject duplicates. Pending groups
@@ -107,6 +110,12 @@ impl Session {
                 start.schema_version == SCHEMA_VERSION,
                 "unsupported schema version",
             )?;
+            if start.scope.kind == ScopeKind::Filesystem {
+                require(
+                    start.scope.paths.len() == 1,
+                    "filesystem scope is named by one path",
+                )?;
+            }
             if start.mode == Mode::Unprivileged {
                 require(
                     start.policies.whole_files,
@@ -130,6 +139,11 @@ impl Session {
             }
             self.start = Some((start.intent, start.mode));
             self.cache_ready = matches!(start.cache, Cache::Ready { .. });
+            self.strong_checksum = match start.filesystem.checksum.as_str() {
+                "sha256" | "blake2b" => Some(true),
+                "crc32c" | "xxhash64" => Some(false),
+                _ => None,
+            };
             return Ok(());
         }
         let (intent, mode) = self.start.ok_or_else(|| {
@@ -164,6 +178,15 @@ impl Session {
                     (unretired.equality == Equality::Extents)
                         == (unretired.reason == ReasonCode::AlreadyShared),
                     "exactly the already shared are equal by extents",
+                )?;
+                let by_checksum = match unretired.equality {
+                    Equality::Csum => Some(true),
+                    Equality::Confirmed | Equality::Unconfirmed => Some(false),
+                    Equality::Extents | Equality::SizeOnly => None,
+                };
+                require(
+                    by_checksum.is_none() || by_checksum == self.strong_checksum,
+                    "equality evidence disagrees with the checksum algorithm",
                 )?;
                 if unretired.equality == Equality::SizeOnly {
                     require(
@@ -269,7 +292,12 @@ impl Session {
                     )?;
                     add(&mut self.candidate_bytes, length)?;
                     add(&mut self.action_count, 1)?;
-                    if matches!(action.evidence, Evidence::Csum) {
+                    let strong = matches!(action.evidence, Evidence::Csum);
+                    require(
+                        self.strong_checksum == Some(strong),
+                        "evidence disagrees with the checksum algorithm",
+                    )?;
+                    if strong {
                         add(&mut self.unconfirmed_actions, 1)?;
                     }
                 }

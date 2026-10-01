@@ -22,9 +22,16 @@ Exit status:
 )]
 pub struct Args {
     /// Files and directory trees to deduplicate, all on one btrfs filesystem.
-    /// Subvolumes are crossed; mounts and symlinks are not.
+    /// Subvolumes are crossed; mounts and symlinks are not. With
+    /// --filesystem, the one PATH names the filesystem.
     #[arg(required = true, value_name = "PATH")]
     pub paths: Vec<PathBuf>,
+
+    /// Deduplicate the entire filesystem containing PATH: every subvolume,
+    /// mounted or not, including what other mounts hide. Needs root.
+    /// Paths are shown from the top-level subvolume, as fs:/....
+    #[arg(long)]
+    pub filesystem: bool,
 
     /// Perform the dedupe (default: report only).
     #[arg(long)]

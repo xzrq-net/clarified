@@ -88,6 +88,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         Shared => "shares extents with other files; separate copies unknown (unprivileged)",
         NoDestination => "no copy may be a destination (source-only, shared or preallocated)",
         Inline => "inline data",
+        UnlinkedSubvolume => "subvolume location unknown",
         _ => return code.as_str().replace('_', " "),
     };
     text.to_owned()
@@ -112,6 +113,8 @@ pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
         MountPoint => count(n, "mount point", "mount points"),
         Excluded => count(n, "excluded path", "excluded paths"),
         Vanished => count(n, "vanished path", "vanished paths"),
+        PendingDeletion => count(n, "deleted subvolume", "deleted subvolumes"),
+        UnlinkedSubvolume => count(n, "unlocated subvolume", "unlocated subvolumes"),
         _ => format!("{} ({})", count(n, "entry", "entries"), reason(code)),
     }
 }

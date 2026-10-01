@@ -369,6 +369,11 @@ impl<O: Write, E: Write> Human<O, E> {
             };
             // Sets left out before planning, or the plan's allocations.
             let what = match code {
+                ReasonCode::NoDestination if section == Section::Unconfirmed => count(
+                    n,
+                    "set of files with matching checksums",
+                    "sets of files with matching checksums",
+                ),
                 ReasonCode::NoDestination => count(n, "set of equal files", "sets of equal files"),
                 _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
                 _ => count(n, "file's data", "files' data"),
@@ -652,19 +657,24 @@ impl<O: Write, E: Write> Human<O, E> {
                 bytes(start.policies.min_size)
             )?;
         }
-        if start.scope.kind == ScopeKind::Filesystem {
-            writeln!(
-                self.stdout,
-                "scope       entire filesystem, including unmounted subvolumes"
-            )?;
-        }
-        for (index, path) in start.scope.paths.iter().enumerate() {
-            let label = if index == 0 && start.scope.kind == ScopeKind::Paths {
-                "scope       "
-            } else {
-                "            "
-            };
-            writeln!(self.stdout, "{label}{path}")?;
+        match start.scope.kind {
+            ScopeKind::Filesystem => {
+                writeln!(
+                    self.stdout,
+                    "scope       entire filesystem of {}, including unmounted subvolumes",
+                    start.scope.paths[0]
+                )?;
+                writeln!(
+                    self.stdout,
+                    "            (paths start at its top-level subvolume, fs:/)"
+                )?;
+            }
+            ScopeKind::Paths => {
+                for (index, path) in start.scope.paths.iter().enumerate() {
+                    let label = if index == 0 { "scope" } else { "" };
+                    writeln!(self.stdout, "{label:<12}{path}")?;
+                }
+            }
         }
         for exclusion in &start.scope.exclusions {
             writeln!(self.stdout, "            excluded {exclusion}")?;

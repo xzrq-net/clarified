@@ -658,6 +658,43 @@ fn crafted_crc32c_collision_is_split_off_by_confirm() {
     assert_eq!(s.plan().groups.len(), 1);
 }
 
+/// The case that sank skipping classes the provisional plan didn't act on:
+/// a crafted crc32c collision `a` (source-only, fragmented, first in walk
+/// order, so the class's hub) makes every destination's only source too
+/// fragmented to use, so a plan of the unconfirmed class retires nothing.
+/// Its allocations aren't pinned, though, so the class is confirmed, `a`
+/// splits off, and `b` and `c` are deduplicated.
+#[test]
+fn a_crafted_hub_cannot_keep_a_class_from_being_confirmed() {
+    let fs = Btrfs::new();
+    let data = random_bytes(32, 8 * BLOCK_USIZE);
+    let forged: Vec<u8> = (data.chunks(BLOCK_USIZE))
+        .flat_map(|block| forge_crc32c(block, 100, 200))
+        .collect();
+    // One extent per block: each write is committed on its own.
+    let a = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(fs.path("a"))
+        .unwrap();
+    for (i, block) in forged.chunks(BLOCK_USIZE).enumerate() {
+        a.write_all_at(block, (i * BLOCK_USIZE) as u64).unwrap();
+        a.sync_data().unwrap();
+    }
+    drop(a);
+    fs.chattr("a", "+i");
+    fs.write("b", &data);
+    fs.write("c", &data);
+    fs.sync();
+
+    let s = scan(&fs, &["."]);
+    assert_eq!(s.scan.stats.unconfirmed_classes, 0);
+    assert_eq!(s.scan.stats.confirm_bytes_read, 3 * 8 * BLOCK);
+    assert_eq!(s.classes(), strings(&[&["b", "c"]]));
+    assert_eq!(s.planned().len(), 1);
+    fs.chattr("a", "-i");
+}
+
 /// Rewrites one byte of `path` with its own value, which changes nothing
 /// but mtime and ctime.
 fn touch(path: &[u8]) {

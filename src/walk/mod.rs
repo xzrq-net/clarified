@@ -39,6 +39,7 @@
 
 mod classify;
 mod diag;
+mod filesystem;
 mod inventory;
 mod scope;
 mod swaps;
@@ -52,12 +53,13 @@ use rustix::fs::{Dir, FileType, IFlags, OFlags, ResolveFlags, StatxAttributes};
 pub use classify::{Policy, Reason, Reasons, Role};
 pub use diag::{Code, Diagnostic, Severity};
 pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
-pub use scope::{Root, Scope, ScopeError};
+pub use scope::{Filesystem, Root, Scope, ScopeError};
 
 use crate::cache::CacheFile;
-use crate::sys::uapi::BTRFS_EMPTY_SUBVOL_DIR_OBJECTID;
+use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_FIRST_FREE_OBJECTID};
 use crate::sys::{self, Errno, Stat};
 use inventory::{DirId, btrfs_fid};
+use scope::Origin;
 
 /// `(subvol, ino)`: an inode of the scope's filesystem.
 type InodeKey = (u64, u64);
@@ -185,7 +187,9 @@ pub struct Walk {
     swapfiles: HashSet<InodeKey>,
     /// The run's own cache and lock files on this filesystem.
     own_files: HashSet<InodeKey>,
-    /// Directory roots, which are walked once, as roots.
+    /// Directories walked once, as roots, never entered from a parent: the
+    /// directory roots; in `--filesystem` scope, every listed subvolume's
+    /// root directory (including those left out).
     root_dirs: HashSet<InodeKey>,
     /// Directories entered so far.
     visited: HashSet<InodeKey>,
@@ -222,7 +226,7 @@ impl Walk {
     /// destination ([`Reason::Cache`]). They are matched by superblock,
     /// then `(subvol, ino)`, so bind mounts and hardlinks can't hide them.
     pub fn reserving(
-        scope: Scope,
+        mut scope: Scope,
         policy: Policy,
         fd_budget: usize,
         own_files: &[CacheFile],
@@ -232,7 +236,7 @@ impl Walk {
             fd_budget > reserved,
             "fd budget {fd_budget} leaves no directory fd ({reserved} reserved)"
         );
-        let mut pending = VecDeque::new();
+        let mut pending: VecDeque<Diagnostic> = std::mem::take(&mut scope.skipped).into();
         let swapfiles = match swaps::active_swapfiles(scope.superblock) {
             Ok(swapfiles) => {
                 for (path, errno) in swapfiles.unexamined {
@@ -257,12 +261,16 @@ impl Walk {
             .filter(|f| f.superblock == scope.superblock)
             .filter_map(|f| Some((f.subvol?, f.ino)))
             .collect();
-        let root_dirs = scope
-            .roots()
-            .iter()
-            .filter(|r| r.is_dir())
-            .map(|r| r.key())
-            .collect();
+        let root_dirs = match scope.filesystem() {
+            // Every subvolume, walked as a root or left out on purpose.
+            Some(filesystem) => (filesystem.listed.iter())
+                .map(|&id| (id, BTRFS_FIRST_FREE_OBJECTID))
+                .collect(),
+            None => (scope.roots().iter())
+                .filter(|r| r.is_dir())
+                .map(|r| r.key())
+                .collect(),
+        };
         Walk {
             inventory: Inventory::new(scope, policy),
             policy,
@@ -412,23 +420,41 @@ impl Walk {
     }
 
     fn start_root(&mut self) -> Step {
-        let root = &self.inventory.scope().roots()[self.root];
+        let scope = self.inventory.scope();
+        let root = &scope.roots()[self.root];
         self.path = root.path().to_vec();
         // Statted afresh: time has passed since the scope was resolved.
-        let pinned = rustix::io::dup(&root.fd).and_then(|fd| Ok((sys::statx(fd.as_fd())?, fd)));
+        let pinned = match &root.origin {
+            Origin::Path { fd, .. } => {
+                rustix::io::dup(fd).and_then(|fd| Ok((sys::statx(fd.as_fd())?, fd)))
+            }
+            Origin::Subvolume(id) => {
+                let filesystem = scope.filesystem().expect("subvolume roots have one");
+                filesystem.pin_subvolume(*id)
+            }
+        };
         let (stat, fd) = match pinned {
             Ok(pinned) => pinned,
+            // A subvolume deleted since it was listed (`btrfs_get_root_ref`
+            // refuses it; the handle decode reports any failure as ESTALE).
+            Err(Errno::STALE) if matches!(root.origin, Origin::Subvolume(_)) => {
+                self.diagnose(Code::Vanished, self.path.clone(), Some(Errno::STALE));
+                return Step::Continue;
+            }
             Err(errno) => {
                 self.diagnose(Code::Error, self.path.clone(), Some(errno));
                 return Step::Continue;
             }
         };
         let subvol = stat.subvol.expect("resolved roots have subvolume ids");
-        self.note_subvol(subvol, fd.as_fd());
         if stat.file_type == FileType::Directory {
+            // Notes the subvolume once open (a subvolume root's pin is
+            // `O_PATH`, which ioctls refuse).
             self.enter_dir(fd, &stat, subvol, None, b"", 0);
             Step::Continue
         } else {
+            // A file root's fd is its PATH's, open for real.
+            self.note_subvol(subvol, fd.as_fd());
             let dir_id = self.inventory.push_dir(None, self.root, b"");
             self.visit_file(fd, stat, dir_id, b"")
         }
@@ -493,13 +519,18 @@ impl Walk {
             return;
         };
         let key = (subvol, stat.ino);
+        // Before excludes: a root left out by an exclude was reported then.
+        if self.root_dirs.contains(&key) {
+            // A subvolume in `--filesystem` scope is walked (or left out)
+            // as such, which needs no mention here.
+            if self.inventory.scope().filesystem().is_none() {
+                self.diagnose(Code::NestedRoot, path, None);
+            }
+            return;
+        }
         if let Some(exclude) = self.inventory.scope_mut().exclude_mut(key) {
             exclude.reached = true;
             self.diagnose(Code::Excluded, path, None);
-            return;
-        }
-        if self.root_dirs.contains(&key) {
-            self.diagnose(Code::NestedRoot, path, None);
             return;
         }
         if self.visited.contains(&key) {

@@ -159,6 +159,8 @@ pub struct Progress {
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub bytes_read: u64,
+    /// Cached hints used instead of reading: a file's fingerprint and its
+    /// confirmation digest count once each.
     pub cache_hits: u64,
 }
 
@@ -309,7 +311,9 @@ pub enum Equality {
     /// Equal checksums under a collision-resistant algorithm; not read.
     Csum,
     /// Equal checksums under a weak algorithm; not read to confirm, because
-    /// nothing could be retired even if equal.
+    /// every allocation of theirs is pinned (source-only or preallocated
+    /// references, or an incomplete census): nothing could be retired even
+    /// if equal.
     Unconfirmed,
     /// Equal checksums, then read and compared (keyed BLAKE3).
     Confirmed,
@@ -507,7 +511,7 @@ reason_codes! {
     NoDestination => "no_destination", Shared => "shared",
     CacheFile => "cache_file", CacheLocked => "cache_locked",
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
-    CacheLocation => "cache_location",
+    CacheLocation => "cache_location", UnlinkedSubvolume => "unlinked_subvolume",
 }
 
 #[cfg(test)]

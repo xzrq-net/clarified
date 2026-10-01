@@ -67,7 +67,17 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     raise_soft_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE");
     raise_soft_limit(libc::RLIMIT_FSIZE, "RLIMIT_FSIZE");
 
-    let scope = Scope::resolve(&args.paths, &args.exclude).map_err(scope_error)?;
+    let scope = if args.filesystem {
+        let [path] = args.paths.as_slice() else {
+            return Err(Fatal::usage(
+                "--filesystem takes exactly one PATH, naming the filesystem",
+            ));
+        };
+        Scope::resolve_filesystem(path, &args.exclude)
+    } else {
+        Scope::resolve(&args.paths, &args.exclude)
+    };
+    let scope = scope.map_err(scope_error)?;
     let fs = *scope.fs_info();
     let checksum = match fs.csum_type {
         CsumType::Crc32c => "crc32c",
@@ -91,17 +101,35 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mode = scope.mode();
     let probed = mode.capabilities();
     let mut warnings = Vec::new();
-    for root in scope.roots() {
-        if root.readonly_mount() {
-            warnings.push(Notice {
-                reason: ReasonCode::ReadonlyMount,
-                message: format!(
-                    "{} is on a read-only mount: files under it are source only",
-                    events::escape(root.path())
-                ),
-            });
+    let readonly_mount = |path: &[u8], files: &str| Notice {
+        reason: ReasonCode::ReadonlyMount,
+        message: format!(
+            "{} is on a read-only mount: {files} source only",
+            events::escape(path)
+        ),
+    };
+    let (kind, paths) = match scope.filesystem() {
+        Some(filesystem) => {
+            if filesystem.readonly_mount() {
+                warnings.push(readonly_mount(filesystem.path(), "every file is"));
+            }
+            (
+                ScopeKind::Filesystem,
+                vec![EventPath(filesystem.path().to_vec())],
+            )
         }
-    }
+        None => {
+            for root in scope.roots() {
+                if root.readonly_mount() {
+                    warnings.push(readonly_mount(root.path(), "files under it are"));
+                }
+            }
+            let paths = (scope.roots().iter())
+                .map(|r| EventPath(r.path().to_vec()))
+                .collect();
+            (ScopeKind::Paths, paths)
+        }
+    };
     if qgroups_enabled(&fs) {
         warnings.push(Notice {
             reason: ReasonCode::QgroupsEnabled,
@@ -110,9 +138,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 .into(),
         });
     }
-    let paths = (scope.roots().iter())
-        .map(|r| EventPath(r.path().to_vec()))
-        .collect();
     let exclusions = scope.exclusions().map(|p| EventPath(p.to_vec())).collect();
 
     // Taken before scanning: a held lock fails at once instead of after a
@@ -127,7 +152,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     warnings.extend(cache.warning.take());
 
     // The walk needs a directory fd beyond what the scope holds (one per
-    // PATH and --exclude) and its own transient ones.
+    // PATH, or two for --filesystem, and one per --exclude) and its own
+    // transient ones.
     let fd_budget = walk::default_fd_budget();
     if fd_budget <= scope.held_fds() + walk::TRANSIENT_FDS {
         return Err(Fatal::new(format!(
@@ -166,7 +192,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             get_csums,
         },
         scope: events::Scope {
-            kind: ScopeKind::Paths,
+            kind,
             paths,
             exclusions,
         },
@@ -210,75 +236,86 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let scanned = scan::scan_with(scope, fd_budget, options, &hints, &mut observer);
     drop(hints);
     if let Some(fatal) = observer.error {
+        // What the scan established is kept, though it can't be reported.
+        if let Ok(scan) = &scanned {
+            let _ = cache.state.save(scan, &[]);
+        }
         return Err(fatal);
     }
     let scan = scanned.map_err(|error| {
         let scan::ScanError::UnsupportedCsum(csum) = error;
         Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
     })?;
-    stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
-    let interrupted_scan = scan.cancelled || signals::received().is_some();
-    let plan = if interrupted_scan {
-        // Nothing is planned from a partial scan; what it found is reported.
-        plan::Plan::default()
-    } else {
-        plan::plan(&scan.model).map_err(|error| Fatal::new(format!("planning failed: {error}")))?
-    };
-    for diagnostic in report::diagnostics(&scan, &plan) {
-        stream.emit(Event::Diagnostic(diagnostic))?;
-    }
-    for candidate in report::candidates(&scan, &plan) {
-        stream.emit(Event::Candidate(candidate))?;
-    }
-    for unretired in report::unretired(&scan, &plan) {
-        stream.emit(Event::Unretired(unretired))?;
-    }
-    let coverage = if interrupted_scan {
-        events::Completeness::Incomplete {
-            reasons: vec![ReasonCode::Interrupted],
-        }
-    } else {
-        stream.tally.coverage()
-    };
-
+    // Reports, plans and applies. A failure (of output, say) ends the run,
+    // but only once the cache has kept what the run established.
     let mut rejections = Vec::new();
-    let completion = match &lock {
-        _ if interrupted_scan => Completion::Interrupted,
-        None => Completion::Completed,
-        Some(lock) => {
-            #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
-            let mut options = apply::Options::new(&signals::CANCEL);
-            #[cfg(feature = "vm-tests")]
-            let pause = test_hooks::Pause::from_env();
-            #[cfg(feature = "vm-tests")]
-            let hook = |stage| {
-                if let Some(pause) = &pause {
-                    pause.at(stage);
-                }
-            };
-            #[cfg(feature = "vm-tests")]
-            {
-                options.hook = Some(&hook);
-            }
-            // Ends the candidates; the human plan is printed before the work.
-            stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
-            let applied = apply::apply(&scan, &plan, lock, &options);
-            if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
-                stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
-            }
-            for operation in report::operations(&applied, policy, root) {
-                stream.emit(Event::Operation(operation))?;
-            }
-            rejections = applied.rejections;
-            match applied.stopped {
-                Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
-                Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
-                None => Completion::Completed,
-            }
+    let reported = (|rejections: &mut Vec<apply::Rejection>| {
+        stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
+        let interrupted_scan = scan.cancelled || signals::received().is_some();
+        let plan = if interrupted_scan {
+            // Nothing is planned from a partial scan; what it found is reported.
+            plan::Plan::default()
+        } else {
+            plan::plan(&scan.model)
+                .map_err(|error| Fatal::new(format!("planning failed: {error}")))?
+        };
+        for diagnostic in report::diagnostics(&scan, &plan) {
+            stream.emit(Event::Diagnostic(diagnostic))?;
         }
-    };
+        for candidate in report::candidates(&scan, &plan) {
+            stream.emit(Event::Candidate(candidate))?;
+        }
+        for unretired in report::unretired(&scan, &plan) {
+            stream.emit(Event::Unretired(unretired))?;
+        }
+        let coverage = if interrupted_scan {
+            events::Completeness::Incomplete {
+                reasons: vec![ReasonCode::Interrupted],
+            }
+        } else {
+            stream.tally.coverage()
+        };
+
+        let completion = match &lock {
+            _ if interrupted_scan => Completion::Interrupted,
+            None => Completion::Completed,
+            Some(lock) => {
+                #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
+                let mut options = apply::Options::new(&signals::CANCEL);
+                #[cfg(feature = "vm-tests")]
+                let pause = test_hooks::Pause::from_env();
+                #[cfg(feature = "vm-tests")]
+                let hook = |stage| {
+                    if let Some(pause) = &pause {
+                        pause.at(stage);
+                    }
+                };
+                #[cfg(feature = "vm-tests")]
+                {
+                    options.hook = Some(&hook);
+                }
+                // Ends the candidates; the human plan is printed before the work.
+                stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
+                let mut applied = apply::apply(&scan, &plan, lock, &options);
+                *rejections = std::mem::take(&mut applied.rejections);
+                if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
+                    stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
+                }
+                for operation in report::operations(&applied, policy, root) {
+                    stream.emit(Event::Operation(operation))?;
+                }
+                match applied.stopped {
+                    Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
+                    Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
+                    None => Completion::Completed,
+                }
+            }
+        };
+        Ok((coverage, completion))
+    })(&mut rejections);
     // Saved after interruption too: what was established stays established.
     let cache_save = cache.state.save(&scan, &rejections);
+    let (coverage, completion) = reported?;
     // A signal that came too late to stop a group (during verification,
     // while reporting, or while saving the cache) still interrupted the
     // run: verification may be cut short, and the user asked to stop.
@@ -416,6 +453,16 @@ fn scope_error(error: ScopeError) -> Fatal {
         ScopeError::Probe(errno) => {
             Fatal::new(format!("probing privileges failed: {}", strerror(errno)))
         }
+        ScopeError::MountCopy { path: p, errno } => Fatal::new(format!(
+            "{}: cannot make the private copy of its mount that --filesystem walks \
+             (open_tree): {}",
+            path(&p),
+            strerror(errno)
+        )),
+        ScopeError::FilesystemNeedsRoot => Fatal::usage(
+            "--filesystem needs root mode (CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH), \
+             which this process lacks; without it, give the trees to deduplicate as PATHs",
+        ),
     }
 }
 

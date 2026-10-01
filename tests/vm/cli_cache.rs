@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use clarified::cache::{Cache, LoadStatus};
+use clarified::cache::{Cache, LoadStatus, MAX_AGE};
 use clarified::scan::Digest;
 use clarified::sys;
 use serde_json::Value;
@@ -293,6 +293,47 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     let deduped = json(&fs, &["--apply"], 0);
     assert_eq!(deduped.operations()[0]["actions"][0]["outcome"], "ok");
     assert_eq!(physical(&fs, "a"), physical(&fs, "f"));
+}
+
+/// A wrong hint that keeps equal files apart draws no kernel verdict to
+/// contradict it, so it must not last: using a hint never renews it, and 30
+/// days after a run last derived it, it is gone.
+#[test]
+fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
+    let fs = Btrfs::new();
+    let data = random_bytes(207, 256 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    assert_eq!(json(&fs, &[], 0).candidates().len(), 1);
+
+    let mut wrong = cache(&fs);
+    let ib = entry(&wrong, &fs, "b").unwrap();
+    wrong.data.fingerprints[ib].value.fingerprint.digest = Digest([0x55; 32]);
+    let derived_at = wrong.data.fingerprints[ib].last_seen;
+    let _ = wrong.save().unwrap();
+    drop(wrong);
+    for _ in 0..2 {
+        let kept_apart = json(&fs, &["--apply"], 0);
+        assert!(kept_apart.candidates().is_empty());
+        assert_eq!(reads(&kept_apart).0, 0);
+        let used = cache(&fs);
+        let b = used.data.fingerprints[entry(&used, &fs, "b").unwrap()];
+        assert_eq!(b.value.fingerprint.digest, Digest([0x55; 32]));
+        assert_eq!(b.last_seen, derived_at, "using a hint renews it");
+    }
+
+    // 30 days on (the records made older instead).
+    let mut aged = cache(&fs);
+    for f in &mut aged.data.fingerprints {
+        f.last_seen -= MAX_AGE;
+    }
+    let report = aged.save().unwrap();
+    assert_eq!(report.expired, 2);
+    drop(aged);
+    let rederived = json(&fs, &["--apply"], 0);
+    assert_eq!(rederived.operations()[0]["actions"][0]["outcome"], "ok");
+    assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
 }
 
 /// Removes a bind mount and its directories when dropped.

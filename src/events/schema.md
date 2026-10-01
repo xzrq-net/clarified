@@ -36,6 +36,17 @@ Nested records
 * `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`. Paths are
   resolved paths. Scope describes the arguments at startup; it is not an
   authorization token or a promise that attributes cannot change.
+  `filesystem` (root mode only) has exactly one path, the one naming the
+  filesystem. Every other path of such a run (subvolume locations, files,
+  diagnostics) is relative to the filesystem's top-level subvolume and
+  written `fs:/a/b` (`fs:/` is the top level's root directory), since the
+  subvolumes needn't be mounted anywhere. `fs:subvolid=N` names subvolume
+  `N` when its location is unknown (diagnostics only). Paths of `paths`
+  runs are absolute, so neither form can be mistaken for one. Subvolumes
+  left out of a `filesystem` scope get a diagnostic: `pending_deletion`
+  (deleted, waiting for the cleaner), `excluded`, or `unlinked_subvolume`
+  (location unknown, so whether an exclusion covers it is unknown; a
+  warning).
 * `subvolume`: one per subvolume the walk entered, as it is entered (ids are
   unique within a run): `id`, `location` (a path object: where the walk
   entered it), `access`. Access has `role: source_and_destination`, or
@@ -63,11 +74,15 @@ Nested records
   (exactly the `already_shared` sets), `csum` (equal checksums under a
   collision-resistant algorithm, not read), `confirmed` (read and
   compared), `unconfirmed` (equal checksums under a weak algorithm, not
-  read: a plan of these copies, taken as equal, could retire nothing, so
-  reading them would gain nothing), or `size_only` (same size and owner,
+  read: every allocation of these copies is pinned by a source-only or
+  preallocated reference or an incomplete census, so nothing could be
+  retired even if they are equal), or `size_only` (same size and owner,
   contents never compared: no file of the set may be a destination; only
-  with `no_destination` or `shared`, and no allocation). Data that is not
-  even the same size as another candidate's is never listed.
+  with `no_destination` or `shared`, and no allocation). `csum` occurs
+  only when `filesystem.checksum` is sha256 or blake2b, `confirmed` and
+  `unconfirmed` only when it is crc32c or xxhash64; the same holds for
+  candidate `evidence`. Data that is not even the same size as another
+  candidate's is never listed.
   `bytes` is the allocation size (`basis: allocation`, equal to
   `allocation.disk_num_bytes`), else logical bytes (`basis: logical`): the
   file's data, or for a set all copies but one (for `size_only`, what
@@ -87,8 +102,9 @@ Nested records
   nullable `location` and `reason` (`cache_untrusted`, `cache_locked`,
   `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`,
   `io_error`, `error`), detailed by a warning. Unavailable means the run
-  neither uses nor writes it. `progress.cache_hits` counts files whose
-  cached fingerprint or confirmation digest was used instead of reading.
+  neither uses nor writes it. `progress.cache_hits` counts cached
+  hints used instead of reading: a file's fingerprint and its
+  confirmation digest count once each.
 * `sampling`: `status: disabled`; or `status: enabled` with `policy`, `modulus`
   (M, positive), `bucket_limit` (positive), `pinned`. The policy name versions
   the algorithm; it never exposes a private hashing key.
