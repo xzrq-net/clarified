@@ -660,8 +660,9 @@ retirement, P5 (plan → simulate → plan is empty) and the rules.
     reported, never what is admitted. INODE_REF chains are used only for the
     `fs:/…` display paths.
   - **Fixed mount flags.** The copy's flags are set at creation, so a later
-    `remount,bind,ro` of PATH's mount isn't seen. A subvolume mounted read-only
-    elsewhere is still a destination, as part of the grant.
+    `remount,bind,ro` of PATH's mount isn't seen. A subvolume (or subtree)
+    mounted read-only elsewhere is source-only (`readonly_mount_elsewhere`,
+    see Walk) unless `--modify-readonly` is given.
   - **Concurrent renames.** Reach-time semantics are not a guarantee against
     them. A directory read through a held fd can have entries moved into it
     from inside an excluded directory, the same as in path scope. Only someone
