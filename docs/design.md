@@ -380,6 +380,16 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
   sparseness is already equal within a class. The kernel compare that follows
   then mostly hits the page cache.
 - sha256 and blake2b filesystems skip confirmation.
+- The confirm key lives in the 0600 cache, so confirm digests can be reused
+  across runs while the content marker is unchanged.
+- **Census before confirm.** The scan runs survey → fingerprint → nominate →
+  provisional plan (which takes the census once per allocation) → confirm →
+  final model. A class is left unread only if every one of its allocations is
+  pinned in a way no choice of sources can change: a source-only or
+  preallocated reference, or an incomplete census. Such classes are reported
+  as unretired with `equality: unconfirmed`. Skipping any class the provisional
+  plan didn't act on would be wrong: a crafted case showed it can permanently
+  hide a real retirement.
 - Report-only output marks unconfirmed candidates as such, if any remain.
 
 ### Plan
@@ -568,11 +578,15 @@ skipped retry.
   - whole-file block hash sequence digest;
   - sampled block hashes, with the sampling policy that produced them (entries
     sampled more coarsely than the current run needs are refreshed).
+- **Hints.** A fingerprint (and its confirm digest) is used only when
+  identity, content marker and nodatasum all match. The file is still reopened
+  and its marker re-checked after the layout read.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every
   block pairing inside that window at that alignment, including equal
   sub-ranges (needed for convergence), and only while both markers are
-  unchanged.
+  unchanged. A rejection also drops both files' cached hints, so a poisoned or
+  stale hint is corrected on the next run.
 - **Format** (`src/cache/format.rs` is the byte-level contract).
   - Explicit little-endian fields and versioned sections, with a BLAKE3 trailer
     that catches corruption, not tampering; the trust check covers tampering.
@@ -587,7 +601,11 @@ skipped retry.
     overwritten, so a newer tool's pinned policy survives an older one.
   - M4 sections (pinned sampling policy, sampled hashes) require a version bump
     with an explicit migration from v1.
-- **Expiry.** Entries not seen for 30 days are dropped on save.
+- **Expiry.** Entries not re-established by a run for 30 days are dropped on
+  save. Loading an entry doesn't refresh it.
+- **Own files.** The cache's files (and its lock) take neither role, but only
+  when this run holds the cache. Under `--no-cache`, or when another run holds
+  the lock, they can't be identified reliably. Deduping them is content-safe.
 
 ## CLI
 
