@@ -214,6 +214,7 @@ mod tests {
     fn empty() -> Data {
         Data {
             confirm_key: ConfirmKey([7; 32]),
+            sampling: None,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
         }

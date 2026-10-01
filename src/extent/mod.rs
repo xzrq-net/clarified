@@ -188,6 +188,50 @@ impl Candidate {
     pub fn len_bytes(&self) -> u64 {
         self.len
     }
+
+    /// The same class without the members `keep` rejects; `None` if fewer
+    /// than two remain. Any subset of an equality class is one, so this
+    /// confers nothing a [`Candidate`] didn't already claim.
+    pub fn retain(&self, mut keep: impl FnMut(FilePos) -> bool) -> Option<Candidate> {
+        let all = self.member_count();
+        let members: Vec<FilePos> = self.members().filter(|&m| keep(m)).collect();
+        match members.len() as u64 {
+            0 | 1 => None,
+            n if n == all => Some(self.clone()),
+            _ => Some(Candidate {
+                members: Members::Explicit(members),
+                len: self.len,
+            }),
+        }
+    }
+
+    /// The class over bytes `[start, start + len)` of every member's range.
+    /// Sub-ranges of equal ranges are equal; the shape stays one the planner
+    /// accepts (`EqualRun`): `start` must be a multiple of `block_size`, and
+    /// `len` too unless the slice ends where the class does. `None` if the
+    /// slice is empty, out of range or misaligned.
+    pub fn slice(&self, start: u64, len: u64, block_size: u64) -> Option<Candidate> {
+        let end = start.checked_add(len)?;
+        let aligned = |n: u64| block_size.is_power_of_two() && n.is_multiple_of(block_size);
+        if len == 0 || end > self.len || !aligned(start) || !(aligned(len) || end == self.len) {
+            return None;
+        }
+        let shift = |p: FilePos| FilePos {
+            offset: p.offset + start,
+            ..p
+        };
+        let members = match &self.members {
+            Members::Explicit(members) => {
+                Members::Explicit(members.iter().map(|&m| shift(m)).collect())
+            }
+            &Members::Tiles { first, step, count } => Members::Tiles {
+                first: shift(first),
+                step,
+                count,
+            },
+        };
+        Some(Candidate { members, len })
+    }
 }
 
 /// A completed maximal witness, before equality closure and periodic tiling.

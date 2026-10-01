@@ -297,7 +297,9 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
 
 /// A wrong hint that keeps equal files apart draws no kernel verdict to
 /// contradict it, so it must not last: using a hint never renews it, and 30
-/// days after a run last derived it, it is gone.
+/// days after a run last derived it, it is gone. (Whole files only: partial
+/// matching streams the files' block hashes anyway, so it finds them equal
+/// whatever their whole-file hints say.)
 #[test]
 fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
     let fs = Btrfs::new();
@@ -305,7 +307,7 @@ fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
-    assert_eq!(json(&fs, &[], 0).candidates().len(), 1);
+    assert_eq!(json(&fs, &["--whole-files"], 0).candidates().len(), 1);
 
     let mut wrong = cache(&fs);
     let ib = entry(&wrong, &fs, "b").unwrap();
@@ -314,7 +316,7 @@ fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
     let _ = wrong.save().unwrap();
     drop(wrong);
     for _ in 0..2 {
-        let kept_apart = json(&fs, &["--apply"], 0);
+        let kept_apart = json(&fs, &["--apply", "--whole-files"], 0);
         assert!(kept_apart.candidates().is_empty());
         assert_eq!(reads(&kept_apart).0, 0);
         let used = cache(&fs);
@@ -331,7 +333,7 @@ fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
     let report = aged.save().unwrap();
     assert_eq!(report.expired, 2);
     drop(aged);
-    let rederived = json(&fs, &["--apply"], 0);
+    let rederived = json(&fs, &["--apply", "--whole-files"], 0);
     assert_eq!(rederived.operations()[0]["actions"][0]["outcome"], "ok");
     assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
 }

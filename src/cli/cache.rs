@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clarified::apply::Rejection;
 use clarified::cache::{self, Cache, Error, Invalid, LoadStatus, Observed};
 use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
+use clarified::extent::SamplingPolicy;
 use clarified::lock::LockError;
 use clarified::scan::{self, Scan};
 use clarified::sys::FsInfo;
@@ -111,7 +112,9 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
 fn invalid_reason(invalid: &Invalid) -> ReasonCode {
     match invalid {
         Invalid::WrongMagic | Invalid::Filesystem => ReasonCode::CacheForeign,
-        Invalid::Version(_) | Invalid::Section { .. } => ReasonCode::CacheVersion,
+        Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. } => {
+            ReasonCode::CacheVersion
+        }
         Invalid::TooLarge => ReasonCode::CacheTooLarge,
         Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
     }
@@ -131,6 +134,22 @@ fn error_reason(error: &Error) -> ReasonCode {
 }
 
 impl State {
+    /// The sampling policy the cache pins, if it is in use and pins one.
+    pub fn pinned_sampling(&self) -> Option<SamplingPolicy> {
+        match self {
+            State::Ready(cache) => cache.data.sampling,
+            _ => None,
+        }
+    }
+
+    /// Pins `policy`, if the cache is in use and pins none yet; saved with
+    /// the run's other findings.
+    pub fn pin_sampling(&mut self, policy: SamplingPolicy) {
+        if let State::Ready(cache) = self {
+            cache.data.sampling.get_or_insert(policy);
+        }
+    }
+
     /// What the scan may use: the cache's own files to leave alone, and
     /// (if ready) its hints.
     pub fn hints(&self) -> scan::Cached {

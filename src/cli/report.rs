@@ -10,9 +10,11 @@ use clarified::apply::{
 use clarified::events::{
     Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
     Completeness, Completion, Diagnostic, DiagnosticKind, Equality, Estimate, Event, EventPath,
-    Evidence, File, FileRange, Identity, Interruption, ObservedBytes, Operation, Outcome, Phase,
-    Progress, ReasonCode, Retirement, RunFinished, Severity, Subvolume, Totals, Unretired,
+    Evidence, File, FileRange, Identity, Intent, Interruption, Mode, ObservedBytes, Operation,
+    Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary, Severity,
+    Subvolume, Totals, Unretired,
 };
+use clarified::extent;
 use clarified::plan::{self, Obstacle, Plan, Shortfall};
 use clarified::scan::{self, AllocIdentity, CensusGap, Scan};
 use clarified::sys::Errno;
@@ -32,6 +34,10 @@ pub fn diagnostics(scan: &Scan, plan: &Plan) -> Vec<Diagnostic> {
     }
     for d in &scan.diagnostics {
         out.push(scan_diagnostic(scan, d));
+    }
+    if let Some(report) = &scan.sampling {
+        let block = scan.inventory.scope().fs_info().sectorsize;
+        out.extend(sampling_diagnostics(report, block));
     }
     for d in &plan.diagnostics {
         out.push(plan_diagnostic(scan, d));
@@ -312,6 +318,124 @@ fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {
     }
 }
 
+/// Partial matching's coverage losses (warnings, so coverage is
+/// incomplete) and failure. Sampling itself is no loss: coverage is
+/// relative to the declared policy. Neither is the matcher's selection and
+/// closure uncertainty, a property of the declared algorithm (which seeds
+/// it extends, which classes it closes) that ordinary repeated content, and
+/// random collisions of a weak checksum, trigger: that is an info notice
+/// with its loss bound, not silence (human output shows it if verbose).
+fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagnostic> {
+    let notice = |reason, severity, count: u128, message: String| Diagnostic {
+        reason,
+        severity,
+        kind: DiagnosticKind::Notice,
+        count: u64::try_from(count).unwrap_or(u64::MAX).max(1),
+        file: None,
+        errno: None,
+        message,
+    };
+    let mut out = Vec::new();
+    if let Some(problem) = &report.failed {
+        out.push(notice(
+            ReasonCode::Error,
+            Severity::Warning,
+            1,
+            format!("partial matching failed (a bug): {problem}; only whole files were matched"),
+        ));
+    }
+    let Some(c) = &report.counts else {
+        return out;
+    };
+    let missed = "partial matches only they would have found are missed";
+    if c.capacity_dropped_occurrences != 0 {
+        out.push(notice(
+            ReasonCode::MemoryLimit,
+            Severity::Warning,
+            c.capacity_dropped_occurrences,
+            format!(
+                "partial matching: {} sampled blocks not indexed: the index is full \
+                 ({} entries fit this machine's memory budget); {missed}. The sampling \
+                 rate (1 in {}) is pinned for this filesystem in the cache: delete the \
+                 cache file to choose it again for this memory",
+                c.capacity_dropped_occurrences,
+                report.options.max_entries,
+                report.options.policy.modulus()
+            ),
+        ));
+    }
+    let hot = c.bucket_dropped_occurrences + c.file_dropped_occurrences;
+    if hot != 0 {
+        out.push(notice(
+            ReasonCode::BucketCapped,
+            Severity::Warning,
+            hot,
+            format!(
+                "partial matching: {hot} sampled blocks of very common content not indexed \
+                 (more than {} places share it, or more than {} in one file); {missed}",
+                extent::BUCKET_CAP,
+                extent::PER_FILE_CAP
+            ),
+        ));
+    }
+    if report.uncertain_files != 0 {
+        let bound = report.uncertain_blocks.saturating_mul(u128::from(block));
+        out.push(notice(
+            ReasonCode::UncertainMatches,
+            Severity::Info,
+            u128::from(report.uncertain_files),
+            format!(
+                "partial matching: matches among {} files may be incomplete (candidate \
+                 matches diverged, or the same data recurs at conflicting offsets); at most \
+                 {bound} bytes of their data are affected",
+                report.uncertain_files
+            ),
+        ));
+    }
+    if c.budget_skipped_seed_pairs != 0 {
+        out.push(notice(
+            ReasonCode::WorkLimit,
+            Severity::Warning,
+            c.budget_skipped_seed_pairs,
+            format!(
+                "partial matching: {} candidate matches not compared: the work limit \
+                 on block lookups was reached",
+                c.budget_skipped_seed_pairs,
+            ),
+        ));
+    }
+    out
+}
+
+/// What partial matching did, for `run_finished`; `enabled` if
+/// `run_started` said it would run.
+pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
+    let Some(report) = &scan.sampling else {
+        return if enabled {
+            SamplingSummary::Stopped
+        } else {
+            SamplingSummary::Disabled
+        };
+    };
+    let Some(c) = report.counts.as_ref().filter(|_| !scan.cancelled) else {
+        return SamplingSummary::Stopped;
+    };
+    let block = u128::from(scan.inventory.scope().fs_info().sectorsize);
+    let narrow = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+    SamplingSummary::Completed {
+        files: report.files,
+        mirrors: report.mirrors,
+        indexed: narrow(c.indexed_occurrences),
+        classes: report.classes,
+        confirmed: report.runs,
+        bucket_dropped: narrow(c.bucket_dropped_occurrences + c.file_dropped_occurrences),
+        memory_dropped: narrow(c.capacity_dropped_occurrences),
+        work_skipped: narrow(c.budget_skipped_seed_pairs),
+        uncertain_bytes: narrow(report.uncertain_blocks.saturating_mul(block)),
+        bytes_read: scan.stats.extent_bytes_read,
+    }
+}
+
 /// A subvolume as the walk entered it. Read-only mounts are per PATH, not
 /// per subvolume, so they are notices in `run_started` instead.
 pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
@@ -341,7 +465,8 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
         bytes_scanned: stats.considered_bytes,
         bytes_read: stats
             .fingerprint_bytes_read
-            .saturating_add(stats.confirm_bytes_read),
+            .saturating_add(stats.confirm_bytes_read)
+            .saturating_add(stats.extent_bytes_read),
         cache_hits: stats
             .fingerprint_cache_hits
             .saturating_add(stats.confirm_cache_hits),
@@ -498,11 +623,13 @@ pub fn candidates(scan: &Scan, plan: &Plan) -> Vec<Candidate> {
                         file: model_file(scan, a.src),
                         offset: a.src_offset,
                         length: a.len,
+                        size: scan.model.files[a.src.0].size,
                     },
                     destination: FileRange {
                         file: model_file(scan, a.dst),
                         offset: a.dst_offset,
                         length: a.len,
+                        size: scan.model.files[a.dst.0].size,
                     },
                     evidence,
                 })
@@ -732,6 +859,9 @@ pub fn fatal_stop(errno: Errno) -> Diagnostic {
 /// Running totals over the emitted stream, for `run_finished`.
 #[derive(Default)]
 pub struct Tally {
+    /// From `run_started`: an apply run, in root mode.
+    apply: bool,
+    root: bool,
     reason_counts: BTreeMap<ReasonCode, u64>,
     coverage: BTreeSet<ReasonCode>,
     candidate_bytes: u64,
@@ -787,10 +917,11 @@ impl Tally {
                 self.pending_bytes += op.retirement.pending_bytes;
             }
             Event::Unretired(u) => *self.reason_counts.entry(u.reason).or_default() += 1,
-            Event::RunStarted(_)
-            | Event::Progress(_)
-            | Event::Subvolume(_)
-            | Event::RunFinished(_) => {}
+            Event::RunStarted(start) => {
+                self.apply = start.intent == Intent::Apply;
+                self.root = start.mode == Mode::Root;
+            }
+            Event::Progress(_) | Event::Subvolume(_) | Event::RunFinished(_) => {}
         }
     }
 
@@ -802,13 +933,13 @@ impl Tally {
 
     pub fn finish(
         &self,
-        apply: bool,
-        root: bool,
         coverage: Completeness,
         completion: Completion,
         signal: Option<u64>,
         cache: CacheSave,
+        sampling: SamplingSummary,
     ) -> RunFinished {
+        let (apply, root) = (self.apply, self.root);
         let retired_bytes = if !apply {
             ObservedBytes::NotApplicable {
                 reason: ReasonCode::ReportOnly,
@@ -870,6 +1001,7 @@ impl Tally {
             reason_counts: self.reason_counts.clone(),
             interruption,
             cache,
+            sampling,
         }
     }
 }
@@ -941,6 +1073,7 @@ mod tests {
             },
             offset: 0,
             length: LEN,
+            size: LEN,
         };
         let (allocations, predicted) = if root {
             (
@@ -1025,12 +1158,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
         }
         let finished = tally.finish(
-            true,
-            root,
             Completeness::Complete,
             completion,
             Some(2),
             CacheSave::Unused,
+            SamplingSummary::Disabled,
         );
         (jsonl.emit(&Event::RunFinished(finished.clone())))
             .unwrap_or_else(|e| panic!("{e}: {finished:?}"));

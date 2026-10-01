@@ -30,7 +30,7 @@ impl TryFrom<PolicyValue> for SamplingPolicy {
     type Error = InvalidInput;
 
     fn try_from(value: PolicyValue) -> Result<Self, Self::Error> {
-        if value.version != 4 {
+        if value.version != SamplingPolicy::VERSION {
             return Err(InvalidInput("unknown sampling policy version"));
         }
         Self::new(value.modulus)
@@ -40,13 +40,18 @@ impl TryFrom<PolicyValue> for SamplingPolicy {
 impl From<SamplingPolicy> for PolicyValue {
     fn from(value: SamplingPolicy) -> Self {
         Self {
-            version: 4,
+            version: SamplingPolicy::VERSION,
             modulus: value.modulus,
         }
     }
 }
 
 impl SamplingPolicy {
+    /// The algorithm version this build implements (the only one it accepts).
+    /// Persisted with the modulus; a pinned policy of another version is not
+    /// this algorithm, whatever its modulus.
+    pub const VERSION: u32 = 4;
+
     /// Powers of two give an exact 1/M selection fraction in the uniform
     /// sample-hash model, without modulo bias. M=1 selects every data hash.
     pub fn new(modulus: u64) -> Result<Self, InvalidInput> {

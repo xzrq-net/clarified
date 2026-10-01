@@ -15,3 +15,5 @@ holding per-file state beyond the sample index. Within-file dedupe included.
 End-to-end VM scenarios: VM-image-like files sharing large ranges at
 different offsets, appended logs, bookend extents, within-file duplicates,
 compressed vs uncompressed partial matches, crafted hot buckets.
+
+Closed: Extent-level nomination integrated (src/scan/partial.rs), cache v2 pinned policy, --min-size/--whole-files, pair-grouped plan output.

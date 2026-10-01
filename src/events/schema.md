@@ -5,7 +5,10 @@ Version 2 moved subvolumes out of `run_started` into `subvolume` records
 (so the status comes before the scan) and added `unretired` records.
 Version 3 added `unretired.equality`, so that `unretired` also describes
 copies whose equality was not established (not read to confirm, or never
-compared), and `run_finished.cache`.
+compared), and `run_finished.cache`. Partial (extent-level) matching then
+added, within version 3: `sampling.per_file_limit` and
+`sampling.index_entries`, range `size`, `run_finished.sampling`, and the
+`work_limit` and `uncertain_matches` reasons.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -24,7 +27,7 @@ The eight records, in serialization order:
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
 | `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `files`, `blocker` |
 | `operation` | `group_id`, `actions`, `retirement` |
-| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption`, `cache` |
+| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
 
 Nested records
 --------------
@@ -94,9 +97,15 @@ Nested records
 * A path object has exactly one key: `path` for valid UTF-8, otherwise
   `path_b64` (standard RFC 4648 base64, with padding). Decode it to Unix bytes.
   A file has `identity` (or null) and the same path key, flattened. An identity
-  has `subvolume`, `inode`, `generation`. A range has `file`, `offset`, `length`.
+  has `subvolume`, `inode`, `generation`. A range has `file`, `offset`,
+  `length`, and `size`, the file's size as scanned (the range ends within it;
+  a range from 0 of that length is the whole file).
 * `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
-  `cross_owner`, `include_nocow`. Unprivileged mode requires whole files.
+  `cross_owner`, `include_nocow`. `whole_files` is false exactly when partial
+  (extent-level) matching runs: root mode without `--whole-files`.
+  Unprivileged mode requires whole files. `min_size` is the shortest maximal
+  equal range partial matching looks for (`--min-size`); 0 with whole files,
+  which have no minimum.
 * `cache`: `status: disabled` (`--no-cache`); `status: ready` with
   `location` (the cache file) and `entries` (records loaded; 0 for a new or
   a corrupt one, which a warning names); or `status: unavailable` with
@@ -106,9 +115,16 @@ Nested records
   neither uses nor writes it. `progress.cache_hits` counts cached
   hints used instead of reading: a file's fingerprint and its
   confirmation digest count once each.
-* `sampling`: `status: disabled`; or `status: enabled` with `policy`, `modulus`
-  (M, positive), `bucket_limit` (positive), `pinned`. The policy name versions
-  the algorithm; it never exposes a private hashing key.
+* `sampling`: `status: disabled` (exactly when `policies.whole_files`); or
+  `status: enabled` with `policy`, `modulus` (M, positive: one block hash in M
+  is indexed), `bucket_limit` and `per_file_limit` (positive: occurrences of
+  one hash indexed in all, and per file), `index_entries` (positive: what
+  this run's memory budget holds) and `pinned`. `pinned` means M came from
+  the cache, where the first run that sampled this filesystem pinned it;
+  otherwise it was chosen now from the memory budget and the filesystem's
+  used space, and is pinned when the cache is saved. A plan converges (a
+  second run plans nothing) only under an unchanged M. The policy name
+  versions the algorithm; it never exposes a private hashing key.
 * `warnings`: notices with `reason`, `message`.
 * `phase`: `walk`, `scan`, `confirm`, `plan`, `apply`, `verify`, `cache`.
   Progress counters are cumulative for the run. Producers rate-limit events;
@@ -149,6 +165,27 @@ Nested records
   the run total even when no work was found.
 * `completion`: `completed`, `fatal_error`, `interrupted`. `interruption` is
   null except for interrupted runs, when it contains a numeric `signal`.
+* `run_finished.sampling`: what partial matching did. `status: disabled`
+  exactly when `run_started.sampling` is; `stopped` when it was enabled but
+  didn't finish (interrupted, or failed: an `error` diagnostic says so), so
+  no partial match was planned; else `completed` with `files` (streamed
+  through the matcher), `mirrors` (files with exactly another's extents,
+  matched through that one), `indexed` (sampled block hashes indexed),
+  `classes` and `confirmed` (classes of equal ranges found; runs confirmed
+  into the plan's model), `bucket_dropped` and `memory_dropped` (sampled
+  blocks not indexed: over a hash's limits, over the memory budget),
+  `work_skipped` (candidate matches not compared: work limit), each of
+  which also has a warning diagnostic (`bucket_capped`, `memory_limit`,
+  `work_limit`) and so makes coverage incomplete; `uncertain_bytes`
+  (written bytes of files whose matches may be incomplete for reasons other
+  than sampling, or were dropped because the file changed: a ceiling, not
+  an estimate) and `bytes_read` (read to hash blocks without a usable
+  stored checksum: compressed or `NODATASUM` data, the partial EOF block).
+  Sampling itself is not a coverage loss: coverage is relative to the
+  declared policy. Nor is the matcher's selection and closure uncertainty
+  (ordinary repeated data, and random collisions of a weak checksum,
+  trigger it): an info notice `uncertain_matches` gives the number of files
+  and the `uncertain_bytes` bound. Human output shows it only if verbose.
 * `run_finished.cache`: `status: unused` exactly when `run_started.cache`
   is not `ready`; otherwise `status: saved` with `entries` (records now in
   the file) and the records dropped before writing, `expired` (unseen for
@@ -223,7 +260,14 @@ Complete/zero/default status lines are omitted. Report-only has no apply results
 The default plan lists the ten groups with the largest prediction, descending,
 with group ID breaking ties. Predictions use allocation bytes in root mode and
 logical bytes in unprivileged mode; unprivileged physical savings are shown as
-unknown. Verbose output lists all groups and every supplied per-file skip.
+unknown. Verbose output lists all groups, every supplied per-file skip, and the
+`uncertain_matches` notice.
+With partial matching (`policies.whole_files` false), groups whose actions
+all redirect one destination file to one source file are listed by that
+pair instead: its data and predicted retirement, then its destination ranges
+and their sources, merged where contiguous (four unless verbose; none when
+the pair is a whole file). The ten pairs with the largest prediction come
+first; groups spanning several pairs follow as groups.
 Skip summaries count `kind: skip` diagnostics; general reason counts may also
 include notices and failures and are not all labelled as skips.
 

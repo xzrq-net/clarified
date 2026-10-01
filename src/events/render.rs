@@ -46,6 +46,8 @@ pub(super) struct Session {
     start: Option<(Intent, Mode)>,
     /// `run_started` reported a usable cache.
     cache_ready: bool,
+    /// `run_started` enabled partial matching (sampling).
+    sampling: bool,
     /// `run_started`'s checksum is collision resistant (`Some(true)`), weak
     /// (`Some(false)`), or unknown: what the evidence for equality can be.
     strong_checksum: Option<bool>,
@@ -129,14 +131,22 @@ impl Session {
             if let Sampling::Enabled {
                 modulus,
                 bucket_limit,
+                per_file_limit,
+                index_entries,
                 ..
             } = start.sampling
             {
                 require(
-                    modulus != 0 && bucket_limit != 0,
+                    modulus != 0 && bucket_limit != 0 && per_file_limit != 0 && index_entries != 0,
                     "sampling parameters must be positive",
                 )?;
             }
+            let sampling = matches!(start.sampling, Sampling::Enabled { .. });
+            require(
+                sampling != start.policies.whole_files,
+                "partial matching (sampling) disagrees with the whole-file policy",
+            )?;
+            self.sampling = sampling;
             self.start = Some((start.intent, start.mode));
             self.cache_ready = matches!(start.cache, Cache::Ready { .. });
             self.strong_checksum = match start.filesystem.checksum.as_str() {
@@ -285,6 +295,11 @@ impl Session {
                         action.source.offset.checked_add(length).is_some()
                             && action.destination.offset.checked_add(length).is_some(),
                         "candidate range overflows u64",
+                    )?;
+                    require(
+                        action.source.offset + length <= action.source.size
+                            && action.destination.offset + length <= action.destination.size,
+                        "candidate range ends past its file's size",
                     )?;
                     require(
                         actions.insert(action.action_id, length).is_none(),
@@ -453,6 +468,10 @@ impl Session {
                 require(
                     self.cache_ready != matches!(finish.cache, CacheSave::Unused),
                     "cache outcome disagrees with run_started",
+                )?;
+                require(
+                    self.sampling != matches!(finish.sampling, SamplingSummary::Disabled),
+                    "partial matching outcome disagrees with run_started",
                 )?;
                 require(
                     totals.candidate_bytes == self.candidate_bytes,

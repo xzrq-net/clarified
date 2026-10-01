@@ -567,3 +567,56 @@ fn malformed_input_and_fatal_errors_deliver_no_candidates() {
         Err(Error::Source("visit"))
     ));
 }
+
+#[test]
+fn retain_and_slice_keep_the_equal_run_shape() {
+    let pos = |file, offset| FilePos {
+        file: FileId(file),
+        offset,
+    };
+    let explicit = Candidate {
+        members: Members::Explicit(vec![pos(0, 0), pos(1, 8), pos(2, 4)]),
+        len: 10,
+    };
+    // Subsets: two or more members, in order; all kept is unchanged.
+    let kept = explicit.retain(|m| m.file != FileId(1)).unwrap();
+    assert_eq!(kept.members().collect::<Vec<_>>(), [pos(0, 0), pos(2, 4)]);
+    assert!(explicit.retain(|m| m.file == FileId(1)).is_none());
+    assert_eq!(explicit.retain(|_| true).unwrap(), explicit);
+    // Slices: aligned starts; unaligned lengths only at the class's end.
+    let tail = explicit.slice(8, 2, BLOCK).unwrap();
+    assert_eq!(tail.len_bytes(), 2);
+    assert_eq!(
+        tail.members().collect::<Vec<_>>(),
+        [pos(0, 8), pos(1, 16), pos(2, 12)]
+    );
+    assert_eq!(explicit.slice(0, 8, BLOCK).unwrap().len_bytes(), 8);
+    for (start, len) in [(0, 0), (2, 4), (0, 6), (8, 4), (12, 1), (u64::MAX, 2)] {
+        assert!(explicit.slice(start, len, BLOCK).is_none(), "{start}+{len}");
+    }
+    // Tiles stay compact when sliced, and become explicit when thinned.
+    let tiles = Candidate {
+        members: Members::Tiles {
+            first: pos(3, 0),
+            step: 8,
+            count: 3,
+        },
+        len: 8,
+    };
+    let sliced = tiles.slice(4, 4, BLOCK).unwrap();
+    assert!(matches!(sliced.members, Members::Tiles { count: 3, .. }));
+    assert_eq!(
+        sliced.members().collect::<Vec<_>>(),
+        [pos(3, 4), pos(3, 12), pos(3, 20)]
+    );
+    let thinned = tiles.retain(|m| m.offset != 8).unwrap();
+    assert_eq!(
+        thinned.members().collect::<Vec<_>>(),
+        [pos(3, 0), pos(3, 16)]
+    );
+    // Neither is a way around confirmation.
+    let confirmed = confirm(thinned, |_, _| Ok::<_, ()>([0; 32]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.into_equal_run().members.len(), 2);
+}

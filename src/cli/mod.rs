@@ -4,6 +4,7 @@
 pub mod args;
 mod cache;
 mod report;
+mod sampling;
 mod signals;
 #[cfg(feature = "vm-tests")]
 mod test_hooks;
@@ -17,6 +18,7 @@ use clarified::events::{
     self, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions, Intent,
     Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
 };
+use clarified::extent;
 use clarified::lock::{LockError, RunLock};
 use clarified::plan;
 use clarified::scan;
@@ -153,6 +155,38 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mut cache = cache::open(args.no_cache, &fs);
     warnings.extend(cache.warning.take());
 
+    // Partial matching (root only): its minimum size, and the sampling
+    // policy pinned in the cache or chosen now (and pinned if the cache is
+    // in use).
+    let sector = u64::from(fs.sectorsize);
+    let min_size = args.min_size.unwrap_or(args::DEFAULT_MIN_SIZE);
+    if !min_size.is_multiple_of(sector) {
+        return Err(Fatal::usage(format!(
+            "--min-size {min_size}: must be a multiple of the filesystem's block size \
+             ({sector} bytes)"
+        )));
+    }
+    let root = mode.is_root();
+    let sampling = if root && !args.whole_files {
+        match sampling::choose(cache.state.pinned_sampling(), scope.fs_fd(), fs.sectorsize) {
+            Ok(chosen) => {
+                if !chosen.pinned {
+                    cache.state.pin_sampling(chosen.policy);
+                }
+                Some(chosen)
+            }
+            Err(message) => {
+                warnings.push(Notice {
+                    reason: ReasonCode::MemoryLimit,
+                    message: format!("partial matching disabled: {message}"),
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // The walk needs a directory fd beyond what the scope holds (one per
     // PATH, or two for --filesystem, and one per --exclude) and its own
     // transient ones.
@@ -173,7 +207,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         include_nocow: args.include_nocow,
         modify_readonly: args.modify_readonly,
     };
-    let root = mode.is_root();
     let started = RunStarted {
         schema_version: events::SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -199,16 +232,25 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             exclusions,
         },
         policies: Policies {
-            // Extent-level matching arrives in M4; until then every match
-            // is a whole file, with no minimum size.
-            whole_files: true,
-            min_size: 0,
+            // Whole files have no minimum size.
+            whole_files: sampling.is_none(),
+            min_size: if sampling.is_some() { min_size } else { 0 },
             modify_readonly: args.modify_readonly,
             cross_owner: args.cross_owner,
             include_nocow: args.include_nocow,
         },
         cache: cache.status.clone(),
-        sampling: Sampling::Disabled,
+        sampling: match sampling {
+            None => Sampling::Disabled,
+            Some(chosen) => Sampling::Enabled {
+                policy: format!("extent-v{}", extent::SamplingPolicy::VERSION),
+                modulus: chosen.policy.modulus(),
+                bucket_limit: extent::BUCKET_CAP as u64,
+                per_file_limit: extent::PER_FILE_CAP as u64,
+                index_entries: chosen.max_entries as u64,
+                pinned: chosen.pinned,
+            },
+        },
         warnings,
     };
     let mut stream = Stream {
@@ -220,6 +262,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let options = scan::Options {
         policy,
         cross_owner: args.cross_owner,
+        extent: sampling.map(|chosen| scan::ExtentOptions {
+            min_size,
+            policy: chosen.policy,
+            max_entries: chosen.max_entries,
+        }),
         ..scan::Options::default()
     };
     #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
@@ -244,9 +291,17 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         }
         return Err(fatal);
     }
-    let scan = scanned.map_err(|error| {
-        let scan::ScanError::UnsupportedCsum(csum) = error;
-        Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
+    let scan = scanned.map_err(|error| match error {
+        scan::ScanError::UnsupportedCsum(csum) => {
+            Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
+        }
+        scan::ScanError::MinSize {
+            min_size,
+            sector_size,
+        } => Fatal::usage(format!(
+            "--min-size {min_size}: must be a multiple of the filesystem's block size \
+             ({sector_size} bytes)"
+        )),
     })?;
     // Reports, plans and applies. A failure (of output, say) ends the run,
     // but only once the cache has kept what the run established.
@@ -326,12 +381,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         (completion, _) => completion,
     };
     let finished = (stream.tally).finish(
-        args.apply,
-        root,
         coverage,
         completion,
         signals::received(),
         cache_save,
+        report::sampling(&scan, sampling.is_some()),
     );
     let code = finished.exit_code();
     stream.emit(Event::RunFinished(finished))?;

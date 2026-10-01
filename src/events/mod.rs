@@ -143,6 +143,12 @@ pub enum Sampling {
         policy: String,
         modulus: u64,
         bucket_limit: u64,
+        /// Occurrences of one hash indexed per file.
+        per_file_limit: u64,
+        /// Index entries this run's memory budget holds.
+        index_entries: u64,
+        /// Taken from the cache, where an earlier run pinned it (else chosen
+        /// now, and pinned if the cache is in use).
         pinned: bool,
     },
 }
@@ -223,6 +229,8 @@ pub struct FileRange {
     pub file: File,
     pub offset: u64,
     pub length: u64,
+    /// The file's size as scanned: a range from 0 this long is the whole file.
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -388,6 +396,44 @@ pub struct RunFinished {
     pub interruption: Option<Interruption>,
     /// What became of the cache this run (`run_started` said how it began).
     pub cache: CacheSave,
+    /// What partial (extent-level) matching did.
+    pub sampling: SamplingSummary,
+}
+
+/// What partial (extent-level) matching did in a run.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SamplingSummary {
+    /// Not enabled (`run_started.sampling` is `disabled`).
+    Disabled,
+    /// Enabled, but it didn't finish: the run was interrupted, or the
+    /// matcher failed (an `error` diagnostic says so). No partial matches.
+    Stopped,
+    Completed {
+        /// Files streamed through the matcher.
+        files: u64,
+        /// Files with exactly another's extents (a snapshot's unchanged
+        /// copy, a reflink), matched through that one.
+        mirrors: u64,
+        /// Sampled block hashes indexed.
+        indexed: u64,
+        /// Classes of equal ranges found, and runs confirmed into the
+        /// planner's model.
+        classes: u64,
+        confirmed: u64,
+        /// Sampled blocks not indexed: over a hot bucket's or a file's
+        /// limit, and over the memory limit. Seed pairs not extended: over
+        /// the work limit. Each has a warning diagnostic.
+        bucket_dropped: u64,
+        memory_dropped: u64,
+        work_skipped: u64,
+        /// Written bytes of files whose matches may be incomplete beyond
+        /// sampling (candidates diverged, alignments conflicted) or whose
+        /// matches were dropped (changed or unreadable meanwhile).
+        uncertain_bytes: u64,
+        /// Bytes read to hash blocks without a usable stored checksum.
+        bytes_read: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -512,7 +558,8 @@ reason_codes! {
     CacheFile => "cache_file", CacheLocked => "cache_locked",
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
-    UnknownOwner => "unknown_owner",
+    UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
+    UncertainMatches => "uncertain_matches",
 }
 
 #[cfg(test)]

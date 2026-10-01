@@ -156,7 +156,7 @@ pub(super) fn block_hashes(
 /// Room for GET_CSUMS to describe `span` in one call: an entry per extent
 /// and a csum per block, at most the default buffer. (Any size works; a
 /// short one only takes more calls.)
-fn buffer_len(span: &Span, fs: &FsInfo) -> usize {
+pub(super) fn buffer_len(span: &Span, fs: &FsInfo) -> usize {
     let blocks = (span.end - span.start) / u64::from(fs.sectorsize);
     let csums = blocks.saturating_mul(u64::from(fs.csum_size));
     let entries = (span.pieces as u64).saturating_mul(BtrfsIoctlGetCsumsEntry::SIZE as u64);
@@ -176,7 +176,7 @@ pub(super) fn is_nodatasum(fd: BorrowedFd<'_>, block: u64) -> Result<bool, Probl
 }
 
 /// Reads blocks, a chunk at a time, for hashing.
-struct Reader<'fd, 'a> {
+pub(super) struct Reader<'fd, 'a> {
     fd: BorrowedFd<'fd>,
     size: u64,
     buf: Vec<u8>,
@@ -186,7 +186,7 @@ struct Reader<'fd, 'a> {
 }
 
 impl<'fd, 'a> Reader<'fd, 'a> {
-    fn new(fd: BorrowedFd<'fd>, size: u64, bytes_read: &'a mut u64) -> Self {
+    pub fn new(fd: BorrowedFd<'fd>, size: u64, bytes_read: &'a mut u64) -> Self {
         Reader {
             fd,
             size,
@@ -198,7 +198,7 @@ impl<'fd, 'a> Reader<'fd, 'a> {
 
     /// The bytes of the block at `offset`, short at EOF. On a miss, reads
     /// ahead up to `ahead` (where blocks may stop needing reads).
-    fn block(&mut self, offset: u64, block: u64, ahead: u64) -> Result<&[u8], Problem> {
+    pub fn block(&mut self, offset: u64, block: u64, ahead: u64) -> Result<&[u8], Problem> {
         let end = (offset + block).min(self.size);
         let buffered = self.start <= offset && end <= self.start + self.buf.len() as u64;
         if !buffered {

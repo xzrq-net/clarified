@@ -20,9 +20,10 @@
 //! when superseded. Refresh keys after save. The cache's
 //! filesystem can differ from the filesystem whose hints it holds.
 //!
-//! Format and upgrade policy are documented in `format.rs`. M4 must bump the
-//! version when adding sampling policy/samples; old readers refuse to save
-//! unknown versions/sections so they cannot silently erase a pinned policy.
+//! Format and upgrade policy are documented in `format.rs`. Version 2 added
+//! the pinned sampling policy ([`Data::sampling`]) and reads version 1 as
+//! "none pinned yet"; old readers refuse to save unknown versions/sections,
+//! so they cannot silently erase a pinned policy.
 
 mod format;
 mod merge;
@@ -32,6 +33,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::apply::Rejection;
+use crate::extent::SamplingPolicy;
 use crate::lock::LockError;
 use crate::scan::{ConfirmKey, Digest, Fingerprint};
 use crate::sys::{Errno, Superblock};
@@ -51,6 +53,10 @@ pub struct Data {
     /// The key of every `FileFingerprint::confirmed` digest. Secret: it is
     /// why the cache must be private. Chosen at random for a new cache.
     pub confirm_key: ConfirmKey,
+    /// The extent matcher's sampling policy, pinned by the first run that
+    /// sampled (docs/design.md "Nominate", P5): later runs reuse it rather
+    /// than choosing again from the memory available then. Never expires.
+    pub sampling: Option<SamplingPolicy>,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
 }
@@ -62,6 +68,7 @@ impl Data {
     pub fn new() -> Data {
         Data {
             confirm_key: ConfirmKey::random(),
+            sampling: None,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
         }
@@ -123,11 +130,14 @@ pub enum Invalid {
     Version(u32),
     /// An unknown section or section revision; never overwrite it.
     Section { kind: u32, version: u32 },
+    /// A pinned sampling policy of another algorithm version (or other
+    /// caps): a newer build's; never overwrite it.
+    Policy { version: u32 },
     /// The file belongs to another filesystem; never overwrite it.
     Filesystem,
     /// Too large to read or write; existing files are preserved.
     TooLarge,
-    /// Recognizable v1 cache, but damaged. Ignored and replaceable on save.
+    /// Recognizable v1/v2 cache, but damaged. Ignored and replaceable on save.
     Corrupt(&'static str),
 }
 
@@ -139,6 +149,10 @@ impl fmt::Display for Invalid {
             Self::Section { kind, version } => {
                 write!(f, "unsupported cache section {kind} version {version}")
             }
+            Self::Policy { version } => write!(
+                f,
+                "cache pins sampling policy version {version}, which this version doesn't implement"
+            ),
             Self::Filesystem => f.write_str("cache belongs to another filesystem"),
             Self::TooLarge => f.write_str("cache exceeds 1 GiB"),
             Self::Corrupt(problem) => write!(f, "corrupt cache: {problem}"),

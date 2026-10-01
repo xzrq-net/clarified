@@ -1,6 +1,6 @@
-//! From a walk to the planner's input, for whole-file dedupe
-//! (docs/design.md "Fingerprint", "Nominate", "Confirm", "Cache", and
-//! "Plan": census input).
+//! From a walk to the planner's input, for whole-file and (root mode)
+//! extent-level dedupe (docs/design.md "Fingerprint", "Nominate",
+//! "Confirm", "Cache", and "Plan": census input).
 //!
 //! [`scan`] runs in passes, opening one file at a time:
 //!
@@ -24,6 +24,12 @@
 //!    exactly like one already fingerprinted, where `Layout::reuse_key`
 //!    allows.
 //! 4. **Nominate** classes: equal compatibility and block hash digest.
+//!    In root mode, unless [`Options::extent`] is `None`, also extent-level
+//!    classes: equal ranges of any files at least `min_size` long, whatever
+//!    their sizes (`partial.rs`). Whole-file classes stay: they are exact
+//!    (no sampling) and have no minimum size; an extent-level class that
+//!    only restates one is dropped, and the planner counts retirement per
+//!    allocation, so equality stated twice is never counted twice.
 //! 5. If the filesystem's csum is weak (crc32c, xxhash64): **plan
 //!    provisionally** on the model of every nominated class (in root mode,
 //!    taking the census of each allocation that could be retired), then
@@ -33,10 +39,12 @@
 //!    census) can't retire anything even if equal, so it is reported as
 //!    that plan explains it ([`Scan::unconfirmed`]), unread.
 //!    Cached confirmation digests of unchanged files are used instead of
-//!    reading.
+//!    reading. (Extent-level classes are always confirmed, under a strong
+//!    csum by their native block hashes: see `partial.rs`.)
 //! 6. **Model**: the (confirmed) classes' members, their extents and
-//!    allocations, in root mode the census of each allocation that could be
-//!    retired, and the cached rejections that still hold.
+//!    allocations, in root mode the census of each allocation that a class
+//!    touches and that could be retired, and the cached rejections that
+//!    still hold.
 //!
 //! Cached hints never establish anything: a fingerprint only nominates, a
 //! weak one is confirmed (by reading, or by a digest under the cache's
@@ -47,6 +55,7 @@ mod confirm;
 mod fingerprint;
 mod layout;
 mod model;
+mod partial;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
@@ -60,6 +69,7 @@ pub use fingerprint::Digest;
 use crate::apply::Rejection;
 use crate::cache::{CacheFile, FileFingerprint};
 use crate::csum::UnsupportedCsumType;
+use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Compat, Role};
 use crate::sys::{self, CsumType, Errno, FsInfo, Stat, Timestamp};
 use crate::walk::{self, Event, Identity, Inventory, Reopen, Scope, Walk};
@@ -72,10 +82,57 @@ pub struct Options {
     pub policy: walk::Policy,
     /// `--cross-owner`: files of different owners may share data.
     pub cross_owner: bool,
+    /// Extent-level matching (root mode only; ignored otherwise). `None`:
+    /// whole files only (`--whole-files`).
+    pub extent: Option<ExtentOptions>,
     /// Test hook, called at each [`Stage`] of each file.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
     pub hook: Option<fn(Stage, &Inventory, walk::FileId)>,
+}
+
+/// How extent-level matching runs (docs/design.md "Nominate").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtentOptions {
+    /// `--min-size`: the shortest maximal match considered, in bytes. A
+    /// positive multiple of the sector size. (Parts of a match may be
+    /// planned in shorter pieces.)
+    pub min_size: u64,
+    /// The sampling policy; pinned in the cache for P5.
+    pub policy: SamplingPolicy,
+    /// Index entries this run may use ([`extent::Options::max_entries`]).
+    pub max_entries: usize,
+}
+
+/// What extent-level matching did ([`Scan::sampling`]).
+#[derive(Clone, Debug)]
+pub struct SamplingReport {
+    pub options: ExtentOptions,
+    /// Files streamed through the matcher.
+    pub files: u64,
+    /// Files with exactly another's extents, matched through that one.
+    pub mirrors: u64,
+    /// The matcher's accounting; `None` if it didn't finish (cancelled, or
+    /// `failed`).
+    pub counts: Option<extent::Counts>,
+    /// Files matched (or mirrors) that were left out later, while matched,
+    /// read again or confirmed (changed, vanished, unreadable; each has a
+    /// diagnostic): their matches were dropped.
+    pub invalidated_files: u64,
+    /// Files whose matches may be incomplete beyond sampling: a bucket's
+    /// members diverged, or equality at conflicting alignments wasn't
+    /// closed (the matcher's selection and closure uncertainty).
+    pub uncertain_files: u64,
+    /// The written blocks of the invalidated and uncertain files (and the
+    /// unobserved rest of a failed stream): a ceiling on what their missed
+    /// or dropped matches could retire, beyond what sampling misses.
+    pub uncertain_blocks: u128,
+    /// The matcher refused its input, which is a bug: no extent-level
+    /// classes this run.
+    pub failed: Option<String>,
+    /// Classes the matcher found, and runs confirmed into the model.
+    pub classes: u64,
+    pub runs: u64,
 }
 
 /// Where the test hook is called.
@@ -112,12 +169,18 @@ pub struct Cached {
 pub struct Scan {
     /// Everything the walk admitted; reopens files for apply.
     pub inventory: Inventory,
-    /// The planner's input. Its files are the members of whole-file classes.
+    /// The planner's input. Its files are the members of its runs: whole-file
+    /// classes and extent-level classes (with mirrors).
     pub model: plan::Model,
     /// Model file `i` is inventory file `files[i]`.
     pub files: Vec<walk::FileId>,
     /// What model allocation `i` is.
     pub allocations: Vec<AllocIdentity>,
+    /// Model file `i`'s content marker, which its runs rest on (apply's
+    /// preflight compares it).
+    pub markers: Vec<ContentMarker>,
+    /// What extent-level matching did, if it ran.
+    pub sampling: Option<SamplingReport>,
     /// How the model's equal runs were established.
     pub evidence: Evidence,
     /// Every file fingerprinted (or whose cached fingerprint was used),
@@ -327,8 +390,20 @@ pub struct Stats {
     /// (a file can count here and in `fingerprint_cache_hits`).
     pub confirm_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
-    /// (referenced by a source-only file or as prealloc).
+    /// (referenced by a source-only file or as prealloc, or touched by no
+    /// class).
     pub census_not_taken: u64,
+    /// Extent-level: files streamed through the matcher.
+    pub extent_files: u64,
+    /// Extent-level: files with exactly another's extents, matched through
+    /// that one instead of streamed.
+    pub extent_mirrors: u64,
+    /// Extent-level: lookup windows fetched (one `GET_CSUMS` call or read
+    /// each).
+    pub extent_windows: u64,
+    /// Extent-level: bytes read to hash blocks without a usable stored csum,
+    /// streaming and looking up.
+    pub extent_bytes_read: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +473,9 @@ impl Code {
 pub enum ScanError {
     /// The filesystem's data csum algorithm isn't one this tool computes.
     UnsupportedCsum(UnsupportedCsumType),
+    /// [`ExtentOptions::min_size`] isn't a positive multiple of the sector
+    /// size.
+    MinSize { min_size: u64, sector_size: u32 },
 }
 
 /// Why one file was left out: a [`Diagnostic::File`] without the file.
@@ -428,10 +506,23 @@ impl From<Errno> for Problem {
 const AMPLIFICATION_LIMIT: u64 = 64;
 const AMPLIFICATION_SLACK: u64 = 64 << 20;
 
+/// Whether reading the data of a file of `size` bytes laid out as `layout`
+/// would cost out of proportion to its disk footprint ([`Code::Amplified`]).
+fn amplified(layout: &Layout, size: u64, block: u64) -> bool {
+    let end = size.next_multiple_of(block);
+    let data = layout.data_bytes(end);
+    let disk = layout.data_disk_bytes(end);
+    data > disk
+        .saturating_mul(AMPLIFICATION_LIMIT)
+        .saturating_add(AMPLIFICATION_SLACK)
+}
+
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
-/// fingerprints, nominates and confirms whole-file classes and models them
-/// for the planner. The scan runs the walk itself, so it sees every file the
-/// walk admits. Reads credentials from the calling thread, like the walk.
+/// fingerprints, nominates and confirms classes of equal content (whole
+/// files, and in root mode with [`Options::extent`] equal ranges) and
+/// models them for the planner. The scan runs the walk itself, so it sees
+/// every file the walk admits. Reads credentials from the calling thread,
+/// like the walk.
 pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, ScanError> {
     scan_with(scope, fd_budget, options, &Cached::default(), &mut Quiet)
 }
@@ -445,13 +536,26 @@ pub fn scan_with(
     cached: &Cached,
     observer: &mut dyn Observer,
 ) -> Result<Scan, ScanError> {
+    // Extent-level matching needs root mode's extent items and census.
+    let extent_options = options.extent.filter(|_| scope.mode().is_root());
+    if let Some(x) = extent_options {
+        let sector_size = scope.fs_info().sectorsize;
+        if x.min_size == 0 || !x.min_size.is_multiple_of(u64::from(sector_size)) {
+            return Err(ScanError::MinSize {
+                min_size: x.min_size,
+                sector_size,
+            });
+        }
+    }
     let mut walk = Walk::reserving(scope, options.policy, fd_budget, &cached.own_files);
     let mut walk_diagnostics = Vec::new();
     let mut stats = Stats::default();
     let mut cancelled = false;
     let mut subvolumes = 0;
-    // Pass 1: candidate sets by (size, owner unless cross-owner).
+    // Pass 1: candidate sets by (size, owner unless cross-owner); for
+    // extent-level matching, every file at least min_size long.
     let mut sets: BTreeMap<(u64, Option<u32>), Vec<Seen>> = BTreeMap::new();
+    let mut long_files: Vec<Seen> = Vec::new();
     loop {
         if observer.cancelled() {
             cancelled = true;
@@ -485,12 +589,16 @@ pub fn scan_with(
         stats.considered_bytes = stats.considered_bytes.saturating_add(stat.size);
         if stat.size != 0 {
             let owner = (!options.cross_owner).then_some(stat.uid);
-            sets.entry((stat.size, owner)).or_default().push(Seen {
+            let seen = Seen {
                 id,
                 role,
                 uid: stat.uid,
                 marker: ContentMarker::of(&stat),
-            });
+            };
+            if extent_options.is_some_and(|x| stat.size >= x.min_size) {
+                long_files.push(seen);
+            }
+            sets.entry((stat.size, owner)).or_default().push(seen);
         }
         observer.progress(Phase::Walk, &stats);
     }
@@ -532,6 +640,7 @@ pub fn scan_with(
         confirmed: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
+        left: HashSet::new(),
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
@@ -553,23 +662,66 @@ pub fn scan_with(
             nominated.extend(scanner.nominate(scanned));
         }
     }
+    // Extent-level nomination, given what whole files already cover.
+    let mut partial = None;
+    let mut sampling = None;
+    if let Some(x) = extent_options
+        && !scanner.cancelled
+    {
+        let mut covered: HashMap<walk::FileId, usize> = HashMap::new();
+        for (i, class) in nominated.iter().enumerate() {
+            covered.extend(class.iter().map(|s| (s.id, i)));
+        }
+        for (j, set) in scanner.unmodelled.iter().enumerate() {
+            covered.extend(set.files.iter().map(|&f| (f, nominated.len() + j)));
+        }
+        let (found, report) = scanner.partial(&long_files, x, &covered);
+        partial = Some(found);
+        sampling = Some(report);
+    }
+    drop(long_files);
 
     // Passes 5 and 6.
     let block = u64::from(fs.sectorsize);
-    let mut builder = model::Builder::new(&inventory, block, nominated.iter().flatten());
+    let layouts = (nominated.iter().flatten())
+        .map(|s| (s.id, &s.layout))
+        .chain((partial.iter()).flat_map(|p| p.files.iter().map(|(&id, f)| (id, &f.layout))));
+    let mut builder = model::Builder::new(&inventory, block, layouts);
     let mut unconfirmed = Unconfirmed::default();
-    let classes = if scanner.cancelled || scanner.confirm_key.is_none() {
-        nominated
+    let (classes, extent_runs) = if scanner.cancelled {
+        (Vec::new(), Vec::new())
+    } else if scanner.confirm_key.is_none() {
+        // A strong csum: whole files are equal by their block hashes;
+        // extent-level classes still go through confirmation.
+        let runs = match (&partial, &mut sampling) {
+            (Some(partial), Some(report)) => scanner.confirm_partial(partial, None, report),
+            _ => Vec::new(),
+        };
+        (nominated, runs)
     } else {
-        let provisional = builder.build(&nominated, &cached.rejections);
-        let (viable, skipped, explained) = triage(provisional, nominated);
+        let provisional = {
+            let extent_runs: Vec<model::Run> = (partial.iter())
+                .flat_map(|p| p.classes.iter().map(|c| p.provisional_run(c)))
+                .collect();
+            let files = model_files(&nominated, partial.as_ref());
+            let mut runs = whole_runs(&nominated);
+            runs.extend(extent_runs);
+            builder.build(&files, &runs, &cached.rejections)
+        };
+        let (viable, skipped, explained) = triage(provisional, nominated, partial.as_mut());
         scanner.stats.unconfirmed_classes = skipped as u64;
         unconfirmed = explained;
         let mut confirmed = Vec::new();
         for class in viable {
             confirmed.extend(scanner.confirm(class));
         }
-        confirmed
+        let runs = match (&partial, &mut sampling) {
+            (Some(partial), Some(report)) => {
+                scanner.confirm_partial(partial, scanner.confirm_key, report)
+            }
+            _ => Vec::new(),
+        };
+        (confirmed, runs)
     };
     let Scanner {
         fingerprints,
@@ -577,14 +729,35 @@ pub fn scan_with(
         confirmed,
         mut diagnostics,
         unmodelled,
+        left,
         stats,
         cancelled,
         ..
     } = scanner;
 
     // A cancelled scan models nothing: its classes are a partial view.
-    let classes = if cancelled { Vec::new() } else { classes };
-    let built = builder.build(&classes, &cached.rejections);
+    let (classes, extent_runs) = if cancelled {
+        (Vec::new(), Vec::new())
+    } else {
+        (classes, extent_runs)
+    };
+    // A file left out at any point (changed, say, while partial matching
+    // read it after its whole-file class was confirmed) takes no part in
+    // any class: its diagnostic says so, and the plan agrees.
+    let classes: Vec<Vec<Scanned>> = (classes.into_iter())
+        .map(|class| {
+            (class.into_iter())
+                .filter(|s| !left.contains(&s.id))
+                .collect::<Vec<_>>()
+        })
+        .filter(|class| class.len() >= 2)
+        .collect();
+    let built = {
+        let files = model_files(&classes, partial.as_ref());
+        let mut runs = whole_runs(&classes);
+        runs.extend(extent_runs);
+        builder.build(&files, &runs, &cached.rejections)
+    };
     for (alloc, gap) in builder.census_gaps() {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
@@ -596,6 +769,8 @@ pub fn scan_with(
         model: built.model,
         files: built.files,
         allocations: built.allocations,
+        markers: built.markers,
+        sampling,
         evidence: match confirm_key {
             Some(_) => Evidence::Confirmed,
             None => Evidence::Csum,
@@ -613,20 +788,61 @@ pub fn scan_with(
     })
 }
 
-/// Splits nominated classes into those worth confirming and those that
-/// can retire nothing even if equal, by the provisional plan of
-/// `provisional` (their model). Returns the former, the number of the
-/// latter, and the plan's account of the latter's allocations.
+/// Every file a model of `whole` classes and `partial`'s classes may
+/// include. A file in both has the same marker in each (both equal the
+/// walk's); its extent-level layout is the later read.
+fn model_files<'a>(
+    whole: &'a [Vec<Scanned>],
+    partial: Option<&'a partial::Partial>,
+) -> BTreeMap<walk::FileId, model::ModelFile<'a>> {
+    let mut files = BTreeMap::new();
+    for s in whole.iter().flatten() {
+        let file = model::ModelFile {
+            role: s.role,
+            compat: s.compat,
+            marker: s.fingerprint.marker,
+            layout: &s.layout,
+        };
+        files.insert(s.id, file);
+    }
+    for (&id, f) in partial.iter().flat_map(|p| &p.files) {
+        let file = model::ModelFile {
+            role: f.role,
+            compat: f.compat,
+            marker: f.marker,
+            layout: &f.layout,
+        };
+        files.insert(id, file);
+    }
+    files
+}
+
+/// Whole-file classes as runs: every member from 0, the file size long.
+fn whole_runs(classes: &[Vec<Scanned>]) -> Vec<model::Run> {
+    (classes.iter())
+        .map(|class| model::Run {
+            members: class.iter().map(|s| (s.id, 0)).collect(),
+            len: class[0].fingerprint.marker.size,
+        })
+        .collect()
+}
+
+/// Splits nominated classes (whole-file ones, and `partial`'s, filtered in
+/// place) into those worth confirming and those that can retire nothing
+/// even if equal, by the provisional plan of `provisional` (their model).
+/// Returns the whole-file classes worth confirming, the number left
+/// unconfirmed, and the plan's account of their allocations.
 ///
 /// A class is left unconfirmed only if every allocation its members
-/// reference is pinned for reasons no choice of sources changes
-/// ([`plan::Obstacle::is_structural`]). Confirmation can split a class, and
-/// a split class gets other hubs and so other pairings, so the provisional
-/// plan's sources (its groups, or `no_source` and `fragmentation`) prove
-/// nothing.
+/// reference within its ranges is pinned for reasons no choice of sources
+/// changes ([`plan::Obstacle::is_structural`]). Confirmation can split a
+/// class, and a split class gets other hubs and so other pairings, so the
+/// provisional plan's sources (its groups, or `no_source` and
+/// `fragmentation`) prove nothing.
 fn triage(
     provisional: model::Built,
     nominated: Vec<Vec<Scanned>>,
+    partial: Option<&mut partial::Partial>,
 ) -> (Vec<Vec<Scanned>>, usize, Unconfirmed) {
     let Ok(plan) = plan::plan(&provisional.model) else {
         // Not a model the planner takes: confirm everything, as without the
@@ -641,13 +857,42 @@ fn triage(
         .enumerate()
         .map(|(i, &id)| (id, plan::FileId(i)))
         .collect();
-    let all_pinned = |class: &Vec<Scanned>| {
-        (class.iter())
-            .flat_map(|s| &provisional.model.files[index[&s.id].0].extents)
-            .all(|e| pinned.contains(&e.alloc))
+    // Whether every allocation referenced within `len` bytes from each
+    // member is pinned.
+    let all_pinned = |members: &[(walk::FileId, u64)], len: u64| {
+        members.iter().all(|&(id, offset)| {
+            let file = &provisional.model.files[index[&id].0];
+            let end = offset.saturating_add(len);
+            (file.extents.iter())
+                .filter(|e| e.offset < end && offset < e.offset + e.len)
+                .all(|e| pinned.contains(&e.alloc))
+        })
     };
-    let (skipped, viable): (Vec<_>, Vec<_>) = nominated.into_iter().partition(all_pinned);
-    let left: HashSet<walk::FileId> = skipped.iter().flatten().map(|s| s.id).collect();
+    let (skipped, viable): (Vec<_>, Vec<_>) = nominated.into_iter().partition(|class| {
+        let len = class[0].fingerprint.marker.size;
+        let members: Vec<(walk::FileId, u64)> = class.iter().map(|s| (s.id, 0)).collect();
+        all_pinned(&members, len)
+    });
+    let mut skipped_files: HashSet<walk::FileId> = skipped.iter().flatten().map(|s| s.id).collect();
+    let mut viable_files: HashSet<walk::FileId> = viable.iter().flatten().map(|s| s.id).collect();
+    let mut count = skipped.len();
+    if let Some(partial) = partial {
+        let classes = std::mem::take(&mut partial.classes);
+        for class in classes {
+            let run = partial.provisional_run(&class);
+            let files = run.members.iter().map(|m| m.0);
+            if all_pinned(&run.members, run.len) {
+                count += 1;
+                skipped_files.extend(files);
+            } else {
+                viable_files.extend(files);
+                partial.classes.push(class);
+            }
+        }
+    }
+    // Explained here only where no viable class models the same files:
+    // otherwise the final plan explains their allocations.
+    let left: HashSet<walk::FileId> = skipped_files.difference(&viable_files).copied().collect();
     let unretired = (plan.unretired.into_iter())
         .filter(|u| (u.files.iter()).all(|f| left.contains(&provisional.files[f.0])))
         .collect();
@@ -656,10 +901,11 @@ fn triage(
         allocations: provisional.allocations,
         unretired,
     };
-    (viable, skipped.len(), unconfirmed)
+    (viable, count, unconfirmed)
 }
 
 /// An admitted file that may take part, as the walk saw it.
+#[derive(Clone, Copy)]
 struct Seen {
     id: walk::FileId,
     role: Role,
@@ -776,6 +1022,9 @@ struct Scanner<'a> {
     hinted: HashSet<walk::FileId>,
     confirmed: Vec<(walk::FileId, Digest)>,
     diagnostics: Vec<Diagnostic>,
+    /// Files left out with a diagnostic: each is reported once, and takes
+    /// no further part.
+    left: HashSet<walk::FileId>,
     stats: Stats,
 }
 
@@ -876,6 +1125,9 @@ impl Scanner<'_> {
     }
 
     fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
+        if !self.left.insert(file) {
+            return;
+        }
         let Problem { code, errno } = problem;
         self.diagnostics
             .push(Diagnostic::File { file, code, errno });
@@ -918,14 +1170,7 @@ impl Scanner<'_> {
         } else {
             Layout::from_fiemap(fd, block)?
         };
-        let end = stat.size.next_multiple_of(block);
-        let data = layout.data_bytes(end);
-        let disk = layout.data_disk_bytes(end);
-        if data
-            > disk
-                .saturating_mul(AMPLIFICATION_LIMIT)
-                .saturating_add(AMPLIFICATION_SLACK)
-        {
+        if amplified(&layout, stat.size, block) {
             return Err(Code::Amplified.into());
         }
         let nodatasum = fingerprint::is_nodatasum(fd, block)?;

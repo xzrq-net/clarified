@@ -1168,3 +1168,188 @@ fn files_amplified_by_reflinks_are_skipped() {
     assert_eq!(s.file_diagnostics(), [("x".to_string(), Code::Amplified)]);
     assert_eq!(s.scan.stats.fingerprinted, 0);
 }
+
+/// Extent-level matching with every block indexed.
+fn with_extents(hook: Option<fn(Stage, &Inventory, walk::FileId)>) -> Options {
+    Options {
+        extent: Some(scan::ExtentOptions {
+            min_size: 128 << 10,
+            policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
+            max_entries: 1 << 20,
+        }),
+        hook,
+        ..Options::default()
+    }
+}
+
+/// Partial matching brackets each file's stream with its content marker: a
+/// file written to while its block hashes were streamed, or deleted before,
+/// is left out with a diagnostic, and only its own matches go.
+#[test]
+fn files_changed_or_gone_during_partial_matching_are_left_out() {
+    let fs = Btrfs::new();
+    let common = random_bytes(940, 2 << 20);
+    let piece = |seed| random_bytes(seed, 1 << 20);
+    for (name, seed) in [
+        ("victim", 941),
+        ("twin", 942),
+        ("third", 943),
+        ("gone", 944),
+    ] {
+        let mut file = fs::File::create(fs.path(name)).unwrap();
+        let mut data = piece(seed);
+        data.truncate((seed as usize - 940) * BLOCK_USIZE * 8);
+        for part in [&data, &common] {
+            std::io::Write::write_all(&mut file, part).unwrap();
+            file.sync_all().unwrap();
+        }
+    }
+    fs.sync();
+    let hook = |stage, inventory: &_, id| {
+        let at = if inventory_path_ends(inventory, id, b"/gone") {
+            Stage::Survey
+        } else {
+            Stage::Fingerprint
+        };
+        hook_at(stage, at, inventory, id)
+    };
+    let s = scan_with(&fs, &["."], with_extents(Some(hook)));
+    assert_eq!(
+        s.file_diagnostics(),
+        [
+            ("gone".to_string(), Code::Vanished),
+            ("victim".to_string(), Code::Changed)
+        ]
+    );
+    let sampling = s.scan.sampling.as_ref().unwrap();
+    assert_eq!(sampling.files, 3, "gone never reached the matcher");
+    assert_eq!(sampling.invalidated_files, 1);
+    // twin and third still match each other; victim takes no part.
+    let mut members: Vec<String> = (s.scan.model.equal.iter())
+        .flat_map(|run| run.members.iter().map(|m| s.rel(m.file)))
+        .collect();
+    members.sort();
+    members.dedup();
+    assert_eq!(members, ["third", "twin"]);
+    assert_eq!(s.plan().groups.len(), 1);
+}
+
+fn inventory_path_ends(inventory: &Inventory, id: walk::FileId, suffix: &[u8]) -> bool {
+    inventory.path(id).ends_with(suffix)
+}
+
+/// A file left out by partial matching (changed while it was surveyed for
+/// it) takes no part in its whole-file class either, though that class was
+/// established first: the plan never rests on equality known to be stale.
+#[test]
+fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SURVEYS: AtomicUsize = AtomicUsize::new(0);
+    let fs = Btrfs::with(Config {
+        csum: "sha256",
+        ..Config::default()
+    });
+    let data = random_bytes(960, 1 << 20);
+    fs.write("victim", &data);
+    fs.write("twin", &data);
+    fs.sync();
+    // Each file is surveyed twice: for whole files, then for partial
+    // matching. The victim changes before its second survey.
+    let hook = |stage, inventory: &Inventory, id| {
+        if stage == Stage::Survey
+            && inventory_path_ends(inventory, id, b"/victim")
+            && SURVEYS.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            touch(&inventory.path(id));
+        }
+    };
+    let s = scan_with(&fs, &["."], with_extents(Some(hook)));
+    assert_eq!(SURVEYS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        s.file_diagnostics(),
+        [("victim".to_string(), Code::Changed)]
+    );
+    assert!(s.scan.model.equal.is_empty(), "{:?}", s.scan.model.equal);
+    assert_eq!(s.plan().groups, []);
+}
+
+/// A file changed while its range is read to confirm loses its matches,
+/// and the report's loss accounting says so.
+#[test]
+fn a_file_changed_while_its_range_is_confirmed_is_accounted_for() {
+    let fs = Btrfs::new();
+    let common = random_bytes(961, 1 << 20);
+    for (name, seed) in [("victim", 962), ("twin", 963)] {
+        let mut file = fs::File::create(fs.path(name)).unwrap();
+        let head = random_bytes(seed, (seed as usize - 960) * 64 * BLOCK_USIZE);
+        for part in [&head, &common] {
+            std::io::Write::write_all(&mut file, part).unwrap();
+            file.sync_all().unwrap();
+        }
+    }
+    fs.sync();
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Confirm, inventory, id);
+    let s = scan_with(&fs, &["."], with_extents(Some(hook)));
+    assert_eq!(
+        s.file_diagnostics(),
+        [("victim".to_string(), Code::Changed)]
+    );
+    let sampling = s.scan.sampling.as_ref().unwrap();
+    assert_eq!(sampling.invalidated_files, 1);
+    assert!(sampling.uncertain_blocks >= 256, "{sampling:?}");
+    assert!(s.scan.model.equal.is_empty());
+}
+
+/// A periodic file and its reflink: one class of many tiles, every tile
+/// with a mirror. The runs the model gets stay linear in the tiles.
+#[test]
+fn mirrors_of_periodic_files_keep_the_model_linear() {
+    let fs = Btrfs::new();
+    let pattern = random_bytes(964, 128 << 10);
+    // Written over time: allocations of 8 MiB, all but one retirable.
+    let mut file = fs::File::create(fs.path("periodic")).unwrap();
+    for _ in 0..8 {
+        std::io::Write::write_all(&mut file, &pattern.repeat(64)).unwrap();
+        file.sync_all().unwrap();
+    }
+    drop(file);
+    fs.reflink("periodic", "mirror");
+    fs.sync();
+    let s = scan_with(&fs, &["."], with_extents(None));
+    let sampling = s.scan.sampling.as_ref().unwrap();
+    assert_eq!((sampling.files, sampling.mirrors), (1, 1));
+    let members: usize = s.scan.model.equal.iter().map(|r| r.members.len()).sum();
+    // 512 tiles: a quadratic expansion would be ~2^18 members.
+    assert!(members < 8 * 512, "{members} members");
+    // Each later allocation is retired onto the first, the mirror's
+    // references redirected with the file's.
+    assert_eq!(s.plan().groups.len(), 7);
+}
+
+/// One copy with many reflinks (one group of identical copies) and many
+/// files holding the same range among other data: the runs stay linear in
+/// the copies, whichever way the class is modelled.
+#[test]
+fn many_copies_of_one_range_keep_the_model_linear() {
+    let fs = Btrfs::new();
+    let range = random_bytes(996, 128 << 10);
+    fs.write("hub", &range);
+    for i in 0..32 {
+        fs.reflink("hub", &format!("hub{i}"));
+    }
+    for (files, seed) in [(8, 997), (64, 998)] {
+        for i in 0..files {
+            let mut data = range.clone();
+            data.extend(random_bytes(seed * 1000 + i, 64 << 10));
+            fs.write(&format!("f{seed}-{i}"), &data);
+        }
+    }
+    fs.sync();
+    let s = scan_with(&fs, &["."], with_extents(None));
+    let members: usize = s.scan.model.equal.iter().map(|r| r.members.len()).sum();
+    // 33 reflinked copies and 72 others: pairwise among 73 groups would be
+    // thousands of runs; a star plus links is a few hundred members.
+    assert!(members < 1000, "{members} members");
+    let plan = s.plan();
+    assert!(!plan.groups.is_empty());
+}

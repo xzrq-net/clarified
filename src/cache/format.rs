@@ -1,10 +1,11 @@
-//! Wire format v1. All integers are little endian, with no implicit padding.
+//! Wire format v2. All integers are little endian, with no implicit padding.
 //!
 //! Header (80 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, confirm_key[32]. Exactly two sections follow, in
+//! total_file_bytes:u64, confirm_key[32]. Exactly three sections follow, in
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
 //! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
-//! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Trailer:
+//! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
+//! rev 1: the pinned sampling policy, zero or one 24-byte record. Trailer:
 //! BLAKE3 of every preceding byte.
 //!
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
@@ -14,43 +15,70 @@
 //! Rejection: last_seen:u64, src identity, src marker, src_offset:u64, dst
 //! identity, dst marker, dst_offset:u64, len:u64. Digest is scan's v1
 //! sequence digest; confirm_digest is scan's keyed confirmation digest
-//! under confirm_key. (v1 gained the key and confirm digests before any
-//! release wrote a cache, so no reader of the shorter layout exists.)
+//! under confirm_key. Sampling policy: policy_version:u32, modulus:u64,
+//! bucket_cap:u32, per_file_cap:u32, lookups_per_block:u32 (the extent
+//! matcher's [`SamplingPolicy`] and the caps it was pinned with). It never
+//! expires and is never evicted: P5 rests on it.
 //!
-//! Section IDs 3 (pinned sampling policy) and 4 (per-file samples) are
-//! reserved for M4. Adding them, changing a field/domain/expiry semantics,
-//! or changing scan's fingerprint or confirmation domain requires a
-//! file-version bump.
-//! Unknown file/section versions are ignored AND write-protected. M4's new
-//! reader can explicitly migrate v1; it must choose and then persist the
-//! first sampling policy. No reader may silently drop an unknown section.
+//! Version 1 is version 2 without section 3 (two sections). It is read
+//! explicitly, as "no policy pinned yet", so the first run that samples
+//! chooses one and every save writes version 2; that is the migration.
+//! Section ID 4 (per-file samples) stays reserved. Adding it, changing a
+//! field/domain/expiry semantics, or changing scan's fingerprint or
+//! confirmation domain requires a file-version bump.
+//! Unknown file/section versions, and a pinned policy this build doesn't
+//! implement (another algorithm version or other caps), are ignored AND
+//! write-protected: no reader may silently drop or replace them.
 //!
 //! There are no on-disk Rust layouts, usize values or variable-sized records.
 //! Validate the byte budget and exact section lengths before allocating.
 
 use super::{Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen};
 use crate::apply::Rejection;
+use crate::extent::{self, SamplingPolicy};
 use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::Timestamp;
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
 const FINGERPRINT: usize = 126;
 const REJECTION: usize = 136;
-const OVERHEAD: usize = HEADER + 2 * SECTION + TRAILER;
+const SAMPLING: usize = 24;
+const OVERHEAD: usize = HEADER + 3 * SECTION + TRAILER;
+
+/// The section kinds of each version this build reads, in order.
+fn sections_of(version: u32) -> Option<&'static [u32]> {
+    match version {
+        1 => Some(&[1, 2]),
+        2 => Some(&[1, 2, 3]),
+        _ => None,
+    }
+}
+
+/// The caps a policy is pinned with: those of this build's matcher. Another
+/// set means another algorithm, whatever the policy version says.
+fn current_caps() -> [u32; 3] {
+    [
+        extent::BUCKET_CAP as u32,
+        extent::PER_FILE_CAP as u32,
+        extent::LOOKUPS_PER_BLOCK as u32,
+    ]
+}
 
 fn corrupt(problem: &'static str) -> Invalid {
     Invalid::Corrupt(problem)
 }
 
 /// Validate the header/checksum and all section framing without allocating
-/// records. Replacement only needs to distinguish corruption from a format
-/// whose semantics this writer does not own.
-pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<&[u8], Invalid> {
+/// records, and that a pinned sampling policy is this build's algorithm.
+/// Replacement only needs to distinguish corruption (and version 1, which
+/// is migrated) from a format whose semantics this writer does not own.
+/// Returns the version and the sections.
+pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Invalid> {
     if !bytes.starts_with(MAGIC) {
         return Err(Invalid::WrongMagic);
     }
@@ -59,15 +87,15 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<&[u8], Invalid> {
     }
     let mut r = Reader(&bytes[16..]);
     let version = r.u32()?;
-    if version != VERSION {
+    let Some(kinds) = sections_of(version) else {
         return Err(Invalid::Version(version));
-    }
+    };
     let sections = r.u32()?;
     let stored_fsid = r.array::<16>()?;
     if r.u64()? != bytes.len() as u64 {
         return Err(corrupt("file length"));
     }
-    if bytes.len() < OVERHEAD {
+    if bytes.len() < HEADER + kinds.len() * SECTION + TRAILER {
         return Err(corrupt("truncated file"));
     }
     let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
@@ -83,24 +111,43 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<&[u8], Invalid> {
     if sections as usize > sections_reader.0.len() / SECTION {
         return Err(corrupt("section count"));
     }
+    let mut policy = None;
     for _ in 0..sections {
         let kind = sections_reader.u32()?;
-        let version = sections_reader.u32()?;
+        let revision = sections_reader.u32()?;
         let len = sections_reader.u64()?;
         sections_reader.u64()?;
-        sections_reader.take_usize(len)?;
-        if !matches!((kind, version), (1 | 2, 1)) {
-            return Err(Invalid::Section { kind, version });
+        let payload = sections_reader.take_usize(len)?;
+        if revision != 1 || !kinds.contains(&kind) {
+            return Err(Invalid::Section {
+                kind,
+                version: revision,
+            });
+        }
+        if kind == 3 && payload.len() == SAMPLING {
+            policy = Some(payload);
         }
     }
-    if sections != 2 || !sections_reader.0.is_empty() {
+    if sections as usize != kinds.len() || !sections_reader.0.is_empty() {
         return Err(corrupt("section framing"));
     }
-    Ok(&body[HEADER..])
+    if let Some(record) = policy {
+        let mut r = Reader(record);
+        let policy_version = r.u32()?;
+        r.u64()?;
+        let caps = [r.u32()?, r.u32()?, r.u32()?];
+        if policy_version != SamplingPolicy::VERSION || caps != current_caps() {
+            return Err(Invalid::Policy {
+                version: policy_version,
+            });
+        }
+    }
+    Ok((version, &body[HEADER..]))
 }
 
 pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
-    let mut r = Reader(inspect(bytes, fsid)?);
+    let (version, sections) = inspect(bytes, fsid)?;
+    let mut r = Reader(sections);
     let confirm_key = ConfirmKey(bytes[HEADER - 32..HEADER].try_into().unwrap());
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
@@ -148,11 +195,29 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
         check_rejection(&value)?;
         rejections.push(Seen { last_seen, value });
     }
+    // Version 1 had no policy section: none is pinned yet.
+    let sampling = if version >= 2 {
+        let (mut record, count) = r.section(3, SAMPLING)?;
+        match count {
+            0 => None,
+            1 => {
+                record.u32()?;
+                let modulus = record.u64()?;
+                let policy =
+                    SamplingPolicy::new(modulus).map_err(|_| corrupt("sampling modulus"))?;
+                Some(policy)
+            }
+            _ => return Err(corrupt("sampling policy count")),
+        }
+    } else {
+        None
+    };
     if !r.0.is_empty() {
         return Err(corrupt("trailing data"));
     }
     Ok(Data {
         confirm_key,
+        sampling,
         fingerprints,
         rejections,
     })
@@ -162,7 +227,7 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
 /// A tie evicts fingerprints before rejections, preserving retry suppression.
 /// Sorting only occurs on overflow and uses no proportional scratch allocation.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
-    assert!((OVERHEAD..=MAX_FILE_BYTES).contains(&limit));
+    assert!((OVERHEAD + SAMPLING..=MAX_FILE_BYTES).contains(&limit));
     let mut report = SaveReport::default();
     prune(&mut data.fingerprints, now, &mut report, |f| {
         valid_marker(f.fingerprint.marker)
@@ -215,6 +280,7 @@ fn prune<T>(
 
 fn encoded_size(data: &Data) -> u128 {
     OVERHEAD as u128
+        + data.sampling.map_or(0, |_| SAMPLING as u128)
         + data.fingerprints.len() as u128 * FINGERPRINT as u128
         + data.rejections.len() as u128 * REJECTION as u128
 }
@@ -227,7 +293,7 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
-    w.u32(2);
+    w.u32(3);
     w.0.extend(fsid);
     w.u64(size as u64);
     w.0.extend(data.confirm_key.0);
@@ -257,6 +323,14 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
         w.marker(v.dst_marker);
         w.u64(v.dst_offset);
         w.u64(v.len);
+    }
+    w.section(3, usize::from(data.sampling.is_some()), SAMPLING);
+    if let Some(policy) = data.sampling {
+        w.u32(SamplingPolicy::VERSION);
+        w.u64(policy.modulus());
+        for cap in current_caps() {
+            w.u32(cap);
+        }
     }
     w.0.extend(*blake3::hash(&w.0).as_bytes());
     debug_assert_eq!(w.0.len(), size);

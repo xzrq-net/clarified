@@ -33,6 +33,8 @@ pub struct Human<O, E> {
     last_progress: Option<Progress>,
     // Default output retains only the ten largest groups, not the whole plan.
     displayed_groups: Vec<Candidate>,
+    /// With partial matching: the plan by (destination, source) file.
+    pairs: BTreeMap<(String, String), Pair>,
     predictions: BTreeMap<u64, u64>,
     operations: u64,
     applied_groups: u64,
@@ -91,6 +93,7 @@ impl<O: Write, E: Write> Human<O, E> {
             progress_active: false,
             last_progress: None,
             displayed_groups: Vec::new(),
+            pairs: BTreeMap::new(),
             predictions: BTreeMap::new(),
             operations: 0,
             applied_groups: 0,
@@ -180,10 +183,28 @@ impl<O: Write, E: Write> Human<O, E> {
             Event::Candidate(candidate) => {
                 self.predictions
                     .insert(candidate.group_id, candidate.predicted_retired_bytes.bytes);
-                self.displayed_groups.push(candidate.clone());
-                if !self.options.verbose {
-                    self.sort_groups();
-                    self.displayed_groups.truncate(10);
+                // With partial matching, a group within one pair of files
+                // is listed under the pair; others stay groups.
+                let key = |a: &Action| {
+                    let path = |r: &FileRange| r.file.location.to_string();
+                    (path(&a.destination), path(&a.source))
+                };
+                let first = key(&candidate.actions[0]);
+                if !self.whole_files && candidate.actions.iter().all(|a| key(a) == first) {
+                    let pair = self.pairs.entry(first).or_default();
+                    pair.groups += 1;
+                    pair.estimate = pair
+                        .estimate
+                        .saturating_add(candidate.predicted_retired_bytes.bytes);
+                    for action in &candidate.actions {
+                        pair.add(action);
+                    }
+                } else {
+                    self.displayed_groups.push(candidate.clone());
+                    if !self.options.verbose {
+                        self.sort_groups();
+                        self.displayed_groups.truncate(10);
+                    }
                 }
             }
             Event::Operation(operation) => {
@@ -219,6 +240,11 @@ impl<O: Write, E: Write> Human<O, E> {
             if !self.options.verbose || diagnostic.file.is_none() {
                 return Ok(());
             }
+        }
+        // The matcher's conservative uncertainty: random weak-checksum
+        // collisions alone raise it on large trees. Detail, not news.
+        if diagnostic.reason == ReasonCode::UncertainMatches && !self.options.verbose {
+            return Ok(());
         }
         self.clear_progress()?;
         let label = if diagnostic.kind == DiagnosticKind::Skip {
@@ -329,11 +355,30 @@ impl<O: Write, E: Write> Human<O, E> {
                     "plan: {groups}, {data} of file data; retirement unknown (unprivileged mode)"
                 )?;
             }
+            let mut pairs: Vec<_> = self.pairs.iter().collect();
+            pairs.sort_by_key(|(key, pair)| (std::cmp::Reverse((pair.estimate, pair.bytes)), *key));
+            let shown = if self.options.verbose {
+                pairs.len()
+            } else {
+                10
+            };
+            for ((destination, source), pair) in pairs.iter().take(shown) {
+                pair.render(&mut self.stdout, destination, source, self.options.verbose)?;
+            }
+            if pairs.len() > shown {
+                let hidden = pairs.len() - shown;
+                writeln!(
+                    self.stdout,
+                    "  … and {} more (-v for all)",
+                    count(hidden as u64, "pair of files", "pairs of files")
+                )?;
+            }
             self.sort_groups();
             for group in &self.displayed_groups {
                 render_group(&mut self.stdout, group, self.whole_files)?;
             }
-            let hidden = self.session.group_count - self.displayed_groups.len() as u64;
+            let in_pairs: u64 = self.pairs.values().map(|p| p.groups).sum();
+            let hidden = self.session.group_count - in_pairs - self.displayed_groups.len() as u64;
             if hidden != 0 {
                 writeln!(self.stdout, "  … and {hidden} more (-v for all)")?;
             }
@@ -649,13 +694,37 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.stdout,
                 "            destinations must be owned or writable, with no shared or unwritten ranges"
             )?;
-        }
-        if !start.policies.whole_files {
             writeln!(
                 self.stdout,
-                "matching    partial matches from {}",
+                "            (partial matching needs root: allocations can't be observed)"
+            )?;
+        }
+        if !start.policies.whole_files {
+            write!(
+                self.stdout,
+                "matching    equal ranges of {} or more, at any offset",
                 bytes(start.policies.min_size)
             )?;
+            if let Sampling::Enabled {
+                policy,
+                modulus,
+                pinned,
+                ..
+            } = &start.sampling
+            {
+                let indexed = if *modulus == 1 {
+                    "every block indexed".to_owned()
+                } else {
+                    format!("1 in {modulus} blocks indexed")
+                };
+                write!(
+                    self.stdout,
+                    "; {indexed} ({}, {})",
+                    escape_text(policy),
+                    if *pinned { "pinned" } else { "newly pinned" }
+                )?;
+            }
+            writeln!(self.stdout)?;
         }
         match start.scope.kind {
             ScopeKind::Filesystem => {
@@ -710,22 +779,100 @@ impl<O: Write, E: Write> Human<O, E> {
                 writeln!(self.stdout)?;
             }
         }
-        if let Sampling::Enabled {
-            policy,
-            modulus,
-            bucket_limit,
-            pinned,
-        } = &start.sampling
-        {
-            writeln!(
-                self.stdout,
-                "sampling    {}; 1 in {modulus} hashes, bucket limit {bucket_limit}{}",
-                escape_text(policy),
-                if *pinned { " (pinned)" } else { "" }
-            )?;
-        }
         for warning in &start.warnings {
             writeln!(self.stdout, "warning     {}", escape_text(&warning.message))?;
+        }
+        Ok(())
+    }
+}
+
+/// With partial matching, what the plan does from one source file to one
+/// destination file: the groups entirely within the pair.
+#[derive(Default)]
+struct Pair {
+    groups: u64,
+    /// File data the actions redirect.
+    bytes: u64,
+    /// The groups' predicted retirement.
+    estimate: u64,
+    /// The sizes of the two files, as scanned.
+    sizes: (u64, u64),
+    /// Destination ranges, merged where contiguous at one alignment:
+    /// (source offset − destination offset, destination start) → end.
+    ranges: BTreeMap<(i128, u64), u64>,
+}
+
+impl Pair {
+    fn add(&mut self, action: &Action) {
+        let (dst, src) = (&action.destination, &action.source);
+        self.bytes = self.bytes.saturating_add(dst.length);
+        self.sizes = (dst.size, src.size);
+        let delta = i128::from(src.offset) - i128::from(dst.offset);
+        let (mut start, mut end) = (dst.offset, dst.offset + dst.length);
+        if let Some((&(d, s), &e)) = self.ranges.range(..=(delta, start)).next_back()
+            && d == delta
+            && e >= start
+        {
+            start = s;
+            end = end.max(e);
+            self.ranges.remove(&(d, s));
+        }
+        while let Some((&(d, s), &e)) = self.ranges.range((delta, start)..).next()
+            && d == delta
+            && s <= end
+        {
+            end = end.max(e);
+            self.ranges.remove(&(d, s));
+        }
+        self.ranges.insert((delta, start), end);
+    }
+
+    /// One line for the pair, then (unless it is one whole file) its
+    /// ranges in destination order, at most four unless `verbose`.
+    fn render(
+        &self,
+        out: &mut impl Write,
+        destination: &str,
+        source: &str,
+        verbose: bool,
+    ) -> io::Result<()> {
+        write!(
+            out,
+            "  {destination} ← {source}   {}, estimated retirement {}",
+            bytes(self.bytes),
+            bytes(self.estimate)
+        )?;
+        let mut ranges: Vec<(u64, u64, i128)> = (self.ranges.iter())
+            .map(|(&(d, s), &e)| (s, e, d))
+            .collect();
+        ranges.sort_unstable();
+        let whole = ranges.len() == 1
+            && ranges[0].0 == 0
+            && ranges[0].2 == 0
+            && ranges[0].1 == self.sizes.0
+            && self.sizes.0 == self.sizes.1;
+        if whole {
+            return writeln!(out, " (whole file)");
+        }
+        writeln!(out)?;
+        let shown = if verbose { ranges.len() } else { 4 };
+        for &(start, end, delta) in ranges.iter().take(shown) {
+            let from = |offset: u64| u64::try_from(i128::from(offset) + delta).unwrap_or(0);
+            writeln!(
+                out,
+                "      {}–{} ← {}–{}",
+                bytes(start),
+                bytes(end),
+                bytes(from(start)),
+                bytes(from(end))
+            )?;
+        }
+        if ranges.len() > shown {
+            writeln!(
+                out,
+                "      … and {} more (-v for all)",
+                count((ranges.len() - shown) as u64, "range", "ranges")
+            )?;
         }
         Ok(())
     }

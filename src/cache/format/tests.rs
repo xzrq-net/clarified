@@ -24,6 +24,7 @@ fn example() -> Data {
     };
     Data {
         confirm_key: ConfirmKey([0x42; 32]),
+        sampling: Some(SamplingPolicy::new(8).unwrap()),
         fingerprints: vec![Seen {
             last_seen: NOW,
             value: FileFingerprint {
@@ -71,12 +72,12 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 422);
+    assert_eq!(bytes.len(), 470);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[1, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[2, 0, 0, 0, 3, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID);
-    assert_eq!(&bytes[40..48], &422u64.to_le_bytes());
+    assert_eq!(&bytes[40..48], &470u64.to_le_bytes());
     assert_eq!(&bytes[48..80], &[0x42; 32]);
     // One 126-byte fingerprint: explicit identity and signed timestamp bytes.
     assert_eq!(&bytes[80..88], &[1, 0, 0, 0, 1, 0, 0, 0]);
@@ -91,6 +92,61 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(&bytes[198..230], &[0xcd; 32]);
     assert_eq!(&bytes[230..238], &[2, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(&bytes[238..246], &136u64.to_le_bytes());
+    // The pinned policy: version, modulus and the caps it was pinned with.
+    assert_eq!(&bytes[390..398], &[3, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[398..406], &24u64.to_le_bytes());
+    assert_eq!(&bytes[406..414], &1u64.to_le_bytes());
+    assert_eq!(&bytes[414..418], &4u32.to_le_bytes());
+    assert_eq!(&bytes[418..426], &8u64.to_le_bytes());
+    assert_eq!(&bytes[426..430], &4096u32.to_le_bytes());
+    assert_eq!(&bytes[430..434], &8u32.to_le_bytes());
+    assert_eq!(&bytes[434..438], &16u32.to_le_bytes());
+}
+
+/// Version 1: the same records, no policy section. Read as "nothing
+/// pinned"; written back as version 2.
+fn as_v1(v2: &[u8]) -> Vec<u8> {
+    let end = v2.len() - TRAILER - SECTION;
+    assert_eq!(&v2[end..end + 4], &3u32.to_le_bytes(), "no policy record");
+    let mut v1 = v2[..end].to_vec();
+    v1[16..24].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    let len = (v1.len() + TRAILER) as u64;
+    v1[40..48].copy_from_slice(&len.to_le_bytes());
+    v1.extend([0; TRAILER]);
+    reseal(&mut v1);
+    v1
+}
+
+#[test]
+fn cache_version_1_is_migrated_with_no_policy_pinned() {
+    let data = Data {
+        sampling: None,
+        ..example()
+    };
+    let v1 = as_v1(&encoded(&data));
+    assert_eq!(v1.len(), 422);
+    assert_eq!(inspect(&v1, FSID).unwrap().0, 1);
+    let read = decode(&v1, FSID).unwrap();
+    assert_eq!(read, data);
+    // Saved again, it is version 2 (with whatever policy the run pinned).
+    let pinned = Data {
+        sampling: Some(SamplingPolicy::new(1).unwrap()),
+        ..read
+    };
+    let v2 = encoded(&pinned);
+    assert_eq!(&v2[16..20], &2u32.to_le_bytes());
+    assert_eq!(decode(&v2, FSID), Ok(pinned));
+    // Version 1 never had section 3: one there is unknown, not a policy.
+    let mut with_policy = encoded(&example());
+    with_policy[16..24].copy_from_slice(&[1, 0, 0, 0, 3, 0, 0, 0]);
+    reseal(&mut with_policy);
+    assert_eq!(
+        decode(&with_policy, FSID),
+        Err(Invalid::Section {
+            kind: 3,
+            version: 1
+        })
+    );
 }
 
 #[test]
@@ -116,8 +172,15 @@ fn cache_empty_format_and_expiry() {
         ..example()
     };
     let empty = encoded(&empty_data);
-    assert_eq!(empty.len(), 160);
+    assert_eq!(empty.len(), 208);
     assert_eq!(decode(&empty, FSID).unwrap(), empty_data);
+    let unpinned = Data {
+        sampling: None,
+        ..empty_data
+    };
+    let bare = encoded(&unpinned);
+    assert_eq!(bare.len(), 184);
+    assert_eq!(decode(&bare, FSID).unwrap(), unpinned);
     let mut data = example();
     let entry = data.fingerprints[0];
     let rejection = data.rejections[0];
@@ -198,6 +261,9 @@ fn cache_rejects_resealed_bad_framing_and_values() {
         (230, 1u32.to_le_bytes().to_vec()),             // duplicate section
         (382, 0u64.to_le_bytes().to_vec()),             // empty rejection
         (382, u64::MAX.to_le_bytes().to_vec()),         // overflowing rejection
+        (406, 2u64.to_le_bytes().to_vec()),             // two policies
+        (418, 6u64.to_le_bytes().to_vec()),             // modulus not a power of 2
+        (418, 0u64.to_le_bytes().to_vec()),             // modulus zero
     ] {
         assert!(
             matches!(
@@ -213,16 +279,27 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 fn cache_unknown_versions_sections_and_filesystems() {
     let bytes = encoded(&example());
     assert_eq!(
-        decode(&change(&bytes, 16, &2u32.to_le_bytes()), FSID),
-        Err(Invalid::Version(2))
+        decode(&change(&bytes, 16, &3u32.to_le_bytes()), FSID),
+        Err(Invalid::Version(3))
     );
     assert_eq!(
-        decode(&change(&bytes, 80, &3u32.to_le_bytes()), FSID),
+        decode(&change(&bytes, 80, &4u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
-            kind: 3,
+            kind: 4,
             version: 1
         })
     );
+    // A policy this build doesn't implement is preserved, not reinterpreted.
+    assert_eq!(
+        decode(&change(&bytes, 414, &5u32.to_le_bytes()), FSID),
+        Err(Invalid::Policy { version: 5 })
+    );
+    for cap in [426, 430, 434] {
+        assert_eq!(
+            decode(&change(&bytes, cap, &1u32.to_le_bytes()), FSID),
+            Err(Invalid::Policy { version: 4 })
+        );
+    }
     assert_eq!(
         decode(&change(&bytes, 84, &2u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
@@ -286,7 +363,7 @@ fn cache_capacity_evicts_oldest_across_record_types() {
             ..rejection
         })
         .to_vec();
-    let exact_two_records = OVERHEAD + FINGERPRINT + REJECTION;
+    let exact_two_records = OVERHEAD + SAMPLING + FINGERPRINT + REJECTION;
     let report = prepare(&mut data, NOW, exact_two_records);
     assert_eq!(
         report,
@@ -302,7 +379,7 @@ fn cache_capacity_evicts_oldest_across_record_types() {
         prepare(&mut data, NOW, exact_two_records),
         SaveReport::default()
     );
-    assert_eq!(prepare(&mut data, NOW, OVERHEAD).evicted, 2);
+    assert_eq!(prepare(&mut data, NOW, OVERHEAD + SAMPLING).evicted, 2);
     assert!(data.fingerprints.is_empty() && data.rejections.is_empty());
 }
 
@@ -317,7 +394,7 @@ fn cache_capacity_ties_and_invalid_expired_records() {
     let mut invalid = data.rejections[0];
     invalid.value.len = 0;
     data.rejections.push(invalid);
-    let report = prepare(&mut data, NOW, OVERHEAD + REJECTION);
+    let report = prepare(&mut data, NOW, OVERHEAD + SAMPLING + REJECTION);
     assert_eq!(
         report,
         SaveReport {

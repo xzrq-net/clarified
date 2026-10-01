@@ -87,6 +87,29 @@ impl Layout {
         ino: u64,
         block: u64,
     ) -> Result<Layout, Problem> {
+        Layout::read_items(fd, subvol, ino, block, true)
+    }
+
+    /// [`Layout::from_items`] without looking up allocation generations:
+    /// every allocation is unidentified (`generation: None`), so the layout
+    /// has no [`Layout::reuse_key`]. One tree search instead of one more per
+    /// allocation, for a first look at many files.
+    pub fn from_items_unidentified(
+        fd: BorrowedFd<'_>,
+        subvol: u64,
+        ino: u64,
+        block: u64,
+    ) -> Result<Layout, Problem> {
+        Layout::read_items(fd, subvol, ino, block, false)
+    }
+
+    fn read_items(
+        fd: BorrowedFd<'_>,
+        subvol: u64,
+        ino: u64,
+        block: u64,
+        identify: bool,
+    ) -> Result<Layout, Problem> {
         sys::sync_extents(fd)?;
         let min = Key {
             objectid: ino,
@@ -112,8 +135,10 @@ impl Layout {
             let key = (ptr.disk_bytenr, ptr.disk_num_bytes);
             generations.entry(key).or_insert(None);
         }
-        for (&(disk_bytenr, disk_num_bytes), generation) in &mut generations {
-            *generation = alloc_generation(fd, disk_bytenr, disk_num_bytes)?;
+        if identify {
+            for (&(disk_bytenr, disk_num_bytes), generation) in &mut generations {
+                *generation = alloc_generation(fd, disk_bytenr, disk_num_bytes)?;
+            }
         }
         let extents = (extents.into_iter())
             .map(|(offset, ptr, prealloc)| Extent {

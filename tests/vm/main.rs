@@ -20,6 +20,7 @@ mod filesystem;
 mod fs_info;
 mod hardening;
 mod logical_ino;
+mod partial;
 mod scan;
 mod subvol;
 mod tree_search;

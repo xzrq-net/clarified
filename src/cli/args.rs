@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-/// Deduplicate identical files on one btrfs filesystem.
+/// Deduplicate identical files, and identical parts of files, on one btrfs
+/// filesystem.
 ///
 /// Reports what it would do unless --apply is given. Files are only ever
 /// shared through the kernel's FIDEDUPERANGE, which compares the bytes
@@ -71,4 +72,85 @@ pub struct Args {
     /// delete that file).
     #[arg(long)]
     pub no_cache: bool,
+
+    /// Only deduplicate files that are identical as a whole. By default (as
+    /// root) clarified also finds equal ranges inside files of any size and
+    /// at any offset: VM images and containers that share most of their
+    /// blocks, appended logs, data repeated within one file.
+    #[arg(long)]
+    pub whole_files: bool,
+
+    /// Partial matching looks for equal ranges at least this long (default
+    /// 128K; K, M and G mean KiB, MiB and GiB). Shorter ones are not looked
+    /// for, though a long match may be deduped in shorter pieces. Must be a
+    /// multiple of the filesystem's block size. Smaller finds more and costs
+    /// more memory and time.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "whole_files")]
+    pub min_size: Option<u64>,
+}
+
+/// `--min-size` when not given.
+pub const DEFAULT_MIN_SIZE: u64 = 128 << 10;
+
+/// A byte count: digits, optionally followed by K, M or G (binary units,
+/// either case). Positive.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let (digits, shift) = match text.char_indices().last() {
+        Some((at, 'k' | 'K')) => (&text[..at], 10),
+        Some((at, 'm' | 'M')) => (&text[..at], 20),
+        Some((at, 'g' | 'G')) => (&text[..at], 30),
+        _ => (text, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected a number of bytes, optionally with a K, M or G suffix".into());
+    }
+    let value: u64 = digits.parse().map_err(|_| "too large".to_string())?;
+    let bytes = value
+        .checked_mul(1 << shift)
+        .ok_or_else(|| "too large".to_string())?;
+    if bytes == 0 {
+        return Err("must be positive".into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_parse_with_binary_suffixes() {
+        assert_eq!(parse_size("131072"), Ok(128 << 10));
+        assert_eq!(parse_size("128K"), Ok(128 << 10));
+        assert_eq!(parse_size("128k"), Ok(128 << 10));
+        assert_eq!(parse_size("1M"), Ok(1 << 20));
+        assert_eq!(parse_size("2g"), Ok(2 << 30));
+        for bad in [
+            "",
+            "K",
+            "0",
+            "0K",
+            "-1",
+            "1.5M",
+            "1T",
+            "1 M",
+            "1KB",
+            "+4",
+            "18446744073709551616",
+            "17179869184G",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn whole_files_and_min_size_conflict() {
+        use clap::Parser;
+        let parsed = Args::try_parse_from(["clarified", "--min-size", "64K", "/x"]).unwrap();
+        assert_eq!(parsed.min_size, Some(64 << 10));
+        let both = Args::try_parse_from(["clarified", "--whole-files", "--min-size", "64K", "/x"]);
+        assert!(both.is_err());
+        let zero = Args::try_parse_from(["clarified", "--min-size", "0", "/x"]);
+        assert_eq!(zero.unwrap_err().exit_code(), 2);
+    }
 }

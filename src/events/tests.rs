@@ -84,6 +84,7 @@ fn candidate() -> Candidate {
                 },
                 offset: 0,
                 length: 131_072,
+                size: 131_072,
             },
             destination: FileRange {
                 file: File {
@@ -96,6 +97,7 @@ fn candidate() -> Candidate {
                 },
                 offset: 0,
                 length: 131_072,
+                size: 131_072,
             },
             evidence: Evidence::Confirmed,
         }],
@@ -152,6 +154,7 @@ fn finished() -> RunFinished {
             invalid: 0,
             evicted: 0,
         },
+        sampling: SamplingSummary::Disabled,
     }
 }
 
@@ -390,14 +393,17 @@ fn multiple_ranges_share_one_retirement_estimate() {
     let mut events = report_example();
     for event in &mut events {
         match event {
-            Event::RunStarted(start) => start.policies.whole_files = false,
+            Event::RunStarted(start) => partial(start),
+            Event::RunFinished(finish) => finish.sampling = SamplingSummary::Stopped,
             Event::Candidate(group) => {
                 group.actions[0].source.length = 65_536;
                 group.actions[0].destination.length = 65_536;
                 let mut action = group.actions[0].clone();
                 action.action_id = 1;
                 action.source.offset = 65_536;
+                // Another destination: the group spans two pairs of files.
                 action.destination.offset = 65_536;
+                action.destination.file.location = path(b"/data/vm/other.img");
                 group.actions.push(action);
             }
             _ => {}
@@ -408,6 +414,107 @@ fn multiple_ranges_share_one_retirement_estimate() {
     assert!(out.contains(".img at 0 B"));
     assert!(out.contains(".img at 64 KiB"));
     assert_eq!(out.matches("estimated retirement 64 KiB").count(), 1);
+}
+
+/// Partial matching on, as a root run would start it.
+fn partial(start: &mut RunStarted) {
+    start.policies.whole_files = false;
+    start.sampling = Sampling::Enabled {
+        policy: "extent-v4".into(),
+        modulus: 1,
+        bucket_limit: 4096,
+        per_file_limit: 8,
+        index_entries: 1 << 20,
+        pinned: false,
+    };
+}
+
+#[test]
+fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    partial(&mut start);
+    let range = |name: &[u8], offset, length, size| FileRange {
+        file: File {
+            identity: None,
+            location: path(name),
+        },
+        offset,
+        length,
+        size,
+    };
+    const MIB: u64 = 1 << 20;
+    // vm2 = 64 MiB of its own, then vm1's first 192 MiB, retired in three
+    // allocations planned out of order; then a whole-file copy.
+    let group = |id: u64, at: u64, len: u64, src: &[u8], dst: &[u8], sizes: (u64, u64)| {
+        let (src_offset, dst_offset) = if sizes.0 == sizes.1 {
+            (0, 0)
+        } else {
+            (at, at + 64 * MIB)
+        };
+        Event::Candidate(Candidate {
+            group_id: id,
+            round: 0,
+            actions: vec![Action {
+                action_id: 0,
+                source: range(src, src_offset, len, sizes.0),
+                destination: range(dst, dst_offset, len, sizes.1),
+                evidence: Evidence::Confirmed,
+            }],
+            allocations: Allocations::Known {
+                allocations: vec![Allocation {
+                    disk_bytenr: id * 1024 * MIB,
+                    disk_num_bytes: len,
+                    generation: 7,
+                }],
+            },
+            predicted_retired_bytes: Estimate {
+                bytes: len,
+                basis: ByteBasis::Allocation,
+            },
+        })
+    };
+    let vm = (192 * MIB, 256 * MIB);
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 193 * MIB;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    finish.reason_counts.clear();
+    finish.sampling = SamplingSummary::Completed {
+        files: 4,
+        mirrors: 0,
+        indexed: 1000,
+        classes: 2,
+        confirmed: 2,
+        bucket_dropped: 0,
+        memory_dropped: 0,
+        work_skipped: 0,
+        uncertain_bytes: 0,
+        bytes_read: 0,
+    };
+    let events = [
+        Event::RunStarted(start),
+        group(1, 128 * MIB, 64 * MIB, b"/v/vm1.img", b"/v/vm2.img", vm),
+        group(2, 0, 64 * MIB, b"/v/vm1.img", b"/v/vm2.img", vm),
+        group(3, 64 * MIB, 64 * MIB, b"/v/vm1.img", b"/v/vm2.img", vm),
+        group(4, 0, MIB, b"/v/a", b"/v/b", (MIB, MIB)),
+        Event::RunFinished(finish),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("matching    equal ranges of 128 KiB or more, at any offset; every block indexed (extent-v4, newly pinned)"), "{out}");
+    assert!(
+        out.contains("plan: 4 groups would retire an estimated 193 MiB"),
+        "{out}"
+    );
+    let pair = "  /v/vm2.img ← /v/vm1.img   192 MiB, estimated retirement 192 MiB\n      64 MiB–256 MiB ← 0 B–192 MiB\n";
+    assert!(out.contains(pair), "{out}");
+    assert!(
+        out.contains("  /v/b ← /v/a   1 MiB, estimated retirement 1 MiB (whole file)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("group "), "{out}");
 }
 
 #[test]
@@ -767,10 +874,13 @@ fn all_external_human_strings_are_escaped() {
         location: Some(path(hostile.as_bytes())),
         reason: ReasonCode::CacheUntrusted,
     };
+    start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
         policy: hostile.into(),
         modulus: 16,
         bucket_limit: 64,
+        per_file_limit: 8,
+        index_entries: 1024,
         pinned: true,
     };
     start.warnings[0].message = hostile.into();
@@ -1013,9 +1123,15 @@ fn overflowing_or_inconsistent_arithmetic_is_rejected() {
     let mut bad = candidate();
     bad.actions[0].source.length = 1;
     rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
+    let mut past_eof = candidate();
+    past_eof.actions[0].destination.offset = 4096;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(past_eof)]);
     let mut huge = candidate();
-    huge.actions[0].source.length = u64::MAX;
-    huge.actions[0].destination.length = u64::MAX;
+    let action = &mut huge.actions[0];
+    for side in [&mut action.source, &mut action.destination] {
+        side.length = u64::MAX;
+        side.size = u64::MAX;
+    }
     let mut second = candidate();
     second.group_id = 2;
     if let Allocations::Known { allocations } = &mut second.allocations {
@@ -1533,4 +1649,36 @@ fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
     rejected(&[Event::RunStarted(two)]);
     start.mode = Mode::Unprivileged;
     rejected(&[Event::RunStarted(start)]);
+}
+
+#[test]
+fn uncertain_matches_notice_is_verbose_only() {
+    let mut events = report_example();
+    let notice = Diagnostic {
+        reason: ReasonCode::UncertainMatches,
+        severity: Severity::Info,
+        kind: DiagnosticKind::Notice,
+        count: 2,
+        file: None,
+        errno: None,
+        message: "partial matching: matches among 2 files may be incomplete".into(),
+    };
+    for event in &mut events {
+        match event {
+            Event::RunStarted(start) => partial(start),
+            Event::RunFinished(finish) => {
+                finish.sampling = SamplingSummary::Stopped;
+                finish.reason_counts.insert(ReasonCode::UncertainMatches, 2);
+            }
+            _ => {}
+        }
+    }
+    events.insert(1, Event::Diagnostic(notice));
+    let (_, quiet) = human_output(&events, false);
+    assert!(!quiet.contains("may be incomplete"), "{quiet}");
+    let (_, verbose) = human_output(&events, true);
+    assert!(
+        verbose.contains("info: partial matching: matches among 2 files"),
+        "{verbose}"
+    );
 }

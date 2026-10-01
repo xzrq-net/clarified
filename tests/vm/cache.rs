@@ -239,6 +239,7 @@ fn data() -> Data {
         .unwrap();
     Data {
         confirm_key: ConfirmKey([3; 32]),
+        sampling: Some(clarified::extent::SamplingPolicy::new(2).unwrap()),
         fingerprints: vec![Seen {
             last_seen: now,
             value: FileFingerprint {
@@ -443,7 +444,9 @@ fn preserve(info: &FsInfo) {
     let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
-    for (offset, value) in [(16, 2u32), (80, 3), (84, 2)] {
+    // Another format version, an unknown section, another section revision,
+    // and a pinned sampling policy of another algorithm version.
+    for (offset, value) in [(16, 3u32), (80, 4), (84, 2), (414, 5)] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);
@@ -451,7 +454,9 @@ fn preserve(info: &FsInfo) {
         let mut cache = Cache::open(info).unwrap();
         assert!(matches!(
             cache.load_status(),
-            LoadStatus::Ignored(Invalid::Version(_) | Invalid::Section { .. })
+            LoadStatus::Ignored(
+                Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. }
+            )
         ));
         assert!(matches!(cache.save(), Err(Error::Preserve { .. })));
         assert_eq!(fs::read(&path).unwrap(), bytes);

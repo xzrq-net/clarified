@@ -396,21 +396,16 @@ struct Context<'a> {
     root: bool,
     block: u64,
     euid: u32,
-    markers: HashMap<walk::FileId, ContentMarker>,
 }
 
 impl<'a> Context<'a> {
     fn new(scan: &'a Scan) -> Context<'a> {
-        let markers = (scan.fingerprints.iter())
-            .map(|(id, fingerprint)| (*id, fingerprint.marker))
-            .collect();
         Context {
             scan,
             root: scan.inventory.scope().mode().is_root(),
             block: u64::from(scan.inventory.scope().fs_info().sectorsize),
             // SAFETY: geteuid has no preconditions.
             euid: unsafe { libc::geteuid() },
-            markers,
         }
     }
 
@@ -428,8 +423,7 @@ impl<'a> Context<'a> {
 
     /// The content marker the scan took, which the plan rests on.
     fn marker(&self, file: FileId) -> ContentMarker {
-        let id = self.walk_id(file);
-        *(self.markers.get(&id)).expect("model files were fingerprinted")
+        self.scan.markers[file.0]
     }
 
     /// The file's size as modelled.
