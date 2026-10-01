@@ -94,9 +94,12 @@ pub fn fiemap(fd: BorrowedFd<'_>, start: u64, len: u64) -> Result<Vec<FiemapExte
 /// to complete, so its file extent items cover everything written before the
 /// call: FIEMAP with `FIEMAP_FLAG_SYNC` in counting mode, which skips the
 /// `SHARED` checks (`btrfs_fiemap`, fs/btrfs/fiemap.c:889-919; the second wait
-/// also catches async compression).
+/// also catches async compression). The writeback and the waits cover the
+/// whole file whatever range is asked (`fiemap_prep`, fs/ioctl.c:193), so
+/// only the first byte is counted: the cost doesn't grow with the file's
+/// extent count.
 pub fn sync_extents(fd: BorrowedFd<'_>) -> Result<()> {
-    fiemap_call(fd, 0, u64::MAX, 0).map(drop)
+    fiemap_call(fd, 0, 1, 0).map(drop)
 }
 
 /// One FIEMAP call with room for `capacity` extents. Returns the kernel's

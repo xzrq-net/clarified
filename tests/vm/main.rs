@@ -7,6 +7,7 @@
 mod fixture;
 
 mod apply;
+mod cli;
 mod csum;
 mod csums;
 mod dedupe;

@@ -89,14 +89,24 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             Event::Progress(progress) => {
                 self.last_progress = Some(progress.clone());
+                // The plan is complete once applying starts: show it before
+                // the work rather than after.
+                let applying = matches!(progress.phase, Phase::Apply | Phase::Verify);
+                if applying {
+                    self.plan()?;
+                }
                 if self.options.stderr_is_tty {
-                    write!(
-                        self.stderr,
-                        "\r\x1b[2K{}: {}, {} read",
-                        phase(progress.phase),
-                        count(progress.files_scanned, "file", "files"),
-                        bytes(progress.bytes_read)
-                    )?;
+                    write!(self.stderr, "\r\x1b[2K{}", phase(progress.phase))?;
+                    if applying {
+                        write!(self.stderr, "…")?;
+                    } else {
+                        write!(
+                            self.stderr,
+                            ": {}, {} read",
+                            count(progress.files_scanned, "file", "files"),
+                            bytes(progress.bytes_read)
+                        )?;
+                    }
                     self.progress_active = true;
                 }
             }
@@ -240,7 +250,11 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.mode == Mode::Root {
                 writeln!(
                     self.stdout,
-                    "plan: {groups} would retire an estimated {} ({data} of file data)",
+                    "plan: {groups} {} an estimated {} ({data} of file data)",
+                    match self.intent {
+                        Intent::ReportOnly => "would retire",
+                        Intent::Apply => "to retire",
+                    },
                     bytes(self.session.predicted_bytes)
                 )?;
             } else {

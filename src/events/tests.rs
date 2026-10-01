@@ -857,6 +857,134 @@ fn lifecycle_and_operation_coverage_are_checked() {
 }
 
 #[test]
+fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
+    let apply = Event::Progress(Progress {
+        phase: Phase::Apply,
+        files_scanned: 2,
+        bytes_scanned: 262_144,
+        bytes_read: 262_144,
+        cache_hits: 0,
+    });
+    let mut events = example();
+    events.insert(4, apply.clone());
+    let mut human = Human::new(
+        Vec::new(),
+        Vec::new(),
+        HumanOptions {
+            verbose: false,
+            stderr_is_tty: true,
+        },
+    );
+    for event in &events {
+        human.emit(event).unwrap();
+    }
+    let (out, err) = human.into_inner();
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(out, include_str!("testdata/apply.stdout"));
+    assert_eq!(
+        err,
+        "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K\r\x1b[2Kapply…\r\x1b[2K"
+    );
+    // The plan is out once applying starts, before any operation.
+    let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
+    for event in &events[..5] {
+        human.emit(event).unwrap();
+    }
+    let (out, _) = human.into_inner();
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("plan: 1 group to retire")
+    );
+
+    rejected(&[
+        Event::RunStarted(started()),
+        apply.clone(),
+        Event::Candidate(candidate()),
+    ]);
+    let mut report = started();
+    report.intent = Intent::ReportOnly;
+    rejected(&[Event::RunStarted(report), apply]);
+}
+
+#[test]
+fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
+    let not_attempted = ObservedBytes::NotApplicable {
+        reason: ReasonCode::NotAttempted,
+    };
+    let mut skipped = operation();
+    skipped.actions[0] = ActionOutcome {
+        action_id: 0,
+        outcome: Outcome::Skipped,
+        reason: Some(ReasonCode::Changed),
+        errno: None,
+        deduped_bytes: 0,
+        unknown_bytes: 0,
+    };
+    skipped.retirement.retired_bytes = not_attempted.clone();
+    let mut finish = finished();
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    finish.totals.groups_failed = 1;
+    for mode in [Mode::Root, Mode::Unprivileged] {
+        let mut start = started();
+        start.mode = mode;
+        let mut candidate = candidate();
+        let mut finish = finish.clone();
+        if mode == Mode::Unprivileged {
+            candidate.allocations = Allocations::Unknown {
+                reason: ReasonCode::Unprivileged,
+            };
+            candidate.predicted_retired_bytes = Estimate {
+                bytes: 131_072,
+                basis: ByteBasis::Logical,
+            };
+            finish.totals.retired_bytes = ObservedBytes::Unknown {
+                known_bytes: 0,
+                reason: ReasonCode::Unprivileged,
+            };
+            finish.knowledge = Completeness::Incomplete {
+                reasons: vec![ReasonCode::Unprivileged],
+            };
+        }
+        let (out, _) = human_output(
+            &[
+                Event::RunStarted(start),
+                Event::Candidate(candidate),
+                Event::Operation(skipped.clone()),
+                Event::RunFinished(finish),
+            ],
+            false,
+        );
+        assert!(out.contains("failed: 1 group (files changed during the run)"));
+    }
+    // Remapped bytes need an observation (or an explicit unknown).
+    let mut partial = operation();
+    partial.actions[0].outcome = Outcome::Partial;
+    partial.actions[0].reason = Some(ReasonCode::GroupStopped);
+    partial.actions[0].deduped_bytes = 4096;
+    partial.retirement.retired_bytes = not_attempted.clone();
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(partial),
+    ]);
+    // Other not-applicable reasons stay report-only.
+    let mut report_reason = skipped.clone();
+    report_reason.retirement.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(report_reason),
+    ]);
+}
+
+#[test]
 fn overflowing_or_inconsistent_arithmetic_is_rejected() {
     let mut bad = candidate();
     bad.actions[0].source.offset = u64::MAX;

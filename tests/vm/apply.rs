@@ -22,7 +22,7 @@ use clarified::apply::{
 };
 use clarified::lock::{LockError, RunLock};
 use clarified::plan::{self, Plan};
-use clarified::scan::{self, Scan};
+use clarified::scan::{self, AllocIdentity, Scan};
 use clarified::sys::{DedupeDest, Errno, FiemapFlags, dedupe_range, fiemap};
 use clarified::walk::{Reason, Scope, default_fd_budget};
 
@@ -147,6 +147,47 @@ fn flip_byte(fs: &Btrfs, rel: &str, at: u64) {
     file.write_all_at(&[!byte[0]], at).unwrap();
 }
 
+/// Whether the extent tree holds an item for allocation `alloc`, as
+/// `btrfs inspect-internal dump-tree` reads it from the device after a
+/// commit: independent of the code under test.
+fn extent_item_present(fs: &Btrfs, alloc: AllocIdentity) -> bool {
+    let AllocIdentity::Extent {
+        disk_bytenr,
+        disk_num_bytes,
+        ..
+    } = alloc
+    else {
+        panic!("{alloc:?}")
+    };
+    fs.sync();
+    let mnt = fs.root().to_str().unwrap();
+    let device = run("findmnt", &["-n", "-o", "SOURCE", mnt]);
+    let dump = run(
+        "btrfs",
+        &[
+            "inspect-internal",
+            "dump-tree",
+            "-t",
+            "extent",
+            device.trim(),
+        ],
+    );
+    dump.contains(&format!("key ({disk_bytenr} EXTENT_ITEM {disk_num_bytes})"))
+}
+
+/// The planned allocation of group `g`.
+fn planned_alloc(p: &Planned, g: usize) -> AllocIdentity {
+    p.scan.allocations[p.plan.groups[g].retires.0]
+}
+
+/// The message `f` panics with.
+fn panic_message(f: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+    (payload.downcast_ref::<String>().cloned())
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap()
+}
+
 fn assert_completed(applied: &Applied) {
     assert_eq!(applied.stopped, None);
     for g in &applied.groups {
@@ -187,6 +228,9 @@ fn root_retires_copies_and_converges() {
         let tail = action.tail.unwrap();
         assert_eq!((tail.len, tail.observed_shared), (100, true));
         assert_eq!(g.retirement, Retirement::Retired { bytes: allocation });
+    }
+    for g in 0..2 {
+        assert!(!extent_item_present(&fs, planned_alloc(&p, g)));
     }
 
     for name in ["a", "b", "c"] {
@@ -590,10 +634,12 @@ fn directory_renamed_out_of_scope() {
     }
 }
 
-/// A cancel during a group lets the call in progress finish, issues no
-/// further call, and still verifies.
+/// A cancel seen between two calls of a group issues no further call, and
+/// the run still verifies. (The flag is only read between calls, so a
+/// cancel arriving during a call is seen at the same point; the CLI's tests
+/// deliver real signals.)
 #[test]
-fn cancel_mid_group_stops_after_the_current_call() {
+fn cancel_between_calls_stops_before_the_next_call() {
     let fs = Btrfs::new();
     let len = 20 << 20; // two calls: 16 MiB, then 4 MiB
     let data = random_bytes(15, len);
@@ -617,6 +663,7 @@ fn cancel_mid_group_stops_after_the_current_call() {
     assert_eq!(first.actions[0].deduped, 16 << 20);
     // The last 4 MiB still reference the allocation.
     assert_eq!(first.retirement, Retirement::Remains);
+    assert!(extent_item_present(&fs, planned_alloc(&p, 0)));
     assert_eq!(applied.groups[1].state, GroupState::NotReached);
     assert_eq!(applied.groups[1].retirement, Retirement::NotAttempted);
     for name in ["a", "b", "c"] {
@@ -656,6 +703,9 @@ fn qgroup_limit_skips_groups() {
         assert_eq!(action.outcome, ActionOutcome::Failed(failed));
         assert_eq!((action.deduped, action.uncertain), (0, 16 * BLOCK));
         assert_eq!(g.retirement, Retirement::Remains);
+    }
+    for g in 0..2 {
+        assert!(extent_item_present(&fs, planned_alloc(&p, g)));
     }
     for name in ["q/a", "q/b", "q/c"] {
         assert_eq!(read(&fs, name), data);
@@ -814,26 +864,27 @@ fn file_size_limit_child() {
     fs.write("b", &data);
     fs.sync();
     let p = Planned::new(&fs, &["."]);
-    let limit = libc::rlimit {
-        rlim_cur: 2 * BLOCK,
-        rlim_max: libc::RLIM_INFINITY,
+    let set_limit = |bytes| {
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: limit is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
     };
-    // SAFETY: limit is a valid rlimit.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+    set_limit(16 * BLOCK - 1);
     let applied = p.apply();
-    let unlimited = libc::rlimit {
-        rlim_cur: libc::RLIM_INFINITY,
-        rlim_max: libc::RLIM_INFINITY,
-    };
-    // SAFETY: as above.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &unlimited) },
-        0
-    );
     let g = &applied.groups[0];
     assert_eq!(g.state, GroupState::Stopped(Cause::FileSizeLimit));
     assert_eq!(g.actions[0].deduped, 0);
     assert_eq!(g.retirement, Retirement::NotAttempted);
+    // A call ending exactly at the limit is whole.
+    set_limit(16 * BLOCK);
+    let applied = p.apply();
+    set_limit(libc::RLIM_INFINITY);
+    assert_completed(&applied);
+    assert_eq!(applied.groups[0].actions[0].deduped, 16 * BLOCK);
+    assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
     assert_eq!(read(&fs, "a"), data);
     assert_eq!(read(&fs, "b"), data);
 }
@@ -850,16 +901,19 @@ fn crafted_plans_are_refused() {
     let original = p.plan.clone();
     let group = &mut p.plan.groups[0];
     group.actions[0].src_alloc = group.retires;
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.apply()));
-    assert!(refused.is_err());
+    let message = panic_message(|| drop(p.apply()));
+    assert!(
+        message.contains("reads from the allocation it retires"),
+        "{message}"
+    );
 
     p.plan = original;
     let group = &mut p.plan.groups[0];
     let mut overlapping = group.actions[0];
     overlapping.len = BLOCK;
     group.actions.push(overlapping);
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.apply()));
-    assert!(refused.is_err());
+    let message = panic_message(|| drop(p.apply()));
+    assert!(message.contains("overlapping destinations"), "{message}");
     // Nothing was touched.
     assert_ne!(physical(&fs, "a"), physical(&fs, "b"));
 
@@ -877,8 +931,270 @@ fn crafted_plans_are_refused() {
         let mut p = Planned::new(&fs, &["u"]);
         let action = &mut p.plan.groups[0].actions[0];
         action.src = action.dst;
-        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.apply()));
-        assert!(refused.is_err());
+        let message = panic_message(|| drop(p.apply()));
+        assert!(message.contains("allocation of another file"), "{message}");
     });
     assert_ne!(physical(&fs, "u/a"), physical(&fs, "u/b"));
+}
+
+/// Two destinations in one call, one of which changed after preflight: the
+/// other is remapped, the changed one is different, and the group stops
+/// with its allocation still referenced.
+#[test]
+fn one_call_two_destinations_one_different() {
+    let fs = Btrfs::new();
+    let data = random_bytes(22, 8 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.reflink("a", "a2");
+    fs.reflink("a", "a3");
+    fs.write("b", &data);
+    fs.reflink("b", "b2");
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    // b's allocation serves fewer blocks per byte, so it goes, from a.
+    assert_eq!(p.plan.groups.len(), 1);
+    let actions = &p.plan.groups[0].actions;
+    let dsts: Vec<String> = actions.iter().map(|a| p.rel(a.dst)).collect();
+    assert_eq!(dsts, ["b", "b2"]);
+    assert_eq!(
+        (actions[0].src, actions[0].src_offset),
+        (actions[1].src, actions[1].src_offset)
+    );
+    let hook = |stage| {
+        if stage == (Stage::Call { group: 0, call: 0 }) {
+            flip_byte(&fs, "b2", 3 * BLOCK);
+        }
+    };
+    let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+    assert_eq!(applied.stopped, None);
+    let g = &applied.groups[0];
+    assert_eq!(g.state, GroupState::Stopped(Cause::Different));
+    assert_eq!(
+        (g.actions[0].outcome, g.actions[0].deduped),
+        (ActionOutcome::Ok, 8 * BLOCK)
+    );
+    assert_eq!(
+        (g.actions[1].outcome, g.actions[1].deduped),
+        (ActionOutcome::Different, 0)
+    );
+    assert_eq!(g.retirement, Retirement::Remains);
+    assert!(extent_item_present(&fs, planned_alloc(&p, 0)));
+    let identity = |f: plan::FileId| p.scan.inventory.file(p.scan.files[f.0]).identity;
+    let [rejection] = &applied.rejections[..] else {
+        panic!("{:?}", applied.rejections)
+    };
+    assert_eq!(
+        (rejection.src, rejection.dst),
+        (identity(actions[1].src), identity(actions[1].dst))
+    );
+    assert_eq!(physical(&fs, "b")[0], physical(&fs, "a")[0]);
+    assert_eq!(read(&fs, "b"), data);
+}
+
+/// The kernel finds the second chunk different after the first was
+/// remapped: the first chunk's bytes stand, the rejection names the chunk.
+#[test]
+fn different_in_a_later_chunk() {
+    let fs = Btrfs::new();
+    let len = 20 << 20;
+    let data = random_bytes(23, len);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    let (dst, _) = p.pairs()[0].clone();
+    let hook = |stage| {
+        if stage == (Stage::Call { group: 0, call: 1 }) {
+            flip_byte(&fs, &dst, 17 << 20);
+        }
+    };
+    let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+    let g = &applied.groups[0];
+    assert_eq!(g.state, GroupState::Stopped(Cause::Different));
+    assert_eq!(
+        (g.actions[0].outcome, g.actions[0].deduped),
+        (ActionOutcome::Different, 16 << 20)
+    );
+    let [rejection] = &applied.rejections[..] else {
+        panic!("{:?}", applied.rejections)
+    };
+    assert_eq!(
+        (rejection.src_offset, rejection.dst_offset, rejection.len),
+        (16 << 20, 16 << 20, 4 << 20)
+    );
+    assert_eq!(g.retirement, Retirement::Remains);
+    assert!(extent_item_present(&fs, planned_alloc(&p, 0)));
+}
+
+/// The destination deduped onto a third copy outside the scope.
+#[test]
+fn destination_remapped_before_preflight_is_a_mapping_mismatch() {
+    let fs = Btrfs::new();
+    fs.mkdir("in");
+    let data = copies(&fs, "in/", 24, 8);
+    fs.write("third", &data);
+    fs.sync();
+    let p = Planned::new(&fs, &["in"]);
+    let remap = |dst: &str, _: &str| {
+        let (third, dst) = (fs.open("third"), fs.open(dst));
+        let dest = DedupeDest {
+            fd: dst.as_fd(),
+            offset: 0,
+        };
+        let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, &[dest]).unwrap();
+        assert_eq!(statuses, [clarified::sys::DedupeStatus::Same]);
+    };
+    assert_cancelled(&p, remap, |_, _, dst| Mismatch::Mapping(dst));
+}
+
+/// The scan's identity of the allocation no longer matches the extent
+/// tree (here by editing the scan, standing in for an address freed and
+/// reused), or was never established.
+#[test]
+fn allocation_identity_mismatches() {
+    let fs = Btrfs::new();
+    copies(&fs, "", 25, 8);
+    fs.sync();
+    let mut p = Planned::new(&fs, &["."]);
+    let retires = p.plan.groups[0].retires;
+    let AllocIdentity::Extent {
+        disk_bytenr,
+        disk_num_bytes,
+        generation: Some(generation),
+    } = p.scan.allocations[retires.0]
+    else {
+        panic!()
+    };
+    let with = |generation| AllocIdentity::Extent {
+        disk_bytenr,
+        disk_num_bytes,
+        generation,
+    };
+    p.scan.allocations[retires.0] = with(Some(generation + 1));
+    let state = p.apply().groups[0].state;
+    assert_eq!(state, GroupState::Cancelled(Mismatch::Allocation(retires)));
+    p.scan.allocations[retires.0] = with(None);
+    let state = p.apply().groups[0].state;
+    assert_eq!(state, GroupState::Cancelled(Mismatch::CensusUnknown));
+}
+
+/// A remount read-only after preflight: each destination fails with
+/// `EROFS`, which stops the run.
+#[test]
+fn readonly_after_preflight_stops_the_run() {
+    let fs = Btrfs::new();
+    let data = random_bytes(26, 8 * BLOCK_USIZE);
+    for name in ["a", "b", "c"] {
+        fs.write(name, &data);
+    }
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    assert_eq!(p.plan.groups.len(), 2);
+    let hook = |stage| {
+        if stage == (Stage::Call { group: 0, call: 0 }) {
+            fs.remount("ro");
+        }
+    };
+    let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+    let failed = Failure {
+        errno: Errno::ROFS,
+        top_level: false,
+    };
+    assert_eq!(
+        applied.stopped,
+        Some(Stop::Fatal {
+            group: 0,
+            errno: Errno::ROFS
+        })
+    );
+    let g = &applied.groups[0];
+    assert_eq!(g.state, GroupState::Stopped(Cause::Failed(failed)));
+    assert_eq!(g.actions[0].outcome, ActionOutcome::Failed(failed));
+    assert_eq!(applied.groups[1].state, GroupState::NotReached);
+    for name in ["a", "b", "c"] {
+        assert_eq!(read(&fs, name), data);
+    }
+}
+
+/// A cancel during preflight leaves the group unstarted; one during
+/// verification leaves the rest unobserved. Groups done before still count.
+#[test]
+fn cancel_during_preflight_or_verify() {
+    let fs = Btrfs::new();
+    let data = random_bytes(27, 8 * BLOCK_USIZE + 10);
+    for name in ["a", "b", "c"] {
+        fs.write(name, &data);
+    }
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    assert_eq!(p.plan.groups.len(), 2);
+
+    let cancel = AtomicBool::new(false);
+    let hook = |stage| {
+        if stage == (Stage::Preflight { group: 1 }) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    let applied = p.apply_with(&cancel, Some(&hook));
+    assert_eq!(applied.stopped, Some(Stop::Cancelled { group: 1 }));
+    assert_eq!(applied.groups[0].state, GroupState::Completed);
+    let retired = Retirement::Retired { bytes: 9 * BLOCK };
+    assert_eq!(applied.groups[0].retirement, retired);
+    assert_eq!(applied.groups[1].state, GroupState::NotReached);
+
+    // The second group, cancelled while verifying: remapped, unobserved.
+    let p = Planned::new(&fs, &["."]);
+    assert_eq!(p.plan.groups.len(), 1);
+    let cancel = AtomicBool::new(false);
+    let hook = |stage| {
+        if stage == (Stage::Observe { group: 0 }) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    let applied = p.apply_with(&cancel, Some(&hook));
+    assert_eq!(applied.stopped, None);
+    let g = &applied.groups[0];
+    assert_eq!(g.state, GroupState::Completed);
+    assert_eq!(g.retirement, Retirement::Unknown(Errno::INTR));
+    assert!(!g.actions[0].tail.unwrap().observed_shared);
+}
+
+/// Whole-file dedupe of a file made of thousands of allocations: one group
+/// per allocation, each preflighted from the action's range and the
+/// census, not from the whole file, so the run stays linear.
+#[test]
+fn thousands_of_allocations_in_one_file() {
+    let fs = Btrfs::new();
+    let blocks = 8000;
+    let data = random_bytes(28, blocks * BLOCK_USIZE);
+    // One allocation per block: each written and synced on its own.
+    let fragmented = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(fs.path("fragmented"))
+        .unwrap();
+    for (i, block) in data.chunks(BLOCK_USIZE).enumerate() {
+        fragmented
+            .write_all_at(block, (i * BLOCK_USIZE) as u64)
+            .unwrap();
+        fragmented.sync_data().unwrap();
+    }
+    drop(fragmented);
+    fs.write("whole", &data);
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    assert_eq!(p.plan.groups.len(), blocks, "one group per block");
+
+    let started = std::time::Instant::now();
+    let applied = p.apply();
+    let took = started.elapsed();
+    assert_completed(&applied);
+    assert!((applied.groups.iter()).all(|g| g.retirement == Retirement::Retired { bytes: BLOCK }));
+    assert_eq!(read(&fs, "fragmented"), data);
+    // Linear: ~0.4 s here. Reading each file's whole item list per group
+    // took ~8 s, so the bound catches a quadratic regression with room for
+    // a slow machine.
+    assert!(took < std::time::Duration::from_secs(4), "took {took:?}");
+    eprintln!("{blocks} groups applied in {took:?}");
 }

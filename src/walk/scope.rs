@@ -156,6 +156,11 @@ impl Scope {
         &self.roots
     }
 
+    /// The resolved `--exclude` paths, for display.
+    pub fn exclusions(&self) -> impl Iterator<Item = &[u8]> {
+        self.excludes.iter().map(|e| e.path.as_slice())
+    }
+
     pub fn fs_info(&self) -> &FsInfo {
         &self.fs
     }

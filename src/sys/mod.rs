@@ -42,7 +42,9 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 pub use rustix::io::{Errno, Result};
 use rustix::ioctl::Opcode;
 
-pub use csums::{CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_with_buffer};
+pub use csums::{
+    CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_supported, get_csums_with_buffer,
+};
 pub use dedupe::{DedupeDest, DedupeStatus, MAX_DEDUPE_DESTS, MAX_DEDUPE_LEN, dedupe_range};
 pub use fiemap::{FiemapExtent, FiemapFlags, fiemap, sync_extents};
 pub use file::{

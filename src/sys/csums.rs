@@ -3,7 +3,7 @@
 use std::os::fd::BorrowedFd;
 
 use super::uapi::{self, BtrfsIoctlGetCsumsArgs, BtrfsIoctlGetCsumsEntry};
-use super::{HeaderBuf, Result, fs_info, ioctl};
+use super::{Errno, HeaderBuf, Result, fs_info, ioctl};
 
 /// What GET_CSUMS says about one range (`fs/btrfs/ioctl.c:5363-5423`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,22 @@ impl<'a> CsumRange<'a> {
     /// (`copy_csums_to_user` fills a buffer that was cleared at ioctl.c:5252).
     pub fn csums(&self) -> std::slice::ChunksExact<'a, u8> {
         self.csum_bytes.chunks_exact(self.csum_size)
+    }
+}
+
+/// Whether the kernel implements `BTRFS_IOC_GET_CSUMS`, probed on `fd`,
+/// any fd open for reading on the filesystem (a directory will do). The
+/// probe asks for zero bytes, which the kernel refuses with `EINVAL` before
+/// touching anything (ioctl.c:5228-5241); a kernel without the ioctl says
+/// `ENOTTY`.
+pub fn get_csums_supported(fd: BorrowedFd<'_>) -> Result<bool> {
+    let mut args = BtrfsIoctlGetCsumsArgs::default();
+    // SAFETY: args is the header GET_CSUMS reads; with buf_size 0 the kernel
+    // fails before writing past it.
+    match unsafe { ioctl(fd, uapi::BTRFS_IOC_GET_CSUMS, (&raw mut args).cast()) } {
+        Err(Errno::NOTTY | Errno::OPNOTSUPP) => Ok(false),
+        Ok(()) | Err(Errno::INVAL) => Ok(true),
+        Err(errno) => Err(errno),
     }
 }
 

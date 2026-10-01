@@ -74,8 +74,11 @@ Nested records
 * An observed byte count has `status: known, bytes`; or
   `status: unknown, known_bytes, reason`, where `known_bytes` is an observed
   lower bound; or `status: not_applicable, reason`. Report-only retirement is
-  not applicable (`report_only`). Unprivileged apply retirement is unknown
-  (`unprivileged`, lower bound zero), even when no work was found.
+  not applicable (`report_only`), and so is the retirement of an operation
+  group in which no action remapped or may have remapped anything
+  (`not_attempted`: zero deduped and unknown bytes). Otherwise unprivileged
+  apply retirement is unknown (`unprivileged`, lower bound zero), including
+  the run total even when no work was found.
 * `completion`: `completed`, `fatal_error`, `interrupted`. `interruption` is
   null except for interrupted runs, when it contains a numeric `signal`.
 * `coverage` and `knowledge` each have `status: complete`, or
@@ -132,7 +135,8 @@ failed groups or incomplete coverage, otherwise 0. Unknown retirement alone
 does not make unprivileged operation fail. Usage errors (2) precede this stream.
 
 Human output prints status first, then a scan summary and plan before the first
-operation (or finish), then results. Byte quantities use IEC units with at most
+apply-phase progress, operation or finish, then results. Apply-phase progress
+(`apply`, `verify`) is apply-only and ends the candidates. Byte quantities use IEC units with at most
 one decimal, calculated using integer arithmetic. Lower bounds round downward.
 Complete/zero/default status lines are omitted. Report-only has no apply results.
 

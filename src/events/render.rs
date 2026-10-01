@@ -138,7 +138,13 @@ impl Session {
         })?;
         match event {
             Event::RunStarted(_) => unreachable!(),
-            Event::Progress(_) => {}
+            Event::Progress(progress) => {
+                // Apply-phase progress means the plan is complete.
+                if matches!(progress.phase, Phase::Apply | Phase::Verify) {
+                    require(intent == Intent::Apply, "apply progress in report-only run")?;
+                    self.applying = true;
+                }
+            }
             Event::Diagnostic(diagnostic) => {
                 require(diagnostic.count > 0, "diagnostic count must be positive")?;
                 require(diagnostic.errno != Some(0), "errno must be positive")?;
@@ -285,14 +291,30 @@ impl Session {
                     add(&mut self.deduped_bytes, action.deduped_bytes)?;
                     add(&mut self.unknown_bytes, action.unknown_bytes)?;
                 }
+                // Retirement is observed (or unknown) once anything may have
+                // been remapped; a group that remapped nothing has none.
+                let not_attempted = matches!(
+                    operation.retirement.retired_bytes,
+                    ObservedBytes::NotApplicable {
+                        reason: ReasonCode::NotAttempted
+                    }
+                );
+                let remapped = operation
+                    .actions
+                    .iter()
+                    .any(|action| action.deduped_bytes != 0 || action.unknown_bytes != 0);
                 require(
                     !matches!(
                         operation.retirement.retired_bytes,
                         ObservedBytes::NotApplicable { .. }
-                    ),
+                    ) || (not_attempted && !remapped),
                     "apply retirement must be observed or unknown",
                 )?;
-                if mode == Mode::Unprivileged {
+                require(
+                    !not_attempted || operation.retirement.pending_bytes == 0,
+                    "unattempted retirement cannot be pending",
+                )?;
+                if mode == Mode::Unprivileged && !not_attempted {
                     require(
                         matches!(
                             operation.retirement.retired_bytes,

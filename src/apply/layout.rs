@@ -36,53 +36,96 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn end(&self) -> u64 {
+    pub fn end(&self) -> u64 {
         self.offset + self.len
     }
 }
 
 /// Root mode: the file extent items of inode `ino` in subvolume `subvol`
-/// that reference allocations, in file order, after writing back the file
-/// (open as `fd`) so they are current. Holes, inline items and items this
-/// code can't parse are left out: they map no allocation, so no expected
-/// mapping can match them.
-pub(super) fn items(fd: BorrowedFd<'_>, subvol: u64, ino: u64) -> sys::Result<Vec<Item>> {
+/// that overlap file bytes `[start, end)` and reference allocations, in
+/// file order, after writing back the file (open as `fd`) so they are
+/// current. Holes, inline items and items this code can't parse are left
+/// out: they map no allocation, so no expected mapping can match them.
+///
+/// The cost follows the items in and just before the range, not the
+/// file's: the item covering `start` is found by searching back from
+/// `start` in doubling steps until some item starts at or before it (items
+/// don't overlap, so none starting further back reaches `start`).
+pub(super) fn items_in(
+    fd: BorrowedFd<'_>,
+    subvol: u64,
+    ino: u64,
+    start: u64,
+    end: u64,
+) -> sys::Result<Vec<Item>> {
+    assert!(start < end, "empty range {start}..{end}");
     sys::sync_extents(fd)?;
-    let min = Key {
+    let mut back = 0;
+    loop {
+        let low = start.saturating_sub(back);
+        let found = search(fd, subvol, ino, low, end - 1)?;
+        if low == 0 || found.iter().any(|(offset, _)| *offset <= start) {
+            let items = found.into_iter().filter_map(|(_, item)| item);
+            return Ok(items.filter(|i| i.end() > start).collect());
+        }
+        back = back.saturating_mul(2).max(128 << 10);
+    }
+}
+
+/// Root mode: the file extent item of inode `ino` at file offset `offset`
+/// exactly, if there is one and it references an allocation.
+pub(super) fn item_at(
+    fd: BorrowedFd<'_>,
+    subvol: u64,
+    ino: u64,
+    offset: u64,
+) -> sys::Result<Option<Item>> {
+    let found = search(fd, subvol, ino, offset, offset)?;
+    Ok(found.into_iter().find_map(|(_, item)| item))
+}
+
+/// The `EXTENT_DATA` items of `ino` keyed in `[low, high]`: each key offset,
+/// with the item if it references an allocation.
+fn search(
+    fd: BorrowedFd<'_>,
+    subvol: u64,
+    ino: u64,
+    low: u64,
+    high: u64,
+) -> sys::Result<Vec<(u64, Option<Item>)>> {
+    let key = |offset| Key {
         objectid: ino,
         item_type: BTRFS_EXTENT_DATA_KEY,
-        offset: 0,
+        offset,
     };
-    let max = Key {
-        offset: u64::MAX,
-        ..min
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(subvol), min, max);
-    let mut items = Vec::new();
-    while let Some(found) = search.next()? {
-        let Some(parsed) = FileExtentItem::parse(found.data) else {
-            continue;
-        };
-        let (ptr, prealloc) = match parsed.kind {
-            FileExtentKind::Regular(ptr) => (ptr, false),
-            FileExtentKind::Prealloc(ptr) => (ptr, true),
-            FileExtentKind::Inline { .. } | FileExtentKind::Hole { .. } => continue,
-        };
-        if parsed.encryption != 0 || parsed.other_encoding != 0 {
-            continue;
-        }
-        items.push(Item {
-            offset: found.key.offset,
-            len: ptr.num_bytes,
-            alloc: AllocKey {
-                disk_bytenr: ptr.disk_bytenr,
-                disk_num_bytes: ptr.disk_num_bytes,
-            },
-            alloc_offset: ptr.offset,
-            prealloc,
-        });
+    let mut search = sys::tree_search(fd, Tree::Id(subvol), key(low), key(high));
+    let mut found = Vec::new();
+    while let Some(item) = search.next()? {
+        found.push((item.key.offset, parse_item(item.key.offset, item.data)));
     }
-    Ok(items)
+    Ok(found)
+}
+
+fn parse_item(offset: u64, data: &[u8]) -> Option<Item> {
+    let parsed = FileExtentItem::parse(data)?;
+    let (ptr, prealloc) = match parsed.kind {
+        FileExtentKind::Regular(ptr) => (ptr, false),
+        FileExtentKind::Prealloc(ptr) => (ptr, true),
+        FileExtentKind::Inline { .. } | FileExtentKind::Hole { .. } => return None,
+    };
+    if parsed.encryption != 0 || parsed.other_encoding != 0 {
+        return None;
+    }
+    Some(Item {
+        offset,
+        len: ptr.num_bytes,
+        alloc: AllocKey {
+            disk_bytenr: ptr.disk_bytenr,
+            disk_num_bytes: ptr.disk_num_bytes,
+        },
+        alloc_offset: ptr.offset,
+        prealloc,
+    })
 }
 
 /// Whether file bytes `[start, end)` are written data referencing `alloc`
@@ -112,8 +155,11 @@ pub(super) fn maps(
     pos >= end
 }
 
-/// The generation of the data allocation `alloc` in the extent tree, or
-/// `None` if there is none (freed, or still a delayed ref).
+/// The generation of the extent item keyed `alloc`, or `None` if there is
+/// none (freed, or still a delayed ref). An item at that key that isn't a
+/// data allocation (a tree block reusing the address) has a newer
+/// generation like any reuse. `EUCLEAN` if the item can't be parsed, so
+/// that it never reads as gone.
 pub(super) fn generation(fd: BorrowedFd<'_>, alloc: AllocKey) -> sys::Result<Option<u64>> {
     let key = Key {
         objectid: alloc.disk_bytenr,
@@ -124,12 +170,14 @@ pub(super) fn generation(fd: BorrowedFd<'_>, alloc: AllocKey) -> sys::Result<Opt
     let Some(item) = search.next()? else {
         return Ok(None);
     };
-    Ok(ExtentItem::parse(item.data)
-        .filter(ExtentItem::is_data)
-        .map(|e| e.generation))
+    match ExtentItem::parse(item.data) {
+        Some(extent) => Ok(Some(extent.generation)),
+        None => Err(sys::Errno::UCLEAN),
+    }
 }
 
-/// The references to `alloc`, which has generation `generation`, sorted:
+/// The references to `alloc`, which has generation `generation`, sorted and
+/// deduplicated:
 /// `None` if the census is truncated or finds nothing, or the allocation is
 /// no longer the same one afterwards.
 pub(super) fn census(
@@ -146,6 +194,7 @@ pub(super) fn census(
         return Ok(None);
     }
     refs.sort();
+    refs.dedup();
     Ok(Some(refs))
 }
 

@@ -5,12 +5,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{IFlags, StatVfsMountFlags, StatxAttributes};
 
-use super::layout::{self, AllocKey, Item};
-use super::{Context, Files, Mismatch};
+use super::layout::{self, AllocKey};
+use super::{Context, Files, Mismatch, Options};
 use crate::plan::{AllocId, FileId, Group};
 use crate::scan::AllocIdentity;
-use crate::sys::{self, Errno, ExtentRef, FiemapFlags, Stat};
-use crate::walk::{Reason, Reasons, Reopen, Role};
+use crate::sys::{self, Errno, FiemapFlags, Stat};
+use crate::walk::{self, Reason, Reasons, Reopen, Role};
 
 /// Preflight errnos that stop the run rather than cancel the group: the
 /// filesystem (or memory) is failing, not the group's files.
@@ -19,14 +19,32 @@ pub(super) fn stops_run(errno: Errno) -> bool {
 }
 
 /// Opens the group's files and checks them; see the module docs of
-/// [`super`] for what is checked.
-pub(super) fn check(ctx: &Context<'_>, group: &Group) -> Result<Files, Mismatch> {
+/// [`super`] for what is checked. `None` if `options.cancel` was set
+/// meanwhile.
+///
+/// The group's files are held open together, within the fd budget the walk
+/// would use ([`walk::default_fd_budget`]); a group with more files is
+/// refused up front with `EMFILE`, rather than failing partway through.
+pub(super) fn check(
+    ctx: &Context<'_>,
+    group: &Group,
+    options: &Options<'_>,
+) -> Result<Option<Files>, Mismatch> {
     let dsts: BTreeSet<FileId> = group.actions.iter().map(|a| a.dst).collect();
     let all: BTreeSet<FileId> = (group.actions.iter())
         .flat_map(|a| [a.src, a.dst])
         .collect();
+    if all.len() > walk::default_fd_budget() {
+        return Err(Mismatch::Error {
+            file: None,
+            errno: Errno::MFILE,
+        });
+    }
     let mut files = HashMap::new();
     for &file in &all {
+        if options.cancelled() {
+            return Ok(None);
+        }
         let needs = if dsts.contains(&file) {
             Role::SourceAndDestination
         } else {
@@ -34,12 +52,15 @@ pub(super) fn check(ctx: &Context<'_>, group: &Group) -> Result<Files, Mismatch>
         };
         files.insert(file, open(ctx, file, needs)?);
     }
+    if options.cancelled() {
+        return Ok(None);
+    }
     if ctx.root {
         mappings_root(ctx, group, &files, &dsts)?;
     } else {
         mappings_unprivileged(ctx, group, &files, &dsts)?;
     }
-    Ok(files)
+    Ok(Some(files))
 }
 
 /// Reopens `file` and checks its marker, owner and role.
@@ -135,9 +156,11 @@ fn extent_key(ctx: &Context<'_>, alloc: AllocId) -> (AllocKey, Option<u64>) {
     }
 }
 
-/// Root mode: every action maps what it expects, the destinations reference
-/// the allocation exactly where the group redirects, the allocations are
-/// the planned ones, and the census lists exactly the destinations.
+/// Root mode: every action maps what it expects, the allocations are the
+/// planned ones, and the census of the allocation to retire lists exactly
+/// items of the destinations, which together hold exactly the ranges the
+/// group redirects. Reads only the actions' ranges and the census's items,
+/// so the cost doesn't grow with the size of the files.
 fn mappings_root(
     ctx: &Context<'_>,
     group: &Group,
@@ -146,63 +169,25 @@ fn mappings_root(
 ) -> Result<(), Mismatch> {
     let fs = ctx.scan.inventory.scope().fs_fd();
     let error = |file| move |errno| Mismatch::Error { file, errno };
-    let mut layouts: HashMap<FileId, Vec<Item>> = HashMap::new();
-    for (&file, fd) in files {
+    let maps = |file: FileId, offset: u64, len: u64, alloc: AllocKey, alloc_offset: u64| {
         let id = ctx.identity(file);
-        let items = layout::items(fd.as_fd(), id.subvol, id.ino).map_err(error(Some(file)))?;
-        layouts.insert(file, items);
-    }
+        let end = offset + ctx.round_up(len);
+        let fd = files[&file].as_fd();
+        let items =
+            layout::items_in(fd, id.subvol, id.ino, offset, end).map_err(error(Some(file)))?;
+        Ok::<_, Mismatch>(layout::maps(&items, offset, end, alloc, alloc_offset))
+    };
 
     let (target, target_generation) = extent_key(ctx, group.retires);
     for a in &group.actions {
         let (src_alloc, _) = extent_key(ctx, a.src_alloc);
-        let src_end = a.src_offset + ctx.round_up(a.len);
-        if !layout::maps(
-            &layouts[&a.src],
-            a.src_offset,
-            src_end,
-            src_alloc,
-            a.src_alloc_offset,
-        ) {
+        if !maps(a.src, a.src_offset, a.len, src_alloc, a.src_alloc_offset)? {
             return Err(Mismatch::Mapping(a.src));
         }
-        let dst_end = a.dst_offset + ctx.round_up(a.len);
-        if !layout::maps(
-            &layouts[&a.dst],
-            a.dst_offset,
-            dst_end,
-            target,
-            a.dst_alloc_offset,
-        ) {
+        if !maps(a.dst, a.dst_offset, a.len, target, a.dst_alloc_offset)? {
             return Err(Mismatch::Mapping(a.dst));
         }
     }
-
-    // The destinations' references to the allocation are exactly the
-    // ranges the group redirects; collect them for the census.
-    let mut expected: Vec<ExtentRef> = Vec::new();
-    for &dst in dsts {
-        let refs: Vec<&Item> = (layouts[&dst].iter())
-            .filter(|i| i.alloc == target)
-            .collect();
-        let held = layout::union(refs.iter().map(|i| (i.offset, i.offset + i.len)).collect());
-        let redirected = layout::union(
-            (group.actions.iter())
-                .filter(|a| a.dst == dst)
-                .map(|a| (a.dst_offset, a.dst_offset + ctx.round_up(a.len)))
-                .collect(),
-        );
-        if held != redirected {
-            return Err(Mismatch::Mapping(dst));
-        }
-        let id = ctx.identity(dst);
-        expected.extend(refs.iter().map(|i| ExtentRef {
-            root: id.subvol,
-            inode: id.ino,
-            offset: i.offset,
-        }));
-    }
-    expected.sort();
 
     // The allocations are the planned ones (not freed, not reallocated at
     // the same address). Sources the scan couldn't identify by generation
@@ -224,11 +209,45 @@ fn mappings_root(
     if layout::generation(fs, target).map_err(error(None))? != Some(target_generation) {
         return Err(Mismatch::Allocation(group.retires));
     }
-    match layout::census(fs, target, target_generation).map_err(error(None))? {
-        None => Err(Mismatch::CensusUnknown),
-        Some(refs) if refs == expected => Ok(()),
-        Some(_) => Err(Mismatch::Census),
+    let Some(refs) = layout::census(fs, target, target_generation).map_err(error(None))? else {
+        return Err(Mismatch::CensusUnknown);
+    };
+
+    // Every reference is an item of a destination that references the
+    // allocation (else something outside the group holds it), and per
+    // destination those items cover exactly what the group redirects.
+    let by_inode: HashMap<(u64, u64), FileId> = (dsts.iter())
+        .map(|&f| {
+            let id = ctx.identity(f);
+            ((id.subvol, id.ino), f)
+        })
+        .collect();
+    let mut held: HashMap<FileId, Vec<(u64, u64)>> = HashMap::new();
+    for r in refs {
+        let Some(&dst) = by_inode.get(&(r.root, r.inode)) else {
+            return Err(Mismatch::Census);
+        };
+        let fd = files[&dst].as_fd();
+        let item = layout::item_at(fd, r.root, r.inode, r.offset).map_err(error(Some(dst)))?;
+        match item {
+            Some(item) if item.alloc == target => {
+                held.entry(dst).or_default().push((item.offset, item.end()));
+            }
+            _ => return Err(Mismatch::Census),
+        }
     }
+    for &dst in dsts {
+        let redirected = layout::union(
+            (group.actions.iter())
+                .filter(|a| a.dst == dst)
+                .map(|a| (a.dst_offset, a.dst_offset + ctx.round_up(a.len)))
+                .collect(),
+        );
+        if layout::union(held.remove(&dst).unwrap_or_default()) != redirected {
+            return Err(Mismatch::Mapping(dst));
+        }
+    }
+    Ok(())
 }
 
 /// Unprivileged mode: destinations are written data only, unshared, and
@@ -240,12 +259,13 @@ fn mappings_unprivileged(
     dsts: &BTreeSet<FileId>,
 ) -> Result<(), Mismatch> {
     let mut extents = HashMap::new();
-    for (&file, fd) in files {
+    for &dst in dsts {
         let error = |errno| Mismatch::Error {
-            file: Some(file),
+            file: Some(dst),
             errno,
         };
-        extents.insert(file, sys::fiemap(fd.as_fd(), 0, u64::MAX).map_err(error)?);
+        let fd = files[&dst].as_fd();
+        extents.insert(dst, sys::fiemap(fd, 0, u64::MAX).map_err(error)?);
     }
     for &dst in dsts {
         let dst_extents = &extents[&dst];
@@ -273,9 +293,16 @@ fn mappings_unprivileged(
             return Err(Mismatch::Mapping(dst));
         }
     }
+    // Sources: only the ranges read, so a source shared by many groups
+    // costs each of them only its range.
     for a in &group.actions {
-        let end = a.src_offset + ctx.round_up(a.len);
-        if !layout::covered(&extents[&a.src], a.src_offset, end) {
+        let error = |errno| Mismatch::Error {
+            file: Some(a.src),
+            errno,
+        };
+        let len = ctx.round_up(a.len);
+        let src_extents = sys::fiemap(files[&a.src].as_fd(), a.src_offset, len).map_err(error)?;
+        if !layout::covered(&src_extents, a.src_offset, a.src_offset + len) {
             return Err(Mismatch::Mapping(a.src));
         }
     }

@@ -31,3 +31,5 @@ later chunk) is `partial` (the schema forbids remapped bytes on
 `not_applicable`). `Mismatch` variants need reason codes (vanished, changed,
 census, mapping, ...); `ReasonCode` lacks a few (`replaced`, `owner_changed`,
 `remapped`).
+
+Closed: src/cli + tests/vm/cli.rs; GPT-reviewed twice via implementer.

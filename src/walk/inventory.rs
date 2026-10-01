@@ -66,6 +66,18 @@ struct DirNode {
     name: Name,
 }
 
+/// A subvolume the walk entered, as first reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subvolume {
+    pub id: u64,
+    /// Where the walk first entered it: its root directory, or the PATH
+    /// argument inside it.
+    pub path: Vec<u8>,
+    /// Whether it is read-only (`None`: `GET_SUBVOL_INFO` failed, and the walk
+    /// treated it as read-only).
+    pub readonly: Option<bool>,
+}
+
 /// Reopening an admitted file for apply.
 #[derive(Debug)]
 pub enum Reopen {
@@ -87,6 +99,7 @@ pub struct Inventory {
     dirs: Vec<DirNode>,
     files: Vec<FileRecord>,
     names: Vec<u8>,
+    subvolumes: Vec<Subvolume>,
     /// `(subvol, ino)` → record, for hardlink collapse and for looking up
     /// backrefs, which carry no generation.
     index: HashMap<(u64, u64), FileId>,
@@ -100,6 +113,7 @@ impl Inventory {
             dirs: Vec::new(),
             files: Vec::new(),
             names: Vec::new(),
+            subvolumes: Vec::new(),
             index: HashMap::new(),
         }
     }
@@ -117,6 +131,15 @@ impl Inventory {
 
     pub(super) fn scope_mut(&mut self) -> &mut Scope {
         &mut self.scope
+    }
+
+    /// The subvolumes the walk entered, in the order it entered them.
+    pub fn subvolumes(&self) -> &[Subvolume] {
+        &self.subvolumes
+    }
+
+    pub(super) fn push_subvolume(&mut self, subvolume: Subvolume) {
+        self.subvolumes.push(subvolume);
     }
 
     pub fn len(&self) -> usize {

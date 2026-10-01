@@ -162,6 +162,10 @@ pub struct Fingerprint {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Admitted files that may take part (a role other than neither), and
+    /// their total size: what the scan considered.
+    pub considered: u64,
+    pub considered_bytes: u64,
     /// Files fingerprinted.
     pub fingerprinted: u64,
     /// Of those, files whose digest was reused from an identically laid out
@@ -288,6 +292,7 @@ pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, Sc
     let mut walk_diagnostics = Vec::new();
     // Pass 1: candidate sets by (size, owner unless cross-owner).
     let mut sets: BTreeMap<(u64, Option<u32>), Vec<Seen>> = BTreeMap::new();
+    let (mut considered, mut considered_bytes) = (0, 0_u64);
     while let Some(event) = walk.next() {
         let file = match event {
             Event::Diagnostic(d) => {
@@ -302,6 +307,8 @@ pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, Sc
             walk::Role::SourceAndDestination => Role::Both,
         };
         let stat = file.stat;
+        considered += 1;
+        considered_bytes = considered_bytes.saturating_add(stat.size);
         if stat.size == 0 {
             continue;
         }
@@ -361,6 +368,8 @@ pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, Sc
     let built = model::build(classes, &inventory, u64::from(fs.sectorsize));
     diagnostics.extend(built.diagnostics);
     stats.census_not_taken = built.census_not_taken;
+    stats.considered = considered;
+    stats.considered_bytes = considered_bytes;
     Ok(Scan {
         model: built.model,
         files: built.files,

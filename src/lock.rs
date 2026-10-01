@@ -25,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags};
 
-use crate::sys::{Errno, FsInfo};
+use crate::sys::{self, Errno, FsInfo};
 
 /// The run lock of one filesystem, held until dropped.
 #[derive(Debug)]
@@ -72,16 +72,22 @@ impl std::error::Error for LockError {}
 impl RunLock {
     /// Takes the run lock of filesystem `fs` in the default runtime
     /// directory: `/run` for euid 0, `$XDG_RUNTIME_DIR` otherwise.
+    ///
+    /// Root inside a user namespace usually sees `/run` owned by the
+    /// overflow uid, which fails the trust check; then `$XDG_RUNTIME_DIR` is
+    /// used if set, and otherwise the `/run` error is returned.
     pub fn acquire(fs: &FsInfo) -> Result<RunLock, LockError> {
-        let runtime_dir = if geteuid() == 0 {
-            PathBuf::from("/run")
-        } else {
-            match std::env::var_os("XDG_RUNTIME_DIR") {
-                Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
-                _ => return Err(LockError::NoRuntimeDir),
-            }
-        };
-        RunLock::acquire_in(&runtime_dir, fs)
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        if geteuid() != 0 {
+            let dir = xdg.ok_or(LockError::NoRuntimeDir)?;
+            return RunLock::acquire_in(&dir, fs);
+        }
+        match (RunLock::acquire_in(Path::new("/run"), fs), xdg) {
+            (Err(LockError::Untrusted { .. }), Some(dir)) => RunLock::acquire_in(&dir, fs),
+            (result, _) => result,
+        }
     }
 
     /// Takes the run lock of filesystem `fs` under `runtime_dir`, which must
@@ -226,34 +232,39 @@ fn open_private_dir(parent: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<Ow
     Ok(dir)
 }
 
-/// Opens (creating if needed) the lock file in `dir`, never through a
-/// symlink and never blocking (a FIFO would block a read-only open), and
-/// checks it is the user's private regular file. Opened read-only: `flock`
-/// needs no write access, and nothing is ever written.
+/// Opens (creating if needed) the lock file in `dir` and checks it is the
+/// user's private regular file. An existing one is pinned with `O_PATH`
+/// (never following a symlink) and checked before it is opened, so nothing
+/// else (a FIFO, a device) is ever opened. Opened read-only: `flock` needs
+/// no write access, and nothing is ever written.
 fn open_lock_file(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<OwnedFd, LockError> {
     let io = |errno| LockError::Io {
         path: path.to_owned(),
         errno,
     };
     let name = path.file_name().expect("joined a name");
-    let base = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mode = Mode::from_raw_mode(0o600);
-    let (file, created) =
-        match rustix::fs::openat(dir, name, base | OFlags::CREATE | OFlags::EXCL, mode) {
-            Ok(file) => (file, true),
-            Err(Errno::EXIST) => match rustix::fs::openat(dir, name, base, Mode::empty()) {
-                Ok(file) => (file, false),
-                Err(Errno::LOOP) => return Err(untrusted(path, "a symlink")),
-                Err(errno) => return Err(io(errno)),
-            },
-            Err(errno) => return Err(io(errno)),
-        };
-    if created {
-        rustix::fs::fchmod(&file, mode).map_err(io)?;
-    }
-    let stat = rustix::fs::fstat(&file).map_err(io)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(untrusted(path, "not a regular file"));
+    let create =
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Either a new file, open, or an existing one, pinned.
+    let (fd, pinned) = match rustix::fs::openat(dir, name, create, mode) {
+        Ok(file) => {
+            // O_EXCL made a new regular file; the umask may have narrowed it.
+            rustix::fs::fchmod(&file, mode).map_err(io)?;
+            (file, false)
+        }
+        Err(Errno::EXIST) => {
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let pin = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(io)?;
+            (pin, true)
+        }
+        Err(errno) => return Err(io(errno)),
+    };
+    let stat = rustix::fs::fstat(&fd).map_err(io)?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile => {}
+        FileType::Symlink => return Err(untrusted(path, "a symlink")),
+        _ => return Err(untrusted(path, "not a regular file")),
     }
     if stat.st_uid != euid {
         return Err(untrusted(path, "owned by another user"));
@@ -261,5 +272,9 @@ fn open_lock_file(dir: BorrowedFd<'_>, path: &Path, euid: u32) -> Result<OwnedFd
     if stat.st_mode & 0o7777 != 0o600 {
         return Err(untrusted(path, "mode is not 0600"));
     }
-    Ok(file)
+    if pinned {
+        // The checked regular file itself, opened read-only.
+        return sys::reopen(fd.as_fd(), OFlags::RDONLY | OFlags::NONBLOCK).map_err(io);
+    }
+    Ok(fd)
 }

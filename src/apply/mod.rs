@@ -97,6 +97,9 @@ pub enum Stage {
     Call { group: usize, call: usize },
     /// Before verification.
     Verify,
+    /// Before verification observes group `group` (one that remapped, or
+    /// may have).
+    Observe { group: usize },
 }
 
 /// What [`apply`] did.
@@ -261,7 +264,9 @@ pub struct Tail {
 }
 
 /// Verify's observation of a group's planned allocation, made after all
-/// groups ran.
+/// groups ran. If the cancel flag is set during verification (it was clear
+/// when verification began), the remaining observations are
+/// `Unknown(EINTR)` and remaining tails stay unobserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
     /// No call of the group remapped (or may have remapped) anything:
@@ -269,9 +274,15 @@ pub enum Retirement {
     NotAttempted,
     /// Unprivileged mode: allocations are not observable.
     Unobservable,
-    /// Root: the allocation's extent item is gone, or its address now holds
-    /// a newer allocation. `bytes` is its size on disk.
+    /// Root, for a [`GroupState::Completed`] group: the allocation's extent
+    /// item is gone, or its address now holds a newer allocation. `bytes` is
+    /// its size on disk.
     Retired { bytes: u64 },
+    /// Root, for a group that didn't complete: the allocation is gone too,
+    /// but this run didn't redirect all of its references, so something
+    /// else (a deletion, a balance moving it) at least helped. Not counted
+    /// as retired by this run.
+    Gone { bytes: u64 },
     /// Root: still present, referenced only by subvolumes pending deletion;
     /// freed when the cleaner gets to them.
     Pending { bytes: u64 },
@@ -336,8 +347,12 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
             break;
         }
         options.hook(Stage::Preflight { group: g });
-        let files = match preflight::check(&ctx, group) {
-            Ok(files) => files,
+        let files = match preflight::check(&ctx, group, options) {
+            Ok(Some(files)) => files,
+            Ok(None) => {
+                stopped = Some(Stop::Cancelled { group: g });
+                break;
+            }
             Err(mismatch) => {
                 groups[g].state = GroupState::Cancelled(mismatch);
                 if let Mismatch::Error { errno, .. } = mismatch
@@ -358,7 +373,7 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         }
     }
     options.hook(Stage::Verify);
-    verify::run(&ctx, plan, &mut groups);
+    verify::run(&ctx, plan, options, &mut groups);
     Applied {
         groups,
         stopped,
@@ -442,6 +457,12 @@ impl<'a> Context<'a> {
             AllocIdentity::FileData { file } => Some(file),
             AllocIdentity::Extent { .. } => None,
         };
+        // Allocations are extent items in root mode, file data otherwise.
+        let of_mode = |alloc: AllocId| self.root == holder(alloc).is_none();
+        assert!(
+            of_mode(group.retires),
+            "plan does not fit the scan: allocation kind vs mode"
+        );
         let mut dsts: Vec<(FileId, u64, u64)> = (group.actions.iter())
             .map(|a| (a.dst, a.dst_offset, a.dst_offset.saturating_add(a.len)))
             .collect();
@@ -453,23 +474,45 @@ impl<'a> Context<'a> {
         );
         for a in &group.actions {
             let aligned = |n: u64| n.is_multiple_of(self.block);
-            let at_eofs = || {
-                a.src_offset.checked_add(a.len) == Some(self.size(a.src))
-                    && a.dst_offset.checked_add(a.len) == Some(self.size(a.dst))
+            // The ranges, rounded up to whole blocks, fit in u64.
+            let fits = |offset: u64| {
+                let len = a.len.checked_next_multiple_of(self.block);
+                len.and_then(|len| offset.checked_add(len)).is_some()
             };
-            assert!(
-                a.len > 0
-                    && aligned(a.src_offset)
-                    && aligned(a.dst_offset)
-                    && (aligned(a.len) || at_eofs())
-                    && a.src_alloc.0 < self.scan.allocations.len()
-                    // Rule 2: a group never reads from what it retires.
-                    && a.src_alloc != group.retires
-                    && holder(a.src_alloc).is_none_or(|f| f == a.src)
-                    && holder(group.retires).is_none_or(|f| f == a.dst)
-                    && compat(a.src) == compat(a.dst),
-                "plan does not fit the scan: {a:?}"
+            let at_eofs = || {
+                a.src_offset + a.len == self.size(a.src) && a.dst_offset + a.len == self.size(a.dst)
+            };
+            let fit = |check: bool, what: &str| {
+                assert!(check, "plan does not fit the scan: {what}: {a:?}");
+            };
+            fit(
+                a.src_alloc.0 < self.scan.allocations.len(),
+                "no such allocation",
             );
+            fit(
+                a.len > 0 && fits(a.src_offset) && fits(a.dst_offset),
+                "range overflows",
+            );
+            fit(
+                aligned(a.src_offset) && aligned(a.dst_offset),
+                "offset not block aligned",
+            );
+            fit(
+                aligned(a.len) || at_eofs(),
+                "unaligned length not at both EOFs",
+            );
+            // Rule 2: a group never reads from what it retires.
+            fit(
+                a.src_alloc != group.retires,
+                "reads from the allocation it retires",
+            );
+            fit(of_mode(a.src_alloc), "allocation kind vs mode");
+            fit(
+                holder(a.src_alloc).is_none_or(|f| f == a.src)
+                    && holder(group.retires).is_none_or(|f| f == a.dst),
+                "allocation of another file",
+            );
+            fit(compat(a.src) == compat(a.dst), "files not pair-compatible");
         }
     }
 }

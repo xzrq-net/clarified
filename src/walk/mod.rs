@@ -51,7 +51,7 @@ use rustix::fs::{Dir, FileType, IFlags, OFlags, ResolveFlags, StatxAttributes};
 
 pub use classify::{Policy, Reason, Reasons, Role};
 pub use diag::{Code, Diagnostic, Severity};
-pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen};
+pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
 pub use scope::{Root, Scope, ScopeError};
 
 use crate::sys::uapi::BTRFS_EMPTY_SUBVOL_DIR_OBJECTID;
@@ -485,15 +485,21 @@ impl Walk {
         let readonly = match sys::subvol_info(fd) {
             Ok(info) => {
                 assert_eq!(info.tree_id, subvol, "GET_SUBVOL_INFO vs statx");
-                info.readonly()
+                Some(info.readonly())
             }
             Err(errno) => {
-                // Fail closed: unknown counts as read-only.
                 self.diagnose(Code::Error, self.path.clone(), Some(errno));
-                true
+                None
             }
         };
-        self.readonly_subvols.insert(subvol, readonly);
+        self.inventory.push_subvolume(Subvolume {
+            id: subvol,
+            path: self.path.clone(),
+            readonly,
+        });
+        // Fail closed: unknown counts as read-only.
+        self.readonly_subvols
+            .insert(subvol, readonly.unwrap_or(true));
     }
 
     /// Admits and classifies a regular file, unless it was admitted already

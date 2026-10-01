@@ -4,54 +4,76 @@
 use std::os::fd::{AsFd, BorrowedFd};
 
 use super::layout::{self, AllocKey};
-use super::{Context, GroupResult, Retirement};
-use crate::plan::{Action, FileId, Plan};
+use super::{Context, GroupResult, GroupState, Options, Retirement, Stage};
+use crate::plan::{Action, AllocId, FileId, Plan};
 use crate::scan::AllocIdentity;
 use crate::sys::{self, Errno, FiemapFlags, LogicalIno};
 use crate::walk::Reopen;
 
-pub(super) fn run(ctx: &Context<'_>, plan: &Plan, groups: &mut [GroupResult]) {
-    for (group, result) in plan.groups.iter().zip(groups.iter_mut()) {
+/// Observes tails and retirement, group by group. A cancel set during
+/// verification (not one that stopped the run, which verification must
+/// still follow) leaves the remaining groups unobserved.
+pub(super) fn run(
+    ctx: &Context<'_>,
+    plan: &Plan,
+    options: &Options<'_>,
+    groups: &mut [GroupResult],
+) {
+    let cancelled_before = options.cancelled();
+    let interrupted = || !cancelled_before && options.cancelled();
+    let remapped = groups.iter().any(GroupResult::may_have_remapped);
+    // The old references are dropped by delayed refs, which run when the
+    // transaction commits. (Tails don't need it: file extent items change
+    // with the remap.)
+    let committed = match (ctx.root, remapped) {
+        (true, true) => rustix::fs::syncfs(ctx.scan.inventory.scope().fs_fd()),
+        _ => Ok(()),
+    };
+    for (g, (group, result)) in plan.groups.iter().zip(groups.iter_mut()).enumerate() {
+        if !result.may_have_remapped() {
+            continue; // NotAttempted, no tails
+        }
+        options.hook(Stage::Observe { group: g });
+        if interrupted() {
+            result.retirement = Retirement::Unknown(Errno::INTR);
+            continue;
+        }
         for (action, outcome) in group.actions.iter().zip(&mut result.actions) {
             if let Some(tail) = &mut outcome.tail {
                 tail.observed_shared = tail_shared(ctx, action);
             }
         }
-    }
-
-    let remapped = groups.iter().any(GroupResult::may_have_remapped);
-    // The old references are dropped by delayed refs, which run when the
-    // transaction commits.
-    let committed = match (ctx.root, remapped) {
-        (true, true) => rustix::fs::syncfs(ctx.scan.inventory.scope().fs_fd()),
-        _ => Ok(()),
-    };
-    for (group, result) in plan.groups.iter().zip(groups.iter_mut()) {
-        result.retirement = if !result.may_have_remapped() {
-            Retirement::NotAttempted
-        } else if !ctx.root {
+        result.retirement = if !ctx.root {
             Retirement::Unobservable
         } else if let Err(errno) = committed {
             Retirement::Unknown(errno)
         } else {
-            match ctx.scan.allocations[group.retires.0] {
-                AllocIdentity::Extent {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    generation: Some(generation),
-                } => {
-                    let fs = ctx.scan.inventory.scope().fs_fd();
-                    let key = AllocKey {
-                        disk_bytenr,
-                        disk_num_bytes,
-                    };
-                    retirement(fs, key, generation).unwrap_or_else(Retirement::Unknown)
-                }
-                // Preflight lets no such group through.
-                _ => unreachable!("a remapped group retires an identified allocation"),
+            let completed = result.state == GroupState::Completed;
+            match observe(ctx, group.retires) {
+                Ok(Retirement::Retired { bytes }) if !completed => Retirement::Gone { bytes },
+                Ok(observed) => observed,
+                Err(errno) => Retirement::Unknown(errno),
             }
         };
     }
+}
+
+/// Root mode: whether planned allocation `alloc` is gone.
+fn observe(ctx: &Context<'_>, alloc: AllocId) -> sys::Result<Retirement> {
+    let AllocIdentity::Extent {
+        disk_bytenr,
+        disk_num_bytes,
+        generation: Some(generation),
+    } = ctx.scan.allocations[alloc.0]
+    else {
+        // Preflight lets no such group through.
+        unreachable!("a remapped group retires an identified allocation")
+    };
+    let key = AllocKey {
+        disk_bytenr,
+        disk_num_bytes,
+    };
+    retirement(ctx.scan.inventory.scope().fs_fd(), key, generation)
 }
 
 /// Whether the planned allocation `key` (generation `generation`) is gone.
@@ -110,10 +132,10 @@ fn mapping_at(ctx: &Context<'_>, file: FileId, pos: u64) -> Option<(u64, u64, u6
     let fd = fd.as_fd();
     if ctx.root {
         let id = ctx.identity(file);
-        let items = layout::items(fd, id.subvol, id.ino).ok()?;
+        let items = layout::items_in(fd, id.subvol, id.ino, pos, pos + ctx.block).ok()?;
         let item = items
             .iter()
-            .find(|i| i.offset <= pos && pos < i.offset + i.len && !i.prealloc)?;
+            .find(|i| i.offset <= pos && pos < i.end() && !i.prealloc)?;
         let key = item.alloc;
         let offset = item.alloc_offset + (pos - item.offset);
         Some((key.disk_bytenr, key.disk_num_bytes, offset))

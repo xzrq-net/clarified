@@ -430,6 +430,12 @@ reason_codes! {
     PendingDeletion => "pending_deletion", Unprivileged => "unprivileged",
     ReportOnly => "report_only", MissingOperation => "missing_operation",
     CoverageIncomplete => "coverage_incomplete", IoError => "io_error",
+    Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
+    NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
+    OwnerChanged => "owner_changed", Remapped => "remapped",
+    AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
+    RunStopped => "run_stopped", FileSizeLimit => "file_size_limit", NoSpace => "no_space",
+    NotImplemented => "not_implemented", NotAttempted => "not_attempted",
 }
 
 #[cfg(test)]
