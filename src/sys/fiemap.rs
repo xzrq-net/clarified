@@ -90,6 +90,15 @@ pub fn fiemap(fd: BorrowedFd<'_>, start: u64, len: u64) -> Result<Vec<FiemapExte
     }
 }
 
+/// Writes back the whole file's dirty data and waits for its ordered extents
+/// to complete, so its file extent items cover everything written before the
+/// call: FIEMAP with `FIEMAP_FLAG_SYNC` in counting mode, which skips the
+/// `SHARED` checks (`btrfs_fiemap`, fs/btrfs/fiemap.c:889-919; the second wait
+/// also catches async compression).
+pub fn sync_extents(fd: BorrowedFd<'_>) -> Result<()> {
+    fiemap_call(fd, 0, u64::MAX, 0).map(drop)
+}
+
 /// One FIEMAP call with room for `capacity` extents. Returns the kernel's
 /// `fm_mapped_extents` and the extents written (none in counting mode).
 fn fiemap_call(

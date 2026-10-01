@@ -1,0 +1,1161 @@
+use std::io::{self, Write};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::*;
+
+fn path(bytes: &[u8]) -> EventPath {
+    EventPath(bytes.to_vec())
+}
+
+fn started() -> RunStarted {
+    RunStarted {
+        schema_version: SCHEMA_VERSION,
+        tool_version: "0.1.0".into(),
+        intent: Intent::Apply,
+        filesystem: Filesystem {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            checksum: "crc32c".into(),
+        },
+        mode: Mode::Root,
+        capabilities: Capabilities {
+            tree_search: true,
+            logical_ino: true,
+            open_by_handle: true,
+            get_csums: true,
+        },
+        scope: Scope {
+            kind: ScopeKind::Paths,
+            paths: vec![path(b"/data")],
+            exclusions: vec![path(b"/data/tmp")],
+            subvolumes: vec![
+                Subvolume {
+                    id: 256,
+                    location: path(b"/data/vm"),
+                    access: Access::SourceAndDestination,
+                },
+                Subvolume {
+                    id: 257,
+                    location: path(b"/data/.snapshots/base"),
+                    access: Access::SourceOnly {
+                        reasons: vec![ReasonCode::ReadonlySubvolume],
+                    },
+                },
+            ],
+        },
+        policies: Policies {
+            whole_files: true,
+            min_size: 131_072,
+            modify_readonly: false,
+            cross_owner: false,
+            include_nocow: false,
+        },
+        cache: Cache::Ready {
+            location: path(b"/var/cache/clarified/11111111-2222-3333-4444-555555555555"),
+            entries: 12,
+        },
+        sampling: Sampling::Disabled,
+        warnings: vec![Notice {
+            reason: ReasonCode::QgroupsEnabled,
+            message: "qgroups enabled; each dedupe has an accounting cost".into(),
+        }],
+    }
+}
+
+fn candidate() -> Candidate {
+    Candidate {
+        group_id: 1,
+        round: 0,
+        actions: vec![Action {
+            action_id: 0,
+            source: FileRange {
+                file: File {
+                    identity: Some(Identity {
+                        subvolume: 257,
+                        inode: 300,
+                        generation: 9,
+                    }),
+                    location: path(b"/data/.snapshots/base/disk.img"),
+                },
+                offset: 0,
+                length: 131_072,
+            },
+            destination: FileRange {
+                file: File {
+                    identity: Some(Identity {
+                        subvolume: 256,
+                        inode: 301,
+                        generation: 10,
+                    }),
+                    location: path(b"/data/vm/disk-\xff.img"),
+                },
+                offset: 0,
+                length: 131_072,
+            },
+            evidence: Evidence::Confirmed,
+        }],
+        allocations: Allocations::Known {
+            allocations: vec![Allocation {
+                disk_bytenr: 1_048_576,
+                disk_num_bytes: 65_536,
+                generation: 10,
+            }],
+        },
+        predicted_retired_bytes: Estimate {
+            bytes: 65_536,
+            basis: ByteBasis::Allocation,
+        },
+    }
+}
+
+fn operation() -> Operation {
+    Operation {
+        group_id: 1,
+        actions: vec![ActionOutcome {
+            action_id: 0,
+            outcome: Outcome::Ok,
+            reason: None,
+            errno: None,
+            deduped_bytes: 131_072,
+            unknown_bytes: 0,
+        }],
+        retirement: Retirement {
+            retired_bytes: ObservedBytes::Known { bytes: 65_536 },
+            pending_bytes: 0,
+        },
+    }
+}
+
+fn finished() -> RunFinished {
+    RunFinished {
+        completion: Completion::Completed,
+        coverage: Completeness::Complete,
+        knowledge: Completeness::Complete,
+        totals: Totals {
+            candidate_bytes: 131_072,
+            deduped_bytes: 131_072,
+            retired_bytes: ObservedBytes::Known { bytes: 65_536 },
+            unknown_bytes: 0,
+            pending_retired_bytes: 0,
+            groups_failed: 0,
+        },
+        reason_counts: BTreeMap::from([(ReasonCode::Symlink, 1)]),
+        interruption: None,
+    }
+}
+
+fn skip() -> Diagnostic {
+    Diagnostic {
+        reason: ReasonCode::Symlink,
+        severity: Severity::Info,
+        kind: DiagnosticKind::Skip,
+        count: 1,
+        file: Some(File {
+            identity: None,
+            location: path(b"/data/latest"),
+        }),
+        errno: None,
+        message: "symlink not followed".into(),
+    }
+}
+
+fn example() -> Vec<Event> {
+    vec![
+        Event::RunStarted(started()),
+        Event::Progress(Progress {
+            phase: Phase::Scan,
+            files_scanned: 2,
+            bytes_scanned: 262_144,
+            bytes_read: 262_144,
+            cache_hits: 0,
+        }),
+        Event::Diagnostic(skip()),
+        Event::Candidate(candidate()),
+        Event::Operation(operation()),
+        Event::RunFinished(finished()),
+    ]
+}
+
+fn json_output(events: &[Event]) -> String {
+    let mut renderer = Jsonl::new(Vec::new());
+    for event in events {
+        renderer.emit(event).unwrap();
+    }
+    String::from_utf8(renderer.into_inner()).unwrap()
+}
+
+fn human_output(events: &[Event], verbose: bool) -> (String, String) {
+    human_with_options(
+        events,
+        HumanOptions {
+            verbose,
+            ..HumanOptions::default()
+        },
+    )
+}
+
+fn human_with_options(events: &[Event], options: HumanOptions) -> (String, String) {
+    let mut renderer = Human::new(Vec::new(), Vec::new(), options);
+    for event in events {
+        renderer.emit(event).unwrap();
+    }
+    let (out, err) = renderer.into_inner();
+    (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn small_run_goldens() {
+    let events = example();
+    assert_eq!(json_output(&events), include_str!("testdata/apply.jsonl"));
+    let (stdout, stderr) = human_output(&events, false);
+    assert_eq!(stdout, include_str!("testdata/apply.stdout"));
+    assert_eq!(stderr, include_str!("testdata/apply.stderr"));
+    let (_, verbose) = human_output(&events, true);
+    assert_eq!(verbose, "skipped: /data/latest: symlink not followed\n");
+}
+
+fn report_example() -> Vec<Event> {
+    example()
+        .into_iter()
+        .filter_map(|mut event| {
+            match &mut event {
+                Event::RunStarted(start) => start.intent = Intent::ReportOnly,
+                Event::Operation(_) => return None,
+                Event::RunFinished(finish) => {
+                    finish.totals.deduped_bytes = 0;
+                    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+                        reason: ReasonCode::ReportOnly,
+                    };
+                }
+                _ => {}
+            }
+            Some(event)
+        })
+        .collect()
+}
+
+#[test]
+fn report_only_golden_and_default_noise_are_absent() {
+    let (out, err) = human_output(&report_example(), false);
+    assert_eq!(out, include_str!("testdata/report.stdout"));
+    assert!(err.is_empty());
+    for redundant in ["0 B", "exceptions", "sampling", "complete", "exit", "done:"] {
+        assert!(!out.contains(redundant), "{redundant}");
+    }
+}
+
+#[test]
+fn iec_units_round_without_overflow_or_spurious_decimals() {
+    for (value, expected) in [
+        (0, "0 B"),
+        (1, "1 B"),
+        (1023, "1023 B"),
+        (1024, "1 KiB"),
+        (1075, "1 KiB"),
+        (1076, "1.1 KiB"),
+        (1536, "1.5 KiB"),
+        (1024 * 1024 - 1, "1 MiB"),
+        (1024 * 1024, "1 MiB"),
+        (u64::MAX, "16 EiB"),
+    ] {
+        assert_eq!(human_format::bytes(value), expected);
+    }
+}
+
+#[test]
+fn only_paths_needing_quotes_are_quoted() {
+    assert_eq!(escape(b"/data/vm/disk.img"), "/data/vm/disk.img");
+    assert_eq!(escape("/data/café".as_bytes()), "/data/café");
+    for input in [
+        b"".as_slice(),
+        b"a b",
+        b"a'b",
+        b"$HOME",
+        b"a;b",
+        b"\\xff",
+        b"\xff",
+        b"a\nb",
+    ] {
+        let display = escape(input);
+        assert!(display.starts_with("$'"));
+        assert_eq!(decode_display(&display), input);
+    }
+    assert_eq!(escape(b"a'b"), "$'a\\'b'");
+    assert_ne!(escape(b"\\xff"), escape(b"\xff"));
+    assert_ne!(escape("\u{0080}".as_bytes()), escape(b"\x80"));
+}
+
+#[test]
+fn tty_progress_updates_one_line_and_clears_before_other_output() {
+    let mut events = example();
+    events.insert(
+        2,
+        Event::Progress(Progress {
+            phase: Phase::Confirm,
+            files_scanned: 2,
+            bytes_scanned: 262_144,
+            bytes_read: 524_288,
+            cache_hits: 0,
+        }),
+    );
+    let (out, tty) = human_with_options(
+        &events,
+        HumanOptions {
+            verbose: true,
+            stderr_is_tty: true,
+        },
+    );
+    assert_eq!(
+        tty,
+        concat!(
+            "\r\x1b[2Kscan: 2 files, 256 KiB read",
+            "\r\x1b[2Kconfirm: 2 files, 512 KiB read",
+            "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
+        )
+    );
+    assert!(out.contains("scanned 2 files, 256 KiB (512 KiB read)"));
+    assert!(!out.contains('\r'));
+    let (_, quiet) = human_with_options(&events, HumanOptions::default());
+    assert!(quiet.is_empty());
+    let (_, tty) = human_with_options(
+        &example(),
+        HumanOptions {
+            stderr_is_tty: true,
+            ..HumanOptions::default()
+        },
+    );
+    assert_eq!(tty, "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K");
+}
+
+#[test]
+fn plan_keeps_the_ten_largest_groups_and_verbose_lists_every_group() {
+    let mut events = report_example();
+    events.retain(|event| matches!(event, Event::RunStarted(_)));
+    let mut total = 0;
+    // Deliberately interleave large and small groups; ties use ascending ID.
+    for id in [3, 12, 5, 1, 9, 7, 11, 2, 10, 8, 6, 4] {
+        let mut group = candidate();
+        group.group_id = id;
+        group.predicted_retired_bytes.bytes = id * 4096;
+        group.actions[0].destination.file.location = path(format!("/data/group-{id}").as_bytes());
+        if let Allocations::Known { allocations } = &mut group.allocations {
+            allocations[0].disk_bytenr = id * 1_048_576;
+            allocations[0].disk_num_bytes = id * 4096;
+        }
+        total += group.actions[0].destination.length;
+        events.push(Event::Candidate(group));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = total;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, false);
+    let rows: Vec<_> = out.lines().filter(|line| line.contains('←')).collect();
+    assert_eq!(rows.len(), 10);
+    for (row, id) in rows.iter().zip((3..=12).rev()) {
+        assert!(row.starts_with(&format!("  /data/group-{id} ←")), "{row}");
+    }
+    assert!(out.contains("… and 2 more (-v for all)"));
+    let (verbose, err) = human_output(&events, true);
+    assert_eq!(
+        verbose.lines().filter(|line| line.contains('←')).count(),
+        12
+    );
+    assert!(!verbose.contains("more (-v"));
+    assert!(err.is_empty());
+}
+
+#[test]
+fn multiple_ranges_share_one_retirement_estimate() {
+    let mut events = report_example();
+    for event in &mut events {
+        match event {
+            Event::RunStarted(start) => start.policies.whole_files = false,
+            Event::Candidate(group) => {
+                group.actions[0].source.length = 65_536;
+                group.actions[0].destination.length = 65_536;
+                let mut action = group.actions[0].clone();
+                action.action_id = 1;
+                action.source.offset = 65_536;
+                action.destination.offset = 65_536;
+                group.actions.push(action);
+            }
+            _ => {}
+        }
+    }
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("group 1: estimated retirement 64 KiB (2 ranges together)"));
+    assert!(out.contains(".img at 0 B"));
+    assert!(out.contains(".img at 64 KiB"));
+    assert_eq!(out.matches("estimated retirement 64 KiB").count(), 1);
+}
+
+#[test]
+fn retirement_shortfall_is_reported_without_changing_success() {
+    let mut events = example();
+    for event in &mut events {
+        match event {
+            Event::Operation(operation) => {
+                operation.retirement.retired_bytes = ObservedBytes::Known { bytes: 0 }
+            }
+            Event::RunFinished(finish) => {
+                finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+                assert_eq!(finish.exit_code(), 0);
+            }
+            _ => {}
+        }
+    }
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("done: 1 group applied, 128 KiB deduped\n"));
+    assert!(
+        out.contains("retirement shortfall: 64 KiB (allocations still present; cause unknown)")
+    );
+    assert!(!out.contains("failed:"));
+    assert!(!out.contains("0 B"));
+    assert!(json_output(&events).contains("\"groups_failed\":0"));
+}
+
+#[test]
+fn unknown_remaps_are_not_counted_as_applied_groups() {
+    let mut events = example();
+    for event in &mut events {
+        match event {
+            Event::Operation(operation) => {
+                operation.actions[0].deduped_bytes = 0;
+                operation.actions[0].unknown_bytes = 131_072;
+                operation.actions[0].reason = Some(ReasonCode::UncertainTail);
+                operation.retirement.retired_bytes = ObservedBytes::Unknown {
+                    known_bytes: 0,
+                    reason: ReasonCode::VerificationIncomplete,
+                };
+            }
+            Event::RunFinished(finish) => {
+                finish.totals.deduped_bytes = 0;
+                finish.totals.unknown_bytes = 131_072;
+                finish.totals.retired_bytes = ObservedBytes::Unknown {
+                    known_bytes: 0,
+                    reason: ReasonCode::VerificationIncomplete,
+                };
+                finish.knowledge = Completeness::Incomplete {
+                    reasons: vec![ReasonCode::UncertainTail],
+                };
+                assert_eq!(finish.exit_code(), 0);
+            }
+            _ => {}
+        }
+    }
+    let (out, _) = human_output(&events, false);
+    assert!(!out.contains("group applied"));
+    assert!(
+        out.contains("uncertain: 128 KiB of file data (EOF tail sharing could not be verified)")
+    );
+    assert!(!out.contains("failed:"));
+}
+
+#[test]
+fn displayed_lower_bounds_never_round_up() {
+    for (value, expected) in [(1076, "1 KiB"), (u64::MAX, "15.9 EiB")] {
+        assert_eq!(human_format::lower_bound_bytes(value), expected);
+    }
+    let mut events = example();
+    let unknown = ObservedBytes::Unknown {
+        known_bytes: 1076,
+        reason: ReasonCode::VerificationIncomplete,
+    };
+    for event in &mut events {
+        match event {
+            Event::Operation(operation) => operation.retirement.retired_bytes = unknown.clone(),
+            Event::RunFinished(finish) => {
+                finish.totals.retired_bytes = unknown.clone();
+                finish.knowledge = Completeness::Incomplete {
+                    reasons: vec![ReasonCode::VerificationIncomplete],
+                };
+            }
+            _ => {}
+        }
+    }
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("at least 1 KiB retired, retirement unknown (verification incomplete)"));
+    assert!(!out.contains("at least 1.1 KiB"));
+}
+
+#[test]
+fn report_only_does_not_claim_retirement_or_require_operations() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let mut candidate = candidate();
+    candidate.actions[0].evidence = Evidence::Csum;
+    let mut finish = finished();
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    let events = [
+        Event::RunStarted(start),
+        Event::Candidate(candidate),
+        Event::RunFinished(finish),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(out.starts_with("clarified 0.1.0 — REPORT ONLY:"));
+    assert!(out.contains("1 action with checksum-only evidence; not confirmed by reading\n"));
+    assert!(!out.contains("retired"));
+    assert!(!out.contains("knowledge"));
+    let json = json_output(&events);
+    assert!(!json.contains("\"type\":\"operation\""));
+    assert!(
+        json.contains(
+            "\"retired_bytes\":{\"status\":\"not_applicable\",\"reason\":\"report_only\"}"
+        )
+    );
+}
+
+#[test]
+fn unprivileged_completed_run_has_unknown_retirement_and_logical_estimate() {
+    let mut start = started();
+    start.mode = Mode::Unprivileged;
+    start.capabilities.tree_search = false;
+    start.capabilities.logical_ino = false;
+    start.capabilities.open_by_handle = false;
+    let mut candidate = candidate();
+    candidate.allocations = Allocations::Unknown {
+        reason: ReasonCode::Unprivileged,
+    };
+    candidate.predicted_retired_bytes = Estimate {
+        bytes: 131_072,
+        basis: ByteBasis::Logical,
+    };
+    let unknown = ObservedBytes::Unknown {
+        known_bytes: 0,
+        reason: ReasonCode::Unprivileged,
+    };
+    let mut operation = operation();
+    operation.retirement.retired_bytes = unknown.clone();
+    let mut finish = finished();
+    finish.totals.retired_bytes = unknown;
+    finish.knowledge = Completeness::Incomplete {
+        reasons: vec![ReasonCode::Unprivileged],
+    };
+    assert_eq!(finish.exit_code(), 0);
+    let events = [
+        Event::RunStarted(start),
+        Event::Candidate(candidate),
+        Event::Operation(operation),
+        Event::RunFinished(finish),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("128 KiB of file data; retirement unknown (unprivileged mode)"));
+    assert!(out.contains(
+        "done: 1 group applied, 128 KiB deduped, retirement unknown (unprivileged mode)"
+    ));
+    assert!(out.contains("knowledge incomplete: unprivileged mode"));
+    assert!(json_output(&events).contains(
+        "\"retired_bytes\":{\"status\":\"unknown\",\"known_bytes\":0,\"reason\":\"unprivileged\"}"
+    ));
+}
+
+#[test]
+fn interrupted_run_may_leave_candidates_without_operations() {
+    let mut finish = finished();
+    finish.completion = Completion::Interrupted;
+    finish.interruption = Some(Interruption { signal: 2 });
+    finish.knowledge = Completeness::Incomplete {
+        reasons: vec![ReasonCode::Interrupted, ReasonCode::MissingOperation],
+    };
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::Unknown {
+        known_bytes: 0,
+        reason: ReasonCode::VerificationIncomplete,
+    };
+    assert_eq!(finish.exit_code(), 1);
+    let events = [
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::RunFinished(finish),
+    ];
+    assert!(json_output(&events).contains("\"interruption\":{\"signal\":2}"));
+    assert!(
+        human_output(&events, false)
+            .0
+            .contains("interrupted by signal 2")
+    );
+}
+
+#[test]
+fn partial_ioctl_and_later_observation_stay_separate() {
+    let mut operation = operation();
+    operation.actions[0] = ActionOutcome {
+        action_id: 0,
+        outcome: Outcome::Partial,
+        reason: Some(ReasonCode::UncertainTail),
+        errno: None,
+        deduped_bytes: 126_976,
+        unknown_bytes: 4096,
+    };
+    operation.retirement = Retirement {
+        retired_bytes: ObservedBytes::Unknown {
+            known_bytes: 0,
+            reason: ReasonCode::VerificationIncomplete,
+        },
+        pending_bytes: 65_536,
+    };
+    let mut finish = finished();
+    finish.totals.deduped_bytes = 126_976;
+    finish.totals.unknown_bytes = 4096;
+    finish.totals.retired_bytes = operation.retirement.retired_bytes.clone();
+    finish.totals.pending_retired_bytes = 65_536;
+    finish.totals.groups_failed = 1;
+    finish.knowledge = Completeness::Incomplete {
+        reasons: vec![ReasonCode::UncertainTail, ReasonCode::PendingDeletion],
+    };
+    assert_eq!(finish.exit_code(), 3);
+    let events = [
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(operation),
+        Event::RunFinished(finish),
+    ];
+    let out = json_output(&events);
+    assert!(out.contains("\"deduped_bytes\":126976,\"unknown_bytes\":4096"));
+    assert!(out.contains("\"pending_bytes\":65536"));
+    assert!(
+        human_output(&events, false)
+            .0
+            .contains("uncertain: 4 KiB of file data (EOF tail sharing could not be verified)")
+    );
+}
+
+#[test]
+fn paths_are_lossless_and_have_exactly_one_representation() {
+    for bytes in [
+        b"plain".as_slice(),
+        "café/\u{0085}".as_bytes(),
+        b"/bad\xff\x00\x1b\n",
+        b"",
+    ] {
+        let value = serde_json::to_value(path(bytes)).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => assert_eq!(value, json!({ "path": text })),
+            Err(_) => assert_eq!(
+                STANDARD
+                    .decode(value["path_b64"].as_str().unwrap())
+                    .unwrap(),
+                bytes
+            ),
+        }
+    }
+    let file = File {
+        identity: None,
+        location: path(b"\xff"),
+    };
+    assert_eq!(
+        serde_json::to_value(file).unwrap(),
+        json!({"identity": null, "path_b64": "/w=="})
+    );
+}
+
+#[test]
+fn exact_u64_numbers_are_never_floats_or_strings() {
+    let numbers = [9_007_199_254_740_993_u64, i64::MAX as u64 + 1, u64::MAX];
+    for n in numbers {
+        let progress = Event::Progress(Progress {
+            phase: Phase::Scan,
+            files_scanned: n,
+            bytes_scanned: n,
+            bytes_read: n,
+            cache_hits: n,
+        });
+        let out = json_output(&[Event::RunStarted(started()), progress]);
+        let value: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(value["bytes_scanned"].as_u64(), Some(n));
+        assert!(out.contains(&format!("\"bytes_scanned\":{n},")));
+    }
+}
+
+#[test]
+fn human_escape_distinguishes_invalid_utf8_controls_and_literal_escapes() {
+    assert_eq!(
+        escape(b"\x00\n\r\t\x1b\x7f\x80\xff\\x80\""),
+        "$'\\x00\\x0a\\x0d\\x09\\x1b\\x7f\\x80\\xff\\\\x80\"'"
+    );
+    assert_eq!(
+        escape("café/\u{0080}\u{009f}\u{202e}".as_bytes()),
+        "$'café/\\xc2\\x80\\xc2\\x9f\\xe2\\x80\\xae'"
+    );
+    let controls: String = (0..=0x9f)
+        .filter_map(char::from_u32)
+        .filter(|c| c.is_control())
+        .collect();
+    let out = escape(controls.as_bytes());
+    assert!(!out.chars().any(char::is_control));
+    assert_eq!(decode_display(&out), controls.as_bytes());
+}
+
+// Independent decoder for the documented display grammar, used to detect
+// collisions/loss across arbitrary invalid byte sequences and valid Unicode.
+fn decode_display(text: &str) -> Vec<u8> {
+    let Some(contents) = text.strip_prefix("$'") else {
+        return text.as_bytes().to_vec();
+    };
+    let mut chars = contents.strip_suffix('\'').unwrap().chars();
+    let mut bytes = Vec::new();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        match chars.next().unwrap() {
+            '\\' => bytes.push(b'\\'),
+            '\'' => bytes.push(b'\''),
+            'x' => {
+                let hex: String = chars.by_ref().take(2).collect();
+                bytes.push(u8::from_str_radix(&hex, 16).unwrap());
+            }
+            other => panic!("unexpected escape {other}"),
+        }
+    }
+    bytes
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_path_bytes_round_trip(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
+        let escaped = escape(&bytes);
+        prop_assert!(!escaped.chars().any(char::is_control));
+        let decoded = decode_display(&escaped);
+        prop_assert_eq!(decoded.as_slice(), bytes.as_slice());
+        let value = serde_json::to_value(path(&bytes)).unwrap();
+        let recovered = if let Some(text) = value["path"].as_str() {
+            text.as_bytes().to_vec()
+        } else {
+            STANDARD.decode(value["path_b64"].as_str().unwrap()).unwrap()
+        };
+        prop_assert_eq!(recovered, bytes);
+    }
+}
+
+#[test]
+fn all_external_human_strings_are_escaped() {
+    let hostile = "bad\n\r\u{001b}\u{009b}\u{2028}\u{202e}";
+    let mut start = started();
+    start.filesystem.uuid = hostile.into();
+    start.filesystem.checksum = hostile.into();
+    start.scope.paths = vec![path(hostile.as_bytes())];
+    start.scope.exclusions = vec![path(b"\xff\x1b")];
+    start.scope.subvolumes[0].location = path(hostile.as_bytes());
+    start.cache = Cache::Unavailable {
+        location: Some(path(hostile.as_bytes())),
+        reason: ReasonCode::CacheUntrusted,
+    };
+    start.sampling = Sampling::Enabled {
+        policy: hostile.into(),
+        modulus: 16,
+        bucket_limit: 64,
+        pinned: true,
+    };
+    start.warnings[0].message = hostile.into();
+    let mut diagnostic = skip();
+    diagnostic.kind = DiagnosticKind::Notice;
+    diagnostic.message = hostile.into();
+    diagnostic.file.as_mut().unwrap().location = path(hostile.as_bytes());
+    let (out, err) = human_output(
+        &[Event::RunStarted(start), Event::Diagnostic(diagnostic)],
+        false,
+    );
+    for stream in [out, err] {
+        assert!(!stream.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!stream.contains(hostile));
+        assert!(stream.contains("\\x1b\\xc2\\x9b\\xe2\\x80\\xa8\\xe2\\x80\\xae"));
+    }
+}
+
+fn rejected(events: &[Event]) {
+    let mut json = Jsonl::new(Vec::new());
+    let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
+    for event in &events[..events.len() - 1] {
+        json.emit(event).unwrap();
+        human.emit(event).unwrap();
+    }
+    let last = events.last().unwrap();
+    assert_eq!(
+        json.emit(last).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        human.emit(last).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    // Even validation errors poison the stream; no retry can repair history.
+    assert!(json.emit(&Event::RunStarted(started())).is_err());
+    assert!(human.emit(&Event::RunStarted(started())).is_err());
+}
+
+#[test]
+fn lifecycle_and_operation_coverage_are_checked() {
+    rejected(&[Event::Candidate(candidate())]);
+    rejected(&[Event::RunStarted(started()), Event::RunStarted(started())]);
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Candidate(candidate()),
+    ]);
+    rejected(&[Event::RunStarted(started()), Event::Operation(operation())]);
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(operation()),
+        Event::Operation(operation()),
+    ]);
+    let mut later = candidate();
+    later.group_id = 2;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(operation()),
+        Event::Candidate(later),
+    ]);
+    let mut incomplete = operation();
+    incomplete.actions.clear();
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(incomplete),
+    ]);
+    let mut wrong_id = operation();
+    wrong_id.actions[0].action_id = 9;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(wrong_id),
+    ]);
+    let mut missing = finished();
+    missing.totals.deduped_bytes = 0;
+    missing.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::RunFinished(missing),
+    ]);
+    let mut events = example();
+    events.push(Event::Diagnostic(skip()));
+    rejected(&events);
+    let mut report = started();
+    report.intent = Intent::ReportOnly;
+    rejected(&[
+        Event::RunStarted(report),
+        Event::Candidate(candidate()),
+        Event::Operation(operation()),
+    ]);
+}
+
+#[test]
+fn overflowing_or_inconsistent_arithmetic_is_rejected() {
+    let mut bad = candidate();
+    bad.actions[0].source.offset = u64::MAX;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
+    let mut bad = candidate();
+    bad.actions[0].source.length = 1;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
+    let mut huge = candidate();
+    huge.actions[0].source.length = u64::MAX;
+    huge.actions[0].destination.length = u64::MAX;
+    let mut second = candidate();
+    second.group_id = 2;
+    if let Allocations::Known { allocations } = &mut second.allocations {
+        allocations[0].disk_bytenr += 65_536;
+    }
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(huge),
+        Event::Candidate(second),
+    ]);
+    let mut bad = operation();
+    bad.actions[0].deduped_bytes = u64::MAX;
+    bad.actions[0].unknown_bytes = 1;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(bad),
+    ]);
+    let mut bad = operation();
+    bad.actions[0].outcome = Outcome::Different;
+    bad.actions[0].reason = Some(ReasonCode::Different);
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(bad),
+    ]);
+    let mut events = example();
+    let Event::RunFinished(finish) = events.last_mut().unwrap() else {
+        unreachable!()
+    };
+    finish.totals.deduped_bytes += 1;
+    rejected(&events);
+}
+
+#[test]
+fn unknowns_and_policy_constraints_cannot_be_reported_as_complete() {
+    let mut start = started();
+    start.mode = Mode::Unprivileged;
+    start.policies.whole_files = false;
+    rejected(&[Event::RunStarted(start)]);
+    let mut start = started();
+    start.scope.subvolumes[0].access = Access::SourceOnly { reasons: vec![] };
+    rejected(&[Event::RunStarted(start)]);
+    let mut events = example();
+    let Event::RunFinished(finish) = events.last_mut().unwrap() else {
+        unreachable!()
+    };
+    finish.totals.retired_bytes = ObservedBytes::Unknown {
+        known_bytes: 65_536,
+        reason: ReasonCode::VerificationIncomplete,
+    };
+    rejected(&events);
+    let mut events = example();
+    let Event::RunFinished(finish) = events.last_mut().unwrap() else {
+        unreachable!()
+    };
+    finish.coverage = Completeness::Incomplete {
+        reasons: vec![ReasonCode::BucketCapped],
+    };
+    assert_eq!(finish.exit_code(), 3);
+    rejected(&events);
+}
+
+#[test]
+fn successful_actions_cannot_lose_requested_bytes() {
+    let mut operation = operation();
+    operation.actions[0].deduped_bytes = 0;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(operation),
+    ]);
+}
+
+#[test]
+fn failures_are_counted_even_when_all_outcomes_are_known() {
+    for outcome in [
+        Outcome::Different,
+        Outcome::Partial,
+        Outcome::Skipped,
+        Outcome::Error,
+    ] {
+        let mut operation = operation();
+        operation.actions[0] = ActionOutcome {
+            action_id: 0,
+            outcome,
+            reason: Some(ReasonCode::GroupStopped),
+            errno: None,
+            deduped_bytes: 0,
+            unknown_bytes: 0,
+        };
+        operation.retirement.retired_bytes = ObservedBytes::Known { bytes: 0 };
+        let mut finish = finished();
+        finish.totals.deduped_bytes = 0;
+        finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+        let mut events = vec![
+            Event::RunStarted(started()),
+            Event::Candidate(candidate()),
+            Event::Operation(operation),
+            Event::RunFinished(finish.clone()),
+        ];
+        rejected(&events);
+        finish.totals.groups_failed = 1;
+        assert_eq!(finish.exit_code(), 3);
+        *events.last_mut().unwrap() = Event::RunFinished(finish);
+        assert!(
+            human_output(&events, false)
+                .0
+                .contains("failed: 1 group (retirement group stopped before completion)")
+        );
+        assert!(json_output(&events).contains("\"groups_failed\":1"));
+    }
+}
+
+#[test]
+fn completed_run_must_account_for_all_groups_even_with_incomplete_knowledge() {
+    let mut finish = finished();
+    finish.knowledge = Completeness::Incomplete {
+        reasons: vec![ReasonCode::MissingOperation],
+    };
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::Unknown {
+        known_bytes: 0,
+        reason: ReasonCode::VerificationIncomplete,
+    };
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::RunFinished(finish),
+    ]);
+}
+
+#[test]
+fn retirement_cannot_exceed_known_candidate_allocations() {
+    let mut bad = candidate();
+    bad.predicted_retired_bytes.bytes += 1;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
+    let mut bad = candidate();
+    if let Allocations::Known { allocations } = &mut bad.allocations {
+        allocations.push(allocations[0].clone());
+    }
+    bad.predicted_retired_bytes.bytes *= 2;
+    rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
+    let mut bad = operation();
+    bad.retirement.pending_bytes = 1;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(bad),
+    ]);
+    let mut bad = operation();
+    bad.retirement.retired_bytes = ObservedBytes::Unknown {
+        known_bytes: 65_537,
+        reason: ReasonCode::VerificationIncomplete,
+    };
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(bad),
+    ]);
+}
+
+#[test]
+fn one_allocation_cannot_be_retired_twice_but_address_reuse_is_distinct() {
+    let mut second = candidate();
+    second.group_id = 2;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Candidate(second.clone()),
+    ]);
+    if let Allocations::Known { allocations } = &mut second.allocations {
+        allocations[0].generation += 1;
+    }
+    let events = [
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Candidate(second),
+    ];
+    assert_eq!(json_output(&events).lines().count(), 3);
+}
+
+#[test]
+fn no_work_is_a_complete_success_in_root_mode() {
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    finish.reason_counts.clear();
+    let events = [Event::RunStarted(started()), Event::RunFinished(finish)];
+    assert_eq!(json_output(&events).lines().count(), 2);
+    let (out, err) = human_output(&events, false);
+    assert!(out.contains("plan: nothing to dedupe"));
+    assert!(out.contains("done: nothing to dedupe"));
+    assert!(err.is_empty());
+}
+
+#[test]
+fn aggregate_skips_are_summarized_and_notices_are_visible_without_verbose() {
+    let mut aggregate = skip();
+    aggregate.file = None;
+    aggregate.count = 7;
+    let mut notice = skip();
+    notice.kind = DiagnosticKind::Notice;
+    notice.severity = Severity::Warning;
+    let mut events = vec![
+        Event::RunStarted(started()),
+        Event::Diagnostic(aggregate),
+        Event::Diagnostic(notice),
+    ];
+    events.extend(example().into_iter().skip(3));
+    if let Some(Event::RunFinished(finish)) = events.last_mut() {
+        // Seven skips and one notice; only the skips belong in the summary.
+        finish.reason_counts.insert(ReasonCode::Symlink, 8);
+    }
+    let (out, err) = human_output(&events, false);
+    assert!(out.contains("skipped: 7 symlinks (-v for details)"));
+    assert_eq!(err, "warning: /data/latest: symlink not followed\n");
+}
+
+struct FailingWriter {
+    remaining: usize,
+    bytes: Vec<u8>,
+    fail_flush: bool,
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let count = bytes.len().min(self.remaining);
+        self.bytes.extend_from_slice(&bytes[..count]);
+        self.remaining -= count;
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.fail_flush {
+            Err(io::ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn write_and_flush_errors_poison_both_renderers() {
+    for fail_flush in [false, true] {
+        let limit = if fail_flush { usize::MAX } else { 10 };
+        let writer = || FailingWriter {
+            remaining: limit,
+            bytes: vec![],
+            fail_flush,
+        };
+        let mut json = Jsonl::new(writer());
+        assert_eq!(
+            json.emit(&Event::RunStarted(started())).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            json.emit(&Event::RunStarted(started())).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut human = Human::new(writer(), Vec::new(), HumanOptions::default());
+        assert_eq!(
+            human
+                .emit(&Event::RunStarted(started()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            human
+                .emit(&Event::RunStarted(started()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn truncated_run_never_gets_an_implicit_finish() {
+    let mut bytes = Vec::new();
+    {
+        let mut json = Jsonl::new(&mut bytes);
+        json.emit(&Event::RunStarted(started())).unwrap();
+        json.emit(&Event::Candidate(candidate())).unwrap();
+    }
+    assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 2);
+    assert!(!String::from_utf8(bytes).unwrap().contains("run_finished"));
+}

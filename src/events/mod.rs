@@ -1,0 +1,436 @@
+//! Producer-independent output records and streaming renderers.
+//!
+//! The wire contract and examples are in [`schema`](self::schema).
+//! Producers supply observations; these records confer no filesystem authority.
+
+mod human;
+mod human_format;
+mod path;
+mod render;
+
+pub use human::{Human, HumanOptions};
+pub use path::{EventPath, escape};
+pub use render::Jsonl;
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+/// Version of the field names, reason codes and quantity semantics below.
+pub const SCHEMA_VERSION: u64 = 1;
+
+#[doc = include_str!("schema.md")]
+pub mod schema {}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    RunStarted(RunStarted),
+    Progress(Progress),
+    Diagnostic(Diagnostic),
+    Candidate(Candidate),
+    Operation(Operation),
+    RunFinished(RunFinished),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunStarted {
+    pub schema_version: u64,
+    pub tool_version: String,
+    pub intent: Intent,
+    pub filesystem: Filesystem,
+    pub mode: Mode,
+    pub capabilities: Capabilities,
+    pub scope: Scope,
+    pub policies: Policies,
+    pub cache: Cache,
+    pub sampling: Sampling,
+    /// Global notices known before discovery, also shown in the status block.
+    pub warnings: Vec<Notice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    ReportOnly,
+    Apply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Root,
+    Unprivileged,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Filesystem {
+    pub uuid: String,
+    pub checksum: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Capabilities {
+    pub tree_search: bool,
+    pub logical_ino: bool,
+    pub open_by_handle: bool,
+    pub get_csums: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Scope {
+    pub kind: ScopeKind,
+    /// Resolved user arguments, never silently expanded to filesystem scope.
+    pub paths: Vec<EventPath>,
+    pub exclusions: Vec<EventPath>,
+    pub subvolumes: Vec<Subvolume>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    Paths,
+    Filesystem,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Subvolume {
+    pub id: u64,
+    pub location: EventPath,
+    pub access: Access,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Access {
+    SourceAndDestination,
+    SourceOnly { reasons: Vec<ReasonCode> },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Policies {
+    /// Effective policy: must be true in unprivileged mode.
+    pub whole_files: bool,
+    pub min_size: u64,
+    pub modify_readonly: bool,
+    pub cross_owner: bool,
+    pub include_nocow: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Cache {
+    Disabled,
+    Ready {
+        location: EventPath,
+        entries: u64,
+    },
+    Unavailable {
+        location: Option<EventPath>,
+        reason: ReasonCode,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Sampling {
+    Disabled,
+    Enabled {
+        /// Identifies the hash selection algorithm, not a content hash or key.
+        policy: String,
+        modulus: u64,
+        bucket_limit: u64,
+        pinned: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Notice {
+    pub reason: ReasonCode,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Progress {
+    pub phase: Phase,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub bytes_read: u64,
+    pub cache_hits: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Walk,
+    Scan,
+    Confirm,
+    Plan,
+    Apply,
+    Verify,
+    Cache,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Diagnostic {
+    pub reason: ReasonCode,
+    pub severity: Severity,
+    pub kind: DiagnosticKind,
+    /// Number of occurrences represented by this record, not an increment in
+    /// addition to individual records. Final reason counts are authoritative.
+    pub count: u64,
+    pub file: Option<File>,
+    pub errno: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticKind {
+    Skip,
+    Notice,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct File {
+    pub identity: Option<Identity>,
+    #[serde(flatten)]
+    pub location: EventPath,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Identity {
+    pub subvolume: u64,
+    pub inode: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileRange {
+    pub file: File,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Allocation {
+    pub disk_bytenr: u64,
+    pub disk_num_bytes: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Allocations {
+    Known { allocations: Vec<Allocation> },
+    Unknown { reason: ReasonCode },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Candidate {
+    pub group_id: u64,
+    pub round: u64,
+    pub actions: Vec<Action>,
+    /// Destination allocations expected to disappear; not source allocations.
+    pub allocations: Allocations,
+    pub predicted_retired_bytes: Estimate,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Action {
+    /// Unique within this group; preserved in the terminal operation record.
+    pub action_id: u64,
+    pub source: FileRange,
+    pub destination: FileRange,
+    pub evidence: Evidence,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    /// Nominated by checksums; not confirmed by reading a strong hash.
+    Csum,
+    Confirmed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Estimate {
+    pub bytes: u64,
+    pub basis: ByteBasis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteBasis {
+    Allocation,
+    Logical,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Operation {
+    pub group_id: u64,
+    /// One terminal result per candidate action, including unattempted actions.
+    pub actions: Vec<ActionOutcome>,
+    /// Later verification, independent of the ioctl outcomes above.
+    pub retirement: Retirement,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActionOutcome {
+    pub action_id: u64,
+    pub outcome: Outcome,
+    pub reason: Option<ReasonCode>,
+    pub errno: Option<u64>,
+    /// Confirmed logical bytes from request arithmetic, never bytes_deduped.
+    pub deduped_bytes: u64,
+    /// Requested logical bytes whose remap could not be established, e.g. tails.
+    pub unknown_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok,
+    Different,
+    Partial,
+    Skipped,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Retirement {
+    pub retired_bytes: ObservedBytes,
+    /// Allocation bytes still held by subvolumes pending deletion.
+    pub pending_bytes: u64,
+}
+
+/// An exact observation or an explicitly incomplete observation. `known_bytes`
+/// is a lower bound, not an estimate of the unknown portion.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ObservedBytes {
+    Known {
+        bytes: u64,
+    },
+    Unknown {
+        known_bytes: u64,
+        reason: ReasonCode,
+    },
+    NotApplicable {
+        reason: ReasonCode,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunFinished {
+    pub completion: Completion,
+    pub coverage: Completeness,
+    pub knowledge: Completeness,
+    pub totals: Totals,
+    /// Authoritative occurrence counts; includes diagnostics suppressed by -v.
+    pub reason_counts: BTreeMap<ReasonCode, u64>,
+    pub interruption: Option<Interruption>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completion {
+    Completed,
+    FatalError,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Completeness {
+    Complete,
+    Incomplete { reasons: Vec<ReasonCode> },
+}
+
+impl Completeness {
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Totals {
+    pub candidate_bytes: u64,
+    pub deduped_bytes: u64,
+    pub retired_bytes: ObservedBytes,
+    /// Logical bytes with unresolved remap outcomes, not unknown disk savings.
+    pub unknown_bytes: u64,
+    pub pending_retired_bytes: u64,
+    pub groups_failed: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Interruption {
+    pub signal: u64,
+}
+
+impl RunFinished {
+    /// CLI exit semantics, kept separate from completeness of observations.
+    pub fn exit_code(&self) -> u8 {
+        match self.completion {
+            Completion::FatalError | Completion::Interrupted => 1,
+            Completion::Completed
+                if !self.coverage.is_complete() || self.totals.groups_failed != 0 =>
+            {
+                3
+            }
+            Completion::Completed => 0,
+        }
+    }
+}
+
+// One stable spelling serves serde and reason-count map keys. Adding a
+// code is additive; changing a spelling or meaning requires a schema version.
+macro_rules! reason_codes {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+        pub enum ReasonCode {
+            $(#[serde(rename = $name)] $variant),+
+        }
+        impl ReasonCode {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+        }
+    };
+}
+
+reason_codes! {
+    Symlink => "symlink", Fifo => "fifo", CharDevice => "char_device",
+    BlockDevice => "block_device", Socket => "socket", UnknownType => "unknown_type",
+    MountPoint => "mount_point", Excluded => "excluded", NestedRoot => "nested_root",
+    TooDeep => "too_deep", Revisited => "revisited", Vanished => "vanished",
+    PermissionDenied => "permission_denied", ExcludeUnreached => "exclude_unreached",
+    Error => "error", ReadonlySubvolume => "readonly_subvolume",
+    ReadonlyMount => "readonly_mount", Immutable => "immutable",
+    AppendOnly => "append_only", Nocow => "nocow", CrossOwner => "cross_owner",
+    Swapfile => "swapfile", Inline => "inline", Hole => "hole", Preallocated => "preallocated",
+    AlreadyShared => "already_shared", Unsupported => "unsupported",
+    Changed => "changed", CensusUnknown => "census_unknown", OutsideScope => "outside_scope",
+    Unconfirmed => "unconfirmed", BucketCapped => "bucket_capped",
+    MemoryLimit => "memory_limit", CacheUntrusted => "cache_untrusted",
+    CacheCorrupt => "cache_corrupt", CacheVersion => "cache_version",
+    QgroupsEnabled => "qgroups_enabled", GetCsumsUnavailable => "get_csums_unavailable",
+    Different => "different", SendInProgress => "send_in_progress",
+    Quota => "quota", GroupStopped => "group_stopped", Interrupted => "interrupted",
+    UncertainTail => "uncertain_tail", VerificationIncomplete => "verification_incomplete",
+    PendingDeletion => "pending_deletion", Unprivileged => "unprivileged",
+    ReportOnly => "report_only", MissingOperation => "missing_operation",
+    CoverageIncomplete => "coverage_incomplete", IoError => "io_error",
+}
+
+#[cfg(test)]
+mod tests;

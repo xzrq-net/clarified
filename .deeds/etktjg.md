@@ -1,5 +1,5 @@
 ---
-blocked-by: [skxnxh]
+blocked-by: [skxnxh, bcs93z]
 ---
 # events, renderers (human, JSONL), CLI, end-to-end whole-file scenarios
 

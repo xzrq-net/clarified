@@ -44,7 +44,7 @@ use rustix::ioctl::Opcode;
 
 pub use csums::{CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_with_buffer};
 pub use dedupe::{DedupeDest, DedupeStatus, MAX_DEDUPE_DESTS, MAX_DEDUPE_LEN, dedupe_range};
-pub use fiemap::{FiemapExtent, FiemapFlags, fiemap};
+pub use fiemap::{FiemapExtent, FiemapFlags, fiemap, sync_extents};
 pub use file::{
     BtrfsFid, FileHandle, Stat, Timestamp, fd_path, inode_flags, name_to_handle, open_by_handle,
     openat2, read_procfs, reopen, statx, write_access,
@@ -54,7 +54,8 @@ pub use logical_ino::{ExtentRef, LogicalIno, logical_ino_v2};
 pub use mount::{Superblock, superblock};
 pub use subvol::{InoLookup, SubvolInfo, ino_lookup, subvol_info};
 pub use tree_search::{
-    ExtentPtr, FileExtentItem, FileExtentKind, Key, SearchItem, TreeSearch, tree_search,
+    ExtentItem, ExtentPtr, FileExtentItem, FileExtentKind, InodeItem, Key, SearchItem, TreeSearch,
+    tree_search,
 };
 
 /// Which btrfs tree an ioctl addresses.

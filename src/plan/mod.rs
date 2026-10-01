@@ -58,8 +58,8 @@
 //! extent ([`Census::Unknown`] otherwise): then nothing outside the file
 //! references any of its real allocations, so redirecting all of the file's
 //! data retires them all. Every FIEMAP extent, prealloc included, references
-//! it at `alloc_offset` equal to the file offset plus one block per earlier
-//! extent: FIEMAP extents are maximal physically contiguous runs, and the
+//! its own range of it, the ranges one block apart (`scan` packs them in file
+//! order): FIEMAP extents are maximal physically contiguous runs, and the
 //! gaps keep them separate pieces for the fragmentation bound. `UNWRITTEN`
 //! extents (also past EOF) are [`ExtentKind::Prealloc`] references, which pin
 //! the allocation like any prealloc reference. Holes need no redirecting.

@@ -13,6 +13,7 @@ mod fiemap;
 mod file;
 mod fs_info;
 mod logical_ino;
+mod scan;
 mod subvol;
 mod tree_search;
 mod walk;

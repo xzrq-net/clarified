@@ -1,0 +1,619 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
+
+use super::{
+    human_format::{bytes, count, lower_bound_bytes, reason, reasons, skipped},
+    path::escape_text,
+    render::Session,
+    *,
+};
+
+/// The CLI decides whether stderr is a terminal. Redirected output defaults to
+/// no progress; verbosity controls plan detail and per-file skip diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HumanOptions {
+    pub verbose: bool,
+    pub stderr_is_tty: bool,
+}
+
+/// Status, scan summary, plan and results on stdout; diagnostics and optional
+/// updating progress on stderr. Any error poisons the renderer, as with Jsonl.
+pub struct Human<O, E> {
+    stdout: O,
+    stderr: E,
+    options: HumanOptions,
+    session: Session,
+    intent: Intent,
+    mode: Mode,
+    whole_files: bool,
+    plan_shown: bool,
+    progress_active: bool,
+    last_progress: Option<Progress>,
+    // Default output retains only the ten largest groups, not the whole plan.
+    displayed_groups: Vec<Candidate>,
+    predictions: BTreeMap<u64, u64>,
+    operations: u64,
+    applied_groups: u64,
+    retirement_shortfall: u64,
+    failed_reasons: BTreeSet<ReasonCode>,
+    uncertain_reasons: BTreeSet<ReasonCode>,
+    skips: BTreeMap<ReasonCode, u64>,
+}
+
+impl<O: Write, E: Write> Human<O, E> {
+    pub fn new(stdout: O, stderr: E, options: HumanOptions) -> Self {
+        Self {
+            stdout,
+            stderr,
+            options,
+            session: Session::default(),
+            intent: Intent::ReportOnly,
+            mode: Mode::Root,
+            whole_files: false,
+            plan_shown: false,
+            progress_active: false,
+            last_progress: None,
+            displayed_groups: Vec::new(),
+            predictions: BTreeMap::new(),
+            operations: 0,
+            applied_groups: 0,
+            retirement_shortfall: 0,
+            failed_reasons: BTreeSet::new(),
+            uncertain_reasons: BTreeSet::new(),
+            skips: BTreeMap::new(),
+        }
+    }
+
+    pub fn emit(&mut self, event: &Event) -> io::Result<()> {
+        let result = self.render(event);
+        if result.is_err() {
+            self.session.poisoned = true;
+        }
+        result
+    }
+
+    pub fn into_inner(self) -> (O, E) {
+        (self.stdout, self.stderr)
+    }
+
+    fn render(&mut self, event: &Event) -> io::Result<()> {
+        self.session.accept(event)?;
+        match event {
+            Event::RunStarted(start) => {
+                self.intent = start.intent;
+                self.mode = start.mode;
+                self.whole_files = start.policies.whole_files;
+                self.status(start)?;
+            }
+            Event::Progress(progress) => {
+                self.last_progress = Some(progress.clone());
+                if self.options.stderr_is_tty {
+                    write!(
+                        self.stderr,
+                        "\r\x1b[2K{}: {}, {} read",
+                        phase(progress.phase),
+                        count(progress.files_scanned, "file", "files"),
+                        bytes(progress.bytes_read)
+                    )?;
+                    self.progress_active = true;
+                }
+            }
+            Event::Diagnostic(diagnostic) => self.diagnostic(diagnostic)?,
+            Event::Candidate(candidate) => {
+                self.predictions
+                    .insert(candidate.group_id, candidate.predicted_retired_bytes.bytes);
+                self.displayed_groups.push(candidate.clone());
+                if !self.options.verbose {
+                    self.sort_groups();
+                    self.displayed_groups.truncate(10);
+                }
+            }
+            Event::Operation(operation) => {
+                self.plan()?;
+                self.record_operation(operation);
+            }
+            Event::RunFinished(finish) => {
+                self.clear_progress()?;
+                self.plan()?;
+                self.skip_summary()?;
+                self.results(finish)?;
+            }
+        }
+        self.stdout.flush()?;
+        self.stderr.flush()
+    }
+
+    fn clear_progress(&mut self) -> io::Result<()> {
+        if self.progress_active {
+            self.stderr.write_all(b"\r\x1b[2K")?;
+            self.stderr.flush()?;
+            self.progress_active = false;
+        }
+        Ok(())
+    }
+
+    fn diagnostic(&mut self, diagnostic: &Diagnostic) -> io::Result<()> {
+        if diagnostic.kind == DiagnosticKind::Skip {
+            let total = self.skips.entry(diagnostic.reason).or_default();
+            *total = total.checked_add(diagnostic.count).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "skip count overflows u64")
+            })?;
+            if !self.options.verbose || diagnostic.file.is_none() {
+                return Ok(());
+            }
+        }
+        self.clear_progress()?;
+        let label = if diagnostic.kind == DiagnosticKind::Skip {
+            "skipped"
+        } else {
+            match diagnostic.severity {
+                Severity::Info => "info",
+                Severity::Warning => "warning",
+                Severity::Error => "error",
+            }
+        };
+        write!(self.stderr, "{label}: ")?;
+        if let Some(file) = &diagnostic.file {
+            write!(self.stderr, "{}: ", file.location)?;
+        }
+        let message = if diagnostic.message.is_empty() {
+            reason(diagnostic.reason)
+        } else {
+            escape_text(&diagnostic.message)
+        };
+        write!(self.stderr, "{message}")?;
+        if diagnostic.count > 1 {
+            write!(self.stderr, " ({} occurrences)", diagnostic.count)?;
+        }
+        if let Some(errno) = diagnostic.errno {
+            write!(self.stderr, " (errno {errno})")?;
+        }
+        writeln!(self.stderr)
+    }
+
+    fn skip_summary(&mut self) -> io::Result<()> {
+        if !self.skips.is_empty() {
+            let summaries = self
+                .skips
+                .iter()
+                .map(|(code, n)| skipped(*code, *n))
+                .collect::<Vec<_>>();
+            writeln!(
+                self.stdout,
+                "skipped: {}{}",
+                summaries.join(", "),
+                if self.options.verbose {
+                    ""
+                } else {
+                    " (-v for details)"
+                }
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sort_groups(&mut self) {
+        self.displayed_groups.sort_by_key(|group| {
+            (
+                std::cmp::Reverse(group.predicted_retired_bytes.bytes),
+                group.group_id,
+            )
+        });
+    }
+
+    fn plan(&mut self) -> io::Result<()> {
+        if self.plan_shown {
+            return Ok(());
+        }
+        self.clear_progress()?;
+        writeln!(self.stdout)?;
+        if let Some(progress) = &self.last_progress
+            && (progress.files_scanned != 0
+                || progress.bytes_scanned != 0
+                || progress.bytes_read != 0)
+        {
+            write!(
+                self.stdout,
+                "scanned {}, {}",
+                count(progress.files_scanned, "file", "files"),
+                bytes(progress.bytes_scanned)
+            )?;
+            let mut extra = Vec::new();
+            if progress.bytes_read != 0 {
+                extra.push(format!("{} read", bytes(progress.bytes_read)));
+            }
+            if progress.cache_hits != 0 {
+                extra.push(count(progress.cache_hits, "cache hit", "cache hits"));
+            }
+            if !extra.is_empty() {
+                write!(self.stdout, " ({})", extra.join(", "))?;
+            }
+            writeln!(self.stdout)?;
+        }
+        if self.session.group_count == 0 {
+            writeln!(self.stdout, "plan: nothing to dedupe")?;
+        } else {
+            let groups = count(self.session.group_count, "group", "groups");
+            let data = bytes(self.session.candidate_bytes);
+            if self.mode == Mode::Root {
+                writeln!(
+                    self.stdout,
+                    "plan: {groups} would retire an estimated {} ({data} of file data)",
+                    bytes(self.session.predicted_bytes)
+                )?;
+            } else {
+                writeln!(
+                    self.stdout,
+                    "plan: {groups}, {data} of file data; retirement unknown (unprivileged mode)"
+                )?;
+            }
+            self.sort_groups();
+            for group in &self.displayed_groups {
+                render_group(&mut self.stdout, group, self.whole_files)?;
+            }
+            let hidden = self.session.group_count - self.displayed_groups.len() as u64;
+            if hidden != 0 {
+                writeln!(self.stdout, "  … and {hidden} more (-v for all)")?;
+            }
+            if self.session.unconfirmed_actions != 0 {
+                writeln!(
+                    self.stdout,
+                    "  {} with checksum-only evidence; not confirmed by reading",
+                    count(self.session.unconfirmed_actions, "action", "actions")
+                )?;
+            }
+        }
+        self.plan_shown = true;
+        Ok(())
+    }
+
+    fn record_operation(&mut self, operation: &Operation) {
+        // Session already checked IDs, sums and bounds against these estimates.
+        let predicted = self
+            .predictions
+            .remove(&operation.group_id)
+            .expect("validated group");
+        self.operations += 1;
+        let all_ok = operation
+            .actions
+            .iter()
+            .all(|action| action.outcome == Outcome::Ok);
+        if all_ok {
+            if operation
+                .actions
+                .iter()
+                .all(|action| action.unknown_bytes == 0)
+            {
+                self.applied_groups += 1;
+            }
+            if self.mode == Mode::Root
+                && let ObservedBytes::Known { bytes } = operation.retirement.retired_bytes
+            {
+                self.retirement_shortfall += predicted - bytes - operation.retirement.pending_bytes;
+            }
+        }
+        for action in &operation.actions {
+            if let Some(reason) = action.reason {
+                if action.outcome != Outcome::Ok {
+                    self.failed_reasons.insert(reason);
+                }
+                if action.unknown_bytes != 0 {
+                    self.uncertain_reasons.insert(reason);
+                }
+            }
+        }
+    }
+
+    fn results(&mut self, finish: &RunFinished) -> io::Result<()> {
+        if self.intent == Intent::Apply {
+            let mut parts = Vec::new();
+            if self.applied_groups != 0 {
+                parts.push(format!(
+                    "{} applied",
+                    count(self.applied_groups, "group", "groups")
+                ));
+            }
+            if finish.totals.deduped_bytes != 0 {
+                parts.push(format!("{} deduped", bytes(finish.totals.deduped_bytes)));
+            }
+            match &finish.totals.retired_bytes {
+                ObservedBytes::Known { bytes: value } if *value != 0 => {
+                    parts.push(format!("{} retired", bytes(*value)))
+                }
+                ObservedBytes::Unknown {
+                    known_bytes,
+                    reason: code,
+                } => {
+                    if *known_bytes != 0 {
+                        parts.push(format!(
+                            "at least {} retired",
+                            lower_bound_bytes(*known_bytes)
+                        ));
+                    }
+                    parts.push(format!("retirement unknown ({})", reason(*code)));
+                }
+                _ => {}
+            }
+            if parts.is_empty() {
+                parts.push(
+                    if self.session.group_count == 0 {
+                        "nothing to dedupe"
+                    } else {
+                        "no remaps confirmed"
+                    }
+                    .into(),
+                );
+            }
+            writeln!(
+                self.stdout,
+                "{}: {}",
+                if finish.completion == Completion::Completed {
+                    "done"
+                } else {
+                    "stopped"
+                },
+                parts.join(", ")
+            )?;
+            if finish.totals.groups_failed != 0 {
+                writeln!(
+                    self.stdout,
+                    "failed: {} ({})",
+                    count(finish.totals.groups_failed, "group", "groups"),
+                    reasons(&self.failed_reasons)
+                )?;
+            }
+            let unreported = self.session.group_count - self.operations;
+            if unreported != 0 {
+                writeln!(
+                    self.stdout,
+                    "{} without operation results (run stopped)",
+                    count(unreported, "group", "groups")
+                )?;
+            }
+            if self.retirement_shortfall != 0 {
+                writeln!(
+                    self.stdout,
+                    "retirement shortfall: {} (allocations still present; cause unknown)",
+                    bytes(self.retirement_shortfall)
+                )?;
+            }
+        }
+        if finish.totals.unknown_bytes != 0 {
+            writeln!(
+                self.stdout,
+                "uncertain: {} of file data ({})",
+                bytes(finish.totals.unknown_bytes),
+                reasons(&self.uncertain_reasons)
+            )?;
+        }
+        if finish.totals.pending_retired_bytes != 0 {
+            writeln!(
+                self.stdout,
+                "pending retirement: {} (subvolumes awaiting deletion)",
+                bytes(finish.totals.pending_retired_bytes)
+            )?;
+        }
+        for (label, completeness) in [
+            ("coverage", &finish.coverage),
+            ("knowledge", &finish.knowledge),
+        ] {
+            if let Completeness::Incomplete { reasons: codes } = completeness {
+                writeln!(self.stdout, "{label} incomplete: {}", reasons(codes))?;
+            }
+        }
+        match finish.completion {
+            Completion::Completed => {}
+            Completion::FatalError => writeln!(self.stdout, "stopped by a fatal error")?,
+            Completion::Interrupted => writeln!(
+                self.stdout,
+                "interrupted by signal {}",
+                finish
+                    .interruption
+                    .as_ref()
+                    .expect("validated interruption")
+                    .signal
+            )?,
+        }
+        Ok(())
+    }
+
+    fn status(&mut self, start: &RunStarted) -> io::Result<()> {
+        writeln!(
+            self.stdout,
+            "clarified {} — {}",
+            escape_text(&start.tool_version),
+            match start.intent {
+                Intent::ReportOnly =>
+                    "REPORT ONLY: no dedupe will be applied (pass --apply to dedupe)",
+                Intent::Apply => "APPLYING",
+            }
+        )?;
+        writeln!(
+            self.stdout,
+            "filesystem  {} ({})",
+            escape_text(&start.filesystem.uuid),
+            escape_text(&start.filesystem.checksum)
+        )?;
+        write!(
+            self.stdout,
+            "mode        {}",
+            match start.mode {
+                Mode::Root => "root: exact reference census; whole-file",
+                Mode::Unprivileged => "unprivileged: whole-file",
+            }
+        )?;
+        if !start.policies.whole_files {
+            write!(self.stdout, " and partial")?;
+        }
+        writeln!(self.stdout, " matching")?;
+        if start.mode == Mode::Unprivileged {
+            writeln!(
+                self.stdout,
+                "            destinations must be owned or writable, with no shared or unwritten ranges"
+            )?;
+        }
+        if !start.policies.whole_files {
+            writeln!(
+                self.stdout,
+                "matching    partial matches from {}",
+                bytes(start.policies.min_size)
+            )?;
+        }
+        if start.scope.kind == ScopeKind::Filesystem {
+            writeln!(
+                self.stdout,
+                "scope       entire filesystem, including unmounted subvolumes"
+            )?;
+        }
+        for (index, path) in start.scope.paths.iter().enumerate() {
+            let label = if index == 0 && start.scope.kind == ScopeKind::Paths {
+                "scope       "
+            } else {
+                "            "
+            };
+            writeln!(self.stdout, "{label}{path}")?;
+        }
+        let subvolumes = start
+            .scope
+            .subvolumes
+            .iter()
+            .map(|subvolume| (subvolume, subvolume.location.to_string()))
+            .collect::<Vec<_>>();
+        let width = subvolumes
+            .iter()
+            .map(|(_, path)| path.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(64);
+        for (subvolume, path) in subvolumes {
+            write!(
+                self.stdout,
+                "              {path:width$}  subvolume {}",
+                subvolume.id
+            )?;
+            if let Access::SourceOnly { reasons: codes } = &subvolume.access {
+                let why = codes
+                    .iter()
+                    .map(|code| {
+                        if *code == ReasonCode::ReadonlySubvolume {
+                            "read-only".to_owned()
+                        } else {
+                            reason(*code)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(self.stdout, ", {why}: source only")?;
+            }
+            writeln!(self.stdout)?;
+        }
+        for exclusion in &start.scope.exclusions {
+            writeln!(self.stdout, "            excluded {exclusion}")?;
+        }
+        let mut exceptions = Vec::new();
+        if start.policies.modify_readonly {
+            exceptions.push("modify-readonly (read-only subvolumes may be destinations)");
+        }
+        if start.policies.cross_owner {
+            exceptions.push("cross-owner (sharing may disclose equal content)");
+        }
+        if start.policies.include_nocow {
+            exceptions.push("include-nocow (sharing makes later writes COW)");
+        }
+        if !exceptions.is_empty() {
+            writeln!(self.stdout, "exceptions  {}", exceptions.join("; "))?;
+        }
+        match &start.cache {
+            Cache::Disabled => writeln!(self.stdout, "cache       disabled")?,
+            Cache::Ready { location, entries } => writeln!(
+                self.stdout,
+                "cache       {location} ({})",
+                count(*entries, "entry", "entries")
+            )?,
+            Cache::Unavailable {
+                location,
+                reason: code,
+            } => {
+                write!(self.stdout, "cache       unavailable ({})", reason(*code))?;
+                if let Some(path) = location {
+                    write!(self.stdout, ": {path}")?;
+                }
+                writeln!(self.stdout)?;
+            }
+        }
+        if let Sampling::Enabled {
+            policy,
+            modulus,
+            bucket_limit,
+            pinned,
+        } = &start.sampling
+        {
+            writeln!(
+                self.stdout,
+                "sampling    {}; 1 in {modulus} hashes, bucket limit {bucket_limit}{}",
+                escape_text(policy),
+                if *pinned { " (pinned)" } else { "" }
+            )?;
+        }
+        for warning in &start.warnings {
+            writeln!(self.stdout, "warning     {}", escape_text(&warning.message))?;
+        }
+        Ok(())
+    }
+}
+
+fn render_group(out: &mut impl Write, group: &Candidate, whole_files: bool) -> io::Result<()> {
+    let retirement = match group.predicted_retired_bytes.basis {
+        ByteBasis::Allocation => format!(
+            "estimated retirement {}",
+            bytes(group.predicted_retired_bytes.bytes)
+        ),
+        ByteBasis::Logical => "retirement unknown".to_owned(),
+    };
+    let single = group.actions.len() == 1;
+    if !single {
+        writeln!(
+            out,
+            "  group {}: {retirement} ({} together)",
+            group.group_id,
+            count(group.actions.len() as u64, "range", "ranges")
+        )?;
+    }
+    for action in &group.actions {
+        let source = range(&action.source, whole_files);
+        let destination = range(&action.destination, whole_files);
+        write!(
+            out,
+            "{}{destination} ← {source}   {}",
+            if single { "  " } else { "    " },
+            bytes(action.destination.length)
+        )?;
+        if single {
+            write!(out, ", {retirement}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn range(range: &FileRange, whole_files: bool) -> String {
+    if whole_files && range.offset == 0 {
+        range.file.location.to_string()
+    } else {
+        format!("{} at {}", range.file.location, bytes(range.offset))
+    }
+}
+
+fn phase(value: Phase) -> &'static str {
+    match value {
+        Phase::Walk => "walk",
+        Phase::Scan => "scan",
+        Phase::Confirm => "confirm",
+        Phase::Plan => "plan",
+        Phase::Apply => "apply",
+        Phase::Verify => "verify",
+        Phase::Cache => "cache",
+    }
+}

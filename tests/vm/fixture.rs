@@ -208,6 +208,13 @@ impl Btrfs {
         path
     }
 
+    /// Remounts with `options` added, e.g. `"compress-force=zstd"`. Applies
+    /// to data written afterwards.
+    pub fn remount(&self, options: &str) {
+        let options = format!("remount,{options}");
+        run("mount", &["-o", &options, self.mnt.to_str().unwrap()]);
+    }
+
     /// Commits the running transaction (syncfs), so delayed refs are in the
     /// extent tree and file extent items are final.
     pub fn sync(&self) {

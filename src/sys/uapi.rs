@@ -427,12 +427,18 @@ pub const STATX_SUBVOL: u32 = 0x8000;
 /// btrfs's superblock magic (include/uapi/linux/magic.h).
 pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
+pub const BTRFS_EXTENT_TREE_OBJECTID: u64 = 2;
 pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
 /// The inode number of the empty directory btrfs shows in place of a nested
 /// subvolume it can't resolve (`new_simple_dir`, fs/btrfs/inode.c).
 pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
 pub const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
+/// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
+pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;
+/// `btrfs_extent_item.flags`: a data allocation (not a tree block).
+pub const BTRFS_EXTENT_FLAG_DATA: u64 = 1 << 0;
 
 pub const BTRFS_FILE_EXTENT_INLINE: u8 = 0;
 pub const BTRFS_FILE_EXTENT_REG: u8 = 1;
@@ -442,6 +448,8 @@ pub const BTRFS_FILE_EXTENT_PREALLOC: u8 = 2;
 pub const BTRFS_FILE_EXTENT_INLINE_DATA_START: usize = 21;
 /// `sizeof(struct btrfs_file_extent_item)` (`btrfs_tree.h:1078-1128`, packed).
 pub const BTRFS_FILE_EXTENT_ITEM_SIZE: usize = 53;
+/// `sizeof(struct btrfs_inode_item)` (`btrfs_tree.h:881-908`, packed).
+pub const BTRFS_INODE_ITEM_SIZE: usize = 160;
 
 #[cfg(test)]
 mod tests {

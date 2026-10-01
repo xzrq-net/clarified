@@ -10,3 +10,11 @@ classification, rejection evidence, signal handling, run lock. Verify computes
 deduped (aligned request arithmetic; EOF tails only when observed shared),
 retired (root: extent item gone or generation changed; pending deletions),
 unknown. Test hooks at stage boundaries for deterministic races.
+
+From scan (ma8jzw/2byn9b): `scan::Scan` carries what apply needs: `files`
+(model id → inventory id, reopen via `Scan::inventory`), `allocations`
+(`AllocIdentity::Extent { disk_bytenr, disk_num_bytes, generation }` for root,
+`FileData { file }` for unprivileged synthetic allocations, whose
+`alloc_offset`s are synthetic and not checkable at preflight), and per-file
+`Fingerprint.marker` to compare at preflight. Unprivileged FIEMAP SHARED must be
+re-checked at preflight (scan's assertion is only as of the scan).

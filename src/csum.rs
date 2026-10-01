@@ -43,6 +43,16 @@ impl Checksum {
         }
     }
 
+    /// A checksum as btrfs stores it, e.g. one GET_CSUMS returned.
+    ///
+    /// # Panics
+    ///
+    /// If `bytes` is longer than any supported checksum (32 bytes).
+    pub fn from_stored(bytes: &[u8]) -> Self {
+        assert!(bytes.len() <= MAX_SIZE, "a {}-byte checksum", bytes.len());
+        Checksum::new(bytes)
+    }
+
     /// The checksum in the byte format btrfs stores it in.
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len as usize]

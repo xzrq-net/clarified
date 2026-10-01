@@ -1,0 +1,164 @@
+Version 1 output contract
+=========================
+
+`Event` is an internally tagged JSON object (`type`). All integer fields are
+exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
+(for example Python's `json.loads`, not a JavaScript `Number` parser). No byte
+count passes through floating point. `null` means an optional field is absent;
+unknown measurements instead carry an explicit status and reason.
+
+The six records, in serialization order:
+
+| type | fields (in addition to `type`) |
+|---|---|
+| `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
+| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `cache_hits` |
+| `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
+| `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
+| `operation` | `group_id`, `actions`, `retirement` |
+| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption` |
+
+Nested records
+--------------
+
+* `intent`: `report_only` or `apply`; `mode`: `root` or `unprivileged`.
+* `filesystem`: `uuid`, `checksum` strings.
+* `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`, `get_csums`
+  booleans describing probe results, not inferred from uid.
+* `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`, `subvolumes`.
+  Paths are resolved paths. A subvolume has `id`, `location`, `access`.
+  Access has `role: source_and_destination`, or `role: source_only` plus a
+  nonempty `reasons` list. Scope describes discovery at startup; it is not an
+  authorization token or a promise that attributes cannot change.
+* A path object has exactly one key: `path` for valid UTF-8, otherwise
+  `path_b64` (standard RFC 4648 base64, with padding). Decode it to Unix bytes.
+  A file has `identity` (or null) and the same path key, flattened. An identity
+  has `subvolume`, `inode`, `generation`. A range has `file`, `offset`, `length`.
+* `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
+  `cross_owner`, `include_nocow`. Unprivileged mode requires whole files.
+* `cache`: `status: disabled`; `status: ready` with `location`, `entries`; or
+  `status: unavailable` with nullable `location` and `reason`.
+* `sampling`: `status: disabled`; or `status: enabled` with `policy`, `modulus`
+  (M, positive), `bucket_limit` (positive), `pinned`. The policy name versions
+  the algorithm; it never exposes a private hashing key.
+* `warnings`: notices with `reason`, `message`.
+* `phase`: `walk`, `scan`, `confirm`, `plan`, `apply`, `verify`, `cache`.
+  Progress counters are cumulative for the run. Producers rate-limit events;
+  renderers never use wall-clock throttling or hide JSON events.
+* Diagnostics use `severity: info|warning|error`, `kind: skip|notice`, positive
+  occurrence `count`, nullable `file`, nullable positive OS `errno`, and a
+  human-readable `message`. Consumers branch on `reason`, never on prose.
+  Aggregate diagnostics use a null file. Do not emit individual occurrences
+  and then count them a second time in aggregates. Final `reason_counts` is
+  authoritative. Human output hides only per-file skips unless verbose.
+* Candidate actions have `action_id`, `source`, `destination`, `evidence`
+  (`csum` or `confirmed`). IDs are unique within a group; group IDs are unique
+  within a run. Source and destination lengths are equal and positive.
+  `csum` means no separate confirmation read, not a kernel comparison.
+* `allocations` describes destination allocations: `status: known` and an
+  `allocations` list of `{disk_bytenr, disk_num_bytes, generation}`, or
+  `status: unknown` with `reason` (unprivileged allocation identity is unknown).
+* `predicted_retired_bytes`: `bytes`, `basis: allocation|logical`. This is
+  always an estimate. Root uses allocation bytes; unprivileged uses logical
+  bytes. Neither is a measured filesystem free-space delta.
+* Operation actions have `action_id`, `outcome: ok|different|partial|skipped|error`,
+  nullable `reason`, nullable `errno`, `deduped_bytes`, `unknown_bytes`.
+  Non-ok outcomes require a reason. Different/skipped actions have zero remapped
+  bytes. An `ok` action accounts for its full requested length in deduped plus
+  unknown bytes; any unknown bytes require a reason. `different` says only
+  that the kernel comparison found inequality.
+  `partial` can include successful actions of a stopped retirement group.
+* `retirement` has `retired_bytes` (an observation below) and `pending_bytes`
+  (known allocation bytes held by subvolumes pending deletion). Observations
+  are separate from ioctl outcomes; a later race never rewrites the outcome.
+* An observed byte count has `status: known, bytes`; or
+  `status: unknown, known_bytes, reason`, where `known_bytes` is an observed
+  lower bound; or `status: not_applicable, reason`. Report-only retirement is
+  not applicable (`report_only`). Unprivileged apply retirement is unknown
+  (`unprivileged`, lower bound zero), even when no work was found.
+* `completion`: `completed`, `fatal_error`, `interrupted`. `interruption` is
+  null except for interrupted runs, when it contains a numeric `signal`.
+* `coverage` and `knowledge` each have `status: complete`, or
+  `status: incomplete` and a nonempty `reasons` list. Coverage is relative to
+  the requested scope and declared sampling policy, not a claim to find every
+  possible duplicate. Knowledge also requires completed execution, complete
+  coverage, all apply operations, and no unknown or pending outcome bytes.
+  Thus unprivileged apply can complete successfully with incomplete knowledge.
+  Report-only can have complete knowledge of its report, without predicting
+  that the kernel will accept candidates or claiming to have measured savings.
+* `totals`: `candidate_bytes`, `deduped_bytes`, `retired_bytes` (observation),
+  `unknown_bytes`, `pending_retired_bytes`, `groups_failed`. Candidate bytes
+  sum destination lengths of emitted candidate actions. Deduped bytes sum
+  confirmed logical remaps from operations (request arithmetic, never the
+  kernel's `bytes_deduped`). Unknown bytes sum requested logical bytes whose
+  remap is unresolved, e.g. unverified EOF tails; they do **not** quantify
+  unknown physical retirement. Multiple rounds can count a logical range
+  again. Deduped, retired and candidate bytes are never equated or subtracted
+  to infer savings. Retired and pending totals sum operation observations.
+  `groups_failed` counts operation groups with any non-`ok` action, including
+  skipped groups. A retirement shortfall after successful remaps is reported
+  independently and does not alone count as an action failure.
+* `reason_counts`: object mapping stable reason codes to occurrence counts.
+  Codes are defined in `ReasonCode`; additions are allowed within a schema
+  version. Consumers must tolerate new codes and object fields.
+
+Stream and renderer contract
+----------------------------
+
+One `run_started` comes first. All candidates precede operations. There is one
+terminal `operation` per candidate group in apply mode, accounting for every
+action, including skipped/unattempted actions. Producers buffer ioctl outcomes
+until verification can populate the independent retirement observation. A
+fatal/interrupted run may finish with missing operations, but knowledge must
+be incomplete. Report-only emits no operations. `run_finished` comes last.
+A missing finish means knowledge is incomplete regardless of prior records.
+
+Both renderers check lifecycle, IDs, range arithmetic, aggregate byte totals,
+estimate units, and complete-knowledge claims. They cannot check that a producer
+actually observed the filesystem facts it asserts. A renderer error is fatal:
+do not retry the event or emit a finish through that renderer. I/O can leave a
+truncated final line; consume only complete LF-terminated JSON records and treat
+the absence of a valid finish as incomplete. Renderers flush every event and
+never synthesize a successful finish on drop.
+
+Root candidate estimates must equal the sum of their known allocation sizes;
+known retired plus pending bytes cannot exceed that sum. Unprivileged
+candidates carry unknown allocation identity and a logical estimate.
+The same destination allocation (address and generation) cannot occur twice
+within a run, even in different groups; this prevents double-counted savings.
+
+`RunFinished::exit_code()` gives 1 for fatal/interrupted, 3 for completed with
+failed groups or incomplete coverage, otherwise 0. Unknown retirement alone
+does not make unprivileged operation fail. Usage errors (2) precede this stream.
+
+Human output prints status first, then a scan summary and plan before the first
+operation (or finish), then results. Byte quantities use IEC units with at most
+one decimal, calculated using integer arithmetic. Lower bounds round downward.
+Complete/zero/default status lines are omitted. Report-only has no apply results.
+
+The default plan lists the ten groups with the largest prediction, descending,
+with group ID breaking ties. Predictions use allocation bytes in root mode and
+logical bytes in unprivileged mode; unprivileged physical savings are shown as
+unknown. Verbose output lists all groups and every supplied per-file skip.
+Skip summaries count `kind: skip` diagnostics; general reason counts may also
+include notices and failures and are not all labelled as skips.
+
+`HumanOptions::stderr_is_tty` enables a single updating progress line using CR
+and ANSI erase-line sequences. It defaults to false: redirected stderr has no
+progress or terminal controls. Progress is cleared before diagnostics or plan/
+results output. Diagnostics still go to stderr in both modes.
+
+Safe paths print bare; other paths use shell-style `$'…'` quoting. C0/C1, DEL,
+Unicode line separators, bidi controls and invalid UTF-8 are escaped as their
+original bytes (`\xNN`). Backslashes and single quotes escape themselves within
+quoted paths. Thus raw `0x80`, UTF-8 U+0080 (`\xc2\x80`) and literal text
+`\x80` remain distinct. Prose is escaped for controls without quoting spaces.
+
+Host golden fixtures under `testdata/` show a small apply run in both formats.
+They form part of the versioned field-name and rendering contract.
+
+A verified retirement shortfall after successful requests does not cause exit
+3. Human results report the shortfall separately from action failures. The
+current known-retirement record has no cause field: when no cause is available,
+human output says the allocation remains present and its cause is unknown; it
+does not infer a race. Unknown/pending retirement makes knowledge incomplete.
