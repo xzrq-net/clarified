@@ -391,9 +391,8 @@ does not close equality across separate classes.
     invalidates only its own seeds; its bucket neighbours are re-linked.
   - **Policy.** M is chosen on the first run from a memory budget and pinned in
     the cache, so it doesn't drift with free RAM; `run_started` reports it. If
-    memory can no longer hold the pinned M, the run reports incomplete coverage
-    instead of silently changing policy. P5 holds only for runs without
-    capacity loss.
+    the budget can no longer hold the pinned M, M is re-pinned coarser with a
+    warning (see Exit codes). P5 holds only for runs without capacity loss.
   - **Coverage.** The coverage figure is a probability for non-adversarial
     content, counted per distinct sampled hash (repeated identical blocks share
     one sampling decision). Crafted content gets no probabilistic guarantee.
@@ -813,13 +812,29 @@ Exit codes:
 - 3: completed, but some groups failed or coverage was incomplete.
 
 Coverage is `complete`, `limited` or `incomplete`:
-- **limited** (exit 0): stable consequences of the pinned sampling policy.
-  These are hot-content caps (`bucket_capped`), the work limit (`work_limit`)
-  and class-size limits (`class_size_limit`). Rerunning won't change them, and
-  the limits are listed.
-- **incomplete** (exit 3): transient or actionable causes, such as an
-  interruption, unreadable files, an unreached subvolume, an unknown census, a
-  file changed during the scan, or the memory limit.
+- **limited** (exit 0): expected and not actionable, so rerunning won't
+  change them; the limits are listed. They are:
+  - stable consequences of the pinned sampling policy: hot-content caps
+    (`bucket_capped`), the work limit (`work_limit`, including bridge budget
+    stops) and class-size limits (`class_size_limit`);
+  - files being written during the run (`busy`): a file dropped as changed
+    that changed again within 1 s of the scan's end;
+  - in unprivileged mode, other users' entries closed to the user
+    (`other_owner_denied`).
+- **incomplete** (exit 3): transient or actionable causes, where a rerun or a
+  fix can help. Examples: an interruption, the user's own unreadable entries,
+  root-mode permission errors, an unreached subvolume, an unknown census, a
+  one-off change during the scan (`changed`), or the memory limit (including
+  bridge capacity stops).
+
+A sampling policy whose pinned M no longer fits the current memory budget
+(for example under a smaller cgroup) is re-pinned to a coarser M that fits,
+with a `sampling_repinned` warning. It is never automatically refined.
+
+Human output collapses more than three read-only subvolumes into one line
+unless `-v` is given. A nonexistent `--exclude` path is a usage error (exit 2):
+an exclude is protective, so a typo must not silently dedupe the tree it was
+meant to protect.
 
 ## Output events (JSONL)
 
