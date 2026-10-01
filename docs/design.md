@@ -93,8 +93,9 @@ In priority order. Each is a promise the tests check.
 ## Kernel facts that shape the design
 
 Verified against `~/src/linux-7.2.5`. The minimum kernel is the one that
-introduced `BTRFS_IOC_GET_CSUMS`; we probe for features and degrade as
-described, never silently.
+introduced `BTRFS_IOC_GET_CSUMS`. The tool checks for it at startup, along
+with a supported csum algorithm, and refuses to run with a clear message
+otherwise. There is no read-everything fallback mode.
 
 **Dedupe ioctl**
 
@@ -290,8 +291,7 @@ same stream.
 - **One block hash domain.** The native btrfs data csum of each logical block:
   - from `GET_CSUMS` for uncompressed checksummed extents;
   - computed by reading for everything else: compressed data (decompressed
-    bytes), nodatasum data, csums that came back zero, and kernels without
-    `GET_CSUMS`.
+    bytes), nodatasum data, and csums that came back zero.
 
   Compressed and uncompressed copies of the same data therefore match without
   reading the uncompressed side.
@@ -309,11 +309,17 @@ same stream.
     for all four algorithms by `tests/vm/csum.rs`; see `extent_writepage` in
     `fs/btrfs/extent_io.c` and `btrfs_truncate_inode_items` in
     `fs/btrfs/inode-item.c` (kernel 7.2.5).
-- **Shortcut for snapshot-heavy trees.** Files whose extent layout is identical
-  (same disk addresses) are already shared and are fingerprinted once.
+- **Shortcut for snapshot-heavy trees** (root mode, datasum files only). Files
+  whose extent layout is identical are already shared and are fingerprinted
+  once. Identical means the same disk addresses *and* the same extent item
+  generations. Unprivileged mode can't use the shortcut, because FIEMAP
+  physical addresses are reused after frees, and NOCOW/nodatasum data can be
+  overwritten in place. Checksummed data never is (`can_nocow_file_extent`).
 - **Change bracketing.** We `statx` before and after fingerprinting and keep the
   result only if size, mtime and ctime are unchanged. Multigrain timestamps make
-  this sound for ordinary writes; for root we also check the inode transid.
+  this sound for ordinary writes. Root mode also compares the inode transid,
+  but tree search sees it only after btrfs flushes delayed inode updates, so
+  ctime is the effective check.
 
 ### Nominate
 
@@ -354,7 +360,8 @@ then join a group, win the source rank, and turn every real dedupe into `EBADE`.
 
 - When the filesystem's csum algorithm is not collision resistant, nominated
   ranges are confirmed by reading and comparing a keyed BLAKE3 hash before
-  planning. This reads only candidates, and the kernel compare that follows
+  planning. This reads only candidates, and only their data spans, since
+  sparseness is already equal within a class. The kernel compare that follows
   then mostly hits the page cache.
 - sha256 and blake2b filesystems skip confirmation.
 - Report-only output marks unconfirmed candidates as such, if any remain.
