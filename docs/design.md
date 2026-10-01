@@ -712,6 +712,17 @@ skipped retry.
       the bytes anyway.
     - In-run memory for them is capped at 256 MiB; files past the cap are read
       again.
+  - Format v5 adds the filesystem's csum type and sector size to the header.
+    `btrfstune --csum` changes the csum type under the same fsid without
+    touching inode times. On a mismatch, or when loading v1–v4 (which don't
+    record it), every csum-derived record (fingerprints, range digests, block
+    hashes) is dropped, costing a one-time re-read. Rejections, the pinned
+    policy and the confirm key are kept.
+  - Eviction when over the 1 GiB cap removes block hashes first regardless of
+    age, then fingerprints and range digests oldest first, and rejections
+    last, so P5's remembered rejections outlive bulk hints.
+  - The in-run block-hash memo budget counts allocated capacity and is checked
+    every 4096 blocks; one vector reallocation can briefly exceed it.
   - Older formats are read and migrated.
   - An older pinned policy, or this version with other caps, is superseded and
     re-pinned with a notice. Only a *newer* policy write-protects the cache,
