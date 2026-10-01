@@ -108,3 +108,28 @@ fn preferred_short_sources_do_not_expand_long_alternatives() {
     }
     timed(&w, Duration::from_secs(2));
 }
+
+#[test]
+fn many_equally_good_sources_are_compared_in_linear_time() {
+    // A two-block destination with M equally good (source-only) copies,
+    // each supplied through two one-block files: every copy's continuation
+    // is a lookup, not a scan of all 2M candidates at the next block.
+    const M: u64 = 16384;
+    let mut w = World::default();
+    let xd = w.alloc(&[1, 2], Some(4 * crate::world::B), Kind::Complete);
+    let d = w.rw(2, &[data(0, 2, xd, 0)]);
+    for _ in 0..M {
+        let copy = w.plain(&[1, 2]);
+        for i in 0..2 {
+            let f = w.file(
+                crate::world::B,
+                clarified::plan::Role::SourceOnly,
+                crate::world::owner(0),
+                &[data(0, 1, copy, i)],
+            );
+            w.equal(d, i, f, 0, 1);
+        }
+    }
+    let p = timed(&w, Duration::from_secs(1));
+    assert_eq!(p.groups.len(), 1);
+}

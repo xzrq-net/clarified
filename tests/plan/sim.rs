@@ -14,6 +14,12 @@ fn compressed_like(bs: u64, blocks: u64) -> u64 {
     1 + ((blocks - 1) * bs).div_ceil(128 * 1024)
 }
 
+/// How many pieces a file may gain over a group's stretches totalling
+/// `blocks` blocks: one per 128 KiB.
+fn growth_allowed(bs: u64, blocks: u64) -> u64 {
+    (blocks * bs).div_ceil(128 * 1024)
+}
+
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
 /// result plans nothing and that nothing is left to retire. Returns the plan.
 pub fn check(world: &World) -> Plan {
@@ -130,14 +136,22 @@ fn alone_retirable(
                 _ => runs.push(vec![i]),
             }
         }
+        let mut growth = 0;
         for run in &runs {
             let blocks: Vec<u64> = run.iter().map(|&i| i as u64).collect();
             let now = pieces(map, &blocks);
             match min_pieces(model, maps, equal, rejected, x, d, run) {
                 Some(after)
-                    if after as u64 <= now.max(compressed_like(bs, blocks.len() as u64)) => {}
+                    if after as u64 <= now.max(compressed_like(bs, blocks.len() as u64)) =>
+                {
+                    growth += (after as u64).saturating_sub(now);
+                }
                 _ => return false,
             }
+        }
+        let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
+        if growth > growth_allowed(bs, footprint) {
+            return false;
         }
     }
     any
@@ -290,13 +304,23 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 })
                 .collect();
             footprints.sort();
-            for blocks in footprints.chunk_by(|a, b| a.0 == b.0 && b.1 == a.1 + 1) {
-                let d = blocks[0].0;
-                let blocks: Vec<u64> = blocks.iter().map(|b| b.1).collect();
-                let (was, now) = (pieces(&before[d], &blocks), pieces(&cur[d], &blocks));
-                if now > was.max(compressed_like(bs, blocks.len() as u64)) {
+            for file in footprints.chunk_by(|a, b| a.0 == b.0) {
+                let d = file[0].0;
+                let mut growth = 0;
+                for blocks in file.chunk_by(|a, b| b.1 == a.1 + 1) {
+                    let blocks: Vec<u64> = blocks.iter().map(|b| b.1).collect();
+                    let (was, now) = (pieces(&before[d], &blocks), pieces(&cur[d], &blocks));
+                    if now > was.max(compressed_like(bs, blocks.len() as u64)) {
+                        return Err(format!(
+                            "round {}: retiring {x} fragments a stretch of file {d} from {was} to {now} pieces",
+                            g.round
+                        ));
+                    }
+                    growth += now.saturating_sub(was);
+                }
+                if growth > growth_allowed(bs, file.len() as u64) {
                     return Err(format!(
-                        "round {}: retiring {x} fragments a stretch of file {d} from {was} to {now} pieces",
+                        "round {}: retiring {x} grows file {d} by {growth} pieces",
                         g.round
                     ));
                 }

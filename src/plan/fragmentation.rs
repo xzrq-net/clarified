@@ -6,24 +6,31 @@
 //! A *piece* is a run of the file that references consecutive bytes of one
 //! allocation, however many source files the actions making it read from.
 //!
-//! The bound: after the remap, each stretch may be in no more pieces than
-//! the larger of
+//! The bound has two parts, both of which must hold for every destination
+//! file of a group:
 //!
-//! - the pieces it is in now (dedupe never makes it more fragmented than it
-//!   is), and
-//! - the most 128 KiB extents a range of its length can touch, at the worst
-//!   alignment: what an ordinary compressed copy needs, so compressed sources
-//!   are never penalized.
+//! 1. Per stretch: after the remap, it is in no more pieces than the larger
+//!    of the pieces it is in now (dedupe never makes it more fragmented than
+//!    it is) and the most 128 KiB extents a range of its length can touch at
+//!    the worst alignment (what an ordinary compressed copy needs, so
+//!    compressed sources are never penalized).
+//! 2. Per file: summed over its stretches, the pieces it gains are at most
+//!    one per 128 KiB of the stretches' total length.
 //!
-//! Stretches are judged separately, so a file that is already split (a clone
-//! whose blocks were partly rewritten: thousands of short stretches) is
-//! limited by how much each stretch grows, not by its total piece count. A
-//! stretch of L bytes from a source in one allocation stays one piece, and
-//! every source allocation boundary inside it costs one more, which a
-//! stretch of two blocks or more can always afford. A deliberately
-//! fragmented source is refused: a 1 MiB stretch accepts at most 9 pieces,
-//! not 256. The planner also prefers sources needing the fewest pieces, so a
-//! contiguous copy wins whenever one exists.
+//! Part 1 judges stretches separately, so a file that is already split (a
+//! clone whose blocks were partly rewritten: thousands of short stretches)
+//! is limited by how much each stretch grows, not by its total piece count:
+//! every source allocation boundary inside a stretch costs one piece, which
+//! a stretch of two blocks or more can afford. Part 2 stops that from adding
+//! up: two-block stretches remapped onto a source in 4 KiB allocations would
+//! each gain a piece (the file would grow by half), while a source in
+//! allocations of 128 KiB or more adds about one boundary per 128 KiB of
+//! the stretches. (Stretches aligned adversarially to straddle the extent
+//! boundaries of a 128 KiB-extent source can still be refused: a missed
+//! opportunity, never a wrong action.) So a deliberately fragmented source
+//! is refused, and the planner prefers
+//! sources needing the fewest pieces, so a contiguous copy wins whenever one
+//! exists.
 
 /// The largest extent btrfs writes compressed data in.
 const COMPRESSED_EXTENT: u64 = 128 * 1024;
@@ -45,6 +52,15 @@ pub(super) fn acceptable(
         .unwrap_or(u64::MAX)
         .max(compressed_like);
     u64::try_from(source_pieces).unwrap_or(u64::MAX) <= allowed
+}
+
+/// Whether a destination file whose stretches in a group total
+/// `footprint_blocks` blocks may end up in `growth` more pieces than now,
+/// summed over the stretches: at most one per 128 KiB of the footprint (an
+/// ordinary compressed copy's density of extent boundaries).
+pub(super) fn growth_acceptable(block_size: u64, footprint_blocks: u64, growth: u64) -> bool {
+    let footprint = footprint_blocks * block_size;
+    growth <= footprint.div_ceil(COMPRESSED_EXTENT)
 }
 
 #[cfg(test)]

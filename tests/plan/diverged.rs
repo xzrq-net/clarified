@@ -7,7 +7,7 @@
 
 use clarified::plan::{AllocId, plan};
 
-use crate::world::{B, Ext, World, data};
+use crate::world::{B, Ext, Kind, World, data};
 
 const BLOCKS: u64 = 512 * 256; // 512 MiB of 4 KiB blocks
 const COPY_EXTENT: u64 = 128 * 256;
@@ -19,32 +19,41 @@ enum Original {
     LargeExtents,
     /// 512 allocations of 1 MiB.
     MiB,
+    /// Compressed: 128 KiB extents (32 KiB on disk).
+    Compressed,
     /// 4 KiB allocations: a deliberately fragmented source.
     Blocks,
 }
 
 /// Bytes retired when the copy, with one block in `per` rewritten (spread
-/// irregularly), is planned against the original. Also returns the copy's
-/// allocations.
+/// irregularly, except regularly for one in three), is planned against the
+/// original. Also returns the copy's allocations.
 fn diverged(per: u64, original: Original) -> (u64, Vec<AllocId>) {
     let mut w = World::default();
     let content: Vec<u32> = (0..BLOCKS as u32).collect();
     let original_sizes: Vec<u64> = match original {
         Original::LargeExtents => [100, 128, 128, 128, 28].iter().map(|m| m * 256).collect(),
         Original::MiB => vec![256; 512],
+        Original::Compressed => vec![32; 4096],
         Original::Blocks => vec![1; BLOCKS as usize],
     };
     let mut exts: Vec<Ext> = Vec::new();
     let mut at = 0;
     for len in original_sizes {
-        let a = w.plain(&content[at as usize..(at + len) as usize]);
+        let disk = match original {
+            Original::Compressed => len / 4,
+            _ => len,
+        };
+        let blocks = &content[at as usize..(at + len) as usize];
+        let a = w.alloc(blocks, Some(disk * B), Kind::Complete);
         exts.push(data(at, len, a, 0));
         at += len;
     }
     let orig = w.rw(BLOCKS, &exts);
     // Rewritten blocks: one per `per`, at an irregular offset within each.
     let rewritten: Vec<u64> = (0..BLOCKS / per)
-        .map(|i| i * per + (i * 7919 + 13) % per)
+        // (One in three: always the third, so every stretch is two blocks.)
+        .map(|i| i * per + if per == 3 { 2 } else { (i * 7919 + 13) % per })
         .collect();
     let copy_allocs: Vec<AllocId> = (0..BLOCKS / COPY_EXTENT)
         .map(|k| {
@@ -111,7 +120,7 @@ const DIVERGENCE: [(u64, &str); 7] = [
 fn diverged_copies_retire_whatever_the_divergence() {
     let mut table = String::new();
     let mut ok = true;
-    for original in [Original::LargeExtents, Original::MiB] {
+    for original in [Original::LargeExtents, Original::MiB, Original::Compressed] {
         for (per, label) in DIVERGENCE {
             let (retired, copy) = diverged(per, original);
             let all = copy.len() as u64 * COPY_EXTENT * B;
@@ -126,8 +135,10 @@ fn diverged_copies_retire_whatever_the_divergence() {
 #[test]
 fn a_diverged_copy_is_not_retired_onto_a_fragmented_source() {
     // The original in 4 KiB allocations: every stretch of the copy would
-    // become one piece per block.
-    for (per, label) in [(1000, "0.1%"), (10, "10%")] {
+    // become one piece per block. With one block in three rewritten, each
+    // stretch is only two blocks, which the per-stretch rule allows to
+    // become two pieces; the file as a whole would grow by half.
+    for (per, label) in [(1000, "0.1%"), (10, "10%"), (3, "33%")] {
         let (retired, _) = diverged(per, Original::Blocks);
         assert_eq!(retired, 0, "{label}");
     }
