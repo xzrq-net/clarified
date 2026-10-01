@@ -1,4 +1,4 @@
-Version 3 output contract
+Version 4 output contract
 =========================
 
 Version 2 moved subvolumes out of `run_started` into `subvolume` records
@@ -8,7 +8,12 @@ copies whose equality was not established (not read to confirm, or never
 compared), and `run_finished.cache`. Partial (extent-level) matching then
 added, within version 3: `sampling.per_file_limit` and
 `sampling.index_entries`, range `size`, `run_finished.sampling`, and the
-`work_limit` and `uncertain_matches` reasons.
+`work_limit` and `uncertain_matches` reasons. Version 4 added coverage
+`status: limited` (the stable limits of the declared policy, listed, exit
+0), which `bucket_capped` and `work_limit` now mean instead of `incomplete`,
+and the `class_size_limit` reason; and, additively, `filesystem.block_size`,
+`sampling.pin`, and `run_finished.sampling`'s `star_classes`,
+`layouts_dropped` and `mirrors_dropped`.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -33,7 +38,8 @@ Nested records
 --------------
 
 * `intent`: `report_only` or `apply`; `mode`: `root` or `unprivileged`.
-* `filesystem`: `uuid`, `checksum` strings.
+* `filesystem`: `uuid`, `checksum` strings, and `block_size` (the sector
+  size, a power of two: the block of checksums, sampling and alignment).
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`, `get_csums`
   booleans describing probe results, not inferred from uid.
 * `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`. Paths are
@@ -119,12 +125,16 @@ Nested records
   `status: enabled` with `policy`, `modulus` (M, positive: one block hash in M
   is indexed), `bucket_limit` and `per_file_limit` (positive: occurrences of
   one hash indexed in all, and per file), `index_entries` (positive: what
-  this run's memory budget holds) and `pinned`. `pinned` means M came from
-  the cache, where the first run that sampled this filesystem pinned it;
-  otherwise it was chosen now from the memory budget and the filesystem's
-  used space, and is pinned when the cache is saved. A plan converges (a
-  second run plans nothing) only under an unchanged M. The policy name
-  versions the algorithm; it never exposes a private hashing key.
+  this run's memory budget holds), `pin` and `pinned`. `pin` is `cached` (M
+  came from the cache, where the first run that sampled this filesystem
+  pinned it), `new` (chosen now from the memory budget and the filesystem's
+  used space; pinned when the cache is saved) or `none` (chosen for this
+  run only: the cache is disabled or unavailable). `pin` is `none` exactly
+  when `cache` is not `ready`; `pinned` is `pin == cached`. A plan converges
+  (a second run plans nothing) only under an unchanged M. Human output
+  shows M with the chance that a `min_size` match is found, `1 − (1 −
+  1/M)^(min_size / block_size)` for non-adversarial data, rounded down. The
+  policy name versions the algorithm; it never exposes a private hashing key.
 * `warnings`: notices with `reason`, `message`.
 * `phase`: `walk`, `scan`, `confirm`, `plan`, `apply`, `verify`, `cache`.
   Progress counters are cumulative for the run. Producers rate-limit events;
@@ -174,9 +184,17 @@ Nested records
   `classes` and `confirmed` (classes of equal ranges found; runs confirmed
   into the plan's model), `bucket_dropped` and `memory_dropped` (sampled
   blocks not indexed: over a hash's limits, over the memory budget),
-  `work_skipped` (candidate matches not compared: work limit), each of
-  which also has a warning diagnostic (`bucket_capped`, `memory_limit`,
-  `work_limit`) and so makes coverage incomplete; `uncertain_bytes`
+  `work_skipped` (candidate matches not compared: work limit),
+  `star_classes` (classes with more than 32 groups of copies referencing
+  distinct bytes, planned as one star run, for which a later run may find
+  more: no convergence promise), `layouts_dropped` (files whose extents
+  didn't fit the memory budget, left out) and `mirrors_dropped` (files with
+  another's extents that no longer matched them when read again, left
+  out). Each loss has a diagnostic: the policy limits `bucket_capped`,
+  `work_limit` and `class_size_limit` are info notices that make coverage
+  `limited`; `memory_limit` (index full, or extents over budget: actionable,
+  with more memory or a re-chosen M) is a warning that makes it
+  `incomplete`. `uncertain_bytes`
   (written bytes of files whose matches may be incomplete for reasons other
   than sampling, or were dropped because the file changed: a ceiling, not
   an estimate) and `bytes_read` (read to hash blocks without a usable
@@ -195,10 +213,15 @@ Nested records
   this run's records without a durability guarantee). The cache only holds
   hints, so neither outcome affects coverage, knowledge or the exit code.
 * `coverage` and `knowledge` each have `status: complete`, or
-  `status: incomplete` and a nonempty `reasons` list. Coverage is relative to
-  the requested scope and declared sampling policy, not a claim to find every
-  possible duplicate. Knowledge also requires completed execution, complete
-  coverage, all apply operations, and no unknown or pending outcome bytes.
+  `status: incomplete` and a nonempty `reasons` list; coverage may also be
+  `status: limited` with a nonempty `reasons` list of policy limits only
+  (`bucket_capped`, `work_limit`, `class_size_limit`: stable consequences of
+  the declared policy, which rerunning won't change). Incomplete reasons
+  include at least one that is not a limit (and may list limits too).
+  Coverage is relative to the requested scope and declared sampling policy,
+  not a claim to find every possible duplicate. Knowledge is never limited;
+  it also requires completed execution, coverage that is complete or
+  limited, all apply operations, and no unknown or pending outcome bytes.
   Thus unprivileged apply can complete successfully with incomplete knowledge.
   Report-only can have complete knowledge of its report, without predicting
   that the kernel will accept candidates or claiming to have measured savings.
@@ -246,7 +269,7 @@ The same destination allocation (address and generation) cannot occur twice
 within a run, even in different groups; this prevents double-counted savings.
 
 `RunFinished::exit_code()` gives 1 for fatal/interrupted, 3 for completed with
-failed groups or incomplete coverage, otherwise 0. Unknown retirement alone
+failed groups or incomplete coverage, otherwise 0 (limited coverage included). Unknown retirement alone
 does not make unprivileged operation fail. Usage errors (2) precede this stream.
 
 Human output prints status first, then a line per subvolume as it is

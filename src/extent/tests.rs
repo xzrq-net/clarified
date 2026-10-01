@@ -506,7 +506,7 @@ fn budget_policy_is_versioned_and_roundtrips() {
     assert_eq!(budget.max_entries, 200);
     assert_eq!(budget.policy.modulus(), 16);
     let encoded = serde_json::to_string(&budget.policy).unwrap();
-    assert_eq!(encoded, r#"{"version":4,"modulus":16}"#);
+    assert_eq!(encoded, r#"{"version":5,"modulus":16}"#);
     assert_eq!(
         serde_json::from_str::<SamplingPolicy>(&encoded).unwrap(),
         budget.policy
@@ -515,8 +515,9 @@ fn budget_policy_is_versioned_and_roundtrips() {
         r#"{"version":1,"modulus":16}"#,
         r#"{"version":2,"modulus":16}"#,
         r#"{"version":3,"modulus":16}"#,
-        r#"{"version":4,"modulus":3}"#,
-        r#"{"version":4,"modulus":0}"#,
+        r#"{"version":4,"modulus":16}"#,
+        r#"{"version":5,"modulus":3}"#,
+        r#"{"version":5,"modulus":0}"#,
     ] {
         assert!(serde_json::from_str::<SamplingPolicy>(encoded).is_err());
     }
@@ -619,4 +620,73 @@ fn retain_and_slice_keep_the_equal_run_shape() {
         .unwrap()
         .unwrap();
     assert_eq!(confirmed.into_equal_run().members.len(), 2);
+}
+
+/// Peak resident memory per index entry, measured: `pairs` pairs of equal
+/// files (unique to the pair) of `blocks` blocks, every hash indexed.
+/// Run alone, in release: `cargo test --release --lib extent::tests::bytes_per_entry
+/// -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "measurement"]
+fn bytes_per_entry_measurement() {
+    fn peak_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+    struct Pairs {
+        blocks: u64,
+    }
+    impl Pairs {
+        fn hash(file: usize, block: u64) -> BlockHash {
+            let mut sum = [0; 8];
+            sum[..4].copy_from_slice(&((file / 2) as u32).to_le_bytes());
+            sum[4..].copy_from_slice(&(block as u32).to_le_bytes());
+            BlockHash::Data(Checksum::from_stored(&sum))
+        }
+    }
+    impl BlockSource for Pairs {
+        type Error = ();
+        fn visit(
+            &mut self,
+            file: FileInfo,
+            each: &mut dyn FnMut(HashSpan),
+        ) -> Result<(), ReadError<()>> {
+            for block in 0..self.blocks {
+                each(HashSpan {
+                    hash: Pairs::hash(file.id.0, block),
+                    blocks: 1,
+                });
+            }
+            Ok(())
+        }
+        fn block(&mut self, file: FileId, index: u64) -> Result<BlockHash, ReadError<()>> {
+            Ok(Pairs::hash(file.0, index))
+        }
+    }
+    for (pairs, blocks) in [(1024, 512), (4096, 512)] {
+        let before = peak_kib();
+        let files: Vec<FileInfo> = (0..2 * pairs)
+            .map(|i| FileInfo {
+                id: FileId(i),
+                size: blocks * 4096,
+                compat: COMPAT,
+            })
+            .collect();
+        let opts = Options {
+            block_size: 4096,
+            min_size: 128 << 10,
+            policy: SamplingPolicy::new(1).unwrap(),
+            max_entries: usize::MAX,
+        };
+        let mut classes = 0;
+        let coverage = find(&files, opts, &mut Pairs { blocks }, |_| classes += 1).unwrap();
+        let entries = coverage.counts.indexed_buckets + coverage.counts.indexed_occurrences;
+        let grown = (peak_kib() - before) * 1024;
+        println!(
+            "{pairs} pairs × {blocks} blocks: {entries} entries, {classes} classes, \
+             peak grew {grown} B: {} B/entry",
+            u128::from(grown) / entries.max(1)
+        );
+    }
 }

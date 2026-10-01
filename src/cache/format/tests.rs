@@ -25,6 +25,7 @@ fn example() -> Data {
     Data {
         confirm_key: ConfirmKey([0x42; 32]),
         sampling: Some(SamplingPolicy::new(8).unwrap()),
+        superseded_policy: None,
         fingerprints: vec![Seen {
             last_seen: NOW,
             value: FileFingerprint {
@@ -49,7 +50,25 @@ fn example() -> Data {
                 len: 4097,
             },
         }],
+        ranges: Vec::new(),
     }
+}
+
+/// [`example`] with one range digest.
+fn with_range() -> Data {
+    let mut data = example();
+    let fingerprint = data.fingerprints[0].value;
+    data.ranges.push(Seen {
+        last_seen: NOW,
+        value: RangeDigest {
+            identity: fingerprint.identity,
+            marker: fingerprint.fingerprint.marker,
+            offset: 4096,
+            len: 4097,
+            digest: Digest([0xef; 32]),
+        },
+    });
+    data
 }
 fn encoded(data: &Data) -> Vec<u8> {
     let mut data = data.clone();
@@ -72,12 +91,12 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 470);
+    assert_eq!(bytes.len(), 494);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[2, 0, 0, 0, 3, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[3, 0, 0, 0, 4, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID);
-    assert_eq!(&bytes[40..48], &470u64.to_le_bytes());
+    assert_eq!(&bytes[40..48], &494u64.to_le_bytes());
     assert_eq!(&bytes[48..80], &[0x42; 32]);
     // One 126-byte fingerprint: explicit identity and signed timestamp bytes.
     assert_eq!(&bytes[80..88], &[1, 0, 0, 0, 1, 0, 0, 0]);
@@ -96,25 +115,59 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(&bytes[390..398], &[3, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(&bytes[398..406], &24u64.to_le_bytes());
     assert_eq!(&bytes[406..414], &1u64.to_le_bytes());
-    assert_eq!(&bytes[414..418], &4u32.to_le_bytes());
+    assert_eq!(&bytes[414..418], &5u32.to_le_bytes());
     assert_eq!(&bytes[418..426], &8u64.to_le_bytes());
     assert_eq!(&bytes[426..430], &4096u32.to_le_bytes());
     assert_eq!(&bytes[430..434], &8u32.to_le_bytes());
     assert_eq!(&bytes[434..438], &16u32.to_le_bytes());
+    // No range digests.
+    assert_eq!(&bytes[438..446], &[5, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[446..462], &[0; 16]);
 }
 
-/// Version 1: the same records, no policy section. Read as "nothing
-/// pinned"; written back as version 2.
-fn as_v1(v2: &[u8]) -> Vec<u8> {
-    let end = v2.len() - TRAILER - SECTION;
-    assert_eq!(&v2[end..end + 4], &3u32.to_le_bytes(), "no policy record");
-    let mut v1 = v2[..end].to_vec();
-    v1[16..24].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
-    let len = (v1.len() + TRAILER) as u64;
-    v1[40..48].copy_from_slice(&len.to_le_bytes());
-    v1.extend([0; TRAILER]);
-    reseal(&mut v1);
-    v1
+#[test]
+fn cache_range_digests_roundtrip_and_are_checked() {
+    let data = with_range();
+    let bytes = encoded(&data);
+    assert_eq!(bytes.len(), 494 + RANGE);
+    assert_eq!(decode(&bytes, FSID), Ok(data));
+    assert_eq!(&bytes[446..454], &108u64.to_le_bytes());
+    assert_eq!(&bytes[454..462], &1u64.to_le_bytes());
+    assert_eq!(&bytes[522..530], &4096u64.to_le_bytes());
+    assert_eq!(&bytes[530..538], &4097u64.to_le_bytes());
+    assert_eq!(&bytes[538..570], &[0xef; 32]);
+    for (offset, value) in [
+        (530, 0u64),     // empty
+        (522, u64::MAX), // overflowing
+        (522, 8192),     // past the marker's size
+    ] {
+        assert!(
+            matches!(
+                decode(&change(&bytes, offset, &value.to_le_bytes()), FSID),
+                Err(Invalid::Corrupt(_))
+            ),
+            "{offset}"
+        );
+    }
+}
+
+/// An older version: the same records, without the sections it didn't
+/// have (1: policy and range digests; 2: range digests), resealed.
+fn downgrade(v3: &[u8], version: u32) -> Vec<u8> {
+    let keep = if version == 1 { 2 } else { 3 };
+    let mut end = HEADER;
+    for _ in 0..keep {
+        let len = u64::from_le_bytes(v3[end + 8..end + 16].try_into().unwrap());
+        end += SECTION + len as usize;
+    }
+    let mut old = v3[..end].to_vec();
+    old[16..20].copy_from_slice(&version.to_le_bytes());
+    old[20..24].copy_from_slice(&(keep as u32).to_le_bytes());
+    let len = (old.len() + TRAILER) as u64;
+    old[40..48].copy_from_slice(&len.to_le_bytes());
+    old.extend([0; TRAILER]);
+    reseal(&mut old);
+    old
 }
 
 #[test]
@@ -123,22 +176,26 @@ fn cache_version_1_is_migrated_with_no_policy_pinned() {
         sampling: None,
         ..example()
     };
-    let v1 = as_v1(&encoded(&data));
+    let v1 = downgrade(&encoded(&data), 1);
     assert_eq!(v1.len(), 422);
     assert_eq!(inspect(&v1, FSID).unwrap().0, 1);
     let read = decode(&v1, FSID).unwrap();
     assert_eq!(read, data);
-    // Saved again, it is version 2 (with whatever policy the run pinned).
+    // Saved again, it is version 3 (with whatever policy the run pinned).
     let pinned = Data {
         sampling: Some(SamplingPolicy::new(1).unwrap()),
         ..read
     };
-    let v2 = encoded(&pinned);
-    assert_eq!(&v2[16..20], &2u32.to_le_bytes());
-    assert_eq!(decode(&v2, FSID), Ok(pinned));
+    let v3 = encoded(&pinned);
+    assert_eq!(&v3[16..20], &3u32.to_le_bytes());
+    assert_eq!(decode(&v3, FSID), Ok(pinned));
+    // Version 2: the policy, no range digests.
+    let v2 = downgrade(&encoded(&with_range()), 2);
+    assert_eq!(v2.len(), 470);
+    assert_eq!(decode(&v2, FSID), Ok(example()));
     // Version 1 never had section 3: one there is unknown, not a policy.
     let mut with_policy = encoded(&example());
-    with_policy[16..24].copy_from_slice(&[1, 0, 0, 0, 3, 0, 0, 0]);
+    with_policy[16..24].copy_from_slice(&[1, 0, 0, 0, 4, 0, 0, 0]);
     reseal(&mut with_policy);
     assert_eq!(
         decode(&with_policy, FSID),
@@ -172,14 +229,14 @@ fn cache_empty_format_and_expiry() {
         ..example()
     };
     let empty = encoded(&empty_data);
-    assert_eq!(empty.len(), 208);
+    assert_eq!(empty.len(), 232);
     assert_eq!(decode(&empty, FSID).unwrap(), empty_data);
     let unpinned = Data {
         sampling: None,
         ..empty_data
     };
     let bare = encoded(&unpinned);
-    assert_eq!(bare.len(), 184);
+    assert_eq!(bare.len(), 208);
     assert_eq!(decode(&bare, FSID).unwrap(), unpinned);
     let mut data = example();
     let entry = data.fingerprints[0];
@@ -230,7 +287,12 @@ fn cache_all_truncations_and_single_bit_corruptions() {
             let result = decode(&corrupt, FSID);
             match at {
                 0..16 => assert_eq!(result, Err(Invalid::WrongMagic)),
-                16..20 => assert!(matches!(result, Err(Invalid::Version(_)))),
+                // 3 with one bit flipped may be 1 or 2, which this build
+                // reads: then the trailer catches it.
+                16..20 => assert!(matches!(
+                    result,
+                    Err(Invalid::Version(_) | Invalid::Corrupt(_))
+                )),
                 _ => assert!(
                     matches!(result, Err(Invalid::Corrupt(_))),
                     "byte {at} bit {bit}: {result:?}"
@@ -279,8 +341,8 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 fn cache_unknown_versions_sections_and_filesystems() {
     let bytes = encoded(&example());
     assert_eq!(
-        decode(&change(&bytes, 16, &3u32.to_le_bytes()), FSID),
-        Err(Invalid::Version(3))
+        decode(&change(&bytes, 16, &4u32.to_le_bytes()), FSID),
+        Err(Invalid::Version(4))
     );
     assert_eq!(
         decode(&change(&bytes, 80, &4u32.to_le_bytes()), FSID),
@@ -289,24 +351,20 @@ fn cache_unknown_versions_sections_and_filesystems() {
             version: 1
         })
     );
-    // A policy this build doesn't implement is preserved, not reinterpreted.
+    // A newer policy is preserved, not reinterpreted; an older one (or
+    // this version with other caps, which a build that forgot to bump the
+    // version wrote) is superseded: the run chooses again.
     assert_eq!(
-        decode(&change(&bytes, 414, &5u32.to_le_bytes()), FSID),
-        Err(Invalid::Policy { version: 5 })
+        decode(&change(&bytes, 414, &6u32.to_le_bytes()), FSID),
+        Err(Invalid::Policy { version: 6 })
     );
+    let older = decode(&change(&bytes, 414, &3u32.to_le_bytes()), FSID).unwrap();
+    assert_eq!((older.sampling, older.superseded_policy), (None, Some(3)));
+    assert_eq!(older.fingerprints, example().fingerprints, "records kept");
     for cap in [426, 430, 434] {
-        assert_eq!(
-            decode(&change(&bytes, cap, &1u32.to_le_bytes()), FSID),
-            Err(Invalid::Policy { version: 4 })
-        );
+        let other = decode(&change(&bytes, cap, &1u32.to_le_bytes()), FSID).unwrap();
+        assert_eq!((other.sampling, other.superseded_policy), (None, Some(5)));
     }
-    assert_eq!(
-        decode(&change(&bytes, 84, &2u32.to_le_bytes()), FSID),
-        Err(Invalid::Section {
-            kind: 1,
-            version: 2
-        })
-    );
     assert_eq!(decode(&bytes, [1; 16]), Err(Invalid::Filesystem));
 }
 

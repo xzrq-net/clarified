@@ -640,8 +640,14 @@ impl<O: Write, E: Write> Human<O, E> {
             ("coverage", &finish.coverage),
             ("knowledge", &finish.knowledge),
         ] {
-            if let Completeness::Incomplete { reasons: codes } = completeness {
-                writeln!(self.stdout, "{label} incomplete: {}", reasons(codes))?;
+            match completeness {
+                Completeness::Complete => {}
+                Completeness::Limited { reasons: codes } => {
+                    writeln!(self.stdout, "{label} limited by policy: {}", reasons(codes))?
+                }
+                Completeness::Incomplete { reasons: codes } => {
+                    writeln!(self.stdout, "{label} incomplete: {}", reasons(codes))?
+                }
             }
         }
         match finish.completion {
@@ -700,7 +706,7 @@ impl<O: Write, E: Write> Human<O, E> {
             )?;
         }
         if !start.policies.whole_files {
-            write!(
+            writeln!(
                 self.stdout,
                 "matching    equal ranges of {} or more, at any offset",
                 bytes(start.policies.min_size)
@@ -708,23 +714,38 @@ impl<O: Write, E: Write> Human<O, E> {
             if let Sampling::Enabled {
                 policy,
                 modulus,
-                pinned,
+                pin,
                 ..
             } = &start.sampling
             {
-                let indexed = if *modulus == 1 {
-                    "every block indexed".to_owned()
+                let policy = escape_text(policy);
+                if *modulus == 1 {
+                    writeln!(self.stdout, "sampling    every block indexed ({policy})")?;
                 } else {
-                    format!("1 in {modulus} blocks indexed")
-                };
-                write!(
+                    let blocks = start.policies.min_size / start.filesystem.block_size.max(1);
+                    writeln!(
+                        self.stdout,
+                        "sampling    1 in {modulus} blocks indexed ({policy}): a {} match of \
+                         distinct blocks is found with {} probability",
+                        bytes(start.policies.min_size),
+                        hit_probability(*modulus, blocks)
+                    )?;
+                }
+                writeln!(
                     self.stdout,
-                    "; {indexed} ({}, {})",
-                    escape_text(policy),
-                    if *pinned { "pinned" } else { "newly pinned" }
+                    "            {}",
+                    match pin {
+                        Pin::Cached => {
+                            "pinned for this filesystem in the cache; delete the cache file \
+                             to choose again"
+                        }
+                        Pin::New =>
+                            "chosen for this machine's memory; pinned when the cache is saved",
+                        Pin::None =>
+                            "chosen for this run only (no cache): later runs may choose again",
+                    }
                 )?;
             }
-            writeln!(self.stdout)?;
         }
         match start.scope.kind {
             ScopeKind::Filesystem => {
@@ -836,16 +857,23 @@ impl Pair {
         source: &str,
         verbose: bool,
     ) -> io::Result<()> {
-        write!(
-            out,
-            "  {destination} ← {source}   {}, estimated retirement {}",
-            bytes(self.bytes),
-            bytes(self.estimate)
-        )?;
         let mut ranges: Vec<(u64, u64, i128)> = (self.ranges.iter())
             .map(|(&(d, s), &e)| (s, e, d))
             .collect();
         ranges.sort_unstable();
+        // The destination's data, once even if two rounds remapped a range.
+        let mut data = 0;
+        let mut reach = 0;
+        for &(start, end, _) in &ranges {
+            data += end.saturating_sub(start.max(reach));
+            reach = reach.max(end);
+        }
+        write!(
+            out,
+            "  {destination} ← {source}   {}, estimated retirement {}",
+            bytes(data),
+            bytes(self.estimate)
+        )?;
         let whole = ranges.len() == 1
             && ranges[0].0 == 0
             && ranges[0].2 == 0
@@ -860,11 +888,9 @@ impl Pair {
             let from = |offset: u64| u64::try_from(i128::from(offset) + delta).unwrap_or(0);
             writeln!(
                 out,
-                "      {}–{} ← {}–{}",
-                bytes(start),
-                bytes(end),
-                bytes(from(start)),
-                bytes(from(end))
+                "      {} ← {}",
+                span(start, end),
+                span(from(start), from(end))
             )?;
         }
         if ranges.len() > shown {
@@ -875,6 +901,31 @@ impl Pair {
             )?;
         }
         Ok(())
+    }
+}
+
+/// `start–end` in IEC units, or exactly in bytes where rounding would make
+/// the two look the same.
+fn span(start: u64, end: u64) -> String {
+    let (a, b) = (bytes(start), bytes(end));
+    if a == b {
+        format!("{start}–{end} B")
+    } else {
+        format!("{a}–{b}")
+    }
+}
+
+/// The chance that a run of `blocks` distinct blocks has one of 1 in
+/// `modulus` sampled (1 − (1 − 1/M)^n, the matcher's ideal model for
+/// non-adversarial data), rounded down to a tenth of a percent: shown as a
+/// lower bound, never more than it is.
+fn hit_probability(modulus: u64, blocks: u64) -> String {
+    let miss = (-1.0 / modulus as f64).ln_1p() * blocks as f64;
+    // Short of certain, however close: at most 99.9%.
+    let tenths = ((-miss.exp_m1() * 1000.0).floor() as u64).min(999);
+    match tenths {
+        0 => "< 0.1%".to_owned(),
+        t => format!("≥ {}.{}%", t / 10, t % 10),
     }
 }
 

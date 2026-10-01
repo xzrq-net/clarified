@@ -21,9 +21,10 @@
 //! filesystem can differ from the filesystem whose hints it holds.
 //!
 //! Format and upgrade policy are documented in `format.rs`. Version 2 added
-//! the pinned sampling policy ([`Data::sampling`]) and reads version 1 as
-//! "none pinned yet"; old readers refuse to save unknown versions/sections,
-//! so they cannot silently erase a pinned policy.
+//! the pinned sampling policy ([`Data::sampling`]), version 3 range
+//! confirmation digests ([`Data::ranges`]); older versions are read as
+//! "none yet". Old readers refuse to save unknown versions/sections, so
+//! they cannot silently erase what a newer build wrote.
 
 mod format;
 mod merge;
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 use crate::apply::Rejection;
 use crate::extent::SamplingPolicy;
 use crate::lock::LockError;
-use crate::scan::{ConfirmKey, Digest, Fingerprint};
+use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
@@ -57,8 +58,14 @@ pub struct Data {
     /// sampled (docs/design.md "Nominate", P5): later runs reuse it rather
     /// than choosing again from the memory available then. Never expires.
     pub sampling: Option<SamplingPolicy>,
+    /// Not stored: the version of a pinned policy the file held that this
+    /// build replaces (an older algorithm's), so the run can say it chose
+    /// again.
+    pub superseded_policy: Option<u32>,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
+    /// Confirmation digests of ranges partial matching read.
+    pub ranges: Vec<Seen<RangeDigest>>,
 }
 
 impl Data {
@@ -69,8 +76,10 @@ impl Data {
         Data {
             confirm_key: ConfirmKey::random(),
             sampling: None,
+            superseded_policy: None,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
+            ranges: Vec::new(),
         }
     }
 }
@@ -106,6 +115,18 @@ pub struct FileFingerprint {
     pub confirmed: Option<Digest>,
 }
 
+/// The confirmation digest of `len` bytes of a file from `offset`, as of
+/// `marker`: keyed under [`Data::confirm_key`] on a weak csum, of the
+/// range's native block hashes on a strong one. Holds while the marker does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeDigest {
+    pub identity: Identity,
+    pub marker: ContentMarker,
+    pub offset: u64,
+    pub len: u64,
+    pub digest: Digest,
+}
+
 /// A pinned inode of the cache infrastructure, on its *actual* filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheFile {
@@ -130,8 +151,8 @@ pub enum Invalid {
     Version(u32),
     /// An unknown section or section revision; never overwrite it.
     Section { kind: u32, version: u32 },
-    /// A pinned sampling policy of another algorithm version (or other
-    /// caps): a newer build's; never overwrite it.
+    /// A pinned sampling policy of a newer algorithm version: a newer
+    /// build's; never overwrite it.
     Policy { version: u32 },
     /// The file belongs to another filesystem; never overwrite it.
     Filesystem,
@@ -145,13 +166,13 @@ impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
-            Self::Version(v) => write!(f, "unsupported cache version {v}"),
+            Self::Version(v) => write!(f, "cache format version {v}, from a newer clarified"),
             Self::Section { kind, version } => {
                 write!(f, "unsupported cache section {kind} version {version}")
             }
             Self::Policy { version } => write!(
                 f,
-                "cache pins sampling policy version {version}, which this version doesn't implement"
+                "cache pins partial-matching policy v{version}, from a newer clarified"
             ),
             Self::Filesystem => f.write_str("cache belongs to another filesystem"),
             Self::TooLarge => f.write_str("cache exceeds 1 GiB"),

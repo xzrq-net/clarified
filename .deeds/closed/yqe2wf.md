@@ -9,3 +9,5 @@ help; exit 0 with the limits listed) and `incomplete` (transient or actionable:
 interrupted, unreadable/permission denied, unreached subvolume, census unknown,
 failed groups; exit 3). Update schema, renderers, CLI exit logic, help text
 and design.
+
+Closed: Done in the extent integration review round (schema v4, cache v3, policy v5).

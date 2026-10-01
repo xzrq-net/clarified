@@ -38,7 +38,7 @@ fn location(cache: &Cache) -> EventPath {
 }
 
 fn entries(data: &cache::Data) -> u64 {
-    (data.fingerprints.len() + data.rejections.len()) as u64
+    (data.fingerprints.len() + data.rejections.len() + data.ranges.len()) as u64
 }
 
 pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
@@ -72,8 +72,15 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 location: location(&cache),
                 entries: entries(&cache.data),
             },
+            warning: cache.data.superseded_policy.map(|version| Notice {
+                reason: ReasonCode::CacheVersion,
+                message: format!(
+                    "cache {}: its partial-matching policy v{version} is from an older \
+                     clarified; choosing one again (pinned when the cache is saved)",
+                    cache.path().display()
+                ),
+            }),
             state: State::Ready(cache),
-            warning: None,
         },
         LoadStatus::Ignored(invalid @ Invalid::Corrupt(_)) => Opened {
             warning: Some(Notice {
@@ -94,10 +101,20 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
             Opened {
                 warning: Some(Notice {
                     reason,
-                    message: format!(
-                        "cache {}: {invalid}; left alone, running without it",
-                        cache.path().display()
-                    ),
+                    message: match invalid {
+                        Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. } => {
+                            format!(
+                                "cache {}: {invalid}; left alone, running without it (use that \
+                                 version of clarified, or delete the file to start over with \
+                                 this one)",
+                                cache.path().display()
+                            )
+                        }
+                        _ => format!(
+                            "cache {}: {invalid}; left alone, running without it",
+                            cache.path().display()
+                        ),
+                    },
                 }),
                 status: events::Cache::Unavailable {
                     location: Some(location(&cache)),
@@ -180,7 +197,9 @@ impl State {
             .collect();
         // A clock before 1970 fails the save below, with its own message.
         let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs());
-        cache.data.record(now, &observed, rejections);
+        cache
+            .data
+            .record(now, &observed, &scan.range_digests, rejections);
         match cache.save() {
             Ok(report) => CacheSave::Saved {
                 entries: entries(&cache.data),

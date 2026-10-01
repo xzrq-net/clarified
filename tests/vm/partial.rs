@@ -372,8 +372,8 @@ fn holes_and_preallocated_ranges_never_become_references() {
 
 /// A file of one block repeated, and files that start with a run of the
 /// same block: the hash bucket overflows its per-file limit. The run stays
-/// quick, reports the limit (coverage incomplete, exit 3), and still
-/// shares what it found without changing content.
+/// quick, reports the limit (coverage limited, exit 0), and still shares
+/// what it found without changing content.
 #[test]
 fn periodic_and_hot_content_is_bounded_and_reported() {
     let fs = Btrfs::new();
@@ -393,10 +393,12 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
     let before = hash(&fs, "periodic");
 
     let started = Instant::now();
-    let applied = json(&fs, &["--apply"], 3);
+    // Very common content is a limit of the policy, not a failure: exit 0,
+    // coverage `limited`, the limit listed.
+    let applied = json(&fs, &["--apply"], 0);
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(60), "took {elapsed:?}");
-    assert_eq!(applied.finished()["coverage"]["status"], "incomplete");
+    assert_eq!(applied.finished()["coverage"]["status"], "limited");
     let reasons = &applied.finished()["coverage"]["reasons"];
     assert!(
         reasons
@@ -640,11 +642,11 @@ fn cache_path(fs: &Btrfs) -> std::path::PathBuf {
     format!("/var/cache/clarified/{uuid}.cache").into()
 }
 
-/// Rewrites a version 2 cache file as version 1: the same records, without
-/// the policy section, resealed.
+/// Rewrites a version 3 cache file as version 1: the same fingerprints and
+/// rejections, without the policy and range digest sections, resealed.
 fn downgrade_to_v1(path: &std::path::Path) {
     let v2 = fs::read(path).unwrap();
-    assert_eq!(&v2[16..24], &[2, 0, 0, 0, 3, 0, 0, 0]);
+    assert_eq!(&v2[16..24], &[3, 0, 0, 0, 4, 0, 0, 0]);
     let mut at = 80;
     for _ in 0..2 {
         let len = u64::from_le_bytes(v2[at + 8..at + 16].try_into().unwrap());
@@ -665,8 +667,9 @@ fn downgrade_to_v1(path: &std::path::Path) {
 
 /// The first run that samples chooses M for its memory and pins it; later
 /// runs keep it whatever their memory, and say so. Without the cache, M is
-/// chosen anew each run. A version 1 cache keeps its records, has no policy
-/// pinned yet, and is written back as version 2 with the run's choice.
+/// chosen anew each run, and isn't pinned. A version 1 cache keeps its
+/// records, has no policy pinned yet, and is written back as version 3
+/// with the run's choice.
 #[test]
 fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let fs = Btrfs::new();
@@ -689,9 +692,17 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let sampling = |stream: &Stream| -> (u64, bool) {
         let s = &stream.started()["sampling"];
         assert_eq!(s["status"], "enabled", "{s}");
-        (u64_of(&s["modulus"]), s["pinned"].as_bool().unwrap())
+        let pinned = s["pinned"].as_bool().unwrap();
+        let cache = stream.started()["cache"]["status"] == "ready";
+        let pin = match (pinned, cache) {
+            (true, _) => "cached",
+            (false, true) => "new",
+            (false, false) => "none",
+        };
+        assert_eq!(s["pin"], pin, "{s}");
+        (u64_of(&s["modulus"]), pinned)
     };
-    let (tiny, ample) = (64 * 2048, 1 << 30);
+    let (tiny, ample) = (64 * clarified::extent::BYTES_PER_ENTRY as u64, 1 << 30);
 
     let first = run(&[], tiny);
     let (m, pinned) = sampling(&first);
@@ -701,8 +712,8 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     assert_eq!(sampling(&second), (m, true));
     let unpinned = run(&["--no-cache"], ample);
     assert_eq!(sampling(&unpinned), (1, false));
-    let entries = u64_of(&second.finished()["cache"]["entries"]);
-    assert_eq!(entries, 2, "c1 and c2's fingerprints");
+    let entries = 2; // c1 and c2's fingerprints: what a version 1 file keeps
+    assert!(u64_of(&second.finished()["cache"]["entries"]) >= entries);
 
     downgrade_to_v1(&cache_path(&fs));
     let migrated = run(&[], ample);
@@ -717,10 +728,43 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     let bytes = fs::read(cache_path(&fs)).unwrap();
     assert_eq!(
         &bytes[16..20],
-        &2u32.to_le_bytes(),
-        "written back as version 2"
+        &3u32.to_le_bytes(),
+        "written back as version 3"
     );
     assert_eq!(sampling(&run(&[], tiny)), (1, true));
+
+    // A policy an older clarified pinned (v4, before extension slices) is
+    // superseded, with a notice, never a reason to stop using the cache.
+    let path = cache_path(&fs);
+    let mut bytes = fs::read(&path).unwrap();
+    // Past the fingerprint and rejection sections: section 3's record.
+    let mut at = 80;
+    for _ in 0..2 {
+        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        at += 24 + len as usize;
+    }
+    assert_eq!(&bytes[at..at + 4], &3u32.to_le_bytes());
+    let version = at + 24;
+    assert_eq!(&bytes[version..version + 4], &5u32.to_le_bytes());
+    bytes[version..version + 4].copy_from_slice(&4u32.to_le_bytes());
+    let end = bytes.len() - 32;
+    let trailer = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(trailer.as_bytes());
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&bytes, 0).unwrap();
+    let repinned = run(&[], ample);
+    assert_eq!(repinned.started()["cache"]["status"], "ready");
+    assert_eq!(repinned.started()["sampling"]["pin"], "new");
+    let warning = &repinned.started()["warnings"][0];
+    assert_eq!(warning["reason"], "cache_version", "{warning}");
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy v4 is from an older"),
+        "{warning}"
+    );
+    assert_eq!(sampling(&run(&[], ample)), (1, true));
 }
 
 /// Census before confirm, for partial matches too: both copies of the
@@ -917,4 +961,122 @@ fn huge_sparse_files_are_matched_by_their_data() {
     for (_, dst_offset, _, src_offset, _) in actions(&applied) {
         assert!([dst_offset, src_offset].contains(&far));
     }
+}
+
+/// The binary with `args` (and --json) over the filesystem's root, with an
+/// index memory budget of `budget` bytes.
+fn json_budget(fs: &Btrfs, args: &[&str], budget: u64) -> Stream {
+    let mut all: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    all.extend([OsStr::new("--json"), fs.root().as_os_str()]);
+    let mut command = crate::cli::command(&all);
+    command.env("CLARIFIED_TEST_INDEX_BYTES", budget.to_string());
+    let out = output(command);
+    assert!(matches!(out.code(), 0 | 3), "{}", out.stderr);
+    Stream::parse(&out)
+}
+
+fn bytes_read(stream: &Stream) -> u64 {
+    let progress = stream.of_type("progress");
+    u64_of(&progress.last().unwrap()["bytes_read"])
+}
+
+/// Production-like sampling: a small memory budget pins M > 1 (here as a
+/// big filesystem on a modest machine would), and with that M a shifted
+/// 16 MiB range is still found (4096 distinct blocks: certain for any
+/// M ≤ 512), retired, and a second run plans nothing.
+#[test]
+fn sampled_matching_finds_long_ranges_and_converges() {
+    let fs = Btrfs::new();
+    let vm1 = random_bytes(1010, 20 * MIB);
+    fs.write("vm1.img", &vm1);
+    let mut pieces: Vec<&[u8]> = vec![&vm1[..MIB]];
+    pieces.extend(vm1[2 * MIB..18 * MIB].chunks(4 * MIB));
+    write_pieces(&fs, "vm2.img", &pieces);
+    fs.sync();
+    let tiny = 64 * clarified::extent::BYTES_PER_ENTRY as u64;
+    let first = json_budget(&fs, &[], tiny);
+    let m = u64_of(&first.started()["sampling"]["modulus"]);
+    assert!(m >= 8, "M = {m}");
+    let ample = 1 << 30;
+    let applied = json_budget(&fs, &["--apply"], ample);
+    assert_eq!(applied.started()["sampling"]["pin"], "cached");
+    assert_eq!(u64_of(&applied.started()["sampling"]["modulus"]), m);
+    assert_eq!(applied.finished()["coverage"]["status"], "complete");
+    // vm2's four 4 MiB pieces of vm1 (its first MiB is vm1's too).
+    assert!(
+        retired(&applied) >= 16 * MIB as u64,
+        "{}",
+        retired(&applied)
+    );
+    let again = json_budget(&fs, &["--apply"], ample);
+    assert!(again.candidates().is_empty(), "{:?}", actions(&again));
+}
+
+/// A class with more distinct copies than pairwise runs allow is planned
+/// as one run, a star: the run says so, as a limit (exit 0).
+#[test]
+fn classes_past_pairwise_planning_are_reported_as_a_limit() {
+    let fs = Btrfs::new();
+    let range = random_bytes(1020, 128 << 10);
+    for i in 0..40 {
+        let mut data = range.clone();
+        data.extend(random_bytes(1021 + i, 64 << 10));
+        fs.write(&format!("f{i}"), &data);
+    }
+    fs.sync();
+    let report = json(&fs, &[], 0);
+    assert_eq!(report.finished()["coverage"]["status"], "limited");
+    let reasons = &report.finished()["coverage"]["reasons"];
+    assert_eq!(reasons, &serde_json::json!(["class_size_limit"]));
+    assert_eq!(report.finished()["sampling"]["star_classes"], 1);
+    assert_eq!(report.finished()["knowledge"]["status"], "complete");
+    let human = run_on(&fs, &[]);
+    assert_eq!(human.code(), 0);
+    assert!(
+        human
+            .text()
+            .contains("coverage limited by policy: partial matching modelled"),
+        "{}",
+        human.text()
+    );
+}
+
+/// Confirmation reads a class's ranges once: a second report-only run takes
+/// their digests from the cache, and so does a run over a class too large
+/// to cut, once it has converged.
+#[test]
+fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
+    let fs = Btrfs::new();
+    let range = random_bytes(1030, 128 << 10);
+    for i in 0..70 {
+        let mut file = File::create(fs.path(&format!("f{i}"))).unwrap();
+        for piece in [&range, &random_bytes(1031 + i, 64 << 10)] {
+            file.write_all(piece).unwrap();
+            file.sync_all().unwrap();
+        }
+    }
+    fs.sync();
+    let first = json(&fs, &[], 0);
+    assert!(
+        bytes_read(&first) >= 70 * (128 << 10),
+        "{}",
+        bytes_read(&first)
+    );
+    let second = json(&fs, &[], 0);
+    assert_eq!(bytes_read(&second), 0, "digests from the cache");
+    json(&fs, &["--apply"], 0);
+    let converged = json(&fs, &["--apply"], 0);
+    assert_eq!(bytes_read(&converged), 0);
+    // Without the cache the same run reads the ranges again.
+    assert_eq!(
+        json(&fs, &["--no-cache"], 0).started()["sampling"]["pin"],
+        "none"
+    );
+    let human = run_on(&fs, &["--no-cache"]);
+    let text = human.text();
+    assert!(
+        text.contains("chosen for this run only (no cache)"),
+        "{text}"
+    );
+    assert!(!text.contains("pinned"), "{text}");
 }

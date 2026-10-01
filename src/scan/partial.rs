@@ -48,9 +48,10 @@ use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    Code, ConfirmKey, ContentMarker, ExtentOptions, Phase, Problem, SamplingReport, Scanner, Seen,
-    Stage,
+    Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, Phase, Problem, RangeDigest,
+    SamplingReport, Scanner, Seen, Stage,
 };
+use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
 use crate::extent::{
     self, BlockHash, BlockSource, Candidate, FileInfo, FileIssue, HashSpan, ReadError,
@@ -58,6 +59,7 @@ use crate::extent::{
 use crate::plan::{self, Compat, FilePos, Role};
 use crate::sys::{self, CsumRangeKind, FiemapFlags, FsInfo};
 use crate::walk;
+use crate::walk::Identity;
 
 /// Blocks per lookup window: their hashes are fetched together (one
 /// `GET_CSUMS` call, or one read) and kept together.
@@ -67,14 +69,17 @@ const WINDOW: u64 = 256;
 const WINDOWS: usize = 4096;
 /// Blocks hashed per step while streaming a file.
 const STREAM_CHUNK: u64 = 4096;
-/// Classes of up to this many copies get a run per pair of copies; of up to
-/// this many groups of distinct copies, a run per copy and group
-/// ([`runs_of`]).
-const CLIQUE_COPIES: usize = 32;
-const CLIQUE_GROUPS: usize = 16;
-/// Classes with more members than this keep their already-shared
-/// sub-ranges: finding them costs members × extents.
-const CUT_MEMBERS: u64 = 64;
+/// Runs of up to this many members the planner plans all-pairs; larger ones
+/// as a star (`CLIQUE_MAX` in src/plan/edges.rs, which isn't public).
+const PLANNER_ALL_PAIRS: usize = 16;
+/// Classes of up to this many groups of copies referencing distinct bytes
+/// get pairwise runs, beyond it one run, a star ([`runs_of`]).
+const PAIRWISE_GROUPS: usize = 32;
+/// Bytes accounted per extent of a member's layout: the layout's own entry,
+/// the model builder's index of it, the planner's model extent and segment.
+const LAYOUT_EXTENT_BYTES: usize = 256;
+/// Member lookups the already-shared cut of one class may take ([`unshared`]).
+const CUT_WORK: u128 = 1 << 24;
 
 /// A file the matcher may see, as surveyed.
 #[derive(Clone, Copy)]
@@ -109,8 +114,11 @@ pub(super) struct Partial {
     /// rest of a failed stream: what its lost matches could retire at most.
     written: HashMap<walk::FileId, u128>,
     /// Files whose matches the matcher itself reports uncertain (selection
-    /// or closure).
+    /// or closure), and mirrors dropped when read again: their matches may
+    /// be lost.
     uncertain: HashSet<walk::FileId>,
+    /// Each mirror's matched file: a mirror loses its matches with it.
+    primary: HashMap<walk::FileId, walk::FileId>,
 }
 
 impl Partial {
@@ -122,6 +130,7 @@ impl Partial {
             classes: Vec::new(),
             written: HashMap::new(),
             uncertain: HashSet::new(),
+            primary: HashMap::new(),
         }
     }
 
@@ -130,8 +139,11 @@ impl Partial {
     /// were read again) loses its matches as one invalidated while matched
     /// does.
     fn account(&self, left: &HashSet<walk::FileId>, report: &mut SamplingReport) {
-        let lost = |f: &walk::FileId| left.contains(f) || self.uncertain.contains(f);
-        report.invalidated_files = self.written.keys().filter(|f| left.contains(f)).count() as u64;
+        let gone = |f: &walk::FileId| {
+            left.contains(f) || self.primary.get(f).is_some_and(|p| left.contains(p))
+        };
+        let lost = |f: &walk::FileId| gone(f) || self.uncertain.contains(f);
+        report.invalidated_files = self.written.keys().filter(|f| gone(f)).count() as u64;
         report.uncertain_blocks = (self.written.iter())
             .filter(|(f, _)| lost(f))
             .map(|(_, &blocks)| blocks)
@@ -193,6 +205,9 @@ impl Scanner<'_> {
             failed: None,
             classes: 0,
             runs: 0,
+            star_classes: 0,
+            layouts_over_budget: 0,
+            mirrors_dropped: 0,
         };
         let (entries, mirror_entries) = self.survey_partial(seen);
         if self.cancelled {
@@ -246,9 +261,11 @@ impl Scanner<'_> {
         // Coverage lists files in id order: entry order.
         let mut written = HashMap::new();
         let mut uncertain = HashSet::new();
+        let mut primary = HashMap::new();
         for (entry, f) in entries.iter().zip(&coverage.files) {
             let blocks = f.written_blocks + f.unobserved_blocks;
             let mirrored = mirror_entries.get(&entry.id).map_or(&[][..], Vec::as_slice);
+            primary.extend(mirrored.iter().map(|m| (m.id, entry.id)));
             for id in std::iter::once(entry.id).chain(mirrored.iter().map(|m| m.id)) {
                 written.insert(id, blocks);
                 if f.selection_uncertain || f.closure_uncertain {
@@ -265,6 +282,7 @@ impl Scanner<'_> {
             classes: Vec::new(),
             written,
             uncertain,
+            primary,
         };
         // A class can only retire something with a possible destination.
         let roles: HashMap<walk::FileId, Role> = (entries.iter())
@@ -274,7 +292,15 @@ impl Scanner<'_> {
         found.retain(|c| {
             (c.members()).any(|m| partial.expanded(m).any(|(f, _)| roles[&f] == Role::Both))
         });
-        self.read_layouts(&mut partial, &entries, &mirror_entries, &found);
+        let budget = options.max_entries.saturating_mul(extent::BYTES_PER_ENTRY);
+        self.read_layouts(
+            &mut partial,
+            &entries,
+            &mirror_entries,
+            &found,
+            budget,
+            &mut report,
+        );
         for class in found {
             if self.cancel_now() {
                 return (Partial::empty(), report);
@@ -421,19 +447,30 @@ impl Scanner<'_> {
         Ok(layout)
     }
 
-    /// Reads the layouts of the classes' members and their mirrors. A
-    /// mirror whose extents are no longer exactly its file's is dropped (it
-    /// was matched as that file, so it can't stand on its own).
+    /// Reads the layouts of the classes' members and their mirrors, in
+    /// matcher order, while their extents fit `budget` bytes (the index's,
+    /// free again by now: layouts are what the model and planner hold per
+    /// extent). Files past it take no part (`layouts_over_budget`). A mirror
+    /// whose extents are no longer exactly its file's is dropped
+    /// (`mirrors_dropped`): it was matched as that file, so it can't stand on
+    /// its own.
     fn read_layouts(
         &mut self,
         partial: &mut Partial,
         entries: &[Entry],
         mirror_entries: &HashMap<walk::FileId, Vec<Entry>>,
         classes: &[Candidate],
+        budget: usize,
+        report: &mut SamplingReport,
     ) {
         let members: BTreeSet<usize> = (classes.iter())
             .flat_map(|c| c.members().map(|m| m.file.0))
             .collect();
+        let mut extents: usize = 0;
+        let mut fits = |layout: &Layout| {
+            extents = extents.saturating_add(layout.extents.len());
+            extents.saturating_mul(LAYOUT_EXTENT_BYTES) <= budget
+        };
         for i in members {
             if self.cancel_now() {
                 return;
@@ -446,6 +483,11 @@ impl Scanner<'_> {
                     continue;
                 }
             };
+            if !fits(&layout) {
+                report.layouts_over_budget += 1;
+                partial.uncertain.insert(entry.id);
+                continue;
+            }
             let mut kept = Vec::new();
             for mirror in mirror_entries.get(&entry.id).map_or(&[][..], Vec::as_slice) {
                 match self.layout_unchanged(mirror.id, mirror.marker) {
@@ -453,6 +495,11 @@ impl Scanner<'_> {
                         if theirs.reuse_key(false).is_some()
                             && theirs.reuse_key(false) == layout.reuse_key(false) =>
                     {
+                        if !fits(&theirs) {
+                            report.layouts_over_budget += 1;
+                            partial.uncertain.insert(mirror.id);
+                            continue;
+                        }
                         kept.push(mirror.id);
                         partial.files.insert(
                             mirror.id,
@@ -464,7 +511,13 @@ impl Scanner<'_> {
                             },
                         );
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // Its extents moved (relocation, say): it was
+                        // matched as its file, so it can't stand alone.
+                        report.mirrors_dropped += 1;
+                        partial.uncertain.insert(mirror.id);
+                        self.leave_out(mirror.id, Code::Changed.into());
+                    }
                     Err(problem) => self.leave_out(mirror.id, problem),
                 }
             }
@@ -501,13 +554,17 @@ impl Scanner<'_> {
         key: Option<ConfirmKey>,
         report: &mut SamplingReport,
     ) -> Vec<Run> {
+        let rejected = Rejected::new(&self.cached.rejections);
         let mut memo = HashMap::new();
         let mut runs = Vec::new();
         for class in &partial.classes {
             if self.cancel_now() {
                 return Vec::new();
             }
-            runs.extend(self.confirm_class(partial, class, key.as_ref(), &mut memo));
+            let (confirmed, stars) =
+                self.confirm_class(partial, class, key.as_ref(), &rejected, &mut memo);
+            runs.extend(confirmed);
+            report.star_classes += stars;
         }
         runs.retain_mut(|run| {
             run.members.retain(|(f, _)| !self.left.contains(f));
@@ -518,40 +575,34 @@ impl Scanner<'_> {
         runs
     }
 
-    /// One class, split by content. Only the members a plan could use are
-    /// read: as in whole-file confirmation, a class modelled as a star
-    /// ([`runs_of`]) is around its first copy (all have only written data
-    /// here), so unless that hub may be a destination, members that may not
-    /// be one are left out unread.
+    /// One class, split by content, and how many of its parts the planner
+    /// will treat as stars. Members the kernel found different from every
+    /// other member, at these offsets and under the same markers (cached
+    /// rejections), are left out unread: no plan can pair them.
     fn confirm_class(
         &mut self,
         partial: &Partial,
         class: &Candidate,
         key: Option<&ConfirmKey>,
+        rejected: &Rejected,
         memo: &mut HashMap<[u8; 32], [u8; 32]>,
-    ) -> Vec<Run> {
+    ) -> (Vec<Run>, u64) {
         let len = class.len_bytes();
-        let role = |f: walk::FileId| partial.files[&f].role;
-        let groups = copy_groups(partial, class.members(), len);
-        // Pairwise runs let any copy serve any destination: read them all.
-        // A star's members serve only its hub: unless the hub may be a
-        // destination, read only it and the possible destinations.
-        let hub = groups[0][0];
-        let copies: usize = groups.iter().map(Vec::len).sum();
-        let pairwise = copies <= CLIQUE_COPIES || groups.len() <= CLIQUE_GROUPS;
-        let hub_destination = pairwise || role(hub.0) == Role::Both;
+        // Each member's copies (it and its mirrors), as rejections name them.
+        let copies = |m: FilePos| -> Vec<(Identity, ContentMarker, u64)> {
+            (partial.expanded(m))
+                .map(|(id, offset)| {
+                    let identity = self.inventory.file(id).identity;
+                    (identity, partial.files[&id].marker, offset)
+                })
+                .collect()
+        };
+        let members: Vec<FilePos> = class.members().collect();
+        let pairable = rejected.pairable(&members, len, copies);
         let mut digests: HashMap<FilePos, [u8; 32]> = HashMap::new();
-        for member in class.members() {
+        for (&member, &pairable) in members.iter().zip(&pairable) {
             let id = partial.walk_id(member);
-            if self.left.contains(&id) || self.cancel_now() {
-                continue;
-            }
-            let useful = hub_destination
-                || partial
-                    .expanded(member)
-                    .any(|(f, offset)| (f, offset) == hub || role(f) == Role::Both);
-            if !useful {
-                self.stats.confirm_skipped += 1;
+            if !pairable || self.left.contains(&id) || self.cancel_now() {
                 continue;
             }
             match self.range_digest(partial, id, member.offset, len, key, memo) {
@@ -566,24 +617,28 @@ impl Scanner<'_> {
         for (&member, &digest) in &digests {
             by_content.entry(digest).or_default().insert(member);
         }
-        let mut runs = Vec::new();
+        let (mut runs, mut stars) = (Vec::new(), 0);
         for members in by_content.values().filter(|m| m.len() >= 2) {
             let Some(part) = class.retain(|m| members.contains(&m)) else {
                 continue;
             };
             let confirmed = extent::confirm(part, |m, _| Ok::<_, Cancelled>(digests[&m]));
             if let Ok(Some(confirmed)) = confirmed {
-                runs.extend(runs_of(partial, confirmed.into_equal_run()));
+                let (part_runs, star) = runs_of(partial, confirmed.into_equal_run());
+                runs.extend(part_runs);
+                stars += u64::from(star);
             }
         }
-        runs
+        (runs, stars)
     }
 
     /// The confirmation digest of `len` bytes of `id` from `offset`: keyed
     /// BLAKE3 of the bytes under `key`, or without one (a strong csum) a
-    /// BLAKE3 of their native block hashes. A range referencing exactly
-    /// the bytes of one digested before (same identified allocations and
-    /// offsets, data csums) has its digest.
+    /// BLAKE3 of their native block hashes. Taken from the cache when it has
+    /// one for this range under the file's marker (and key); else from a
+    /// range referencing exactly the bytes of one digested before (same
+    /// identified allocations and offsets, data csums); else read, and kept
+    /// for the cache.
     fn range_digest(
         &mut self,
         partial: &Partial,
@@ -594,10 +649,34 @@ impl Scanner<'_> {
         memo: &mut HashMap<[u8; 32], [u8; 32]>,
     ) -> Result<[u8; 32], Problem> {
         let file = &partial.files[&id];
+        let identity = self.inventory.file(id).identity;
+        let same_key = match key {
+            Some(key) => self.cached.confirm_key.as_ref() == Some(key),
+            // Native digests have no key; the cache's are of this filesystem.
+            None => true,
+        };
+        let cached = (self.cached.ranges.get(&(identity, offset, len)))
+            .filter(|&&(marker, _)| same_key && marker == file.marker);
+        if let Some(&(_, digest)) = cached {
+            self.stats.confirm_cache_hits += 1;
+            return Ok(digest.0);
+        }
+        let record = |scanner: &mut Self, digest: [u8; 32]| {
+            if scanner.cached.confirm_key.is_some() {
+                scanner.range_digests.push(RangeDigest {
+                    identity,
+                    marker: file.marker,
+                    offset,
+                    len,
+                    digest: Digest(digest),
+                });
+            }
+        };
         let physical = physical_key(&file.layout, file.compat.nodatasum, offset, len);
-        if let Some(digest) = physical.and_then(|k| memo.get(&k)) {
+        if let Some(&digest) = physical.and_then(|k| memo.get(&k)) {
             self.stats.confirm_shortcuts += 1;
-            return Ok(*digest);
+            record(self, digest);
+            return Ok(digest);
         }
         self.hook(Stage::Confirm, id);
         let fd = self.reopen_unchanged(id, file.marker)?;
@@ -619,74 +698,133 @@ impl Scanner<'_> {
         if let Some(k) = physical {
             memo.insert(k, digest);
         }
+        record(self, digest);
         Ok(digest)
     }
 }
 
-/// The planner's runs for a confirmed class: two-member runs where that
-/// stays small.
+/// Cached rejection evidence, for telling which class members no plan can
+/// pair with any other.
+struct Rejected<'a> {
+    /// By (identity, identity), in both orders.
+    windows: HashMap<(Identity, Identity), Vec<&'a Rejection>>,
+}
+
+impl<'a> Rejected<'a> {
+    fn new(rejections: &'a [Rejection]) -> Rejected<'a> {
+        let mut windows: HashMap<(Identity, Identity), Vec<&'a Rejection>> = HashMap::new();
+        for r in rejections {
+            windows.entry((r.src, r.dst)).or_default().push(r);
+            windows.entry((r.dst, r.src)).or_default().push(r);
+        }
+        Rejected { windows }
+    }
+
+    /// Whether the kernel found `len` bytes of `a` and `b` different, under
+    /// these markers: a rejection window contains the pairing at its
+    /// alignment (and so does the planner's subtraction of it).
+    fn rejects(
+        &self,
+        (a, a_marker, a_offset): (Identity, ContentMarker, u64),
+        (b, b_marker, b_offset): (Identity, ContentMarker, u64),
+        len: u64,
+    ) -> bool {
+        let Some(windows) = self.windows.get(&(a, b)) else {
+            return false;
+        };
+        windows.iter().any(|r| {
+            let (src, dst) = if (r.src, r.src_marker) == (a, a_marker) {
+                ((r.src_offset, a_offset), (r.dst_offset, b_offset))
+            } else {
+                ((r.dst_offset, a_offset), (r.src_offset, b_offset))
+            };
+            let markers = [(r.src, r.src_marker), (r.dst, r.dst_marker)];
+            markers.contains(&(a, a_marker))
+                && markers.contains(&(b, b_marker))
+                && i128::from(dst.0) - i128::from(src.0) == i128::from(dst.1) - i128::from(src.1)
+                && src.0 <= src.1
+                && src.1.saturating_add(len) <= src.0.saturating_add(r.len)
+        })
+    }
+
+    /// For each member, whether some copy of it (the member or a mirror,
+    /// from `copies`) isn't rejected with some copy of another member.
+    fn pairable(
+        &self,
+        members: &[FilePos],
+        len: u64,
+        copies: impl Fn(FilePos) -> Vec<(Identity, ContentMarker, u64)>,
+    ) -> Vec<bool> {
+        if self.windows.is_empty() {
+            return vec![true; members.len()];
+        }
+        let copies: Vec<Vec<(Identity, ContentMarker, u64)>> =
+            members.iter().map(|&m| copies(m)).collect();
+        let free = |i: usize, j: usize| {
+            (copies[i].iter()).any(|&a| copies[j].iter().any(|&b| !self.rejects(a, b, len)))
+        };
+        (0..members.len())
+            .map(|i| (0..members.len()).any(|j| j != i && free(i, j)))
+            .collect()
+    }
+}
+
+/// The planner's runs for a confirmed class, and whether the planner will
+/// treat it as a star (no convergence promise: `class_size_limit`).
 ///
-/// The planner treats a run as a star around one member and fixes its edges
-/// for every round, while rounds (and other classes) change which copies
-/// share bytes: a copy redirected onto the hub, or onto another class's
-/// copy, may then need an edge the star never had, which a later run, laying
-/// the class out anew, would have (P5). So:
+/// The class's copies are its members and their mirrors. The planner plans
+/// a run of up to [`PLANNER_ALL_PAIRS`] members all-pairs, a larger one as a
+/// star around a hub of its choosing, whose fixed edges can leave a copy
+/// without the source a later run would find once rounds (or other
+/// classes) have changed which copies share bytes (P5). So:
 ///
-/// - up to [`CLIQUE_COPIES`] copies (members and their mirrors), a run for
-///   every pair: any copy can take its data from any other, whatever is
-///   shared when;
-/// - beyond that, copies are grouped by the bytes they reference
-///   ([`physical_key`]: mirrors, ranges already shared); up to
-///   [`CLIQUE_GROUPS`] groups, every copy pairs with every group's first
-///   copy (its own group's too): at most that many runs per copy;
-/// - beyond that, one star of the groups' first copies, each other copy
-///   paired with its group's first and with the hub (the hub's group with
-///   the next first): linear, with the star's limits (docs/design.md
-///   "Nominate"), and no convergence promise.
+/// - up to `ALL_PAIRS` copies: one run of them all;
+/// - more, but at most [`PAIRWISE_GROUPS`] groups of copies referencing
+///   distinct bytes ([`physical_key`]: mirrors, ranges already shared, as a
+///   snapshot's unchanged files are): a two-member run between every two
+///   groups' first copies, and for every other copy, one with its own
+///   group's first and one with each other group's first. Every copy can
+///   take its data from every group, at most `PAIRWISE_GROUPS` runs per
+///   copy;
+/// - beyond that, one run of them all: the planner's star.
 ///
 /// Every run is as equal as the confirmed class: a copy holds its group's
 /// bytes.
-fn runs_of(partial: &Partial, run: plan::EqualRun) -> Vec<Run> {
+fn runs_of(partial: &Partial, run: plan::EqualRun) -> (Vec<Run>, bool) {
     let len = run.len;
     let groups = copy_groups(partial, run.members.iter().copied(), len);
     // All the same bytes already: nothing to retire.
     if groups.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), false);
+    }
+    let copies: Vec<(walk::FileId, u64)> = groups.iter().flatten().copied().collect();
+    if copies.len() <= PLANNER_ALL_PAIRS || groups.len() > PAIRWISE_GROUPS {
+        let star = copies.len() > PLANNER_ALL_PAIRS;
+        return (
+            vec![Run {
+                members: copies,
+                len,
+            }],
+            star,
+        );
     }
     let pair = |a, b| Run {
         members: vec![a, b],
         len,
     };
-    let copies: Vec<(walk::FileId, u64)> = groups.iter().flatten().copied().collect();
-    let mut runs = Vec::new();
-    if copies.len() <= CLIQUE_COPIES {
-        for (i, &a) in copies.iter().enumerate() {
-            runs.extend(copies[i + 1..].iter().map(|&b| pair(a, b)));
-        }
-        return runs;
-    }
     let firsts: Vec<(walk::FileId, u64)> = groups.iter().map(|g| g[0]).collect();
-    for group in &groups {
-        runs.extend(group[1..].iter().map(|&copy| pair(copy, group[0])));
+    let mut runs = Vec::new();
+    for (i, &a) in firsts.iter().enumerate() {
+        runs.extend(firsts[i + 1..].iter().map(|&b| pair(a, b)));
     }
-    if groups.len() <= CLIQUE_GROUPS {
-        for (i, group) in groups.iter().enumerate() {
-            for later in &groups[i + 1..] {
-                runs.extend(group.iter().map(|&copy| pair(copy, later[0])));
-                runs.extend(later[1..].iter().map(|&copy| pair(group[0], copy)));
-            }
-        }
-        return runs;
-    }
-    runs.push(Run {
-        members: firsts.clone(),
-        len,
-    });
     for (i, group) in groups.iter().enumerate() {
-        let link = if i == 0 { firsts[1] } else { firsts[0] };
-        runs.extend(group[1..].iter().map(|&copy| pair(copy, link)));
+        for &copy in &group[1..] {
+            runs.push(pair(copy, group[0]));
+            let others = firsts.iter().enumerate().filter(|&(j, _)| j != i);
+            runs.extend(others.map(|(_, &first)| pair(copy, first)));
+        }
     }
-    runs
+    (runs, false)
 }
 
 /// The copies of a class's `members` (they and their mirrors) in walk order,
@@ -810,9 +948,6 @@ struct Piece {
 /// `class` without its sub-ranges where every member references the same
 /// bytes already: the slices left, or the class itself.
 fn unshared(partial: &Partial, class: Candidate, block: u64) -> Vec<Candidate> {
-    if class.member_count() > CUT_MEMBERS {
-        return vec![class];
-    }
     let len = class.len_bytes();
     // Per member, its pieces over the range: relative start and end, and
     // the physical block at the start if identified written data.
@@ -845,6 +980,12 @@ fn unshared(partial: &Partial, class: Candidate, block: u64) -> Vec<Candidate> {
     }
     bounds.sort_unstable();
     bounds.dedup();
+    // Every member is looked up at every bound (each lookup a binary
+    // search): too many, and the class is confirmed whole, which its cached
+    // digests make cheap on a tree that converged.
+    if (pieces.len() as u128) * (bounds.len() as u128) > CUT_WORK {
+        return vec![class];
+    }
     // The physical block at relative position `at` of a member.
     let at = |mine: &[Piece], at: u64| {
         let i = mine.partition_point(|p| p.end <= at);
@@ -1348,5 +1489,170 @@ impl BlockSource for Source<'_, '_> {
                 .progress(Phase::Fingerprint, &self.scanner.stats);
         }
         Ok(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extent::{ReadError, SamplingPolicy};
+
+    /// A matcher source with [`Source`]'s window rules, over synthetic
+    /// files: file pairs `2i`, `2i + 1` hold the same `blocks` blocks,
+    /// unique to the pair. Counts window fills.
+    struct Fake {
+        blocks: u64,
+        windows: Windows,
+        fills: u64,
+        lookups: u64,
+    }
+
+    impl Fake {
+        fn hash(&self, file: usize, block: u64) -> BlockHash {
+            let mut sum = [0; 8];
+            sum[..4].copy_from_slice(&((file / 2) as u32).to_le_bytes());
+            sum[4..].copy_from_slice(&(block as u32).to_le_bytes());
+            BlockHash::Data(Checksum::from_stored(&sum))
+        }
+    }
+
+    impl BlockSource for Fake {
+        type Error = ();
+        fn visit(
+            &mut self,
+            file: FileInfo,
+            each: &mut dyn FnMut(HashSpan),
+        ) -> Result<(), ReadError<()>> {
+            for block in 0..self.blocks {
+                let hash = self.hash(file.id.0, block);
+                each(HashSpan { hash, blocks: 1 });
+            }
+            Ok(())
+        }
+        fn block(&mut self, file: plan::FileId, index: u64) -> Result<BlockHash, ReadError<()>> {
+            self.lookups += 1;
+            let key = (file.0, index / WINDOW);
+            if self.windows.get(key).is_none() {
+                self.fills += 1;
+                let first = key.1 * WINDOW;
+                let window = (first..(first + WINDOW).min(self.blocks))
+                    .map(|b| self.hash(file.0, b))
+                    .collect();
+                self.windows.insert(key, window);
+            }
+            Ok(self.windows.get(key).unwrap()[(index % WINDOW) as usize])
+        }
+    }
+
+    /// Window fills per lookup when `pairs` file pairs sharing `blocks`
+    /// blocks are extended together, every hash indexed.
+    fn fills_per_lookup(pairs: usize, blocks: u64) -> f64 {
+        let compat = Compat {
+            owner: Some(0),
+            nodatasum: false,
+        };
+        let files: Vec<FileInfo> = (0..2 * pairs)
+            .map(|i| FileInfo {
+                id: plan::FileId(i),
+                size: blocks * 4096,
+                compat,
+            })
+            .collect();
+        let options = extent::Options {
+            block_size: 4096,
+            min_size: 128 << 10,
+            policy: SamplingPolicy::new(if blocks > 256 { 64 } else { 4 }).unwrap(),
+            max_entries: 1 << 24,
+        };
+        let mut fake = Fake {
+            blocks,
+            windows: Windows::default(),
+            fills: 0,
+            lookups: 0,
+        };
+        let mut classes = 0;
+        extent::find(&files, options, &mut fake, |_| classes += 1).unwrap();
+        assert!(
+            classes * 100 >= pairs * 99,
+            "{classes} of {pairs} pairs found"
+        );
+        fake.fills as f64 / fake.lookups as f64
+    }
+
+    /// More pairs extending at once than the cache holds windows: fills
+    /// stay a small fraction of lookups.
+    #[test]
+    fn window_fills_stay_bounded_however_many_pairs_extend_at_once() {
+        let rate = fills_per_lookup(2 * WINDOWS, 64);
+        assert!(rate < 0.05, "{rate} fills per lookup");
+    }
+
+    /// A member the kernel found different from every other one, at the
+    /// class's offsets and under the same markers, is not worth reading;
+    /// one still pairable with someone is.
+    #[test]
+    fn rejected_pairings_leave_members_unread() {
+        use crate::sys::Timestamp;
+        let id = |ino| Identity {
+            subvol: 5,
+            ino,
+            generation: 1,
+        };
+        let marker = |t| ContentMarker {
+            size: 1 << 20,
+            mtime: Timestamp { sec: t, nsec: 0 },
+            ctime: Timestamp { sec: t, nsec: 0 },
+        };
+        // a@0 vs b@4096 over [0, 64 KiB) of a, and a@0 vs c@0 likewise.
+        let window = |dst, dst_offset| Rejection {
+            src: id(1),
+            src_marker: marker(1),
+            src_offset: 0,
+            dst: id(dst),
+            dst_marker: marker(1),
+            dst_offset,
+            len: 64 << 10,
+        };
+        let rejections = [window(2, 4096), window(3, 0)];
+        let rejected = Rejected::new(&rejections);
+        let pos = |file, offset| FilePos {
+            file: plan::FileId(file),
+            offset,
+        };
+        let members = [pos(1, 0), pos(2, 4096), pos(3, 0)];
+        let who = |m: FilePos| vec![(id(m.file.0 as u64), marker(1), m.offset)];
+        // a is rejected with both others; b and c still pair with each other.
+        assert_eq!(
+            rejected.pairable(&members, 32 << 10, who),
+            [false, true, true]
+        );
+        // Longer than the window, or another alignment, or another marker:
+        // not covered by the rejection.
+        assert_eq!(rejected.pairable(&members, 128 << 10, who), [true; 3]);
+        let shifted = [pos(1, 0), pos(2, 8192), pos(3, 4096)];
+        assert_eq!(rejected.pairable(&shifted, 4096, who), [true; 3]);
+        let changed = |m: FilePos| vec![(id(m.file.0 as u64), marker(2), m.offset)];
+        assert_eq!(rejected.pairable(&members, 4096, changed), [true; 3]);
+        // A mirror of a isn't in the rejections: a pairs through it.
+        let mirrored = |m: FilePos| {
+            let mut copies = who(m);
+            if m.file.0 == 1 {
+                copies.push((id(9), marker(1), m.offset));
+            }
+            copies
+        };
+        assert_eq!(rejected.pairable(&members, 32 << 10, mirrored), [true; 3]);
+    }
+
+    /// The reviewer's setup: 2048 and 4096 pairs sharing 2 MiB.
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn window_fills_measurement() {
+        for pairs in [2048, 4096] {
+            println!(
+                "{pairs} pairs: {} fills/lookup",
+                fills_per_lookup(pairs, 512)
+            );
+        }
     }
 }

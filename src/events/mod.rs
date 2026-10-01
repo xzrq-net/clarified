@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 3;
+pub const SCHEMA_VERSION: u64 = 4;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -69,6 +69,8 @@ pub enum Mode {
 pub struct Filesystem {
     pub uuid: String,
     pub checksum: String,
+    /// The sector size: the block of checksums, sampling and alignment.
+    pub block_size: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,10 +149,25 @@ pub enum Sampling {
         per_file_limit: u64,
         /// Index entries this run's memory budget holds.
         index_entries: u64,
-        /// Taken from the cache, where an earlier run pinned it (else chosen
-        /// now, and pinned if the cache is in use).
+        /// Taken from the cache, where an earlier run pinned it: `pin` is
+        /// `cached`.
         pinned: bool,
+        pin: Pin,
     },
+}
+
+/// Where a run's sampling policy comes from, and whether it stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pin {
+    /// Pinned in the cache by an earlier run.
+    Cached,
+    /// Chosen now from this machine's memory; pinned when the cache is
+    /// saved.
+    New,
+    /// Chosen for this run only: the cache is disabled or unavailable, so
+    /// later runs may choose differently.
+    None,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -427,6 +444,14 @@ pub enum SamplingSummary {
         bucket_dropped: u64,
         memory_dropped: u64,
         work_skipped: u64,
+        /// Classes planned as stars (too many distinct copies to plan
+        /// pairwise): a later run may find more in them (`class_size_limit`).
+        star_classes: u64,
+        /// Files left out because their extents didn't fit the memory
+        /// budget (`memory_limit`), and mirrors left out because their
+        /// extents were no longer exactly their file's when read again.
+        layouts_dropped: u64,
+        mirrors_dropped: u64,
         /// Written bytes of files whose matches may be incomplete beyond
         /// sampling (candidates diverged, alignments conflicted) or whose
         /// matches were dropped (changed or unreadable meanwhile).
@@ -468,12 +493,37 @@ pub enum Completion {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Completeness {
     Complete,
-    Incomplete { reasons: Vec<ReasonCode> },
+    /// Coverage only: complete but for stable consequences of the declared
+    /// policy ([`ReasonCode::is_limit`]), which rerunning won't change.
+    Limited {
+        reasons: Vec<ReasonCode>,
+    },
+    Incomplete {
+        reasons: Vec<ReasonCode>,
+    },
 }
 
 impl Completeness {
     pub fn is_complete(&self) -> bool {
         matches!(self, Self::Complete)
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Incomplete { .. })
+    }
+
+    /// `Incomplete` if any reason is not a policy limit, else `Limited` if
+    /// there are reasons, else `Complete`. Reasons are sorted, unique.
+    pub fn of(mut reasons: Vec<ReasonCode>) -> Completeness {
+        reasons.sort();
+        reasons.dedup();
+        if reasons.iter().any(|r| !r.is_limit()) {
+            Completeness::Incomplete { reasons }
+        } else if !reasons.is_empty() {
+            Completeness::Limited { reasons }
+        } else {
+            Completeness::Complete
+        }
     }
 }
 
@@ -499,7 +549,7 @@ impl RunFinished {
         match self.completion {
             Completion::FatalError | Completion::Interrupted => 1,
             Completion::Completed
-                if !self.coverage.is_complete() || self.totals.groups_failed != 0 =>
+                if self.coverage.is_incomplete() || self.totals.groups_failed != 0 =>
             {
                 3
             }
@@ -559,7 +609,20 @@ reason_codes! {
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
     UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
-    UncertainMatches => "uncertain_matches",
+    UncertainMatches => "uncertain_matches", ClassSizeLimit => "class_size_limit",
+}
+
+impl ReasonCode {
+    /// A stable consequence of the declared policy: coverage is `limited`,
+    /// not `incomplete`, and the run exits 0. Partial matching's caps on
+    /// very common content and on work, and the class size up to which its
+    /// plan converges.
+    pub fn is_limit(self) -> bool {
+        matches!(
+            self,
+            ReasonCode::BucketCapped | ReasonCode::WorkLimit | ReasonCode::ClassSizeLimit
+        )
+    }
 }
 
 #[cfg(test)]

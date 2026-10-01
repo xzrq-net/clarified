@@ -19,7 +19,9 @@ Exit status:
   0  success, including nothing to do
   1  fatal error, or interrupted (SIGINT/SIGTERM; a second signal kills at once)
   2  usage error
-  3  completed, but some groups failed or coverage was incomplete"
+  3  completed, but some groups failed or coverage was incomplete
+     (limits of partial matching on very common content, work and class
+     size are reported as `coverage limited` and exit 0)"
 )]
 pub struct Args {
     /// Files and directory trees to deduplicate, all on one btrfs filesystem.

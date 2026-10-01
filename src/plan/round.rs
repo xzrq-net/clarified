@@ -32,7 +32,7 @@ pub(super) struct Piece {
 }
 
 /// Allocations as (file, segment index) references, per allocation.
-type Refs = [Vec<(usize, usize)>];
+pub(super) type Refs = [Vec<(usize, usize)>];
 
 pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
     let refs = st.references();
@@ -124,11 +124,9 @@ fn worth_deferring(
 fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
     st.allocs[x].complete()
         && !refs[x].is_empty()
-        && refs[x].iter().all(|&(d, i)| {
-            let file = &st.files[d];
-            let seg = &file.segs[i];
-            file.role == Role::Both && seg.kind == ExtentKind::Data && seg.end() <= file.blocks
-        })
+        && refs[x]
+            .iter()
+            .all(|&(d, i)| st.files[d].redirectable(&st.files[d].segs[i]))
 }
 
 /// The order in which allocations are tried. Each retirement keeps its
@@ -143,7 +141,7 @@ fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
 /// 4. allocations of unknown size after all others, by 3.
 ///
 /// This is a heuristic, not an optimum.
-fn retirement_order(st: &State, refs: &Refs) -> Vec<usize> {
+pub(super) fn retirement_order(st: &State, refs: &Refs) -> Vec<usize> {
     struct Key {
         alloc: usize,
         /// (logical blocks served, disk bytes), if the disk size is known.
@@ -270,7 +268,16 @@ fn cover(
             .filter_map(|e| piece_at(st, d, seg, x, retired, e, pos))
             .min_by_key(|p| {
                 let costs = prefer == Prefer::Kept && !kept[p.src_alloc];
-                (costs, Reverse(p.len), p.src_alloc, p.src, p.src_start)
+                // Physical identity before file identity, so file order only
+                // decides between sources of the very same bytes.
+                (
+                    costs,
+                    Reverse(p.len),
+                    p.src_alloc,
+                    p.src_alloc_off,
+                    p.src,
+                    p.src_start,
+                )
             })?;
         pos += best.len;
         out.push(best);

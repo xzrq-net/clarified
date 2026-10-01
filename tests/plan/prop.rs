@@ -501,8 +501,58 @@ fn renumber(world: &World, ch: &mut Choices) -> World {
     w
 }
 
+/// `world` with files listed in a random order (ids remapped everywhere)
+/// and every run's members shuffled, as another walk order would give.
+fn permute_files(world: &World, ch: &mut Choices) -> World {
+    use clarified::plan::FileId;
+    let n = world.model.files.len();
+    let mut keyed: Vec<(u64, usize)> = (0..n).map(|f| (ch.next(), f)).collect();
+    keyed.sort();
+    let order: Vec<usize> = keyed.into_iter().map(|(_, f)| f).collect();
+    let mut new_id = vec![0; n];
+    for (new, &old) in order.iter().enumerate() {
+        new_id[old] = new;
+    }
+    let remap = |f: FileId| FileId(new_id[f.0]);
+    let mut w = world.clone();
+    w.model.files = order
+        .iter()
+        .map(|&f| world.model.files[f].clone())
+        .collect();
+    for run in &mut w.model.equal {
+        for m in &mut run.members {
+            m.file = remap(m.file);
+        }
+        let r = (ch.next() as usize) % run.members.len();
+        run.members.rotate_left(r);
+        if ch.next().is_multiple_of(2) {
+            run.members.reverse();
+        }
+    }
+    for p in &mut w.model.rejected {
+        (p.a, p.b) = (remap(p.a), remap(p.b));
+    }
+    w
+}
+
 proptest! {
     #![proptest_config(Config::with_cases(CASES))]
+
+    /// Which allocations are retired doesn't depend on the order files were
+    /// walked in or members listed in: the greedy's tie-breaks use
+    /// allocation identity (disk order) and physical position first.
+    #[test]
+    fn retirements_ignore_walk_order(spec in spec()) {
+        let w = build(&spec);
+        let permuted = permute_files(&w, &mut Choices { v: &spec.choices, i: 11 });
+        let retired = |w: &World| {
+            let mut r: Vec<usize> = plan(&w.model()).unwrap().groups.iter().map(|g| g.retires.0).collect();
+            r.sort();
+            r
+        };
+        prop_assert_eq!(retired(&w), retired(&permuted));
+    }
+
 
     /// The simulator's checks hold, nothing is left to retire, and planning
     /// the result plans nothing, also after allocations are renumbered.

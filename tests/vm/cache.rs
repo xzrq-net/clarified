@@ -240,6 +240,8 @@ fn data() -> Data {
     Data {
         confirm_key: ConfirmKey([3; 32]),
         sampling: Some(clarified::extent::SamplingPolicy::new(2).unwrap()),
+        superseded_policy: None,
+        ranges: Vec::new(),
         fingerprints: vec![Seen {
             last_seen: now,
             value: FileFingerprint {
@@ -446,7 +448,7 @@ fn preserve(info: &FsInfo) {
     let valid = fs::read(&path).unwrap();
     // Another format version, an unknown section, another section revision,
     // and a pinned sampling policy of another algorithm version.
-    for (offset, value) in [(16, 3u32), (80, 4), (84, 2), (414, 5)] {
+    for (offset, value) in [(16, 4u32), (80, 4), (84, 2), (414, 6)] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);

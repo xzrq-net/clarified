@@ -67,7 +67,7 @@ pub use confirm::ConfirmKey;
 pub use fingerprint::Digest;
 
 use crate::apply::Rejection;
-use crate::cache::{CacheFile, FileFingerprint};
+use crate::cache::{CacheFile, FileFingerprint, RangeDigest};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Compat, Role};
@@ -130,6 +130,15 @@ pub struct SamplingReport {
     /// The matcher refused its input, which is a bug: no extent-level
     /// classes this run.
     pub failed: Option<String>,
+    /// Confirmed classes too varied for pairwise runs, modelled as stars:
+    /// a second run may still find more in them (no P5 promise).
+    pub star_classes: u64,
+    /// Members' layouts not read because their extents would exceed the
+    /// memory budget: their files take no part, and coverage is incomplete.
+    pub layouts_over_budget: u64,
+    /// Mirrors dropped because their extents were no longer exactly their
+    /// file's when read again (relocation, say): they take no part.
+    pub mirrors_dropped: u64,
     /// Classes the matcher found, and runs confirmed into the model.
     pub classes: u64,
     pub runs: u64,
@@ -159,6 +168,10 @@ pub struct Cached {
     /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
     /// the recorded markers keep the planner from pairing the ranges again.
     pub rejections: Vec<Rejection>,
+    /// Earlier confirmation digests of ranges, by (identity, offset,
+    /// length), with the marker they hold for: used, like `files`'
+    /// confirmation digests, only under the same key and marker.
+    pub ranges: HashMap<(Identity, u64, u64), (ContentMarker, Digest)>,
     /// The key of the `files`' confirmation digests, and of this run's. If
     /// `None`, this run confirms under a random key of its own, reuses no
     /// confirmation digest, and reports none ([`Scan::confirmed`]).
@@ -195,6 +208,9 @@ pub struct Scan {
     /// the file's fingerprint marker. Cached digests used are not repeated
     /// here; empty without a cached key.
     pub confirmed: Vec<(walk::FileId, Digest)>,
+    /// Range confirmation digests this run derived by reading, for the
+    /// cache (as `confirmed`: none taken from it, none without its key).
+    pub range_digests: Vec<RangeDigest>,
     /// The walk's diagnostics, in order.
     pub walk_diagnostics: Vec<walk::Diagnostic>,
     pub diagnostics: Vec<Diagnostic>,
@@ -638,6 +654,7 @@ pub fn scan_with(
         fingerprints: Vec::new(),
         hinted: HashSet::new(),
         confirmed: Vec::new(),
+        range_digests: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
         left: HashSet::new(),
@@ -727,6 +744,7 @@ pub fn scan_with(
         fingerprints,
         hinted,
         confirmed,
+        range_digests,
         mut diagnostics,
         unmodelled,
         left,
@@ -779,6 +797,7 @@ pub fn scan_with(
         fingerprints,
         hinted,
         confirmed,
+        range_digests,
         walk_diagnostics,
         diagnostics,
         unmodelled,
@@ -861,10 +880,14 @@ fn triage(
     // member is pinned.
     let all_pinned = |members: &[(walk::FileId, u64)], len: u64| {
         members.iter().all(|&(id, offset)| {
-            let file = &provisional.model.files[index[&id].0];
+            // The builder lists a file's extents in layout order: sorted and
+            // disjoint, so the overlapping ones are a slice.
+            let extents = &provisional.model.files[index[&id].0].extents;
+            debug_assert!(extents.windows(2).all(|w| w[0].offset < w[1].offset));
             let end = offset.saturating_add(len);
-            (file.extents.iter())
-                .filter(|e| e.offset < end && offset < e.offset + e.len)
+            let first = extents.partition_point(|e| e.offset + e.len <= offset);
+            (extents[first..].iter())
+                .take_while(|e| e.offset < end)
                 .all(|e| pinned.contains(&e.alloc))
         })
     };
@@ -1021,6 +1044,7 @@ struct Scanner<'a> {
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
     hinted: HashSet<walk::FileId>,
     confirmed: Vec<(walk::FileId, Digest)>,
+    range_digests: Vec<RangeDigest>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.

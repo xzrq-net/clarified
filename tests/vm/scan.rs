@@ -1328,7 +1328,8 @@ fn mirrors_of_periodic_files_keep_the_model_linear() {
 
 /// One copy with many reflinks (one group of identical copies) and many
 /// files holding the same range among other data: the runs stay linear in
-/// the copies, whichever way the class is modelled.
+/// the copies, whichever way the class is modelled (here, past pairwise:
+/// one run, which the planner plans as a star).
 #[test]
 fn many_copies_of_one_range_keep_the_model_linear() {
     let fs = Btrfs::new();
@@ -1350,6 +1351,10 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     // 33 reflinked copies and 72 others: pairwise among 73 groups would be
     // thousands of runs; a star plus links is a few hundred members.
     assert!(members < 1000, "{members} members");
-    let plan = s.plan();
-    assert!(!plan.groups.is_empty());
+    // 73 groups of distinct copies: past pairwise runs, one run (the
+    // planner's star), reported as such.
+    let sampling = s.scan.sampling.as_ref().unwrap();
+    assert_eq!(sampling.star_classes, 1);
+    assert_eq!(s.scan.model.equal.len(), 1);
+    s.plan();
 }

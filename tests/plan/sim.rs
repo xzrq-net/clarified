@@ -34,41 +34,27 @@ pub fn check(world: &World) -> Plan {
 /// Block pairings (file a, block, file b, block, blocks), each stated once.
 type Pairs = Vec<(usize, u64, usize, u64, u64)>;
 
-/// The equal runs as pairings: every pair of members (what a run means), or
-/// for runs of three or more, only the pairs with the hub the model docs
-/// promise: the member with the most written data in `maps`, first by (file,
-/// offset) on ties.
-fn equal_pairs(model: &Model, maps: &[Vec<Block>], star: bool) -> Pairs {
+/// The equal runs as pairings: every pair of members, which is what a run
+/// means. With `as_planned`, a run of more than 16 members would be a star
+/// whose hub depends on planner heuristics; tests that check against the
+/// planned pairings don't build such runs.
+fn equal_pairs(model: &Model, as_planned: bool) -> Pairs {
     let bs = model.block_size;
     let mut out = Vec::new();
     for run in &model.equal {
+        assert!(
+            !as_planned || run.members.len() <= 16,
+            "star semantics not modeled"
+        );
         let n = run.len.div_ceil(bs);
-        let mut m: Vec<(usize, u64)> = run
+        let m: Vec<(usize, u64)> = run
             .members
             .iter()
             .map(|p| (p.file.0, p.offset / bs))
             .collect();
-        m.sort();
-        if star && m.len() > 2 {
-            let data = |&(f, s): &(usize, u64)| {
-                (s..s + n)
-                    .filter(|&i| matches!(maps[f][i as usize], Block::Data(..)))
-                    .count()
-            };
-            let mut hub = m[0];
-            for c in &m {
-                if data(c) > data(&hub) {
-                    hub = *c;
-                }
-            }
-            for c in m.iter().filter(|&&c| c != hub) {
-                out.push((hub.0, hub.1, c.0, c.1, n));
-            }
-        } else {
-            for (i, a) in m.iter().enumerate() {
-                for b in &m[i + 1..] {
-                    out.push((a.0, a.1, b.0, b.1, n));
-                }
+        for (i, a) in m.iter().enumerate() {
+            for b in &m[i + 1..] {
+                out.push((a.0, a.1, b.0, b.1, n));
             }
         }
     }
@@ -105,7 +91,7 @@ fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
 /// brute force. Empty at a fixed point.
 pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     let model = world.model();
-    let equal = equal_pairs(&model, maps, true);
+    let equal = equal_pairs(&model, true);
     let rejected = rejected_pairs(&model);
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
@@ -240,7 +226,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
     let model = &world.model;
     let bs = model.block_size;
     let original = block_maps(model);
-    let equal = equal_pairs(model, &original, false);
+    let equal = equal_pairs(model, false);
     let rejected = rejected_pairs(model);
     let mut cur = original.clone();
     let mut retired_ever = HashSet::new();

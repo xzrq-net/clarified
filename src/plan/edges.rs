@@ -4,10 +4,12 @@
 //! Edges are merged per (file, source file, alignment), so how runs are cut up
 //! doesn't matter, and rejected windows are taken out.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{Diagnostic, FilePos, Model};
-use super::state::{FileState, Seg};
+use super::fragmentation;
+use super::model::{Diagnostic, ExtentKind, FilePos, Model};
+use super::state::FileState;
 
 /// Blocks `start..end` of the file this edge belongs to have the same content
 /// as blocks `src_start..` of file `src`.
@@ -90,12 +92,18 @@ impl EdgeIndex {
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
+/// Runs with at most this many members relate every pair of members; larger
+/// ones are planned as a star around one hub, so edges stay linear.
+const CLIQUE_MAX: usize = 16;
+
 /// Builds every file's edges. `dropped` files take part in nothing; malformed
-/// runs and rejections are reported in `diags`.
+/// runs and rejections are reported in `diags`. `keep` ranks allocations for
+/// choosing a star's hub (see `build::keep_rank`).
 pub(super) fn build(
     model: &Model,
     files: &[FileState],
     dropped: &[bool],
+    keep: &[(bool, usize)],
     diags: &mut Vec<Diagnostic>,
 ) -> Vec<EdgeIndex> {
     let bs = model.block_size;
@@ -113,17 +121,17 @@ pub(super) fn build(
             .map(|m| (m.file.0, m.offset / bs))
             .collect();
         members.sort();
-        // The star's hub: the member with the most written data, first on
-        // ties.
-        let mut hub = None;
-        let mut most = 0;
-        for &(f, start) in &members {
-            let data = data_blocks(&files[f].segs, start, start + n);
-            if hub.is_none() || data > most {
-                (hub, most) = (Some((f, start)), data);
+        if members.len() <= CLIQUE_MAX {
+            for (i, &a) in members.iter().enumerate() {
+                for &b in &members[i + 1..] {
+                    add_both_directions(&mut equal, a, b, n);
+                }
             }
+            continue;
         }
-        let Some(hub) = hub else { continue };
+        let hub = (members.iter().copied())
+            .max_by_key(|&m| hub_key(bs, files, keep, m, n))
+            .expect("more than CLIQUE_MAX members");
         for &m in members.iter().filter(|&&m| m != hub) {
             add_both_directions(&mut equal, hub, m, n);
         }
@@ -215,15 +223,40 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
         .push((b.1, b.1 + n));
 }
 
-/// Written-data blocks among blocks `start..end`.
-fn data_blocks(segs: &[Seg], start: u64, end: u64) -> u64 {
+/// How good a star's hub member `(file, start)` of an `n`-block run is,
+/// larger is better. Every other member can only take sources from the hub,
+/// so the hub should be a usable copy that stays: first one in few enough
+/// pieces that the fragmentation bound accepts it as a source for a
+/// contiguous destination, then the most written blocks in allocations no
+/// round can retire (source-only, census-pinned), then the most written
+/// blocks (a hole or prealloc block can't be a source), then the keep rank
+/// (`build::keep_rank`) of its first written allocation. Only members with
+/// the same layout tie further, broken by lowest (file, offset).
+fn hub_key(
+    bs: u64,
+    files: &[FileState],
+    keep: &[(bool, usize)],
+    (f, start): (usize, u64),
+    n: u64,
+) -> (bool, u64, u64, usize, Reverse<(usize, u64)>) {
+    let end = start + n;
+    let segs = &files[f].segs;
     let first = segs.partition_point(|s| s.end() <= start);
-    segs[first..]
-        .iter()
+    let written = (segs[first..].iter())
         .take_while(|s| s.start < end)
-        .filter(|s| s.kind == super::model::ExtentKind::Data)
-        .map(|s| s.end().min(end) - s.start.max(start))
-        .sum()
+        .filter(|s| s.kind == ExtentKind::Data);
+    let (mut pieces, mut pinned, mut data, mut rank) = (0, 0, 0, None);
+    for s in written {
+        let blocks = s.end().min(end) - s.start.max(start);
+        pieces += 1;
+        data += blocks;
+        if keep[s.alloc].0 {
+            pinned += blocks;
+        }
+        rank.get_or_insert(keep[s.alloc].1);
+    }
+    let usable = fragmentation::acceptable(bs, n, 1, pieces);
+    (usable, pinned, data, rank.unwrap_or(0), Reverse((f, start)))
 }
 
 /// Merges overlapping and touching half-open intervals.

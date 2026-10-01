@@ -7,12 +7,16 @@ use crate::csum::Checksum;
 /// tasks, proofs, and buffered results. Includes tree/allocator overhead, but
 /// is an estimate, not an allocator/RSS limit. File metadata and caller-owned
 /// buffers/output are separate. `max_entries` is the enforced storage bound.
-pub const BYTES_PER_ENTRY: usize = 2048;
+/// Measured peak resident memory is 123-163 bytes per entry (millions of
+/// entries, one seed per occurrence; `tests::bytes_per_entry_measurement`);
+/// this allows for two seeds per occurrence and allocator slack.
+pub const BYTES_PER_ENTRY: usize = 256;
 
 /// Persist this value unchanged between runs for P5. Encoding, sample hash,
 /// and retention/extension rules are versioned. Version 4 uses predecessor-first
-/// search and fair per-file allowances;
-/// the former whole-hot-bucket rejection policy is rejected, not reinterpreted.
+/// search and fair per-file allowances; version 5 (the same sample hash)
+/// extends in slices of up to 256 steps per turn, which can change which
+/// classes are emitted. Older policies are rejected, not reinterpreted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PolicyValue", into = "PolicyValue")]
 pub struct SamplingPolicy {
@@ -50,7 +54,7 @@ impl SamplingPolicy {
     /// The algorithm version this build implements (the only one it accepts).
     /// Persisted with the modulus; a pinned policy of another version is not
     /// this algorithm, whatever its modulus.
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 
     /// Powers of two give an exact 1/M selection fraction in the uniform
     /// sample-hash model, without modulo bias. M=1 selects every data hash.

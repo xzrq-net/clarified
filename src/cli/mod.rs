@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use clarified::apply;
 use clarified::events::{
     self, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions, Intent,
-    Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
+    Jsonl, Mode, Notice, Phase, Pin, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
 };
 use clarified::extent;
 use clarified::lock::{LockError, RunLock};
@@ -218,6 +218,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         filesystem: Filesystem {
             uuid: fs.uuid(),
             checksum: checksum.into(),
+            block_size: sector,
         },
         mode: if root { Mode::Root } else { Mode::Unprivileged },
         capabilities: Capabilities {
@@ -249,6 +250,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 per_file_limit: extent::PER_FILE_CAP as u64,
                 index_entries: chosen.max_entries as u64,
                 pinned: chosen.pinned,
+                pin: match (chosen.pinned, &cache.status) {
+                    (true, _) => Pin::Cached,
+                    (false, events::Cache::Ready { .. }) => Pin::New,
+                    (false, _) => Pin::None,
+                },
             },
         },
         warnings,

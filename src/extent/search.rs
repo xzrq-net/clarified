@@ -44,6 +44,10 @@ enum Probe {
     Skip(SkipReason),
 }
 
+/// Extension steps per turn of a group: fairness at that granularity, and
+/// lookups of one pair close together.
+const SLICE: usize = 256;
+
 pub(super) fn search<S: BlockSource>(
     index: &Index,
     options: Options,
@@ -221,15 +225,22 @@ impl<S: BlockSource> Search<'_, S> {
             return Ok(());
         }
         let mut active = group.active.take().unwrap();
-        match self.step(&mut active)? {
-            Step::More => group.active = Some(active),
-            Step::Skip(reason) => self.skip(active.seed, active.lookups, reason),
-            Step::Done => {
-                self.coverage.counts.completed_seed_pairs += 1;
-                group.covered_end = self.index.nodes[active.seed.a].block + active.right;
-                self.complete(active);
+        // A slice of steps per turn: each pair's neighbouring blocks are
+        // fetched together, so a source caching windows of them serves
+        // thousands of pairs extending at once.
+        for _ in 0..SLICE {
+            match self.step(&mut active)? {
+                Step::More => continue,
+                Step::Skip(reason) => self.skip(active.seed, active.lookups, reason),
+                Step::Done => {
+                    self.coverage.counts.completed_seed_pairs += 1;
+                    group.covered_end = self.index.nodes[active.seed.a].block + active.right;
+                    self.complete(active);
+                }
             }
+            return Ok(());
         }
+        group.active = Some(active);
         Ok(())
     }
 

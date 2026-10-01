@@ -18,6 +18,7 @@ fn started() -> RunStarted {
         filesystem: Filesystem {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             checksum: "crc32c".into(),
+            block_size: 4096,
         },
         mode: Mode::Root,
         capabilities: Capabilities {
@@ -420,12 +421,13 @@ fn multiple_ranges_share_one_retirement_estimate() {
 fn partial(start: &mut RunStarted) {
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        policy: "extent-v4".into(),
+        policy: "extent-v5".into(),
         modulus: 1,
         bucket_limit: 4096,
         per_file_limit: 8,
         index_entries: 1 << 20,
         pinned: false,
+        pin: Pin::New,
     };
 }
 
@@ -491,6 +493,9 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         bucket_dropped: 0,
         memory_dropped: 0,
         work_skipped: 0,
+        star_classes: 0,
+        layouts_dropped: 0,
+        mirrors_dropped: 0,
         uncertain_bytes: 0,
         bytes_read: 0,
     };
@@ -503,7 +508,14 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         Event::RunFinished(finish),
     ];
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("matching    equal ranges of 128 KiB or more, at any offset; every block indexed (extent-v4, newly pinned)"), "{out}");
+    assert!(
+        out.contains(
+            "matching    equal ranges of 128 KiB or more, at any offset\n\
+             sampling    every block indexed (extent-v5)\n\
+             \x20           chosen for this machine's memory; pinned when the cache is saved\n"
+        ),
+        "{out}"
+    );
     assert!(
         out.contains("plan: 4 groups would retire an estimated 193 MiB"),
         "{out}"
@@ -881,7 +893,8 @@ fn all_external_human_strings_are_escaped() {
         bucket_limit: 64,
         per_file_limit: 8,
         index_entries: 1024,
-        pinned: true,
+        pinned: false,
+        pin: Pin::None,
     };
     start.warnings[0].message = hostile.into();
     let mut diagnostic = skip();
@@ -1680,5 +1693,106 @@ fn uncertain_matches_notice_is_verbose_only() {
     assert!(
         verbose.contains("info: partial matching: matches among 2 files"),
         "{verbose}"
+    );
+}
+
+/// The sampling line says how likely a --min-size match is found, rounded
+/// down, and whether (and how) the policy stays.
+#[test]
+fn sampling_status_states_the_detection_chance_and_the_pin() {
+    let line = |modulus, pin, cache: Cache| {
+        let mut start = started();
+        start.intent = Intent::ReportOnly;
+        partial(&mut start);
+        start.cache = cache;
+        if let Sampling::Enabled {
+            modulus: m,
+            pin: p,
+            pinned,
+            ..
+        } = &mut start.sampling
+        {
+            (*m, *p, *pinned) = (modulus, pin, pin == Pin::Cached);
+        }
+        let (out, _) = human_output(&[Event::RunStarted(start)], false);
+        out
+    };
+    let ready = || Cache::Ready {
+        location: path(b"/var/cache/clarified/x.cache"),
+        entries: 0,
+    };
+    let unused = Cache::Disabled;
+    // 128 KiB is 32 blocks: 1 − (3/4)^32 = 99.99%, shown as at least 99.9%;
+    // 1 − (511/512)^32 = 6.06%, at least 6.0%.
+    let out = line(4, Pin::Cached, ready());
+    assert!(
+        out.contains(
+            "1 in 4 blocks indexed (extent-v5): a 128 KiB match of distinct blocks is found with ≥ 99.9% probability"
+        ),
+        "{out}"
+    );
+    assert!(out.contains(
+        "pinned for this filesystem in the cache; delete the cache file to choose again"
+    ));
+    let out = line(512, Pin::New, ready());
+    assert!(out.contains("found with ≥ 6.0% probability"), "{out}");
+    assert!(out.contains("pinned when the cache is saved"), "{out}");
+    let out = line(512, Pin::None, unused);
+    assert!(out.contains("chosen for this run only (no cache)"), "{out}");
+    assert!(!out.contains("pinned"), "{out}");
+}
+
+#[test]
+fn short_ranges_print_exact_endpoints() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    partial(&mut start);
+    let range = |name: &[u8], offset| FileRange {
+        file: File {
+            identity: None,
+            location: path(name),
+        },
+        offset,
+        length: 4096,
+        size: 1 << 30,
+    };
+    let candidate = Candidate {
+        group_id: 1,
+        round: 0,
+        actions: vec![Action {
+            action_id: 0,
+            source: range(b"/v/a", 3 << 20),
+            destination: range(b"/v/b", 1 << 20),
+            evidence: Evidence::Confirmed,
+        }],
+        allocations: Allocations::Known {
+            allocations: vec![Allocation {
+                disk_bytenr: 1 << 20,
+                disk_num_bytes: 4096,
+                generation: 7,
+            }],
+        },
+        predicted_retired_bytes: Estimate {
+            bytes: 4096,
+            basis: ByteBasis::Allocation,
+        },
+    };
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 4096;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    finish.reason_counts.clear();
+    finish.sampling = SamplingSummary::Stopped;
+    let events = [
+        Event::RunStarted(start),
+        Event::Candidate(candidate),
+        Event::RunFinished(finish),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(
+        out.contains("      1048576–1052672 B ← 3145728–3149824 B\n"),
+        "{out}"
     );
 }

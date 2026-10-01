@@ -10,11 +10,12 @@ use std::os::fd::BorrowedFd;
 
 use clarified::extent::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
 
-/// The memory budget is this fraction of physical memory...
-const BUDGET_DIVISOR: u64 = 8;
+/// The memory budget is this fraction of the memory the process may use
+/// (physical memory, or its cgroup's limit if lower)...
+const BUDGET_DIVISOR: u64 = 4;
 /// ...within these bounds.
 const MIN_BUDGET: u64 = 256 << 20;
-const MAX_BUDGET: u64 = 8 << 30;
+const MAX_BUDGET: u64 = 16 << 30;
 
 /// The policy and index size of one run.
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +60,8 @@ pub fn choose(
     })
 }
 
-/// Bytes the index may use: an eighth of physical memory, within bounds.
+/// Bytes the index may use: a quarter of the memory the process may use,
+/// within bounds.
 fn budget() -> u64 {
     #[cfg(feature = "vm-tests")]
     if let Some(bytes) = std::env::var_os("CLARIFIED_TEST_INDEX_BYTES") {
@@ -69,7 +71,8 @@ fn budget() -> u64 {
             .expect("a byte count");
     }
     let total = mem_total().unwrap_or(0);
-    (total / BUDGET_DIVISOR).clamp(MIN_BUDGET, MAX_BUDGET)
+    let usable = cgroup_limit().map_or(total, |limit| limit.min(total));
+    (usable / BUDGET_DIVISOR).clamp(MIN_BUDGET, MAX_BUDGET)
 }
 
 /// Physical memory, in bytes (`sysinfo(2)`: no file to open).
@@ -84,6 +87,36 @@ fn mem_total() -> Option<u64> {
     // are size-asserted for it).
     info.totalram.checked_mul(u64::from(info.mem_unit))
 }
+
+/// The lowest `memory.max` of this process's cgroup (v2) and its
+/// ancestors, if any is set: a container's memory, which `sysinfo` doesn't
+/// see. Read from `/proc/self/cgroup` and the cgroup2 mount at
+/// `/sys/fs/cgroup`; anything unexpected means no limit known.
+fn cgroup_limit() -> Option<u64> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    if rustix::fs::statfs(&dir).ok()?.f_type as u64 != CGROUP2_SUPER_MAGIC {
+        return None;
+    }
+    let mut lowest: Option<u64> = None;
+    for part in path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+    {
+        dir.push(part);
+        let Ok(max) = std::fs::read_to_string(dir.join("memory.max")) else {
+            continue;
+        };
+        if let Ok(bytes) = max.trim().parse::<u64>() {
+            lowest = Some(lowest.map_or(bytes, |l| l.min(bytes)));
+        }
+    }
+    lowest
+}
+
+/// `CGROUP2_SUPER_MAGIC` (include/uapi/linux/magic.h).
+const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 
 /// Bytes in use on the filesystem (data and metadata, all copies).
 fn sys_used_bytes(fd: BorrowedFd<'_>) -> Option<u64> {

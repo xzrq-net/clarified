@@ -128,17 +128,29 @@ impl Session {
                     "filesystem scope requires root mode",
                 )?;
             }
+            require(
+                start.filesystem.block_size.is_power_of_two(),
+                "block size must be a power of two",
+            )?;
             if let Sampling::Enabled {
                 modulus,
                 bucket_limit,
                 per_file_limit,
                 index_entries,
+                pinned,
+                pin,
                 ..
             } = start.sampling
             {
                 require(
                     modulus != 0 && bucket_limit != 0 && per_file_limit != 0 && index_entries != 0,
                     "sampling parameters must be positive",
+                )?;
+                require(pinned == (pin == Pin::Cached), "pinned disagrees with pin")?;
+                let cache_ready = matches!(start.cache, Cache::Ready { .. });
+                require(
+                    (pin == Pin::None) != cache_ready,
+                    "a sampling policy is pinned exactly when the cache is in use",
                 )?;
             }
             let sampling = matches!(start.sampling, Sampling::Enabled { .. });
@@ -457,10 +469,22 @@ impl Session {
                     "failed group total disagrees with operations",
                 )?;
                 for completeness in [&finish.coverage, &finish.knowledge] {
-                    if let Completeness::Incomplete { reasons } = completeness {
-                        require(!reasons.is_empty(), "incompleteness needs a reason")?;
+                    match completeness {
+                        Completeness::Complete => {}
+                        Completeness::Limited { reasons } => require(
+                            !reasons.is_empty() && reasons.iter().all(|r| r.is_limit()),
+                            "limited coverage needs reasons that are all policy limits",
+                        )?,
+                        Completeness::Incomplete { reasons } => require(
+                            reasons.iter().any(|r| !r.is_limit()),
+                            "incompleteness needs a reason that is not a policy limit",
+                        )?,
                     }
                 }
+                require(
+                    !matches!(finish.knowledge, Completeness::Limited { .. }),
+                    "knowledge is complete or incomplete, never limited",
+                )?;
                 require(
                     (finish.completion == Completion::Interrupted) == finish.interruption.is_some(),
                     "interruption disagrees with completion",
@@ -530,7 +554,8 @@ impl Session {
                         "complete knowledge requires an operation for every candidate",
                     )?;
                     require(
-                        finish.completion == Completion::Completed && finish.coverage.is_complete(),
+                        finish.completion == Completion::Completed
+                            && !finish.coverage.is_incomplete(),
                         "complete knowledge requires completed execution and coverage",
                     )?;
                     require(

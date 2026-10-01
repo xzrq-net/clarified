@@ -9,3 +9,5 @@ hashes: hit probability 1-(1-1/M)^32). docs/design.md "Open questions"
 leaves both to measurement: measure peak RSS per index entry on a large
 tree, and decide the budget (cgroup memory limits are not considered yet:
 MemTotal is the host's inside a container).
+
+Closed: Done in the extent integration review round (schema v4, cache v3, policy v5).

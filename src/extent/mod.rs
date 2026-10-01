@@ -9,8 +9,9 @@
 //!    roll back that file's retained occurrences. Zero data counts as written;
 //!    holes/preallocation neither seed nor extend.
 //! 2. Predecessor and hub links supply at most 2E initial seeds. Search one
-//!    extension per (file pair, delta), round-robin across groups and owners.
-//!    A completed extension is maximal and at least min_size before it can
+//!    extension per (file pair, delta), round-robin across groups and owners
+//!    in slices of up to 256 steps (so a source's window cache serves any
+//!    number of concurrent extensions). A completed extension is maximal and at least min_size before it can
 //!    witness any output. Equal partial EOF blocks have equal visible lengths.
 //!    Sparse components suppress implied seeds, but are ONLY search proofs.
 //! 3. Output closes witnessed equality explicitly. Consistent file translations

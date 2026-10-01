@@ -70,6 +70,14 @@ pub(super) struct FileState {
     pub segs: Vec<Seg>,
 }
 
+impl FileState {
+    /// Rule 1 for one reference: it is in a file that may be a destination,
+    /// is written data, and lies within EOF.
+    pub fn redirectable(&self, seg: &Seg) -> bool {
+        self.role == Role::Both && seg.kind == ExtentKind::Data && seg.end() <= self.blocks
+    }
+}
+
 pub(super) struct AllocState {
     pub disk_bytes: Option<u64>,
     /// Why the census doesn't account for exactly the model's references;

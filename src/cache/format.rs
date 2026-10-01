@@ -1,12 +1,13 @@
-//! Wire format v2. All integers are little endian, with no implicit padding.
+//! Wire format v3. All integers are little endian, with no implicit padding.
 //!
 //! Header (80 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, confirm_key[32]. Exactly three sections follow, in
+//! total_file_bytes:u64, confirm_key[32]. Exactly four sections follow, in
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
 //! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
 //! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
-//! rev 1: the pinned sampling policy, zero or one 24-byte record. Trailer:
-//! BLAKE3 of every preceding byte.
+//! rev 1: the pinned sampling policy, zero or one 24-byte record. Section 5
+//! rev 1: range confirmation digests, 108 bytes/record. Trailer: BLAKE3 of
+//! every preceding byte.
 //!
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
 //! mtime:(sec:i64,nsec:u32), ctime:(sec:i64,nsec:u32). Fingerprint record:
@@ -18,22 +19,31 @@
 //! under confirm_key. Sampling policy: policy_version:u32, modulus:u64,
 //! bucket_cap:u32, per_file_cap:u32, lookups_per_block:u32 (the extent
 //! matcher's [`SamplingPolicy`] and the caps it was pinned with). It never
-//! expires and is never evicted: P5 rests on it.
+//! expires and is never evicted: P5 rests on it. Range digest: last_seen:u64,
+//! identity, marker, offset:u64, len:u64, digest[32]: scan's confirmation
+//! digest of that range (keyed under confirm_key on a weak csum, of its
+//! native block hashes on a strong one; the cache's filesystem fixes which).
 //!
-//! Version 1 is version 2 without section 3 (two sections). It is read
-//! explicitly, as "no policy pinned yet", so the first run that samples
-//! chooses one and every save writes version 2; that is the migration.
+//! Older versions are read explicitly. Version 1 is version 3 without
+//! sections 3 and 5, version 2 without section 5: no policy pinned yet, no
+//! range digests. Every save writes version 3; that is the migration.
 //! Section ID 4 (per-file samples) stays reserved. Adding it, changing a
 //! field/domain/expiry semantics, or changing scan's fingerprint or
 //! confirmation domain requires a file-version bump.
-//! Unknown file/section versions, and a pinned policy this build doesn't
-//! implement (another algorithm version or other caps), are ignored AND
-//! write-protected: no reader may silently drop or replace them.
+//!
+//! A pinned policy of an older algorithm version (or of this version with
+//! other caps, which a build that forgot to bump the version wrote) is read
+//! as superseded ([`Data::superseded_policy`]): the run chooses again and
+//! the save replaces it. One of a newer version, like unknown file or
+//! section versions, is ignored AND write-protected: no reader may silently
+//! drop or replace what a newer build wrote.
 //!
 //! There are no on-disk Rust layouts, usize values or variable-sized records.
 //! Validate the byte budget and exact section lengths before allocating.
 
-use super::{Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen};
+use super::{
+    Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport, Seen,
+};
 use crate::apply::Rejection;
 use crate::extent::{self, SamplingPolicy};
 use crate::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
@@ -41,20 +51,22 @@ use crate::sys::Timestamp;
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
 const FINGERPRINT: usize = 126;
 const REJECTION: usize = 136;
 const SAMPLING: usize = 24;
-const OVERHEAD: usize = HEADER + 3 * SECTION + TRAILER;
+const RANGE: usize = 108;
+const OVERHEAD: usize = HEADER + 4 * SECTION + TRAILER;
 
 /// The section kinds of each version this build reads, in order.
 fn sections_of(version: u32) -> Option<&'static [u32]> {
     match version {
         1 => Some(&[1, 2]),
         2 => Some(&[1, 2, 3]),
+        3 => Some(&[1, 2, 3, 5]),
         _ => None,
     }
 }
@@ -74,9 +86,10 @@ fn corrupt(problem: &'static str) -> Invalid {
 }
 
 /// Validate the header/checksum and all section framing without allocating
-/// records, and that a pinned sampling policy is this build's algorithm.
-/// Replacement only needs to distinguish corruption (and version 1, which
-/// is migrated) from a format whose semantics this writer does not own.
+/// records, and that a pinned sampling policy is not a newer build's.
+/// Replacement only needs to distinguish corruption (and older versions,
+/// which are migrated) from a format whose semantics this writer does not
+/// own.
 /// Returns the version and the sections.
 pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Invalid> {
     if !bytes.starts_with(MAGIC) {
@@ -134,9 +147,7 @@ pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<(u32, &[u8]), Inva
     if let Some(record) = policy {
         let mut r = Reader(record);
         let policy_version = r.u32()?;
-        r.u64()?;
-        let caps = [r.u32()?, r.u32()?, r.u32()?];
-        if policy_version != SamplingPolicy::VERSION || caps != current_caps() {
+        if policy_version > SamplingPolicy::VERSION {
             return Err(Invalid::Policy {
                 version: policy_version,
             });
@@ -196,36 +207,62 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
         rejections.push(Seen { last_seen, value });
     }
     // Version 1 had no policy section: none is pinned yet.
-    let sampling = if version >= 2 {
+    let (mut sampling, mut superseded_policy) = (None, None);
+    if version >= 2 {
         let (mut record, count) = r.section(3, SAMPLING)?;
         match count {
-            0 => None,
+            0 => {}
             1 => {
-                record.u32()?;
+                let policy_version = record.u32()?;
                 let modulus = record.u64()?;
+                let caps = [record.u32()?, record.u32()?, record.u32()?];
                 let policy =
                     SamplingPolicy::new(modulus).map_err(|_| corrupt("sampling modulus"))?;
-                Some(policy)
+                // Newer versions were refused by `inspect`.
+                if policy_version == SamplingPolicy::VERSION && caps == current_caps() {
+                    sampling = Some(policy);
+                } else {
+                    superseded_policy = Some(policy_version);
+                }
             }
             _ => return Err(corrupt("sampling policy count")),
         }
-    } else {
-        None
-    };
+    }
+    // Versions 1 and 2 had no range digests.
+    let mut ranges = Vec::new();
+    if version >= 3 {
+        let (mut records, count) = r.section(5, RANGE)?;
+        ranges.reserve_exact(count);
+        for _ in 0..count {
+            let last_seen = records.u64()?;
+            let value = RangeDigest {
+                identity: records.identity()?,
+                marker: records.marker()?,
+                offset: records.u64()?,
+                len: records.u64()?,
+                digest: Digest(records.array()?),
+            };
+            check_range(&value)?;
+            ranges.push(Seen { last_seen, value });
+        }
+    }
     if !r.0.is_empty() {
         return Err(corrupt("trailing data"));
     }
     Ok(Data {
         confirm_key,
         sampling,
+        superseded_policy,
         fingerprints,
         rejections,
+        ranges,
     })
 }
 
-/// Normalize in place, then evict oldest-first across both record types.
-/// A tie evicts fingerprints before rejections, preserving retry suppression.
-/// Sorting only occurs on overflow and uses no proportional scratch allocation.
+/// Normalize in place, then evict oldest-first across the record types. A
+/// tie evicts fingerprints, then range digests, before rejections,
+/// preserving retry suppression. Sorting only occurs on overflow and uses
+/// no proportional scratch allocation.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     assert!((OVERHEAD + SAMPLING..=MAX_FILE_BYTES).contains(&limit));
     let mut report = SaveReport::default();
@@ -235,25 +272,35 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     prune(&mut data.rejections, now, &mut report, |r| {
         check_rejection(r).is_ok()
     });
+    prune(&mut data.ranges, now, &mut report, |r| {
+        check_range(r).is_ok()
+    });
     let mut size = encoded_size(data);
     if size > limit as u128 {
         data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
+        data.ranges.sort_unstable_by_key(|v| v.last_seen);
         data.rejections.sort_unstable_by_key(|v| v.last_seen);
-        let (mut nf, mut nr) = (0, 0);
+        let (mut nf, mut ng, mut nr) = (0, 0, 0);
         while size > limit as u128 {
-            let file = data.fingerprints.get(nf);
-            let rejection = data.rejections.get(nr);
-            if file.is_some_and(|f| rejection.is_none_or(|r| f.last_seen <= r.last_seen)) {
+            let age = |seen: Option<u64>| seen.unwrap_or(u64::MAX);
+            let f = age(data.fingerprints.get(nf).map(|v| v.last_seen));
+            let g = age(data.ranges.get(ng).map(|v| v.last_seen));
+            let r = age(data.rejections.get(nr).map(|v| v.last_seen));
+            if nf < data.fingerprints.len() && f <= g && f <= r {
                 nf += 1;
                 size -= FINGERPRINT as u128;
+            } else if ng < data.ranges.len() && g <= r {
+                ng += 1;
+                size -= RANGE as u128;
             } else {
                 nr += 1;
                 size -= REJECTION as u128;
             }
         }
         data.fingerprints.drain(..nf);
+        data.ranges.drain(..ng);
         data.rejections.drain(..nr);
-        report.evicted = nf + nr;
+        report.evicted = nf + ng + nr;
     }
     report
 }
@@ -283,6 +330,7 @@ fn encoded_size(data: &Data) -> u128 {
         + data.sampling.map_or(0, |_| SAMPLING as u128)
         + data.fingerprints.len() as u128 * FINGERPRINT as u128
         + data.rejections.len() as u128 * REJECTION as u128
+        + data.ranges.len() as u128 * RANGE as u128
 }
 
 /// Only called on the data just returned by prepare, under an exclusive borrow.
@@ -293,7 +341,7 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
-    w.u32(3);
+    w.u32(4);
     w.0.extend(fsid);
     w.u64(size as u64);
     w.0.extend(data.confirm_key.0);
@@ -332,6 +380,16 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
             w.u32(cap);
         }
     }
+    w.section(5, data.ranges.len(), RANGE);
+    for entry in &data.ranges {
+        let v = entry.value;
+        w.u64(entry.last_seen);
+        w.identity(v.identity);
+        w.marker(v.marker);
+        w.u64(v.offset);
+        w.u64(v.len);
+        w.0.extend(v.digest.0);
+    }
     w.0.extend(*blake3::hash(&w.0).as_bytes());
     debug_assert_eq!(w.0.len(), size);
     w.0
@@ -339,6 +397,17 @@ pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
 
 fn valid_marker(v: ContentMarker) -> bool {
     v.mtime.nsec < 1_000_000_000 && v.ctime.nsec < 1_000_000_000
+}
+
+fn check_range(r: &RangeDigest) -> Result<(), Invalid> {
+    let within = r
+        .offset
+        .checked_add(r.len)
+        .is_some_and(|end| end <= r.marker.size);
+    if !valid_marker(r.marker) || r.len == 0 || !within {
+        return Err(corrupt("range digest range"));
+    }
+    Ok(())
 }
 
 fn check_rejection(r: &Rejection) -> Result<(), Invalid> {

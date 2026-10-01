@@ -939,13 +939,14 @@ fn fragmentation_bound_is_reported() {
     assert_eq!(p.unretired[1].logical_bytes, 3 * B);
 }
 
-/// A class whose hub is a fragmented source-only copy retires nothing: the
-/// fragmentation bound refuses every destination's only source. Split the
-/// hub off (as confirming a crafted collision with it would) and the rest
-/// retire. So `Fragmentation` is not a structural obstacle, and a scan
-/// must confirm such a class rather than leave it unread.
+/// A class with a fragmented source-only member: the fragmentation bound
+/// refuses it as a source, but the other members still pair with each other,
+/// and one retires onto the other. The survivor's only other copy is the
+/// fragmented one, so it is unretired for `Fragmentation`, which is not a
+/// structural obstacle. (Before small runs were planned as cliques, such a
+/// member as a star's hub hid the retirement entirely.)
 #[test]
-fn a_fragmented_hub_hides_a_retirement_until_its_class_splits() {
+fn a_fragmented_member_does_not_hide_a_retirement() {
     let mut w = World::default();
     let pieces: Vec<AllocId> = (0..4).map(|i| w.plain(&[i])).collect();
     let hub_extents: Vec<_> = (0..4).map(|i| data(i, 1, pieces[i as usize], 0)).collect();
@@ -955,15 +956,86 @@ fn a_fragmented_hub_hides_a_retirement_until_its_class_splits() {
     let b = w.rw(4, &[data(0, 4, b_alloc, 0)]);
     let c = w.rw(4, &[data(0, 4, c_alloc, 0)]);
     w.class(&[hub, b, c]);
-    let whole = check(&w);
-    assert!(whole.groups.is_empty(), "{whole:#?}");
-    for alloc in [b_alloc, c_alloc] {
-        let u = whole.unretired.iter().find(|u| u.alloc == alloc).unwrap();
-        assert_eq!(u.obstacle, Obstacle::Fragmentation);
-        assert!(!u.obstacle.is_structural());
+    let p = check(&w);
+    assert_eq!(retired(&p), [(0, c_alloc.0)], "{p:#?}");
+    let u = p.unretired.iter().find(|u| u.alloc == b_alloc).unwrap();
+    assert_eq!(u.obstacle, Obstacle::Fragmentation);
+    assert!(!u.obstacle.is_structural());
+}
+
+/// Identical files, one of them immutable (source-only), listed at `at`
+/// among `n`: (world, the immutable file's allocation).
+fn identical_with_one_immutable(n: usize, at: usize) -> (World, AllocId) {
+    let mut w = World::default();
+    let mut files = Vec::new();
+    let mut immutable = None;
+    for i in 0..n {
+        let a = w.plain(&[3, 1, 4, 1]);
+        let role = if i == at {
+            Role::SourceOnly
+        } else {
+            Role::Both
+        };
+        files.push(w.file(4 * B, role, owner(0), &[data(0, 4, a, 0)]));
+        if i == at {
+            immutable = Some(a);
+        }
     }
-    w.model.equal.clear();
-    w.class(&[b, c]);
-    let split = check(&w);
-    assert_eq!(split.groups.len(), 1, "{split:#?}");
+    w.class(&files);
+    (w, immutable.unwrap())
+}
+
+#[test]
+fn immutable_copy_is_the_keeper_wherever_it_is_walked() {
+    // The regression: with the immutable copy walked last, the star's hub was
+    // a destination-capable copy, which got pinned as a source while the
+    // immutable one was stuck: 2 of 3 retired, on every later run too.
+    for at in 0..4 {
+        let (w, immutable) = identical_with_one_immutable(4, at);
+        let p = check(&w);
+        assert_eq!(p.groups.len(), 3, "immutable at {at}: {p:#?}");
+        assert!(
+            p.groups
+                .iter()
+                .flat_map(|g| &g.actions)
+                .all(|a| a.src_alloc == immutable)
+        );
+    }
+}
+
+#[test]
+fn large_class_hub_is_a_usable_copy_that_stays() {
+    // More than 16 members: a star. The hub is the immutable copy wherever it
+    // is listed, unless it is too fragmented to serve as a source.
+    for at in [0, 9, 19] {
+        let (w, immutable) = identical_with_one_immutable(20, at);
+        let p = plan(&w.model()).unwrap();
+        crate::sim::simulate(&w, &p).unwrap();
+        assert_eq!(p.groups.len(), 19, "immutable at {at}");
+        assert!(p.groups.iter().all(|g| g.actions[0].src_alloc == immutable));
+    }
+    // An immutable copy in 4 one-block pieces: as a hub it would serve no one
+    // (a 4-block destination accepts 2 pieces), so a contiguous copy is the
+    // hub, and everything but the immutable copy goes onto that one.
+    let (mut w, _) = identical_with_one_immutable(20, 19);
+    let pieces: Vec<_> = [3, 1, 4, 1].iter().map(|&c| w.plain(&[c])).collect();
+    w.model.files[19].extents = (0..4)
+        .map(|i| clarified::plan::Extent {
+            offset: i * B,
+            len: B,
+            kind: clarified::plan::ExtentKind::Data,
+            alloc: pieces[i as usize],
+            alloc_offset: 0,
+        })
+        .collect();
+    let p = plan(&w.model()).unwrap();
+    crate::sim::simulate(&w, &p).unwrap();
+    assert_eq!(p.groups.len(), 18, "{p:#?}");
+    let source = p.groups[0].actions[0].src_alloc;
+    assert!(!pieces.contains(&source));
+    assert!(
+        p.groups
+            .iter()
+            .all(|g| g.actions.iter().all(|a| a.src_alloc == source))
+    );
 }

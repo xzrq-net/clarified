@@ -45,11 +45,13 @@ pub fn diagnostics(scan: &Scan, plan: &Plan) -> Vec<Diagnostic> {
     out
 }
 
-/// Whether a diagnostic means the requested scope wasn't fully covered: any
-/// warning, except an `--exclude` that matched nothing (which narrowed
+/// Whether a diagnostic bears on coverage: a policy limit
+/// ([`ReasonCode::is_limit`], coverage `limited`), or any warning (coverage
+/// `incomplete`) except an `--exclude` that matched nothing (which narrowed
 /// nothing).
-pub fn reduces_coverage(d: &Diagnostic) -> bool {
-    !matches!(d.severity, Severity::Info) && d.reason != ReasonCode::ExcludeUnreached
+pub fn affects_coverage(d: &Diagnostic) -> bool {
+    d.reason.is_limit()
+        || (!matches!(d.severity, Severity::Info) && d.reason != ReasonCode::ExcludeUnreached)
 }
 
 fn severity(s: walk::Severity) -> Severity {
@@ -364,11 +366,25 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             ),
         ));
     }
+    if report.layouts_over_budget != 0 {
+        out.push(notice(
+            ReasonCode::MemoryLimit,
+            Severity::Warning,
+            u128::from(report.layouts_over_budget),
+            format!(
+                "partial matching: {} files' extents did not fit this machine's memory \
+                 budget; their partial matches were left out",
+                report.layouts_over_budget
+            ),
+        ));
+    }
+    // Policy limits (coverage `limited`, exit 0): what every run with this
+    // policy leaves, not something to fix.
     let hot = c.bucket_dropped_occurrences + c.file_dropped_occurrences;
     if hot != 0 {
         out.push(notice(
             ReasonCode::BucketCapped,
-            Severity::Warning,
+            Severity::Info,
             hot,
             format!(
                 "partial matching: {hot} sampled blocks of very common content not indexed \
@@ -395,12 +411,24 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
     if c.budget_skipped_seed_pairs != 0 {
         out.push(notice(
             ReasonCode::WorkLimit,
-            Severity::Warning,
+            Severity::Info,
             c.budget_skipped_seed_pairs,
             format!(
                 "partial matching: {} candidate matches not compared: the work limit \
                  on block lookups was reached",
                 c.budget_skipped_seed_pairs,
+            ),
+        ));
+    }
+    if report.star_classes != 0 {
+        out.push(notice(
+            ReasonCode::ClassSizeLimit,
+            Severity::Info,
+            u128::from(report.star_classes),
+            format!(
+                "partial matching: {} classes of equal ranges have too many distinct copies \
+                 to plan pairwise; a later run may find more to share among them",
+                report.star_classes
             ),
         ));
     }
@@ -431,6 +459,9 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         bucket_dropped: narrow(c.bucket_dropped_occurrences + c.file_dropped_occurrences),
         memory_dropped: narrow(c.capacity_dropped_occurrences),
         work_skipped: narrow(c.budget_skipped_seed_pairs),
+        star_classes: report.star_classes,
+        layouts_dropped: report.layouts_over_budget,
+        mirrors_dropped: report.mirrors_dropped,
         uncertain_bytes: narrow(report.uncertain_blocks.saturating_mul(block)),
         bytes_read: scan.stats.extent_bytes_read,
     }
@@ -881,7 +912,7 @@ impl Tally {
         match event {
             Event::Diagnostic(d) => {
                 *self.reason_counts.entry(d.reason).or_default() += d.count;
-                if reduces_coverage(d) {
+                if affects_coverage(d) {
                     self.coverage.insert(d.reason);
                 }
             }
@@ -928,7 +959,7 @@ impl Tally {
     /// Coverage as of now: call before apply, whose notices concern
     /// execution, not coverage.
     pub fn coverage(&self) -> Completeness {
-        incomplete_if(self.coverage.iter().copied().collect())
+        Completeness::of(self.coverage.iter().copied().collect())
     }
 
     pub fn finish(
@@ -965,7 +996,9 @@ impl Tally {
             Completion::Interrupted => gaps.push(ReasonCode::Interrupted),
             Completion::FatalError => gaps.push(ReasonCode::RunStopped),
         }
-        if !coverage.is_complete() {
+        // Policy limits are known, stable and listed: they leave what the
+        // run reports fully known.
+        if coverage.is_incomplete() {
             gaps.push(ReasonCode::CoverageIncomplete);
         }
         if apply && self.operations < self.candidates {
@@ -1039,6 +1072,7 @@ mod tests {
             filesystem: Filesystem {
                 uuid: "u".into(),
                 checksum: "crc32c".into(),
+                block_size: 4096,
             },
             mode: if root { Mode::Root } else { Mode::Unprivileged },
             capabilities: Capabilities {

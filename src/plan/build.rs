@@ -10,6 +10,7 @@ use super::edges;
 use super::model::{
     AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model, Shortfall,
 };
+use super::round;
 use super::state::{AllocState, FileState, ModelError, Seg, State, normalize};
 
 /// Offsets and lengths beyond this are malformed (it's `MAX_LFS_FILESIZE`), so
@@ -43,16 +44,33 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         });
     }
     let allocs = allocations(model, &dropped, &mut diags);
-    let edges = edges::build(model, &files, &dropped, &mut diags);
-    Ok((
-        State {
-            block_size: bs,
-            files,
-            allocs,
-            edges,
-        },
-        diags,
-    ))
+    let mut state = State {
+        block_size: bs,
+        files,
+        allocs,
+        edges: Vec::new(),
+    };
+    let keep = keep_rank(&state);
+    state.edges = edges::build(model, &state.files, &dropped, &keep, &mut diags);
+    Ok((state, diags))
+}
+
+/// Per allocation, how strongly it is expected to stay, for choosing a
+/// star's hub: allocations no round can retire (incomplete census, or a
+/// reference that can't be redirected) rank above all others, which rank by
+/// how late the first round would try to retire them. Unreferenced ones rank
+/// lowest.
+fn keep_rank(st: &State) -> Vec<(bool, usize)> {
+    let refs = st.references();
+    let mut rank = vec![(false, 0); st.allocs.len()];
+    for (i, x) in round::retirement_order(st, &refs).into_iter().enumerate() {
+        let pinned = !st.allocs[x].complete()
+            || refs[x]
+                .iter()
+                .any(|&(d, s)| !st.files[d].redirectable(&st.files[d].segs[s]));
+        rank[x] = (pinned, i + 1);
+    }
+    rank
 }
 
 /// The file's extents as normalized segments, or the first problem (with the

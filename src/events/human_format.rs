@@ -55,6 +55,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         MemoryLimit => "partial matching index was full",
         WorkLimit => "partial matching reached its work limit",
         UncertainMatches => "some partial matches may be incomplete",
+        ClassSizeLimit => "partial matching modelled some classes as stars",
         CensusUnknown => "reference census incomplete",
         TooDeep => "directory depth exceeded the file descriptor budget",
         Different => "kernel comparison found different data",
