@@ -542,10 +542,19 @@ dropped with a diagnostic, always in the direction of planning less.
      `disk_bytenr` order, so ties keep the lower address.
    - **Source preference.** At each block, the planner prefers a source whose
      allocation stays anyway, then the longest reach.
-   - **Fragmentation bound** (`src/plan/fragmentation.rs`). Each destination
-     file's whole footprint in a group may end up in at most
-     `max(current pieces, 1 + ceil((L − block) / 128 KiB))` source pieces.
-     Ordinary compressed sources therefore pass.
+   - **Fragmentation bound** (`src/plan/fragmentation.rs`). The bound is
+     judged per *stretch*: a run of adjacent destination blocks that all
+     reference the allocation being retired. Pieces are counted
+     *physically*: a run referencing consecutive bytes of one allocation is
+     one piece, however many source files supply it. After the remap, a
+     stretch may be in at most `max(current pieces, 1 + ceil((L − block) /
+     128 KiB))` pieces, where L is the stretch's length.
+     - Ordinary compressed sources therefore pass.
+     - Diverged clones pass too: each rewritten block cuts the clone into
+       short stretches, and each stretch is judged on its own growth.
+     - A deliberately fragmented source is still refused (a 1 MiB stretch
+       accepts 9 pieces, not 256), and the planner prefers the fewest pieces
+       whenever a contiguous source exists.
    - The bound is evaluated before splitting into actions, so splitting can't
      bypass it. When the bound refuses, the planner retries with the fewest
      possible pieces. This also stops an attacker from steering victims onto a
