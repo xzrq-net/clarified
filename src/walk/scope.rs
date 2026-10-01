@@ -264,6 +264,7 @@ impl Scope {
                 code: Code::DeletedSubvolume,
                 path: filesystem::unlocated_path(id),
                 errno: None,
+                owner: None,
             })
             .collect();
         let live = listing.live.clone();

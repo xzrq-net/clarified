@@ -1,6 +1,6 @@
 //! Pure extent nomination. The planner does not close equality across classes.
 //!
-//! # Invariants and algorithm (policy v4)
+//! # Invariants and algorithm (policy v6)
 //!
 //! 1. Stream stable file ids in order. Index only sampled nonzero data, keyed
 //!    by compatibility and visible length. Keep at most eight occurrences per
@@ -11,54 +11,81 @@
 //! 2. Predecessor and hub links supply at most 2E initial seeds. Search one
 //!    extension per (file pair, delta), round-robin across groups and owners
 //!    in slices of up to 256 steps (so a source's window cache serves any
-//!    number of concurrent extensions). A completed extension is maximal and at least min_size before it can
-//!    witness any output. Equal partial EOF blocks have equal visible lengths.
+//!    number of concurrent extensions). Discovery requires a maximal equal run
+//!    of at least min_size. Equal partial EOF blocks have equal visible lengths.
 //!    Sparse components suppress implied seeds, but are ONLY search proofs.
-//! 3. Output closes witnessed equality explicitly. Consistent file translations
+//! 3. Each discovered run anchors a bridge on its exact file pair and offset
+//!    delta. Scan left, then right, crossing at most
+//!    G = ceil(min_size/block_size) consecutive written mismatches; each equal
+//!    block resets that streak. The (G+1)th mismatch stops that direction.
+//!    Holes/preallocation, incompatible EOF lengths and file boundaries stop
+//!    immediately. Retain each maximal equal segment, even below min_size,
+//!    only after observing its boundary. An unfinished segment is discarded.
+//!    Short segments never authorize discovery on another diagonal. Previously
+//!    retained intervals suppress redundant seeds on this diagonal.
+//! 4. Output closes witnessed equality explicitly. Consistent file translations
 //!    define coordinate systems. Sweep maximal-run endpoints; within each slab
 //!    emit the active graph's connected components as multi-member classes.
 //!    Nested intervals become disjoint slabs, not repeated longer prefixes.
 //!    Full blocks and partial EOF blocks are processed separately. Class slices
-//!    may be shorter than min_size: that filter applies to the maximal witness,
-//!    not to the planner's representation of its equality. Classes need not be
+//!    may be shorter than min_size: that filter governs discovery, not anchored
+//!    composition or the planner's representation. Classes need not be
 //!    maximal. Their members are equal and their boundaries satisfy EqualRun.
-//! 4. A same-file overlapping witness proves a periodic interval. Split it into
+//! 5. A same-file overlapping witness proves a periodic interval. Split it into
 //!    non-overlapping tiles, including its final remainder, and emit tile
 //!    classes. Arithmetic member descriptions avoid storing one entry per
 //!    tile. Expanding them is the planner integration's output storage cost.
-//! 5. A failed file is unlinked from its bucket chains, reconnecting surviving
+//! 6. A failed file is unlinked from its bucket chains, reconnecting surviving
 //!    neighbours. Its completed pairs are discarded and implied seeds retried.
 //!    No output escapes before lookup finishes. Fatal source errors abort.
-//! 6. Let W be streamed written blocks, E retained occurrences, K keys, F files,
+//! 7. Let W be streamed written blocks, E retained occurrences, K keys, F files,
 //!    and P initial seeds. Per-owner allowances are 16W_f+4P_f; repair/retry
-//!    seeds use the same allowance. Thus lookups <=24W, including failures.
+//!    seeds and bridges use the same allowance. Thus lookups <=24W, including
+//!    failures. Each owner buffers at most four bridge segments per retained
+//!    occurrence; this is essential when few sampled anchors reach many short
+//!    unsampled segments. Stops record capacity/work loss separately from seeds.
 //!    Completed witness lengths charge to those lookups. Each sweep slab has
 //!    at least one block; active-edge visits and output member-blocks charge
 //!    to witness lengths. Sweep/component work is O((W+E) log(E+F+2)), index
 //!    work O(T log(K+2)+F log(F+1)) for T stream records. Storage is
 //!    O(K+E+F), including witnesses and tasks, excluding caller-retained output.
 //!    Classes stream.
-//! 7. Pin both sampling policy and min_size for P5, with stable ids/content and
+//! 8. Pin both sampling policy and min_size for P5, with stable ids/content and
 //!    other options and no capacity/work loss. Coverage records both values.
 //!    Sampling probability is per distinct native hash, not per block.
 //!
 //! # Coverage and trust boundaries
 //!
 //! Diverging bucket neighbours can hide unenumerated leaf pairs, even without
-//! a capacity cap. Such buckets are reported as selection uncertainty. Runs
+//! a capacity cap. For buckets of at most 2*PER_FILE_CAP members (including
+//! every two-file bucket), audit every eligible pair: a direct completed search
+//! or a retained witness at its exact diagonal and seed position explains it.
+//! Implication alone does not. Only unexplained buckets cause selection
+//! uncertainty; larger divergent buckets remain conservative. This adds O(E)
+//! storage and O(E log(E+2)) work, without additional block lookups. Runs
 //! without retained seeds, and longer equality beyond an implied interval,
 //! are not guaranteed. Conflicting translations and interacting periodic runs
 //! retain sound direct evidence but report incomplete class closure. Coverage
 //! gives a conservative block ceiling on potential retirement loss. Failed
 //! streams add their unobserved logical blocks, never their lookup allowances.
 //! Zero-only runs have no seeds; their written blocks also enter that ceiling.
+//! Beyond a discovered anchor, all maximal equal segments reachable through
+//! gaps of at most G written mismatches are retained on that diagonal, provided
+//! files remain available and neither work nor segment capacity is exhausted.
+//! Gap-limit, capacity, work and file stops name the direction, cursor and
+//! discarded pending segment length; they do not estimate unobserved matches.
+//! The gap limit is a boundary of that promise, not uncertainty or loss.
+//! Resource/file stops mark both endpoints uncertain. No anchor means no
+//! short-run discovery, even with M=1.
 //! These bounds concern independent per-block allocations; actual retirement
 //! also depends on the planner's roles, allocation sharing, and star semantics.
 //!
 //! Allowances remain charged to the later-id endpoint. A hostile neighbour can
 //! consume that owner's allowance; predecessor priority can starve hub work,
 //! and equally long groups can exhaust together. Exact skipped seeds expose
-//! this loss. Unrelated owners retain their own allowances.
+//! this loss. Bridges share that allowance and can compete with other diagonals
+//! owned by the same file; a bridge's left wing can exhaust it before the right
+//! wing runs. Unrelated owners retain their own allowances.
 //!
 //! Integration supplies stable streams, change detection, pinned policy and
 //! confirmation digests. Only confirmation constructs Confirmed; only that
@@ -72,6 +99,7 @@ mod confirmation;
 mod index;
 mod policy;
 mod search;
+mod selection;
 
 pub use confirmation::{Confirmed, confirm};
 pub use policy::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
@@ -137,7 +165,8 @@ pub trait BlockSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub block_size: u64,
-    /// Bytes, nonzero; not necessarily block aligned.
+    /// Discovery minimum in bytes, nonzero; not necessarily block aligned.
+    /// Anchored composition and class slicing can produce shorter candidates.
     pub min_size: u64,
     pub policy: SamplingPolicy,
     /// Each key and each retained occurrence consumes one entry.
@@ -271,6 +300,43 @@ pub struct SkippedSeed {
     pub reason: SkipReason,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeDirection {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeStopReason {
+    /// Encountered the (ceil(min_size/block_size)+1)th consecutive mismatch.
+    /// A normal boundary of anchored coverage, not an incomplete search.
+    GapLimit,
+    /// The owner's existing neighbor lookup allowance is exhausted.
+    Budget,
+    /// Four retained bridge segments per indexed occurrence of the owner.
+    Capacity,
+    File {
+        file: FileId,
+        issue: FileIssue,
+    },
+}
+
+/// An anchored direction reached its gap bound or stopped early. This names
+/// the next comparison (or the excessive mismatch), not an invented count
+/// of unseen matches. If a left cursor is before block zero, `next_blocks`
+/// names the pending segment's start instead. Pending equal blocks were read
+/// but not emitted; their boundary need not have been observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeStop {
+    /// Seed positions inside the qualifying long run; not its full range.
+    pub anchor: [FilePos; 2],
+    /// Block indices in anchor file order; may name EOF, never read there.
+    pub next_blocks: [u64; 2],
+    pub direction: BridgeDirection,
+    pub reason: BridgeStopReason,
+    pub pending_blocks: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCoverage {
     pub file: FileId,
@@ -284,26 +350,45 @@ pub struct FileCoverage {
     pub lookup_limit: u128,
     /// Includes both endpoints' reads on this owner's tasks.
     pub lookups: u128,
+    /// Retained bridge witnesses; ordinary seeded witnesses use no slots.
+    pub bridge_segments: u128,
+    /// Four slots per retained occurrence of this file; never enlarged by
+    /// file size, a bridge, or a retry.
+    pub bridge_limit: u128,
     pub invalidated: Option<FileIssue>,
     /// Conservative seed-selection loss: some of this file's runs may be hidden.
     pub selection_uncertain: bool,
     /// Equality at conflicting alignments was not closed across classes.
     pub closure_uncertain: bool,
+    /// At least one anchored direction involving this file stopped at a
+    /// resource limit or file failure. Gap-limit stops are not uncertainty.
+    /// See Coverage::bridge_stops for details.
+    pub bridge_uncertain: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
+    pub bridge_anchors: u128,
+    pub bridge_lookups: u128,
+    pub bridge_segments: u128,
+    pub bridge_short_segments: u128,
+    pub bridge_gap_stops: u128,
+    pub bridge_budget_stops: u128,
+    pub bridge_file_stops: u128,
+    pub bridge_capacity_stops: u128,
     pub indexed_buckets: u128,
     pub indexed_occurrences: u128,
     pub sampled_occurrences: u128,
     pub spacing_dropped_occurrences: u128,
     pub invalidated_occurrences: u128,
     pub repaired_seed_pairs: u128,
+    /// Divergent buckets whose relationships the bounded audit cannot explain.
     pub divergent_buckets: u128,
     pub conflicting_alignments: u128,
     /// Written blocks affected by reported loss, plus unobserved logical
     /// suffixes of failed streams. A ceiling on missed independent-block
     /// retirements within the supplied FileInfo sizes, not an estimate.
+    /// Excludes matches outside the discovery and bounded-bridging promise.
     pub retirement_loss_bound_blocks: u128,
     pub output_member_bytes: u128,
     pub hot_buckets: u128,
@@ -338,8 +423,10 @@ pub struct Coverage {
     pub counts: Counts,
     /// Stable id order; O(1) accounting per file.
     pub files: Vec<FileCoverage>,
-    /// Exact exceptional omissions, at most one per original seed.
+    /// Exact failed seed attempts, bounded by retained occurrences.
     pub skipped: Vec<SkippedSeed>,
+    /// At most two gap-boundary or exceptional stops per qualifying anchor.
+    pub bridge_stops: Vec<BridgeStop>,
 }
 
 impl Coverage {
@@ -352,6 +439,7 @@ impl Coverage {
             per_file_cap: PER_FILE_CAP,
             counts: Counts::default(),
             skipped: Vec::new(),
+            bridge_stops: Vec::new(),
             files: files
                 .iter()
                 .map(|f| FileCoverage {
@@ -362,9 +450,12 @@ impl Coverage {
                     owned_seeds: 0,
                     lookup_limit: 0,
                     lookups: 0,
+                    bridge_segments: 0,
+                    bridge_limit: 0,
                     invalidated: None,
                     selection_uncertain: false,
                     closure_uncertain: false,
+                    bridge_uncertain: false,
                 })
                 .collect(),
         }
@@ -377,14 +468,18 @@ impl Coverage {
             || c.bucket_dropped_occurrences != 0
             || c.capacity_dropped_occurrences != 0
             || c.budget_skipped_seed_pairs != 0
+            || c.bridge_budget_stops != 0
+            || c.bridge_capacity_stops != 0
     }
     pub fn incomplete(&self) -> bool {
         self.capped()
             || self.counts.spacing_dropped_occurrences != 0
-            || self
-                .files
-                .iter()
-                .any(|f| f.invalidated.is_some() || f.selection_uncertain || f.closure_uncertain)
+            || self.files.iter().any(|f| {
+                f.invalidated.is_some()
+                    || f.selection_uncertain
+                    || f.closure_uncertain
+                    || f.bridge_uncertain
+            })
     }
 }
 
@@ -458,6 +553,7 @@ pub fn find<S: BlockSource>(
                 || f.invalidated.is_some()
                 || f.selection_uncertain
                 || f.closure_uncertain
+                || f.bridge_uncertain
             {
                 f.written_blocks + f.unobserved_blocks
             } else {
@@ -477,6 +573,8 @@ fn check_hash(hash: BlockHash) -> Result<(), InvalidInput> {
     Ok(())
 }
 
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(test)]
 mod regressions;
 #[cfg(test)]

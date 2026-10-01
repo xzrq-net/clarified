@@ -79,7 +79,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     } else {
         Scope::resolve(&args.paths, &args.exclude)
     };
-    let scope = scope.map_err(scope_error)?;
+    let scope = scope.map_err(|error| scope_error(error, args))?;
     #[cfg(feature = "vm-tests")]
     test_hooks::resolved_pause();
     let fs = *scope.fs_info();
@@ -196,7 +196,22 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let sampling = if root && !args.whole_files {
         match sampling::choose(cache.state.pinned_sampling(), scope.fs_fd(), fs.sectorsize) {
             Ok(chosen) => {
-                if !chosen.pinned {
+                if let Some(from) = chosen.repinned_from {
+                    cache.state.repin_sampling(chosen.policy);
+                    let pinned = if matches!(cache.status, events::Cache::Ready { .. }) {
+                        "pinned in its place when the cache is saved"
+                    } else {
+                        "for this run"
+                    };
+                    warnings.push(Notice {
+                        reason: ReasonCode::SamplingRepinned,
+                        message: format!(
+                            "partial matching: the pinned sampling rate (1 in {from}) needs more                              index memory than {}; using 1 in {} instead, {pinned}. Matches                              converge again under the new rate after one more run",
+                            budget_text(chosen.budget),
+                            chosen.policy.modulus()
+                        ),
+                    });
+                } else if !chosen.pinned {
                     cache.state.pin_sampling(chosen.policy);
                 }
                 Some(chosen)
@@ -275,6 +290,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 bucket_limit: extent::BUCKET_CAP as u64,
                 per_file_limit: extent::PER_FILE_CAP as u64,
                 index_entries: chosen.max_entries as u64,
+                memory_budget: chosen.budget,
                 pinned: chosen.pinned,
                 pin: match (chosen.pinned, &cache.status) {
                     (true, _) => Pin::Cached,
@@ -290,6 +306,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         tally: report::Tally::default(),
     };
     stream.emit(Event::RunStarted(started))?;
+    if let Some(dropped) = cache.dropped.take() {
+        stream.emit(Event::Diagnostic(dropped))?;
+    }
 
     let options = scan::Options {
         policy,
@@ -478,6 +497,24 @@ impl scan::Observer for ScanObserver<'_> {
     }
 }
 
+/// "a 1 GiB budget (a quarter of the cgroup's memory.max)", say.
+fn budget_text(budget: events::MemoryBudget) -> String {
+    format!(
+        "this run's {} budget ({})",
+        events::iec_bytes(budget.bytes),
+        budget_source(budget.source)
+    )
+}
+
+/// What bounds the memory budget, in words.
+pub fn budget_source(source: events::BudgetSource) -> &'static str {
+    match source {
+        events::BudgetSource::Ram => "a quarter of physical memory",
+        events::BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
+        events::BudgetSource::Bound => "the budget's fixed bound",
+    }
+}
+
 /// Raises the soft limit to the hard one. `RLIMIT_NOFILE` bounds the walk's
 /// depth (`walk::default_fd_budget`); `RLIMIT_FSIZE` silently shortens
 /// dedupe calls, so apply refuses calls past it.
@@ -512,10 +549,29 @@ fn qgroups_enabled(fs: &FsInfo) -> bool {
         .is_dir()
 }
 
-fn scope_error(error: ScopeError) -> Fatal {
+fn scope_error(error: ScopeError, args: &Args) -> Fatal {
     let path = |p: &[u8]| events::escape(p);
+    let named = |list: &[std::path::PathBuf], p: &[u8]| {
+        list.iter().any(|q| q.as_os_str().as_encoded_bytes() == p)
+    };
     match error {
         ScopeError::NoPaths => Fatal::usage("no PATH given"),
+        // An exclusion protects what it names: one that names nothing
+        // can't be honored, and dropping it silently could dedupe the very
+        // tree it was meant to keep out.
+        ScopeError::Path { path: p, errno }
+            if matches!(errno, Errno::NOENT | Errno::NOTDIR)
+                && named(&args.exclude, &p)
+                && !named(&args.paths, &p) =>
+        {
+            Fatal::usage(format!(
+                "--exclude {}: {}. An exclusion must name something that exists, since a \
+                 mistyped one would leave the tree it was meant to protect in scope; if \
+                 there is nothing to exclude there, drop the flag",
+                path(&p),
+                strerror(errno)
+            ))
+        }
         ScopeError::Path { path: p, errno } => {
             let message = format!("{}: {}", path(&p), strerror(errno));
             match errno {
@@ -571,7 +627,11 @@ fn lock_error(error: LockError) -> Fatal {
             events::escape(path.as_os_str().as_encoded_bytes()),
             strerror(*errno)
         ),
-        _ => format!("run lock: {error}"),
+        LockError::Untrusted { path, problem } => format!(
+            "run lock {}: untrusted: {problem}",
+            events::escape(path.as_os_str().as_encoded_bytes())
+        ),
+        LockError::NoRuntimeDir => format!("run lock: {error}"),
     };
     Fatal::new(message)
 }

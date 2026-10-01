@@ -33,3 +33,7 @@ Final acceptance review (2026-10-01) findings, with orchestrator decisions:
 5. Nonexistent `--exclude` path stays a fatal usage error (fail closed: an
    exclude is protective; a typo must not silently dedupe the intended tree),
    but make the message say why and suggest removing the flag; document.
+8. Bridge stops: SamplingReport::bridge_stops and the bridge_budget_stops / bridge_capacity_stops counters (src/scan) produce no notice today, so coverage stays complete when a bridge stops for budget or capacity. Report budget stops as work_limit (coverage limited) and capacity stops as memory_limit, and mention stopped bridges in the uncertain-matches wording.
+9. Flaky test: cli::a_file_being_written_is_busy_not_incomplete failed 1/5 suite runs (races a 1 ms appender against the scan; heavier VM load from the new 38 s partial test). Make it deterministic (hook-driven writes at a known scan stage).
+
+Closed: UX batch: re-pin coarser, busy/other_owner_denied limited, output noise, predicted totals, cache notices, bridge-stop reporting (schema v5).

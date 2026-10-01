@@ -25,8 +25,9 @@ If present, use the `deeds` tool and skill for task tracking.
   runner. Extra args filter VM tests. Fixture: `tests/vm/fixture.rs`.
 - The binary's code is `src/cli/` (bin-only; library values → events in
   `src/cli/report.rs`, host-tested). `tests/vm/cli.rs` runs the real binary
-  (`CARGO_BIN_EXE_clarified`, built with `vm-tests`, which adds an env-driven
-  pause hook in `src/cli/test_hooks.rs` for deterministic signal tests).
+  (`CARGO_BIN_EXE_clarified`, built with `vm-tests`, which adds env-driven
+  hooks in `src/cli/test_hooks.rs`: pauses for deterministic signal tests,
+  writes at known scan stages for changed/busy tests).
 - Work mode: one orchestrator session delegates implementation to opus
   subagents and review to opus subagents + GPT (`ception`), committing at issue
   boundaries.

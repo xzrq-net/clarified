@@ -9,6 +9,7 @@ mod path;
 mod render;
 
 pub use human::{Human, HumanOptions};
+pub use human_format::bytes as iec_bytes;
 pub use path::{EventPath, escape};
 pub use render::Jsonl;
 
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 4;
+pub const SCHEMA_VERSION: u64 = 5;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -149,11 +150,33 @@ pub enum Sampling {
         per_file_limit: u64,
         /// Index entries this run's memory budget holds.
         index_entries: u64,
+        /// That budget, and what bounds it.
+        memory_budget: MemoryBudget,
         /// Taken from the cache, where an earlier run pinned it: `pin` is
         /// `cached`.
         pinned: bool,
         pin: Pin,
     },
+}
+
+/// The index memory budget of a run: a quarter of the memory the process
+/// may use, within fixed bounds.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct MemoryBudget {
+    pub bytes: u64,
+    pub source: BudgetSource,
+}
+
+/// What bounded the memory budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSource {
+    /// Physical memory.
+    Ram,
+    /// The cgroup's `memory.max`, lower than physical memory.
+    Cgroup,
+    /// The budget's lower or upper bound.
+    Bound,
 }
 
 /// Where a run's sampling policy comes from, and whether it stays.
@@ -162,8 +185,9 @@ pub enum Sampling {
 pub enum Pin {
     /// Pinned in the cache by an earlier run.
     Cached,
-    /// Chosen now from this machine's memory; pinned when the cache is
-    /// saved.
+    /// Chosen now from this run's memory budget (first run, or re-pinned
+    /// coarser because the pinned policy no longer fits); pinned when the
+    /// cache is saved.
     New,
     /// Chosen for this run only: the cache is disabled or unavailable, so
     /// later runs may choose differently.
@@ -219,7 +243,7 @@ pub enum DiagnosticKind {
     Notice,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Info,
@@ -535,12 +559,51 @@ pub struct Totals {
     /// Logical bytes with unresolved remap outcomes, not unknown disk savings.
     pub unknown_bytes: u64,
     pub pending_retired_bytes: u64,
+    /// The candidates' predictions summed (an estimate, as each is).
+    pub predicted_retired_bytes: Estimate,
+    /// Operation groups with a non-`ok` action other than one the run's
+    /// stop left unfinished.
     pub groups_failed: u64,
+    /// Operation groups the run stopped before finishing: every non-`ok`
+    /// action is `interrupted` or `run_stopped`, some perhaps after a
+    /// partial remap.
+    pub groups_stopped: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Interruption {
     pub signal: u64,
+}
+
+/// How an operation group ended, for the totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupOutcome {
+    /// Every action `ok`.
+    Ok,
+    /// The run stopped before finishing it: every non-`ok` action is
+    /// `interrupted` or `run_stopped` (the group may have remapped part).
+    Stopped,
+    /// Anything else: a different, failed or skipped action.
+    Failed,
+}
+
+impl Operation {
+    pub fn outcome(&self) -> GroupOutcome {
+        let mut failed = (self.actions.iter()).filter(|a| a.outcome != Outcome::Ok);
+        let stopped_by_run = |a: &ActionOutcome| {
+            matches!(
+                a.reason,
+                Some(ReasonCode::Interrupted | ReasonCode::RunStopped)
+            )
+        };
+        match failed.next() {
+            None => GroupOutcome::Ok,
+            Some(first) if stopped_by_run(first) && failed.all(stopped_by_run) => {
+                GroupOutcome::Stopped
+            }
+            Some(_) => GroupOutcome::Failed,
+        }
+    }
 }
 
 impl RunFinished {
@@ -610,6 +673,8 @@ reason_codes! {
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
     UnknownOwner => "unknown_owner", ReadonlyMountElsewhere => "readonly_mount_elsewhere", WorkLimit => "work_limit",
     UncertainMatches => "uncertain_matches", ClassSizeLimit => "class_size_limit",
+    Busy => "busy", OtherOwnerDenied => "other_owner_denied",
+    SamplingRepinned => "sampling_repinned", CacheDerivedDropped => "cache_derived_dropped",
 }
 
 impl ReasonCode {
@@ -620,7 +685,11 @@ impl ReasonCode {
     pub fn is_limit(self) -> bool {
         matches!(
             self,
-            ReasonCode::BucketCapped | ReasonCode::WorkLimit | ReasonCode::ClassSizeLimit
+            ReasonCode::BucketCapped
+                | ReasonCode::WorkLimit
+                | ReasonCode::ClassSizeLimit
+                | ReasonCode::Busy
+                | ReasonCode::OtherOwnerDenied
         )
     }
 }

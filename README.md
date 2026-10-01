@@ -28,8 +28,8 @@ clarified 0.1.0 — REPORT ONLY: no dedupe will be applied (pass --apply to dedu
 filesystem  ddacb290-4ebe-4503-ac6f-82d7473fb661 (crc32c)
 mode        root: exact reference census; whole-file and partial matching
 matching    equal ranges of 128 KiB or more, at any offset
-sampling    1 in 8 blocks indexed (extent-v5): a 128 KiB match of distinct blocks is found with ≥ 98.6% probability
-            chosen for this machine's memory; pinned when the cache is saved
+sampling    1 in 8 blocks indexed: a 128 KiB match of distinct blocks is found with ≥ 98.6% probability
+            chosen to fit this run's 4 GiB memory budget (a quarter of physical memory); pinned when the cache is saved
 scope       /data
 cache       /var/cache/clarified/ddacb290-4ebe-4503-ac6f-82d7473fb661.cache (0 entries)
 subvolume   256    /data
@@ -38,10 +38,10 @@ subvolume   258    /data/snap-before  read-only: source only
 subvolume   259    /data/images
 
 scanned 14 files, 896 MiB (520 MiB read)
-plan: 3 groups would retire an estimated 264 MiB (260 MiB of file data)
+plan: 2 file pairs in 3 groups would retire an estimated 264 MiB (260 MiB of file data)
   /data/images/vm2.img ← /data/images/vm1.img   252 MiB, estimated retirement 256 MiB
-      32 MiB–100 MiB ← 0 B–68 MiB
-      104 MiB–288 MiB ← 72 MiB–256 MiB
+      32–100 MiB ← 0–68 MiB
+      104–288 MiB ← 72–256 MiB
   /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
 not retired; checksums match, but nothing could be retired, so contents were not compared:
   128 MiB in 4 allocations: also referenced by source-only files (read-only subvolume)
@@ -51,7 +51,10 @@ already shared: 1 set of equal files (40 MiB of copies that take no extra space)
 How to read it:
 
 - `A ← B   252 MiB` means 252 MiB of A's data would be shared from B.
-- The indented lines are byte ranges: destination ← source.
+- The indented lines are byte ranges: destination ← source, each in one
+  unit (`-v` shows exact bytes).
+- A file pair can take several groups (one per allocation retired), so the
+  plan line counts both.
 - The `sampling` line describes partial matching. One block checksum in 8 is
   indexed, so a 128 KiB match (32 blocks) is found with at least 98.6%
   probability, on ordinary data. The second line says the rate was chosen now
@@ -67,7 +70,7 @@ Then apply:
 clarified 0.1.0 — APPLYING
 ...
 scanned 14 files, 896 MiB (16 cache hits)
-plan: 3 groups to retire an estimated 264 MiB (260 MiB of file data)
+plan: 2 file pairs in 3 groups to retire an estimated 264 MiB (260 MiB of file data)
 ...
 done: 3 groups applied, 260 MiB deduped, 264 MiB retired
 ```
@@ -87,8 +90,16 @@ already shared: 2 sets of equal files (48 MiB of copies that take no extra space
 ```
 
 The plan and results go to stdout. Progress and per-file diagnostics go to
-stderr. `-v` lists every group, every skipped file with its reason, and the
-files behind each summary line.
+stderr. `-v` lists every group, every skipped file with its reason, the
+files behind each summary line, and every read-only subvolume (without
+`-v`, more than three are summarized on one line, as with a hundred
+snapper snapshots):
+
+```
+subvolume   5      /data
+subvolume   256    /data/home
+subvolumes  100 read-only, source only: /data/.snapshots/1/snapshot … /data/.snapshots/100/snapshot (-v lists them)
+```
 
 ## Safety model
 
@@ -226,6 +237,10 @@ not compared: 1 set of same-size files (6 files): every one that may be a destin
 
 An unprivileged apply ends with `knowledge incomplete: unprivileged mode` and
 exits 0. That is expected: the space it freed can't be observed without root.
+So are other users' directories and files you can't read: they are skipped
+as `other_owner_denied`, and coverage is `limited`, still exit 0. Your own
+unreadable entries make it `incomplete` (exit 3), since they are yours to
+fix.
 
 ## Candidate, deduped, retired
 
@@ -263,7 +278,7 @@ clarified [OPTIONS] PATH...
 | `--apply` | perform the dedupe (default: report only) |
 | `--json` | JSONL events on stdout instead of human output |
 | `-v` | list every group and skipped file (human output) |
-| `--exclude PATH` | leave a file or subtree out entirely (repeatable) |
+| `--exclude PATH` | leave a file or subtree out entirely (repeatable); it must exist |
 | `--whole-files` | only whole identical files; no partial matching |
 | `--min-size SIZE` | shortest partial match looked for (default `128K`; a multiple of the block size) |
 | `--filesystem` | the whole filesystem containing the one PATH (root only) |
@@ -285,6 +300,9 @@ Notes on the less obvious flags:
   file and defeats the point of NOCOW.
 - **`--modify-readonly`** leaves snapshot contents as they are but changes
   their extents and inode items.
+- **`--exclude`** of a path that doesn't exist is a usage error (exit 2),
+  not ignored: an exclusion protects what it names, and a typo must not
+  leave that tree in scope. If there is nothing to exclude, drop the flag.
 
 All PATHs must be on one btrfs filesystem. Symlinks in the PATHs you type are
 resolved once. The walk itself never follows symlinks and never crosses mounts.
@@ -303,10 +321,16 @@ data. Its second line says where M came from:
 | wording | `sampling.pin` | meaning |
 |---|---|---|
 | pinned for this filesystem in the cache | `cached` | an earlier run chose it |
-| chosen for this machine's memory; pinned when the cache is saved | `new` | chosen now, kept for later runs |
-| chosen for this run only (no cache) | `none` | `--no-cache`, or the cache is unavailable; later runs may choose differently |
+| chosen to fit this run's … memory budget (…); pinned when the cache is saved | `new` | chosen now, kept for later runs |
+| chosen to fit this run's … memory budget (…), for this run only (no cache) | `none` | `--no-cache`, or the cache is unavailable; later runs may choose differently |
 
-To choose M again, for example after adding memory, delete the cache file.
+The budget is a quarter of physical memory, or of the cgroup's
+`memory.max` when that is lower (a container, a systemd `MemoryMax=`), and
+the status line says which. If a later run's budget can no longer hold the
+pinned M, it pins the coarser M that fits, with a warning; plans converge
+again under it after one more run. A larger budget never refines a pinned
+M: to choose again, for example after adding memory, delete the cache
+file.
 
 **`--filesystem`** walks every subvolume, including unmounted ones and
 directories hidden under other mounts. It does this through a private copy of
@@ -395,21 +419,32 @@ delete the file shown in the status block.
 | 2 | usage error, e.g. a bad flag, a PATH that doesn't exist or isn't on btrfs, PATHs on two filesystems, `--filesystem` without root |
 | 3 | completed, but some groups failed or were skipped, or coverage was incomplete |
 
+Groups an interrupted or stopped run left unfinished are not failures: they
+are counted apart (`totals.groups_stopped`, "unfinished: …" in the output),
+and the run exits 1 anyway.
+
 Coverage is one of three states:
 
 - **complete**: everything in scope was examined under the declared policy.
-- **limited** (exit 0): partial matching hit one of its fixed limits. These
-  are stable consequences of the pinned policy, and rerunning won't change
-  them. The limits are `bucket_capped` (very common content), `work_limit`
-  and `class_size_limit` (see [Known limitations](#known-limitations)).
+- **limited** (exit 0): something stable that rerunning won't change and
+  nothing needs fixing for:
+  - partial matching's fixed limits: `bucket_capped` (very common content),
+    `work_limit` and `class_size_limit` (see
+    [Known limitations](#known-limitations));
+  - `busy`: a file that changed during the scan and was still changing when
+    looked at again at its end, such as a log being written. It is left out;
+  - `other_owner_denied`: in unprivileged mode, another user's directory or
+    file that you may not read (their 0700 home, say). Expected without
+    root.
 - **incomplete** (exit 3): there was any warning-level diagnostic before
   apply. Common causes:
-  - `changed`: a file was modified while it was scanned. Expect this on a live
-    filesystem with active writers; a rerun usually clears it.
-  - `permission_denied`, `unreadable`, `too_deep`, `unreached_subvolume`.
+  - `changed`: a file was modified while it was scanned, then settled; a
+    rerun includes it.
+  - `permission_denied`, `unreadable` (as root, or your own entries without
+    root), `too_deep`, `unreached_subvolume`.
   - `census_unknown`: an extent's references couldn't be listed completely.
   - `memory_limit`: the index or the extent layouts didn't fit the memory
-    budget. Give the run more memory, or delete the cache to choose M again.
+    budget. Give the run more memory.
   - an interrupted scan (the run then exits 1).
 
 `exclude_unreached` and info-level skips (symlinks, mount points, NOCOW,
@@ -422,9 +457,9 @@ and the human output prints them. Here is a file full of one repeated block
 ...
 plan: 1 group would retire an estimated 128 MiB (128 MiB of file data)
   /data/disks/ff.img ← /data/disks/ff.img   128 MiB, estimated retirement 128 MiB
-      128 MiB–128.1 MiB ← 0 B–128 KiB
+      128–128.1 MiB ← 0–128 KiB
       ...
-coverage limited by policy: partial matching skipped very common content; partial matching modelled some classes as stars
+coverage limited: partial matching skipped very common content; partial matching modelled some classes as stars
 ```
 
 **Signals.** SIGINT or SIGTERM finishes the current kernel call, verifies what
@@ -440,12 +475,12 @@ each other, which is still content-safe.
 ## JSONL for scripts and agents
 
 `--json` writes one JSON object per line to stdout, and nothing else goes to
-stdout. Each object has a `type`. The schema version (currently 4) is in
+stdout. Each object has a `type`. The schema version (currently 5) is in
 `run_started.schema_version`.
 
 **Record order:**
 
-1. `run_started`;
+1. `run_started`, perhaps followed by a cache notice (`diagnostic`);
 2. `subvolume` and `progress` records while scanning;
 3. `diagnostic` records for the scan and plan;
 4. every `candidate` (a planned group) and `unretired` (duplicate data the
@@ -515,11 +550,10 @@ jq -nR '[inputs | fromjson? | select(.type == "run_finished")]
 **How much would be freed?** (report-only)
 
 ```sh
-jq -n '[inputs | select(.type == "candidate") | .predicted_retired_bytes]
-  | {bytes: (map(.bytes) | add // 0), basis: (map(.basis) | unique)}' run.jsonl
+jq -c 'select(.type == "run_finished") | .totals.predicted_retired_bytes' run.jsonl
 ```
 ```json
-{"bytes": 276824064, "basis": ["allocation"]}
+{"bytes":276824064,"basis":"allocation"}
 ```
 
 If coverage is limited or incomplete, this is a lower bound on what is there
@@ -531,7 +565,7 @@ to find.
 jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 ```
 ```json
-{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"groups_failed":3}
+{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"predicted_retired_bytes":{"bytes":786432,"basis":"allocation"},"groups_failed":3,"groups_stopped":0}
 ```
 
 - `retired_bytes.status` is `known`; `unknown` (unprivileged, or verification
@@ -541,6 +575,8 @@ jq -c 'select(.type == "run_finished") | .totals' run.jsonl
   have remapped part of its range, so these bytes are not zero.
 - `pending_retired_bytes` is freed once the btrfs cleaner finishes dropping
   deleted subvolumes.
+- `groups_failed` counts groups that went wrong; `groups_stopped` those an
+  interrupted or stopped run didn't finish.
 
 **What failed, and why?**
 
@@ -562,7 +598,7 @@ Action outcomes:
 | outcome | meaning | example reasons |
 |---|---|---|
 | `different` | the kernel found the bytes unequal (the cause is unknown) | |
-| `skipped` | not attempted | `changed` (the file changed since the scan), `interrupted`, `run_stopped` |
+| `skipped` | not attempted | `changed` (the file changed since the scan); `interrupted`, `run_stopped` (the group counts as stopped, not failed) |
 | `error` | the call failed | `quota`, `send_in_progress`, `no_space`, `io_error` |
 | `partial` | this action remapped some bytes, then stopped | |
 
@@ -636,9 +672,10 @@ jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
   - very large sets of equal ranges (`class_size_limit`). Sets with more than
     32 groups of copies are planned as one star around a single source, and a
     later run may find more to share among them.
-- **The memory budget makes coverage `incomplete` (exit 3).** This happens when
-  the pinned M needs more index than this run's memory holds, or when extent
-  layouts don't fit (`memory_limit`).
+- **The memory budget can make coverage `incomplete` (exit 3)** when the index
+  fills anyway (very repetitive data) or extent layouts don't fit
+  (`memory_limit`). A pinned M that no longer fits is re-pinned coarser
+  instead (see [Usage](#usage)).
 - **Convergence is conditional.** A second run plans nothing only when the
   options, the pinned sampling policy and the tree are all unchanged. Even
   then it is not promised:

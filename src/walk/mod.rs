@@ -250,6 +250,7 @@ impl Walk {
                         code: Code::Error,
                         path,
                         errno: Some(errno),
+                        owner: None,
                     });
                 }
                 swapfiles.keys
@@ -259,6 +260,7 @@ impl Walk {
                     code: Code::Error,
                     path: b"/proc/swaps".to_vec(),
                     errno: Some(errno),
+                    owner: None,
                 });
                 HashSet::new()
             }
@@ -268,6 +270,7 @@ impl Walk {
                 code: Code::Error,
                 path: OVERFLOW_UID.as_bytes().to_vec(),
                 errno: Some(errno),
+                owner: None,
             });
             DEFAULT_OVERFLOW_UID
         });
@@ -403,6 +406,7 @@ impl Walk {
                         code: Code::ExcludeUnreached,
                         path: exclude.path.clone(),
                         errno: None,
+                        owner: None,
                     });
                 }
             }
@@ -477,7 +481,12 @@ impl Walk {
     }
 
     fn diagnose(&mut self, code: Code, path: Vec<u8>, errno: Option<Errno>) {
-        self.pending.push_back(Diagnostic { code, path, errno });
+        self.pending.push_back(Diagnostic {
+            code,
+            path,
+            errno,
+            owner: None,
+        });
     }
 
     /// The display path of `name` in the current directory.
@@ -642,7 +651,12 @@ impl Walk {
                     Errno::ACCESS | Errno::PERM => Code::PermissionDenied,
                     _ => Code::Error,
                 };
-                self.diagnose(code, self.path.clone(), Some(errno));
+                self.pending.push_back(Diagnostic {
+                    code,
+                    path: self.path.clone(),
+                    errno: Some(errno),
+                    owner: Some(stat.uid),
+                });
                 self.path.truncate(parent_path_len);
                 return;
             }

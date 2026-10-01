@@ -141,13 +141,31 @@ impl Stream {
         let field = |name: &str| sum(actions.iter().map(|a| u64_of(&a[name])).collect());
         assert_eq!(u64_of(&totals["deduped_bytes"]), field("deduped_bytes"));
         assert_eq!(u64_of(&totals["unknown_bytes"]), field("unknown_bytes"));
-        let failed = (stream.operations().iter())
-            .filter(|o| {
-                let actions = o["actions"].as_array().unwrap();
-                actions.iter().any(|a| a["outcome"] != "ok")
-            })
-            .count() as u64;
+        // A group with a non-ok action failed, unless every such action is
+        // one the run's stop left unfinished: then it was stopped.
+        let (mut failed, mut stopped) = (0, 0);
+        for op in stream.operations() {
+            let not_ok: Vec<&Value> = (op["actions"].as_array().unwrap().iter())
+                .filter(|a| a["outcome"] != "ok")
+                .collect();
+            let by_stop = |a: &&Value| a["reason"] == "interrupted" || a["reason"] == "run_stopped";
+            match not_ok.is_empty() {
+                true => {}
+                false if not_ok.iter().all(by_stop) => stopped += 1,
+                false => failed += 1,
+            }
+        }
         assert_eq!(u64_of(&totals["groups_failed"]), failed);
+        assert_eq!(u64_of(&totals["groups_stopped"]), stopped);
+        let predicted = sum(stream
+            .candidates()
+            .iter()
+            .map(|c| u64_of(&c["predicted_retired_bytes"]["bytes"]))
+            .collect());
+        assert_eq!(
+            u64_of(&totals["predicted_retired_bytes"]["bytes"]),
+            predicted
+        );
         if stream.started()["intent"] == "apply" {
             // Every candidate gets exactly one operation (the CLI reports
             // unreached groups too, even when interrupted).
@@ -550,9 +568,10 @@ fn odd_filenames_round_trip_and_are_escaped() {
 }
 
 /// An unprivileged user dedupes only files they own: other owners' copies
-/// are untouched (readable, but neither theirs nor writable), retirement is
-/// reported as unknown, and an unreadable directory makes coverage
-/// incomplete (exit 3).
+/// are untouched (readable, but neither theirs nor writable), and
+/// retirement is reported as unknown. Another user's closed directory is
+/// expected without root: coverage is `limited` (exit 0). The user's own
+/// closed directory is not: `incomplete` (exit 3).
 #[test]
 fn unprivileged_dedupes_only_own_files() {
     let fs = Btrfs::new();
@@ -578,7 +597,7 @@ fn unprivileged_dedupes_only_own_files() {
         OsStr::new("--json"),
         fs.path("u").as_os_str(),
     ]));
-    assert_eq!(out.code(), 3, "{}", out.stderr);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
     assert_eq!(stream.started()["mode"], "unprivileged");
     let caps = &stream.started()["capabilities"];
@@ -602,13 +621,13 @@ fn unprivileged_dedupes_only_own_files() {
     let finished = stream.finished();
     assert_eq!(finished["completion"], "completed");
     assert_eq!(
-        finished["coverage"]["reasons"],
-        serde_json::json!(["permission_denied"])
+        finished["coverage"],
+        serde_json::json!({"status": "limited", "reasons": ["other_owner_denied"]})
     );
     assert!(
         stream
             .reasons()
-            .contains(&("permission_denied".into(), bytes_of(&private)))
+            .contains(&("other_owner_denied".into(), bytes_of(&private)))
     );
 
     assert_eq!(physical(&fs, "u/mine1"), physical(&fs, "u/mine2"));
@@ -619,13 +638,26 @@ fn unprivileged_dedupes_only_own_files() {
     assert_eq!(after, theirs);
 
     let human = output(user_command(&[fs.path("u")]));
-    assert_eq!(human.code(), 3);
+    assert_eq!(human.code(), 0);
     let text = human.text();
     assert!(text.contains("mode        unprivileged"), "{text}");
     assert!(text.contains("plan: nothing to dedupe"), "{text}");
-    assert!(
-        text.contains("coverage incomplete: permission denied"),
-        "{text}"
+    assert!(text.contains("coverage limited"), "{text}");
+
+    // The user's own directory, closed to them: something to fix.
+    let own = fs.mkdir("u/own-closed");
+    fs.chown("u/own-closed", USER, USER);
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = output(user_command(&[
+        OsStr::new("--json"),
+        fs.path("u").as_os_str(),
+    ]));
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert_eq!(
+        stream.finished()["coverage"],
+        serde_json::json!({"status": "incomplete",
+            "reasons": ["permission_denied", "other_owner_denied"]})
     );
 }
 
@@ -888,6 +920,20 @@ fn usage_errors_and_a_held_lock() {
         assert_eq!(out.code(), 2, "{args:?}: {}", out.stderr);
         assert!(out.stdout.is_empty(), "{args:?}");
     }
+    // A missing exclusion is refused, not dropped, and the message says why.
+    let missing = fs.path("no-such-dir");
+    let out = clarified(&[
+        OsStr::new("--exclude"),
+        missing.as_os_str(),
+        fs.root().as_os_str(),
+    ]);
+    assert_eq!(out.code(), 2, "{}", out.stderr);
+    assert!(out.stdout.is_empty());
+    assert!(
+        out.stderr.contains("--exclude ") && out.stderr.contains("drop the flag"),
+        "{}",
+        out.stderr
+    );
     // More PATHs than the open file limit leaves room to walk: a clear
     // error, not a panic.
     let dirs: Vec<PathBuf> = (0..30).map(|i| fs.mkdir(&format!("d{i}"))).collect();
@@ -1061,6 +1107,10 @@ fn a_signal_during_apply_stops_verifies_and_exits_1() {
         let finished = stream.finished();
         assert_eq!(finished["completion"], "interrupted");
         assert_eq!(finished["interruption"]["signal"], number);
+        // Stopped by the signal, not failed: one partly applied, one not
+        // started.
+        assert_eq!(u64_of(&finished["totals"]["groups_failed"]), 0);
+        assert_eq!(u64_of(&finished["totals"]["groups_stopped"]), 2);
         let ops = stream.operations();
         assert_eq!(ops.len(), 2);
         // The first call (16 MiB) was done; the rest was not issued.
@@ -1201,7 +1251,7 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
         "{text}"
     );
     let verbose = clarified(&[OsStr::new("-v"), fs.root().as_os_str()]);
-    let because = format!("because of {}", fs.path("snap/two").display());
+    let because = format!("held by {}", fs.path("snap/two").display());
     assert!(verbose.text().contains(&because), "{}", verbose.text());
 }
 
@@ -1343,4 +1393,54 @@ fn every_subvolume_entered_is_reported() {
         .map(|s| u64_of(&s["id"]))
         .collect();
     assert_eq!(ids, [5, 256]);
+}
+
+/// A file written when the scan surveys it and again when the scan looks
+/// at it at its end is being written: left out as `busy`, and since
+/// rerunning wouldn't help, coverage is `limited` (exit 0). Written only
+/// once, it settled: `changed`, coverage `incomplete` (exit 3), since a
+/// rerun would include it. The test hook does the writing, at those stages.
+#[test]
+fn a_file_being_written_is_busy_not_incomplete() {
+    let fs = Btrfs::new();
+    let data = random_bytes(119, 64 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    // Same size as `twin`, so the whole-file pass surveys it.
+    fs.write("live.log", &random_bytes(120, 8 * BLOCK_USIZE));
+    fs.write("twin", &random_bytes(121, 8 * BLOCK_USIZE));
+    fs.sync();
+    let live = fs.path("live.log");
+    let run = |once: bool| {
+        let mut command = command(&[OsStr::new("--json"), fs.root().as_os_str()]);
+        command.env("CLARIFIED_TEST_WRITE_DURING_SCAN", &live);
+        if once {
+            command.env("CLARIFIED_TEST_WRITE_ONCE", "1");
+        }
+        output(command)
+    };
+    let out = run(false);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert_eq!(
+        stream.finished()["coverage"],
+        serde_json::json!({"status": "limited", "reasons": ["busy"]})
+    );
+    assert!(stream.reasons().contains(&("busy".into(), bytes_of(&live))));
+    assert_eq!(stream.candidates().len(), 1, "a and b still planned");
+
+    // Sizes equal again (the writes grew it), so it is surveyed again.
+    fs.write("live.log", &random_bytes(122, 8 * BLOCK_USIZE));
+    let out = run(true);
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert_eq!(
+        stream.finished()["coverage"],
+        serde_json::json!({"status": "incomplete", "reasons": ["changed"]})
+    );
+    assert!(
+        stream
+            .reasons()
+            .contains(&("changed".into(), bytes_of(&live)))
+    );
 }

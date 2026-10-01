@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fragmentation;
-use super::model::{ALL_PAIRS_MAX, Diagnostic, ExtentKind, FilePos, Model};
+use super::model::{ALL_PAIRS_MAX, Compat, Diagnostic, ExtentKind, FilePos, Model};
 use super::state::{FileState, Seg};
 
 /// Blocks `start..end` of the file this edge belongs to have the same content
@@ -103,48 +103,7 @@ pub(super) fn build(
     diags: &mut Vec<Diagnostic>,
 ) -> Vec<EdgeIndex> {
     let bs = model.block_size;
-    let mut equal = EdgeSets::new();
-    for (index, run) in model.equal.iter().enumerate() {
-        if let Err(problem) = check_shape(model, &run.members, run.len) {
-            diags.push(Diagnostic::EqualDropped { index, problem });
-            continue;
-        }
-        let n = run.len.div_ceil(bs);
-        let mut members: Vec<(usize, u64)> = run
-            .members
-            .iter()
-            .filter(|m| !dropped[m.file.0])
-            .map(|m| (m.file.0, m.offset / bs))
-            .collect();
-        members.sort();
-        if members.len() <= ALL_PAIRS_MAX {
-            for (i, &a) in members.iter().enumerate() {
-                for &b in &members[i + 1..] {
-                    add_both_directions(&mut equal, a, b, n);
-                }
-            }
-            continue;
-        }
-        // A star around the best hub, plus a second star around the best
-        // member sharing no allocation with it: copies of the hub's own
-        // allocation (reflinks of it) can't take the hub as a source, and
-        // this gives them one.
-        let best = |candidates: &mut dyn Iterator<Item = (usize, u64)>| {
-            candidates.max_by_key(|&m| hub_key(bs, files, keep, m, n))
-        };
-        let hub = best(&mut members.iter().copied()).expect("more than ALL_PAIRS_MAX members");
-        let hub_allocs: BTreeSet<usize> = written(files, hub, n).map(|s| s.alloc).collect();
-        let disjoint =
-            |&m: &(usize, u64)| written(files, m, n).all(|s| !hub_allocs.contains(&s.alloc));
-        let second = best(&mut members.iter().copied().filter(disjoint));
-        // (The hub-second pair is added twice; edges are merged anyway.)
-        for h in std::iter::once(hub).chain(second) {
-            for &m in members.iter().filter(|&&m| m != h) {
-                add_both_directions(&mut equal, h, m, n);
-            }
-        }
-    }
-
+    // Rejections first: stars consult them (`link_to_class`).
     let mut rejected = EdgeSets::new();
     let mut widened = BTreeSet::new();
     for (index, p) in model.rejected.iter().enumerate() {
@@ -165,6 +124,38 @@ pub(super) fn build(
         }
         let (a, b) = ((p.a.0, p.a_offset / bs), (p.b.0, p.b_offset / bs));
         add_both_directions(&mut rejected, a, b, p.len.div_ceil(bs));
+    }
+
+    let mut equal = EdgeSets::new();
+    for (index, run) in model.equal.iter().enumerate() {
+        if let Err(problem) = check_shape(model, &run.members, run.len) {
+            diags.push(Diagnostic::EqualDropped { index, problem });
+            continue;
+        }
+        let n = run.len.div_ceil(bs);
+        let mut members: Vec<(usize, u64)> = run
+            .members
+            .iter()
+            .filter(|m| !dropped[m.file.0])
+            .map(|m| (m.file.0, m.offset / bs))
+            .collect();
+        members.sort();
+        if members.len() <= ALL_PAIRS_MAX {
+            add_all_pairs(&mut equal, &members, n);
+            continue;
+        }
+        // Only members with the same compat can be each other's sources.
+        let mut by_compat: BTreeMap<Compat, Vec<(usize, u64)>> = BTreeMap::new();
+        for &m in &members {
+            by_compat.entry(files[m.0].compat).or_default().push(m);
+        }
+        for part in by_compat.values() {
+            if part.len() <= ALL_PAIRS_MAX {
+                add_all_pairs(&mut equal, part, n);
+            } else {
+                add_stars(&mut equal, &mut rejected, bs, files, keep, part, n);
+            }
+        }
     }
 
     let mut edges = vec![Vec::new(); files.len()];
@@ -231,62 +222,147 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
         .push((b.1, b.1 + n));
 }
 
-/// Larger is better; see [`hub_key`].
-type HubKey = (
-    bool,
-    u64,
-    u64,
-    usize,
-    Reverse<Vec<(u64, u64, usize, u64)>>,
-    Reverse<(usize, u64)>,
-);
+fn add_all_pairs(sets: &mut EdgeSets, members: &[(usize, u64)], n: u64) {
+    for (i, &a) in members.iter().enumerate() {
+        for &b in &members[i + 1..] {
+            add_both_directions(sets, a, b, n);
+        }
+    }
+}
 
-/// How good a star's hub member `(file, start)` of an `n`-block run is,
-/// larger is better. Other members can only take sources from the hubs, so
-/// a hub should be a usable copy that stays: first one in few enough
-/// pieces that the fragmentation bound accepts it as a source for a
-/// contiguous destination, then the most written blocks in allocations no
-/// round can retire (source-only, census-pinned), then the most written
-/// blocks (a hole or prealloc block can't be a source), then the keep rank
-/// (`build::keep_rank`) of its first written allocation, then the lowest
-/// layout (which allocation bytes each written block references). Only
-/// members with the same layout tie further, broken by lowest (file,
-/// offset).
-fn hub_key(
+/// What a member's range references: (offset in the run, blocks,
+/// allocation, allocation offset) of each written piece. Members with equal
+/// layouts reference the very same bytes ("twins", such as reflinks).
+type Layout = Vec<(u64, u64, usize, u64)>;
+
+/// Edges for a run of more than [`ALL_PAIRS_MAX`] members of one compat, in
+/// linear number. Members are grouped by layout, so twins are treated alike
+/// whatever their order. Two hub layouts are chosen: the best ([`score`]),
+/// and the one that differs from it in the most written blocks (copies of
+/// the first hub's bytes need another source), then the best. Every member
+/// takes the hubs it isn't a twin of as sources, through one representative
+/// each: twins reference the same bytes, so any of them is as good a source.
+/// Edges go one way, from the hubs, so no twin gets sources another lacks.
+fn add_stars(
+    equal: &mut EdgeSets,
+    rejected: &mut EdgeSets,
     bs: u64,
     files: &[FileState],
     keep: &[(bool, usize)],
-    (f, start): (usize, u64),
+    members: &[(usize, u64)],
     n: u64,
-) -> HubKey {
-    let end = start + n;
-    let (mut pieces, mut pinned, mut data, mut rank) = (0, 0, 0, None);
-    let mut layout = Vec::new();
-    for s in written(files, (f, start), n) {
-        let from = s.start.max(start);
-        let blocks = s.end().min(end) - from;
-        layout.push((
-            from - start,
-            blocks,
-            s.alloc,
-            s.alloc_off + (from - s.start),
-        ));
-        pieces += 1;
-        data += blocks;
-        if keep[s.alloc].0 {
-            pinned += blocks;
-        }
-        rank.get_or_insert(keep[s.alloc].1);
+) {
+    let mut classes: BTreeMap<Layout, Vec<(usize, u64)>> = BTreeMap::new();
+    for &m in members {
+        classes.entry(layout(files, m, n)).or_default().push(m);
     }
-    let usable = fragmentation::acceptable(bs, n, 1, pieces);
-    (
-        usable,
-        pinned,
-        data,
-        rank.unwrap_or(0),
-        Reverse(layout),
-        Reverse((f, start)),
-    )
+    let score = |l: &Layout| score(bs, keep, l, n);
+    let first = classes.keys().max_by_key(|l| score(l)).expect("members");
+    let second = (classes.keys())
+        .filter(|l| *l != first)
+        .map(|l| (differing_blocks(l, first), l))
+        .filter(|&(differ, _)| differ > 0)
+        .max_by_key(|&(differ, l)| (differ, score(l)))
+        .map(|(_, l)| l);
+    for hub in std::iter::once(first).chain(second) {
+        let twins = &classes[hub];
+        for (l, ms) in &classes {
+            if l != hub {
+                for &m in ms {
+                    link_to_class(equal, rejected, m, twins, n);
+                }
+            }
+        }
+    }
+}
+
+/// Makes `m` take sources from the class `twins` through its first member,
+/// carrying over rejections between `m` and any twin: a twin references the
+/// same bytes, so content found different from one is different from all.
+fn link_to_class(
+    equal: &mut EdgeSets,
+    rejected: &mut EdgeSets,
+    m: (usize, u64),
+    twins: &[(usize, u64)],
+    n: u64,
+) {
+    let rep = twins[0];
+    let delta = |t: (usize, u64)| i128::from(t.1) - i128::from(m.1);
+    equal
+        .entry((m.0, rep.0, delta(rep)))
+        .or_default()
+        .push((m.1, m.1 + n));
+    // `m`'s rejections against twins: few, found by `m`'s file.
+    let range = (m.0, 0, i128::MIN)..=(m.0, usize::MAX, i128::MAX);
+    let holes: Vec<(u64, u64)> = (rejected.range(range))
+        .filter(|&(&(_, src, d), _)| {
+            twins
+                .binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))
+                .is_ok()
+        })
+        .flat_map(|(_, windows)| windows.iter().copied())
+        .collect();
+    rejected
+        .entry((m.0, rep.0, delta(rep)))
+        .or_default()
+        .extend(holes);
+}
+
+fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
+    let end = start + n;
+    (written(files, (f, start), n))
+        .map(|s| {
+            let from = s.start.max(start);
+            let blocks = s.end().min(end) - from;
+            (
+                from - start,
+                blocks,
+                s.alloc,
+                s.alloc_off + (from - s.start),
+            )
+        })
+        .collect()
+}
+
+/// How good a hub a layout of an `n`-block run is, larger is better: first
+/// few enough pieces that the fragmentation bound accepts it as a source for
+/// a contiguous destination, then the most written blocks in allocations no
+/// round can retire (source-only, census-pinned), then the most written
+/// blocks (a hole or prealloc block can't be a source), then the keep rank
+/// (`build::keep_rank`) of its first written allocation, then the lowest
+/// layout. Distinct layouts never tie.
+fn score(
+    bs: u64,
+    keep: &[(bool, usize)],
+    l: &Layout,
+    n: u64,
+) -> (bool, u64, u64, usize, Reverse<Layout>) {
+    let usable = fragmentation::acceptable(bs, n, 1, l.len());
+    let pinned = (l.iter()).filter(|p| keep[p.2].0).map(|p| p.1).sum();
+    let data = l.iter().map(|p| p.1).sum();
+    let rank = l.first().map_or(0, |p| keep[p.2].1);
+    (usable, pinned, data, rank, Reverse(l.clone()))
+}
+
+/// Blocks written in both layouts that reference different bytes.
+fn differing_blocks(a: &Layout, b: &Layout) -> u64 {
+    let mut total = 0;
+    let mut j = 0;
+    for &(start, len, alloc, off) in b {
+        let end = start + len;
+        while j < a.len() && a[j].0 + a[j].1 <= start {
+            j += 1;
+        }
+        for &(a_start, a_len, a_alloc, a_off) in a[j..].iter().take_while(|p| p.0 < end) {
+            let overlap = end.min(a_start + a_len) - start.max(a_start);
+            // The same bytes iff the same allocation at the same alignment.
+            let shift = |s: u64, o: u64| i128::from(o) - i128::from(s);
+            if a_alloc != alloc || shift(a_start, a_off) != shift(start, off) {
+                total += overlap;
+            }
+        }
+    }
+    total
 }
 
 /// The written-data segments over blocks `start..start + n` of file `f`.

@@ -2,7 +2,7 @@ use super::ReasonCode;
 
 /// Round using integers even at u64::MAX. A rounding carry promotes the unit
 /// (1048575 bytes is 1 MiB, not 1024 KiB); insignificant .0 is omitted.
-pub(super) fn bytes(value: u64) -> String {
+pub fn bytes(value: u64) -> String {
     format_bytes(value, false)
 }
 
@@ -83,6 +83,8 @@ pub(super) fn reason(code: ReasonCode) -> String {
         NotImplemented => "not implemented in this version",
         NotAttempted => "nothing remapped",
         Nocow => "NOCOW",
+        Busy => "files being written were left out",
+        OtherOwnerDenied => "other users' entries closed to you (expected without root)",
         SourceOnly => "also referenced by source-only files",
         Preallocated => "also referenced as preallocated space",
         ReferencedElsewhere => "also referenced outside the candidates",
@@ -118,6 +120,12 @@ pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
         MountPoint => count(n, "mount point", "mount points"),
         Excluded => count(n, "excluded path", "excluded paths"),
         Vanished => count(n, "vanished path", "vanished paths"),
+        Busy => count(n, "file being written", "files being written"),
+        OtherOwnerDenied => count(
+            n,
+            "entry closed to you (another user's)",
+            "entries closed to you (other users')",
+        ),
         PendingDeletion => count(n, "deleted subvolume", "deleted subvolumes"),
         UnreachedSubvolume => count(n, "unreached subvolume", "unreached subvolumes"),
         _ => format!("{} ({})", count(n, "entry", "entries"), reason(code)),

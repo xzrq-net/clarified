@@ -43,6 +43,15 @@ pub struct Human<O, E> {
     uncertain_reasons: BTreeSet<ReasonCode>,
     skips: BTreeMap<ReasonCode, u64>,
     unretired: BTreeMap<(Section, ReasonCode, Option<ReasonCode>), UnretiredSummary>,
+    /// Every (destination, source) pair of files the plan touches.
+    file_pairs: BTreeSet<(String, String)>,
+    /// Source-only subvolumes not yet shown (unless verbose, they are
+    /// summarized when the scan is done): (id, location, why).
+    source_only: Vec<(u64, String, String)>,
+    /// Groups the run stopped before finishing, and how many of those had
+    /// remapped part of their data.
+    stopped_groups: u64,
+    partly_applied: u64,
 }
 
 /// Unretired records of one section and reason; the records themselves
@@ -102,6 +111,10 @@ impl<O: Write, E: Write> Human<O, E> {
             uncertain_reasons: BTreeSet::new(),
             skips: BTreeMap::new(),
             unretired: BTreeMap::new(),
+            file_pairs: BTreeSet::new(),
+            source_only: Vec::new(),
+            stopped_groups: 0,
+            partly_applied: 0,
         }
     }
 
@@ -151,22 +164,27 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             Event::Subvolume(subvolume) => {
                 self.clear_progress()?;
-                write!(
-                    self.stdout,
-                    "subvolume   {:<6} {}",
-                    subvolume.id, subvolume.location
-                )?;
-                if let Access::SourceOnly { reasons: codes } = &subvolume.access {
-                    let why = (codes.iter())
-                        .map(|&code| match code {
-                            ReasonCode::ReadonlySubvolume => "read-only".to_owned(),
-                            code => reason(code),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    write!(self.stdout, "  {why}: source only")?;
+                match &subvolume.access {
+                    Access::SourceAndDestination => writeln!(
+                        self.stdout,
+                        "subvolume   {:<6} {}",
+                        subvolume.id, subvolume.location
+                    )?,
+                    Access::SourceOnly { reasons: codes } => {
+                        let why = (codes.iter())
+                            .map(|&code| match code {
+                                ReasonCode::ReadonlySubvolume => "read-only".to_owned(),
+                                code => reason(code),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let entry = (subvolume.id, subvolume.location.to_string(), why);
+                        self.source_only.push(entry);
+                        if self.options.verbose {
+                            self.flush_source_only()?;
+                        }
+                    }
                 }
-                writeln!(self.stdout)?;
             }
             Event::Unretired(unretired) => {
                 let section = Section::of(unretired.equality);
@@ -183,6 +201,13 @@ impl<O: Write, E: Write> Human<O, E> {
             Event::Candidate(candidate) => {
                 self.predictions
                     .insert(candidate.group_id, candidate.predicted_retired_bytes.bytes);
+                for a in &candidate.actions {
+                    let pair = (
+                        a.destination.file.location.to_string(),
+                        a.source.file.location.to_string(),
+                    );
+                    self.file_pairs.insert(pair);
+                }
                 // With partial matching, a group within one pair of files
                 // is listed under the pair; others stay groups.
                 let key = |a: &Action| {
@@ -305,11 +330,41 @@ impl<O: Write, E: Write> Human<O, E> {
         });
     }
 
+    /// Shows the source-only subvolumes held back: each if verbose or if
+    /// there are at most three, else one summary line.
+    fn flush_source_only(&mut self) -> io::Result<()> {
+        let held = std::mem::take(&mut self.source_only);
+        if self.options.verbose || held.len() <= 3 {
+            for (id, location, why) in &held {
+                writeln!(
+                    self.stdout,
+                    "subvolume   {id:<6} {location}  {why}: source only"
+                )?;
+            }
+            return Ok(());
+        }
+        let mut by_why: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (_, location, why) in &held {
+            by_why.entry(why).or_default().push(location);
+        }
+        for (why, locations) in by_why {
+            writeln!(
+                self.stdout,
+                "subvolumes  {} {why}, source only: {} … {} (-v lists them)",
+                locations.len(),
+                locations[0],
+                locations[locations.len() - 1]
+            )?;
+        }
+        Ok(())
+    }
+
     fn plan(&mut self) -> io::Result<()> {
         if self.plan_shown {
             return Ok(());
         }
         self.clear_progress()?;
+        self.flush_source_only()?;
         writeln!(self.stdout)?;
         if let Some(progress) = &self.last_progress
             && (progress.files_scanned != 0
@@ -337,7 +392,11 @@ impl<O: Write, E: Write> Human<O, E> {
         if self.session.group_count == 0 {
             writeln!(self.stdout, "plan: nothing to dedupe")?;
         } else {
-            let groups = count(self.session.group_count, "group", "groups");
+            let mut groups = count(self.session.group_count, "group", "groups");
+            let pairs = self.file_pairs.len() as u64;
+            if pairs != self.session.group_count {
+                groups = format!("{} in {groups}", count(pairs, "file pair", "file pairs"));
+            }
             let data = bytes(self.session.candidate_bytes);
             if self.mode == Mode::Root {
                 writeln!(
@@ -461,19 +520,44 @@ impl<O: Write, E: Write> Human<O, E> {
                     }
                 )?,
             }
+            // One line per set of files and blocker, however many
+            // allocations (a compressed file has one per 128 KiB).
+            // Keyed by every file, shown by the first four.
+            type Set = (Vec<Vec<u8>>, Option<Vec<u8>>);
+            let mut sets: BTreeMap<Set, (String, Option<String>, u64, u64)> = BTreeMap::new();
             for record in &summary.records {
-                let mut files: Vec<String> = (record.files.iter().take(4))
-                    .map(|f| f.location.to_string())
-                    .collect();
-                if record.files.len() > 4 {
-                    files.push(format!("… {} more", record.files.len() - 4));
-                }
-                write!(self.stdout, "    {}", files.join(", "))?;
+                let key = (
+                    record.files.iter().map(|f| f.location.0.clone()).collect(),
+                    record.blocker.as_ref().map(|b| b.location.0.clone()),
+                );
+                let entry = sets.entry(key).or_insert_with(|| {
+                    let mut files: Vec<String> = (record.files.iter().take(4))
+                        .map(|f| f.location.to_string())
+                        .collect();
+                    if record.files.len() > 4 {
+                        files.push(format!("… {} more", record.files.len() - 4));
+                    }
+                    let blocker = record.blocker.as_ref().map(|b| b.location.to_string());
+                    (files.join(", "), blocker, 0, 0)
+                });
+                entry.2 += 1;
+                entry.3 = entry.3.saturating_add(record.bytes.bytes);
+            }
+            for (files, blocker, records, total) in sets.into_values() {
+                write!(self.stdout, "    {files}")?;
                 if section != Section::NotCompared {
-                    write!(self.stdout, "  {}", bytes(record.bytes.bytes))?;
+                    write!(self.stdout, "  {}", bytes(total))?;
+                    if records > 1 && !matches!(code, ReasonCode::NoDestination) {
+                        let what = if self.mode == Mode::Root {
+                            count(records, "allocation", "allocations")
+                        } else {
+                            count(records, "file's data", "files' data")
+                        };
+                        write!(self.stdout, " in {what}")?;
+                    }
                 }
-                if let Some(blocker) = &record.blocker {
-                    write!(self.stdout, ", because of {}", blocker.location)?;
+                if let Some(blocker) = blocker {
+                    write!(self.stdout, ", held by {blocker}")?;
                 }
                 writeln!(self.stdout)?;
             }
@@ -488,6 +572,24 @@ impl<O: Write, E: Write> Human<O, E> {
             .remove(&operation.group_id)
             .expect("validated group");
         self.operations += 1;
+        match operation.outcome() {
+            GroupOutcome::Stopped => {
+                self.stopped_groups += 1;
+                let remapped = (operation.actions.iter())
+                    .any(|a| a.deduped_bytes != 0 || a.unknown_bytes != 0);
+                self.partly_applied += u64::from(remapped);
+            }
+            GroupOutcome::Failed => {
+                for action in &operation.actions {
+                    if let Some(reason) = action.reason
+                        && action.outcome != Outcome::Ok
+                    {
+                        self.failed_reasons.insert(reason);
+                    }
+                }
+            }
+            GroupOutcome::Ok => {}
+        }
         let all_ok = operation
             .actions
             .iter()
@@ -507,13 +609,10 @@ impl<O: Write, E: Write> Human<O, E> {
             }
         }
         for action in &operation.actions {
-            if let Some(reason) = action.reason {
-                if action.outcome != Outcome::Ok {
-                    self.failed_reasons.insert(reason);
-                }
-                if action.unknown_bytes != 0 {
-                    self.uncertain_reasons.insert(reason);
-                }
+            if let Some(reason) = action.reason
+                && action.unknown_bytes != 0
+            {
+                self.uncertain_reasons.insert(reason);
             }
         }
     }
@@ -575,6 +674,17 @@ impl<O: Write, E: Write> Human<O, E> {
                     count(finish.totals.groups_failed, "group", "groups"),
                     reasons(&self.failed_reasons)
                 )?;
+            }
+            if self.stopped_groups != 0 {
+                write!(
+                    self.stdout,
+                    "unfinished: {}, the run stopped first",
+                    count(self.stopped_groups, "group", "groups")
+                )?;
+                if self.partly_applied != 0 {
+                    write!(self.stdout, " ({} partly applied)", self.partly_applied)?;
+                }
+                writeln!(self.stdout)?;
             }
             let unreported = self.session.group_count - self.operations;
             if unreported != 0 {
@@ -643,7 +753,7 @@ impl<O: Write, E: Write> Human<O, E> {
             match completeness {
                 Completeness::Complete => {}
                 Completeness::Limited { reasons: codes } => {
-                    writeln!(self.stdout, "{label} limited by policy: {}", reasons(codes))?
+                    writeln!(self.stdout, "{label} limited: {}", reasons(codes))?
                 }
                 Completeness::Incomplete { reasons: codes } => {
                     writeln!(self.stdout, "{label} incomplete: {}", reasons(codes))?
@@ -711,40 +821,50 @@ impl<O: Write, E: Write> Human<O, E> {
                 "matching    equal ranges of {} or more, at any offset",
                 bytes(start.policies.min_size)
             )?;
+            // The policy's name versions the algorithm: for JSON, not here.
             if let Sampling::Enabled {
-                policy,
                 modulus,
                 pin,
+                memory_budget,
                 ..
             } = &start.sampling
             {
-                let policy = escape_text(policy);
                 if *modulus == 1 {
-                    writeln!(self.stdout, "sampling    every block indexed ({policy})")?;
+                    writeln!(self.stdout, "sampling    every block indexed")?;
                 } else {
                     let blocks = start.policies.min_size / start.filesystem.block_size.max(1);
                     writeln!(
                         self.stdout,
-                        "sampling    1 in {modulus} blocks indexed ({policy}): a {} match of \
-                         distinct blocks is found with {} probability",
+                        "sampling    1 in {modulus} blocks indexed: a {} match of distinct \
+                         blocks is found with {} probability",
                         bytes(start.policies.min_size),
                         hit_probability(*modulus, blocks)
                     )?;
                 }
-                writeln!(
-                    self.stdout,
-                    "            {}",
-                    match pin {
-                        Pin::Cached => {
-                            "pinned for this filesystem in the cache; delete the cache file \
-                             to choose again"
-                        }
-                        Pin::New =>
-                            "chosen for this machine's memory; pinned when the cache is saved",
-                        Pin::None =>
-                            "chosen for this run only (no cache): later runs may choose again",
+                let budget = format!(
+                    "this run's {} memory budget ({})",
+                    bytes(memory_budget.bytes),
+                    match memory_budget.source {
+                        BudgetSource::Ram => "a quarter of physical memory",
+                        BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
+                        BudgetSource::Bound => "its fixed bound",
                     }
-                )?;
+                );
+                match pin {
+                    Pin::Cached => writeln!(
+                        self.stdout,
+                        "            pinned for this filesystem in the cache; delete the cache \
+                         file to choose again"
+                    )?,
+                    Pin::New => writeln!(
+                        self.stdout,
+                        "            chosen to fit {budget}; pinned when the cache is saved"
+                    )?,
+                    Pin::None => writeln!(
+                        self.stdout,
+                        "            chosen to fit {budget}, for this run only (no cache)"
+                    )?,
+                }
             }
         }
         match start.scope.kind {
@@ -889,8 +1009,8 @@ impl Pair {
             writeln!(
                 out,
                 "      {} ← {}",
-                span(start, end),
-                span(from(start), from(end))
+                span(start, end, verbose),
+                span(from(start), from(end), verbose)
             )?;
         }
         if ranges.len() > shown {
@@ -904,14 +1024,37 @@ impl Pair {
     }
 }
 
-/// `start–end` in IEC units, or exactly in bytes where rounding would make
-/// the two look the same.
-fn span(start: u64, end: u64) -> String {
-    let (a, b) = (bytes(start), bytes(end));
-    if a == b {
-        format!("{start}–{end} B")
-    } else {
-        format!("{a}–{b}")
+/// `start–end` in one IEC unit: the largest in which the two ends still
+/// differ at one decimal (bytes if none), or exactly in bytes if
+/// `verbose`.
+fn span(start: u64, end: u64, verbose: bool) -> String {
+    if verbose {
+        return format!("{start}–{end}");
+    }
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    // Tenths of `unit`, rounded to nearest, in integers.
+    let tenths = |value: u64, unit: u128| (u128::from(value) * 10 + unit / 2) / unit;
+    let show = |t: u128| {
+        if t.is_multiple_of(10) {
+            format!("{}", t / 10)
+        } else {
+            format!("{}.{}", t / 10, t % 10)
+        }
+    };
+    let mut index = 0;
+    while index + 1 < UNITS.len() && u128::from(end) >= 1024u128.pow(index as u32 + 1) {
+        index += 1;
+    }
+    loop {
+        let unit = 1024u128.pow(index as u32);
+        let (a, b) = (tenths(start, unit), tenths(end, unit));
+        if index == 0 {
+            return format!("{start}–{end} B");
+        }
+        if a != b {
+            return format!("{}–{} {}", show(a), show(b), UNITS[index]);
+        }
+        index -= 1;
     }
 }
 

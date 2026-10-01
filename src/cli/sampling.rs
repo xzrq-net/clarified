@@ -1,13 +1,15 @@
 //! The extent matcher's sampling policy for a run (docs/design.md
 //! "Nominate": Policy). The first run that samples a filesystem chooses the
 //! modulus M from a memory budget and the filesystem's used space, and the
-//! cache pins it: later runs keep it, whatever memory they have then, so
-//! that the sample (and so the plan, P5) doesn't drift. Each run sizes the
-//! index from its own budget; if that can't hold the pinned policy, the
-//! run reports incomplete coverage rather than choosing again.
+//! cache pins it: later runs keep it, so that the sample (and so the plan,
+//! P5) doesn't drift. A run whose budget can no longer hold the pinned M
+//! (a cgroup limit lowered, say) re-pins the coarser M its budget fits,
+//! with a notice; convergence then restarts once. A larger budget never
+//! refines a pinned M.
 
 use std::os::fd::BorrowedFd;
 
+use clarified::events::{BudgetSource, MemoryBudget};
 use clarified::extent::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
 
 /// The memory budget is this fraction of the memory the process may use
@@ -25,54 +27,78 @@ pub struct Sampling {
     pub max_entries: usize,
     /// The policy came from the cache (else it was chosen now).
     pub pinned: bool,
+    /// The cache pinned this finer modulus, which the budget no longer
+    /// holds: `policy` replaces it.
+    pub repinned_from: Option<u64>,
+    pub budget: MemoryBudget,
 }
 
 /// The policy `pinned` in the cache, else one chosen for the filesystem of
-/// `fs_fd` (sector size `sector`) from this machine's memory. `Err` (a
+/// `fs_fd` (sector size `sector`) from the memory budget; a pinned one is
+/// replaced by a coarser one if the budget no longer holds it. `Err` (a
 /// message) if the budget can't hold an index at all.
 pub fn choose(
     pinned: Option<SamplingPolicy>,
     fs_fd: BorrowedFd<'_>,
     sector: u32,
 ) -> Result<Sampling, String> {
-    let budget = usize::try_from(budget()).unwrap_or(usize::MAX);
-    if let Some(policy) = pinned {
-        let max_entries = budget / BYTES_PER_ENTRY;
-        if max_entries < 2 {
-            return Err(format!("a {budget}-byte memory budget holds no index"));
-        }
-        return Ok(Sampling {
-            policy,
-            max_entries,
-            pinned: true,
-        });
-    }
+    let budget = budget();
+    let bytes = usize::try_from(budget.bytes).unwrap_or(usize::MAX);
     // Size the sample for every block in use on the filesystem, not just
     // this run's scope: the policy is pinned for the filesystem, and a
     // later run may cover all of it.
     let used = sys_used_bytes(fs_fd).unwrap_or(0);
     let blocks = (used / u64::from(sector)).max(1);
-    let chosen = IndexBudget::new(blocks, budget).map_err(|e| e.to_string())?;
-    Ok(Sampling {
-        policy: chosen.policy,
-        max_entries: chosen.max_entries,
+    let fits = IndexBudget::new(blocks, bytes).map_err(|e| e.to_string())?;
+    let chosen = |repinned_from| Sampling {
+        policy: fits.policy,
+        max_entries: fits.max_entries,
         pinned: false,
+        repinned_from,
+        budget,
+    };
+    Ok(match pinned {
+        None => chosen(None),
+        Some(policy) if policy.modulus() < fits.policy.modulus() => chosen(Some(policy.modulus())),
+        Some(policy) => Sampling {
+            policy,
+            max_entries: bytes / BYTES_PER_ENTRY,
+            pinned: true,
+            repinned_from: None,
+            budget,
+        },
     })
 }
 
 /// Bytes the index may use: a quarter of the memory the process may use,
 /// within bounds.
-fn budget() -> u64 {
+fn budget() -> MemoryBudget {
     #[cfg(feature = "vm-tests")]
     if let Some(bytes) = std::env::var_os("CLARIFIED_TEST_INDEX_BYTES") {
-        return bytes
+        let bytes = bytes
             .to_str()
             .and_then(|b| b.parse().ok())
             .expect("a byte count");
+        return MemoryBudget {
+            bytes,
+            source: BudgetSource::Cgroup,
+        };
     }
     let total = mem_total().unwrap_or(0);
-    let usable = cgroup_limit().map_or(total, |limit| limit.min(total));
-    (usable / BUDGET_DIVISOR).clamp(MIN_BUDGET, MAX_BUDGET)
+    let (usable, source) = match cgroup_limit() {
+        Some(limit) if limit < total => (limit, BudgetSource::Cgroup),
+        _ => (total, BudgetSource::Ram),
+    };
+    let quarter = usable / BUDGET_DIVISOR;
+    let bytes = quarter.clamp(MIN_BUDGET, MAX_BUDGET);
+    MemoryBudget {
+        bytes,
+        source: if bytes == quarter {
+            source
+        } else {
+            BudgetSource::Bound
+        },
+    }
 }
 
 /// Physical memory, in bytes (`sysinfo(2)`: no file to open).

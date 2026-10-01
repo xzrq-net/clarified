@@ -105,9 +105,16 @@ fn run(files: &[FileInfo], memory: &mut Memory, opts: Options) -> (Vec<Candidate
     assert!(c.seed_pairs <= 3 * c.indexed_occurrences);
     assert!(c.neighbor_lookups <= c.neighbor_lookup_limit);
     assert!(c.neighbor_lookup_limit <= 24 * c.written_blocks);
+    assert!(c.bridge_lookups <= c.neighbor_lookups);
+    assert!(c.bridge_segments <= 4 * c.indexed_occurrences);
+    assert_eq!(
+        coverage.bridge_stops.len() as u128,
+        c.bridge_gap_stops + c.bridge_budget_stops + c.bridge_file_stops + c.bridge_capacity_stops
+    );
     assert!(c.output_member_bytes <= c.neighbor_lookups * u128::from(opts.block_size));
     for f in &coverage.files {
         assert!(f.lookups <= f.lookup_limit);
+        assert!(f.bridge_segments <= f.bridge_limit);
     }
     (runs, coverage)
 }
@@ -192,8 +199,61 @@ fn maximal_witnesses(files: &[FileInfo], memory: &Memory, opts: Options) {
     let mut coverage = Coverage::new(files, opts);
     let index = index::build(files.to_vec(), opts, &mut memory, &mut coverage).unwrap();
     let witnesses = search::search(&index, opts, &mut memory, &mut coverage).unwrap();
-    let expected = oracle(files, &memory, opts.min_size);
-    assert!(witnesses.iter().all(|pair| expected.contains(pair)));
+    let expected = oracle(files, &memory, 1);
+    let anchors = oracle(files, &memory, opts.min_size);
+    for pair in witnesses {
+        assert!(
+            expected.contains(&pair),
+            "nonmaximal/unequal witness {pair:?}"
+        );
+        assert!(
+            pair.len >= opts.min_size
+                || anchors
+                    .iter()
+                    .any(|anchor| anchored_path(files, &memory, opts, anchor, &pair)),
+            "short witness without a reachable long anchor: {pair:?}"
+        );
+    }
+}
+
+// Independent bridge oracle: a short maximal run needs a long maximal run
+// at exactly the same alignment, with no unwritten/length barrier or gap of
+// more than G written mismatches anywhere on the connecting interval.
+fn anchored_path(files: &[FileInfo], memory: &Memory, opts: Options, a: &Pair, b: &Pair) -> bool {
+    let delta = i128::from(a.b.offset) - i128::from(a.a.offset);
+    if a.a.file != b.a.file
+        || a.b.file != b.b.file
+        || delta != i128::from(b.b.offset) - i128::from(b.a.offset)
+    {
+        return false;
+    }
+    let fa = files.iter().find(|f| f.id == a.a.file).unwrap();
+    let fb = files.iter().find(|f| f.id == a.b.file).unwrap();
+    let lo = a.a.offset.min(b.a.offset) / BLOCK;
+    let hi = (a.a.offset + a.len).max(b.a.offset + b.len).div_ceil(BLOCK);
+    let mut gap = 0;
+    for ai in lo..hi {
+        let bi = (i128::from(ai) + delta / i128::from(BLOCK)) as usize;
+        let (ah, bh) = (
+            memory.hashes[&fa.id][ai as usize],
+            memory.hashes[&fb.id][bi],
+        );
+        if ah == BlockHash::Unwritten
+            || bh == BlockHash::Unwritten
+            || (fa.size - ai * BLOCK).min(BLOCK) != (fb.size - bi as u64 * BLOCK).min(BLOCK)
+        {
+            return false;
+        }
+        if ah == bh {
+            gap = 0;
+        } else {
+            gap += 1;
+        }
+        if gap > opts.min_size.div_ceil(BLOCK) {
+            return false;
+        }
+    }
+    true
 }
 fn digest(memory: &Memory, member: FilePos, len: u64) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -305,6 +365,48 @@ fn planner_completeness(
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+    #[test]
+    fn anchored_scattered_edits_match_block_minimum_planner_retirement(
+        edits in prop::collection::vec(any::<bool>(),24..80),
+        minimum in 2usize..12,
+        shift_a in 0usize..4, shift_b in 0usize..4,
+    ) {
+        let middle=edits.len()/2;
+        let a:Vec<_>=(0..edits.len()).map(|i|data(2+i as u32)).collect();
+        let mut b=a.clone();
+        for (i,&edit) in edits.iter().enumerate() {
+            if edit && i%2==1 && !(middle..middle+minimum).contains(&i) {
+                b[i]=data(1000+i as u32);
+            }
+        }
+        let mut memory=Memory::default();
+        let mut files=Vec::new();
+        for (id,shift,blocks) in [(FileId(1),shift_a,a),(FileId(4),shift_b,b)] {
+            let mut hashes=vec![BlockHash::Unwritten;shift];
+            hashes.extend(blocks);
+            files.push(FileInfo {id,size:hashes.len() as u64*BLOCK,compat:COMPAT});
+            memory.hashes.insert(id,hashes);
+        }
+        let opts=options(1,minimum as u64*BLOCK);
+        let (runs,cov)=run(&files,&mut memory.clone(),opts);
+        maximal_witnesses(&files,&memory,opts);
+        sound(&files,&memory,&runs);
+        let planned=|runs:Vec<Candidate>| {
+            let mut m=model(&files,&memory);
+            for run in runs {
+                m.equal.push(confirm(run,|p,len|Ok::<_,()>(digest(&memory,p,len)))
+                    .unwrap().unwrap().into_equal_run());
+            }
+            retirement(&m)
+        };
+        let (block_runs,_)=run(&files,&mut memory.clone(),options(1,BLOCK));
+        prop_assert_eq!(planned(runs),planned(block_runs));
+        prop_assert_eq!(cov.counts.bridge_budget_stops,0);
+        prop_assert_eq!(cov.counts.bridge_capacity_stops,0);
+        prop_assert_eq!(cov.counts.divergent_buckets,0);
+        prop_assert_eq!(cov.counts.retirement_loss_bound_blocks,0);
+        prop_assert!(!cov.incomplete());
+    }
     #[test]
     fn translated_nested_prefixes_match_all_pairs_retirement_exactly(
         shapes in prop::collection::vec((0usize..4,1usize..10),2..7),
@@ -506,7 +608,7 @@ fn budget_policy_is_versioned_and_roundtrips() {
     assert_eq!(budget.max_entries, 200);
     assert_eq!(budget.policy.modulus(), 16);
     let encoded = serde_json::to_string(&budget.policy).unwrap();
-    assert_eq!(encoded, r#"{"version":5,"modulus":16}"#);
+    assert_eq!(encoded, r#"{"version":6,"modulus":16}"#);
     assert_eq!(
         serde_json::from_str::<SamplingPolicy>(&encoded).unwrap(),
         budget.policy
@@ -516,8 +618,9 @@ fn budget_policy_is_versioned_and_roundtrips() {
         r#"{"version":2,"modulus":16}"#,
         r#"{"version":3,"modulus":16}"#,
         r#"{"version":4,"modulus":16}"#,
-        r#"{"version":5,"modulus":3}"#,
-        r#"{"version":5,"modulus":0}"#,
+        r#"{"version":5,"modulus":16}"#,
+        r#"{"version":6,"modulus":3}"#,
+        r#"{"version":6,"modulus":0}"#,
     ] {
         assert!(serde_json::from_str::<SamplingPolicy>(encoded).is_err());
     }

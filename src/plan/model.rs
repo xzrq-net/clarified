@@ -146,14 +146,15 @@ pub struct FilePos {
 /// Offsets are block aligned. `len` is nonzero and block aligned, except that
 /// a run in which every member ends at its file's EOF may have any length.
 /// Every range lies within EOF. Members are distinct; ranges of one file may
-/// overlap. Every two members are planned as equal, except that a run of
-/// more than [`ALL_PAIRS_MAX`] members is planned as two stars, so the
-/// planner's work stays linear in the run's size. Their hubs are the member
-/// most likely to stay (usable as a source, holding data no round can
-/// retire, then the most written data, then the most efficient allocation)
-/// and the best member sharing no allocation with it, so that copies of the
-/// first hub's allocation have a source too. Both choices are independent
-/// of member and file order.
+/// overlap. Every two members are planned as equal, except that a run with
+/// more than [`ALL_PAIRS_MAX`] members of one compat is planned as stars, so
+/// the planner's work stays linear in the run's size. Members referencing the
+/// same bytes (reflinks) are treated as one. The hubs are the copy most
+/// likely to stay (usable as a source, holding data no round can retire,
+/// then the most written data, then the most efficient allocation) and the
+/// copy differing from it in the most blocks, which serves copies of the
+/// first hub's own bytes. Every member takes both hubs as sources. The
+/// choices depend on the layouts only, not on member or file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqualRun {
     pub members: Vec<FilePos>,

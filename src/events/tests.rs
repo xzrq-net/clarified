@@ -145,7 +145,12 @@ fn finished() -> RunFinished {
             retired_bytes: ObservedBytes::Known { bytes: 65_536 },
             unknown_bytes: 0,
             pending_retired_bytes: 0,
+            predicted_retired_bytes: Estimate {
+                bytes: 65_536,
+                basis: ByteBasis::Allocation,
+            },
             groups_failed: 0,
+            groups_stopped: 0,
         },
         reason_counts: BTreeMap::from([(ReasonCode::Symlink, 1)]),
         interruption: None,
@@ -194,9 +199,32 @@ fn example() -> Vec<Event> {
     ]
 }
 
+/// `events` with `run_finished.totals.predicted_retired_bytes` derived
+/// from the candidates and mode, as a producer must: tests about other
+/// totals needn't restate it. (Its own checks build streams directly.)
+fn predicted(events: &[Event]) -> Vec<Event> {
+    let mut events = events.to_vec();
+    let mut basis = ByteBasis::Allocation;
+    let mut bytes = 0;
+    for event in &mut events {
+        match event {
+            Event::RunStarted(start) if start.mode == Mode::Unprivileged => {
+                basis = ByteBasis::Logical
+            }
+            Event::Candidate(c) => bytes += c.predicted_retired_bytes.bytes,
+            Event::RunFinished(finish) => {
+                finish.totals.predicted_retired_bytes = Estimate { bytes, basis }
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
 fn json_output(events: &[Event]) -> String {
+    let events = predicted(events);
     let mut renderer = Jsonl::new(Vec::new());
-    for event in events {
+    for event in &events {
         renderer.emit(event).unwrap();
     }
     String::from_utf8(renderer.into_inner()).unwrap()
@@ -213,8 +241,9 @@ fn human_output(events: &[Event], verbose: bool) -> (String, String) {
 }
 
 fn human_with_options(events: &[Event], options: HumanOptions) -> (String, String) {
+    let events = predicted(events);
     let mut renderer = Human::new(Vec::new(), Vec::new(), options);
-    for event in events {
+    for event in &events {
         renderer.emit(event).unwrap();
     }
     let (out, err) = renderer.into_inner();
@@ -426,6 +455,10 @@ fn partial(start: &mut RunStarted) {
         bucket_limit: 4096,
         per_file_limit: 8,
         index_entries: 1 << 20,
+        memory_budget: MemoryBudget {
+            bytes: 512 << 20,
+            source: BudgetSource::Ram,
+        },
         pinned: false,
         pin: Pin::New,
     };
@@ -511,16 +544,17 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     assert!(
         out.contains(
             "matching    equal ranges of 128 KiB or more, at any offset\n\
-             sampling    every block indexed (extent-v5)\n\
-             \x20           chosen for this machine's memory; pinned when the cache is saved\n"
+             sampling    every block indexed\n\
+             \x20           chosen to fit this run's 512 MiB memory budget (a quarter of \
+             physical memory); pinned when the cache is saved\n"
         ),
         "{out}"
     );
     assert!(
-        out.contains("plan: 4 groups would retire an estimated 193 MiB"),
+        out.contains("plan: 2 file pairs in 4 groups would retire an estimated 193 MiB"),
         "{out}"
     );
-    let pair = "  /v/vm2.img ← /v/vm1.img   192 MiB, estimated retirement 192 MiB\n      64 MiB–256 MiB ← 0 B–192 MiB\n";
+    let pair = "  /v/vm2.img ← /v/vm1.img   192 MiB, estimated retirement 192 MiB\n      64–256 MiB ← 0–192 MiB\n";
     assert!(out.contains(pair), "{out}");
     assert!(
         out.contains("  /v/b ← /v/a   1 MiB, estimated retirement 1 MiB (whole file)\n"),
@@ -964,6 +998,10 @@ fn all_external_human_strings_are_escaped() {
         bucket_limit: 64,
         per_file_limit: 8,
         index_entries: 1024,
+        memory_budget: MemoryBudget {
+            bytes: 512 << 10,
+            source: BudgetSource::Cgroup,
+        },
         pinned: false,
         pin: Pin::None,
     };
@@ -993,6 +1031,7 @@ fn all_external_human_strings_are_escaped() {
 }
 
 fn rejected(events: &[Event]) {
+    let events = &predicted(events)[..];
     let mut json = Jsonl::new(Vec::new());
     let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
     for event in &events[..events.len() - 1] {
@@ -1570,7 +1609,12 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         },
         unknown_bytes: 0,
         pending_retired_bytes: 0,
+        predicted_retired_bytes: Estimate {
+            bytes: 0,
+            basis: ByteBasis::Allocation,
+        },
         groups_failed: 0,
+        groups_stopped: 0,
     };
     finish.cache = CacheSave::Saved {
         entries: 14,
@@ -1611,7 +1655,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     let (out, _) = human_output(&events, true);
     assert!(
         out.contains(concat!(
-            "    /data/vm/a, /data/.snapshots/base/a  128 KiB, because of /data/.snapshots/base/a\n",
+            "    /data/vm/a, /data/.snapshots/base/a  128 KiB, held by /data/.snapshots/base/a\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "    /data/vm/a, /data/.snapshots/base/a  4 KiB\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
@@ -1798,7 +1842,7 @@ fn sampling_status_states_the_detection_chance_and_the_pin() {
     let out = line(4, Pin::Cached, ready());
     assert!(
         out.contains(
-            "1 in 4 blocks indexed (extent-v5): a 128 KiB match of distinct blocks is found with ≥ 99.9% probability"
+            "1 in 4 blocks indexed: a 128 KiB match of distinct blocks is found with ≥ 99.9% probability"
         ),
         "{out}"
     );
@@ -1809,7 +1853,7 @@ fn sampling_status_states_the_detection_chance_and_the_pin() {
     assert!(out.contains("found with ≥ 6.0% probability"), "{out}");
     assert!(out.contains("pinned when the cache is saved"), "{out}");
     let out = line(512, Pin::None, unused);
-    assert!(out.contains("chosen for this run only (no cache)"), "{out}");
+    assert!(out.contains("for this run only (no cache)"), "{out}");
     assert!(!out.contains("pinned"), "{out}");
 }
 
@@ -1861,9 +1905,206 @@ fn short_ranges_print_exact_endpoints() {
         Event::Candidate(candidate),
         Event::RunFinished(finish),
     ];
+    // One unit per range, as large as still tells the ends apart; exact
+    // bytes if verbose.
     let (out, _) = human_output(&events, false);
     assert!(
-        out.contains("      1048576–1052672 B ← 3145728–3149824 B\n"),
+        out.contains("      1024–1028 KiB ← 3072–3076 KiB\n"),
+        "{out}"
+    );
+    let (out, _) = human_output(&events, true);
+    assert!(
+        out.contains("      1048576–1052672 ← 3145728–3149824\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn groups_the_run_stopped_are_not_failures() {
+    // Interrupted after part of the group: stopped, not failed.
+    let mut op = operation();
+    op.actions[0] = ActionOutcome {
+        action_id: 0,
+        outcome: Outcome::Partial,
+        reason: Some(ReasonCode::Interrupted),
+        errno: None,
+        deduped_bytes: 65_536,
+        unknown_bytes: 0,
+    };
+    op.retirement.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    assert_eq!(op.outcome(), GroupOutcome::Stopped);
+    let mut finish = finished();
+    finish.completion = Completion::Interrupted;
+    finish.interruption = Some(Interruption { signal: 2 });
+    finish.knowledge = Completeness::Incomplete {
+        reasons: vec![ReasonCode::Interrupted],
+    };
+    finish.totals.deduped_bytes = 65_536;
+    finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    finish.totals.groups_stopped = 1;
+    assert_eq!(finish.exit_code(), 1);
+    let events = [
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(op.clone()),
+        Event::RunFinished(finish.clone()),
+    ];
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("stopped: 64 KiB deduped\n"), "{out}");
+    assert!(
+        out.contains("unfinished: 1 group, the run stopped first (1 partly applied)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("failed:"), "{out}");
+    // Counted as failed instead: rejected.
+    let mut wrong = finish.clone();
+    wrong.totals.groups_stopped = 0;
+    wrong.totals.groups_failed = 1;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(op.clone()),
+        Event::RunFinished(wrong),
+    ]);
+    // A completed run can't leave groups stopped.
+    let mut completed = finish;
+    completed.completion = Completion::Completed;
+    completed.interruption = None;
+    rejected(&[
+        Event::RunStarted(started()),
+        Event::Candidate(candidate()),
+        Event::Operation(op.clone()),
+        Event::RunFinished(completed),
+    ]);
+    // A real failure stays one, even next to an interruption.
+    let mut failed = op;
+    failed.actions[0].outcome = Outcome::Error;
+    failed.actions[0].reason = Some(ReasonCode::Quota);
+    failed.actions[0].errno = Some(122);
+    assert_eq!(failed.outcome(), GroupOutcome::Failed);
+}
+
+#[test]
+fn predicted_total_is_the_candidates_sum() {
+    let mut events = example();
+    let Some(Event::RunFinished(finish)) = events.last_mut() else {
+        unreachable!()
+    };
+    finish.totals.predicted_retired_bytes.bytes += 1;
+    let mut json = Jsonl::new(Vec::new());
+    let (last, rest) = events.split_last().unwrap();
+    for event in rest {
+        json.emit(event).unwrap();
+    }
+    assert_eq!(
+        json.emit(last).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(json_output(&example()).contains(
+        r#""predicted_retired_bytes":{"bytes":65536,"basis":"allocation"},"groups_failed":0"#
+    ));
+}
+
+#[test]
+fn many_read_only_subvolumes_collapse_unless_verbose() {
+    let mut events = vec![Event::RunStarted(started())];
+    events.push(Event::Subvolume(Subvolume {
+        id: 256,
+        location: path(b"/data/vm"),
+        access: Access::SourceAndDestination,
+    }));
+    for i in 0..100u64 {
+        events.push(Event::Subvolume(Subvolume {
+            id: 300 + i,
+            location: path(format!("/data/.snapshots/{}", i + 1).as_bytes()),
+            access: Access::SourceOnly {
+                reasons: vec![ReasonCode::ReadonlySubvolume],
+            },
+        }));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    let Event::RunStarted(start) = &mut events[0] else {
+        unreachable!()
+    };
+    start.intent = Intent::ReportOnly;
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("subvolume   256    /data/vm\n"), "{out}");
+    assert!(
+        out.contains(
+            "subvolumes  100 read-only, source only: /data/.snapshots/1 … \
+             /data/.snapshots/100 (-v lists them)\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(out.matches("subvolume").count(), 2, "{out}");
+    let (out, _) = human_output(&events, true);
+    assert_eq!(out.matches("read-only: source only").count(), 100, "{out}");
+}
+
+#[test]
+fn verbose_unretired_lists_each_file_set_once() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let mut events = vec![Event::RunStarted(start)];
+    for i in 0..64 {
+        let mut u = unretired_example();
+        let allocation = u.allocation.as_mut().unwrap();
+        allocation.disk_bytenr += i * 131_072;
+        events.push(Event::Unretired(u));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, true);
+    assert!(
+        out.contains(
+            "  8 MiB in 64 allocations: also referenced by source-only files (read-only subvolume)\n\
+             \x20   /data/vm/a, /data/.snapshots/base/a  8 MiB in 64 allocations, held by \
+             /data/.snapshots/base/a\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn verbose_unretired_sets_differing_past_the_shown_files_stay_apart() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let mut events = vec![Event::RunStarted(start)];
+    for (i, last) in [b"/x", b"/y"].iter().enumerate() {
+        let mut u = unretired_example();
+        u.allocation.as_mut().unwrap().disk_bytenr += i as u64 * 131_072;
+        u.files = [&b"/a"[..], b"/b", b"/c", b"/d", *last]
+            .iter()
+            .map(|p| File {
+                identity: None,
+                location: path(p),
+            })
+            .collect();
+        events.push(Event::Unretired(u));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, true);
+    assert_eq!(
+        out.matches("    /a, /b, /c, /d, … 1 more  128 KiB, held by")
+            .count(),
+        2,
         "{out}"
     );
 }

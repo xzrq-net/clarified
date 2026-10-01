@@ -11,6 +11,9 @@ pub struct Diagnostic {
     pub path: Vec<u8>,
     /// The failing call's errno, when one caused this.
     pub errno: Option<Errno>,
+    /// The entry's owner, where the walk knows it and it matters: a
+    /// directory it could not enter (`PermissionDenied`, `Error`).
+    pub owner: Option<u32>,
 }
 
 impl Diagnostic {

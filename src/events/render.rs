@@ -69,6 +69,7 @@ pub(super) struct Session {
     pending_bytes: u64,
     retirement_unknown: bool,
     groups_failed: u64,
+    groups_stopped: u64,
 }
 
 struct PendingGroup {
@@ -444,12 +445,10 @@ impl Session {
                         "observed retirement exceeds candidate allocations",
                     )?;
                 }
-                if operation
-                    .actions
-                    .iter()
-                    .any(|action| action.outcome != Outcome::Ok)
-                {
-                    add(&mut self.groups_failed, 1)?;
+                match operation.outcome() {
+                    GroupOutcome::Ok => {}
+                    GroupOutcome::Stopped => add(&mut self.groups_stopped, 1)?,
+                    GroupOutcome::Failed => add(&mut self.groups_failed, 1)?,
                 }
                 add(
                     &mut self.retired_bytes,
@@ -465,8 +464,22 @@ impl Session {
             Event::RunFinished(finish) => {
                 let totals = &finish.totals;
                 require(
-                    totals.groups_failed == self.groups_failed,
-                    "failed group total disagrees with operations",
+                    totals.groups_failed == self.groups_failed
+                        && totals.groups_stopped == self.groups_stopped,
+                    "failed or stopped group total disagrees with operations",
+                )?;
+                require(
+                    totals.groups_stopped == 0 || finish.completion != Completion::Completed,
+                    "only a stopped run leaves groups stopped",
+                )?;
+                let basis = match mode {
+                    Mode::Root => ByteBasis::Allocation,
+                    Mode::Unprivileged => ByteBasis::Logical,
+                };
+                require(
+                    totals.predicted_retired_bytes.bytes == self.predicted_bytes
+                        && totals.predicted_retired_bytes.basis == basis,
+                    "predicted total disagrees with candidates",
                 )?;
                 for completeness in [&finish.coverage, &finish.knowledge] {
                     match completeness {

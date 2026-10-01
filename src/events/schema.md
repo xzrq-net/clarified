@@ -1,4 +1,4 @@
-Version 4 output contract
+Version 5 output contract
 =========================
 
 Version 2 moved subvolumes out of `run_started` into `subvolume` records
@@ -13,7 +13,12 @@ added, within version 3: `sampling.per_file_limit` and
 0), which `bucket_capped` and `work_limit` now mean instead of `incomplete`,
 and the `class_size_limit` reason; and, additively, `filesystem.block_size`,
 `sampling.pin`, and `run_finished.sampling`'s `star_classes`,
-`layouts_dropped` and `mirrors_dropped`.
+`layouts_dropped` and `mirrors_dropped`. Version 5 split `totals.groups_failed`
+from the new `totals.groups_stopped` (groups the run's stop left unfinished
+are no longer failures), added `totals.predicted_retired_bytes` and
+`sampling.memory_budget`, and made `busy` and `other_owner_denied` limits
+(coverage `limited`); additively, the `sampling_repinned` and
+`cache_derived_dropped` notices.
 
 `Event` is an internally tagged JSON object (`type`). All integer fields are
 exact JSON integers in `0..=u64::MAX`; consumers must preserve integer precision
@@ -126,11 +131,17 @@ Nested records
   `status: enabled` with `policy`, `modulus` (M, positive: one block hash in M
   is indexed), `bucket_limit` and `per_file_limit` (positive: occurrences of
   one hash indexed in all, and per file), `index_entries` (positive: what
-  this run's memory budget holds), `pin` and `pinned`. `pin` is `cached` (M
-  came from the cache, where the first run that sampled this filesystem
-  pinned it), `new` (chosen now from the memory budget and the filesystem's
-  used space; pinned when the cache is saved) or `none` (chosen for this
-  run only: the cache is disabled or unavailable). `pin` is `none` exactly
+  this run's memory budget holds), `memory_budget` (`bytes`, and `source`:
+  `ram` for a quarter of physical memory, `cgroup` for a quarter of the
+  cgroup's `memory.max` where that is lower, `bound` where the budget's
+  fixed bounds, 256 MiB to 16 GiB, apply), `pin` and `pinned`. `pin` is
+  `cached` (M came from the cache, where the first run that sampled this
+  filesystem pinned it), `new` (chosen now from the memory budget and the
+  filesystem's used space; pinned when the cache is saved) or `none`
+  (chosen for this run only: the cache is disabled or unavailable). A
+  cached M the budget no longer holds is replaced by the coarser M it does
+  (`pin: new`, never a finer one), with a `sampling_repinned` warning in
+  `run_started.warnings`: plans converge again under the new M. `pin` is `none` exactly
   when `cache` is not `ready`; `pinned` is `pin == cached`. A plan converges
   (a second run plans nothing) only under an unchanged M. Human output
   shows M with the chance that a `min_size` match is found, `1 − (1 −
@@ -193,9 +204,10 @@ Nested records
   another's extents that no longer matched them when read again, left
   out). Each loss has a diagnostic: the policy limits `bucket_capped`,
   `work_limit` and `class_size_limit` are info notices that make coverage
-  `limited`; `memory_limit` (index full, or extents over budget: actionable,
-  with more memory or a re-chosen M) is a warning that makes it
-  `incomplete`. `uncertain_bytes`
+  `limited`; `memory_limit` (index full, extents over budget, or a bridge
+  across differing blocks whose segments didn't fit: actionable, with more
+  memory) is a warning that makes it `incomplete`. A bridge stopped at the
+  work limit is a `work_limit` notice. `uncertain_bytes`
   (written bytes of files whose matches may be incomplete for reasons other
   than sampling, or were dropped because the file changed: a ceiling, not
   an estimate) and `bytes_read` (read to hash blocks without a usable
@@ -215,9 +227,23 @@ Nested records
   hints, so neither outcome affects coverage, knowledge or the exit code.
 * `coverage` and `knowledge` each have `status: complete`, or
   `status: incomplete` and a nonempty `reasons` list; coverage may also be
-  `status: limited` with a nonempty `reasons` list of policy limits only
-  (`bucket_capped`, `work_limit`, `class_size_limit`: stable consequences of
-  the declared policy, which rerunning won't change). Incomplete reasons
+  `status: limited` with a nonempty `reasons` list of limits only: stable
+  consequences of the declared policy or the mode, which rerunning won't
+  change and nothing needs fixing for. They are `bucket_capped`,
+  `work_limit`, `class_size_limit`; `busy` (a file that changed during the
+  scan and was still changing at its end: being written); and
+  `other_owner_denied` (unprivileged mode: an entry owned by another user
+  that this user may not enter or read). Coverage reasons by cause:
+
+  | cause | reason | coverage |
+  |---|---|---|
+  | a file changed during the scan, then settled | `changed` | incomplete |
+  | a file still changing at the end of the scan | `busy` | limited |
+  | unprivileged: another user's closed directory or unreadable file | `other_owner_denied` | limited |
+  | your own (or, as root, any) closed directory or unreadable file | `permission_denied`, `unreadable` | incomplete |
+  | partial matching's fixed caps | `bucket_capped`, `work_limit`, `class_size_limit` | limited |
+  | partial matching's memory budget | `memory_limit` | incomplete |
+ Incomplete reasons
   include at least one that is not a limit (and may list limits too).
   Coverage is relative to the requested scope and declared sampling policy,
   not a claim to find every possible duplicate. Knowledge is never limited;
@@ -227,7 +253,10 @@ Nested records
   Report-only can have complete knowledge of its report, without predicting
   that the kernel will accept candidates or claiming to have measured savings.
 * `totals`: `candidate_bytes`, `deduped_bytes`, `retired_bytes` (observation),
-  `unknown_bytes`, `pending_retired_bytes`, `groups_failed`. Candidate bytes
+  `unknown_bytes`, `pending_retired_bytes`, `predicted_retired_bytes`,
+  `groups_failed`, `groups_stopped`. `predicted_retired_bytes` (`bytes`,
+  `basis`) sums the candidates' predictions, in the mode's basis: the
+  would-free estimate, without summing candidates. Candidate bytes
   sum destination lengths of emitted candidate actions. Deduped bytes sum
   confirmed logical remaps from operations (request arithmetic, never the
   kernel's `bytes_deduped`). Unknown bytes sum requested logical bytes whose
@@ -235,9 +264,12 @@ Nested records
   unknown physical retirement. Multiple rounds can count a logical range
   again. Deduped, retired and candidate bytes are never equated or subtracted
   to infer savings. Retired and pending totals sum operation observations.
-  `groups_failed` counts operation groups with any non-`ok` action, including
-  skipped groups. A retirement shortfall after successful remaps is reported
-  independently and does not alone count as an action failure.
+  `groups_stopped` counts operation groups the run's stop left unfinished:
+  every non-`ok` action has reason `interrupted` or `run_stopped` (some may
+  have remapped part first); only an interrupted or fatal run has them.
+  `groups_failed` counts the other groups with any non-`ok` action,
+  including skipped ones. A retirement shortfall after successful remaps is
+  reported independently and does not alone count as an action failure.
 * `reason_counts`: object mapping stable reason codes to occurrence counts.
   Codes are defined in `ReasonCode`; additions are allowed within a schema
   version. Consumers must tolerate new codes and object fields.
@@ -274,9 +306,15 @@ failed groups or incomplete coverage, otherwise 0 (limited coverage included). U
 does not make unprivileged operation fail. Usage errors (2) precede this stream.
 
 Human output prints status first, then a line per subvolume as it is
-entered, then a scan summary and plan (with unretired data summarized by
-reason, largest first; each record under it if verbose) before the first
-apply-phase progress, operation or finish, then results. Apply-phase progress
+entered (source-only ones once the scan is done: one line each if verbose
+or if there are at most three, else one summary line per reason), then a
+scan summary and plan before the first apply-phase progress, operation or
+finish, then results. The plan line counts file pairs as well as groups
+where the two differ ("21 file pairs in 173 groups"). Unretired data is
+summarized by reason, largest first; if verbose, each set of files and its
+blocker follows on one line, however many allocations it holds. Results
+keep failed groups ("failed: N groups (reasons)") apart from those the run
+stopped ("unfinished: N groups, the run stopped first"). Apply-phase progress
 (`apply`, `verify`) is apply-only and ends the candidates. Byte quantities use
 IEC units with at most one decimal, calculated using integer arithmetic. Lower bounds round downward.
 Complete/zero/default status lines are omitted. Report-only has no apply results.
@@ -290,7 +328,9 @@ With partial matching (`policies.whole_files` false), groups whose actions
 all redirect one destination file to one source file are listed by that
 pair instead: its data and predicted retirement, then its destination ranges
 and their sources, merged where contiguous (four unless verbose; none when
-the pair is a whole file). The ten pairs with the largest prediction come
+the pair is a whole file). Each range is shown in one IEC unit, the largest
+that still tells its ends apart; exact bytes if verbose. Notices give sizes
+in IEC units too; JSON fields carry the exact counts. The ten pairs with the largest prediction come
 first; groups spanning several pairs follow as groups.
 Skip summaries count `kind: skip` diagnostics; general reason counts may also
 include notices and failures and are not all labelled as skips.

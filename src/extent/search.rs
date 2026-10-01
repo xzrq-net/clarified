@@ -5,6 +5,10 @@ use super::index::{Index, Seed};
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
+#[path = "bridge.rs"]
+mod bridge;
+use bridge::Bridge;
+
 #[derive(Clone, Copy)]
 enum Direction {
     Seed,
@@ -23,10 +27,12 @@ struct Group {
     seeds: VecDeque<Seed>,
     active: Option<Extension>,
     covered_end: u64,
+    bridge: Option<Bridge>,
+    bridge_floor: u64,
 }
 impl Group {
     fn done(&self) -> bool {
-        self.seeds.is_empty() && self.active.is_none()
+        self.seeds.is_empty() && self.active.is_none() && self.bridge.is_none()
     }
 }
 struct Completed {
@@ -41,6 +47,7 @@ enum Step {
 enum Probe {
     Equal,
     Different,
+    Barrier,
     Skip(SkipReason),
 }
 
@@ -60,6 +67,9 @@ pub(super) fn search<S: BlockSource>(
         bucket[i] = previous.map_or(i, |previous| bucket[previous]);
         bucket_sizes[bucket[i]] += 1;
     }
+    for (f, range) in coverage.files.iter_mut().zip(&index.ranges) {
+        f.bridge_limit = 4 * range.len() as u128;
+    }
     let mut search = Search {
         index,
         options,
@@ -72,6 +82,7 @@ pub(super) fn search<S: BlockSource>(
         next: index.next.clone(),
         repair: Vec::new(),
         repaired: BTreeSet::new(),
+        resolved: BTreeSet::new(),
         divergent_buckets: vec![false; index.nodes.len()],
         bucket,
         bucket_sizes,
@@ -117,11 +128,14 @@ pub(super) fn search<S: BlockSource>(
     let before_dedup = candidates.len();
     candidates.dedup();
     search.coverage.counts.duplicate_candidates = (before_dedup - candidates.len()) as u128;
-    for (i, node) in index.nodes.iter().enumerate() {
-        if search.divergent_buckets[search.bucket[i]] {
-            search.coverage.files[node.file].selection_uncertain = true;
-        }
-    }
+    super::selection::report(
+        index,
+        &candidates,
+        &search.divergent_buckets,
+        &search.resolved,
+        options,
+        search.coverage,
+    );
     search.coverage.counts.neighbor_lookups = search.coverage.files.iter().map(|f| f.lookups).sum();
     Ok(candidates)
 }
@@ -138,6 +152,9 @@ struct Search<'a, S> {
     next: Vec<Option<usize>>,
     repair: Vec<Seed>,
     repaired: BTreeSet<(usize, usize)>,
+    /// Directly searched (including below-minimum) or covered on this exact
+    /// diagonal. Implication-only skips do not resolve selection uncertainty.
+    resolved: BTreeSet<(usize, usize)>,
     bucket: Vec<usize>,
     bucket_sizes: Vec<usize>,
     divergent_buckets: Vec<bool>,
@@ -164,6 +181,8 @@ impl<S: BlockSource> Search<'_, S> {
                     seeds: VecDeque::new(),
                     active: None,
                     covered_end: 0,
+                    bridge: None,
+                    bridge_floor: 0,
                 });
                 previous_diagonal = Some(diagonal);
             }
@@ -183,12 +202,25 @@ impl<S: BlockSource> Search<'_, S> {
         Ok(())
     }
 
-    // Check file validity first: no cached proof can rehabilitate a failed
-    // endpoint. Then enforce same-file distance, reuse this diagonal's exact
+    // A pending bridge runs first, checking validity, file/floor boundaries,
+    // segment capacity, then the lookup allowance on each comparison.
+    // Otherwise check file validity first: no cached proof rehabilitates a
+    // failed endpoint. Then enforce same-file distance, reuse this diagonal's exact
     // completed interval, and finally consult transitive sparse proofs. Only
     // a seed surviving all four checks starts neighbor I/O. Active extensions
     // recheck validity on every turn, before charging their owner's allowance.
     fn advance(&mut self, group: &mut Group) -> Result<(), Error<S::Error>> {
+        if let Some(mut bridge) = group.bridge.take() {
+            for _ in 0..SLICE {
+                if self.bridge_step(&mut bridge)? {
+                    group.covered_end = group.covered_end.max(bridge.covered_end());
+                    group.bridge_floor = group.bridge_floor.max(bridge.covered_end());
+                    return Ok(());
+                }
+            }
+            group.bridge = Some(bridge);
+            return Ok(());
+        }
         if group.active.is_none() {
             let seed = group.seeds.pop_front().unwrap();
             let (a, b) = (self.index.nodes[seed.a], self.index.nodes[seed.b]);
@@ -204,6 +236,7 @@ impl<S: BlockSource> Search<'_, S> {
             }
             if a.block < group.covered_end {
                 self.coverage.counts.covered_seed_pairs += 1;
+                self.resolve(seed);
                 return Ok(());
             }
             if self
@@ -234,8 +267,13 @@ impl<S: BlockSource> Search<'_, S> {
                 Step::Skip(reason) => self.skip(active.seed, active.lookups, reason),
                 Step::Done => {
                     self.coverage.counts.completed_seed_pairs += 1;
+                    self.resolve(active.seed);
                     group.covered_end = self.index.nodes[active.seed.a].block + active.right;
-                    self.complete(active);
+                    let seed = active.seed;
+                    if let Some(range) = self.complete(active) {
+                        self.coverage.counts.bridge_anchors += 1;
+                        group.bridge = Some(Bridge::new(seed, range, group.bridge_floor));
+                    }
                 }
             }
             return Ok(());
@@ -287,7 +325,7 @@ impl<S: BlockSource> Search<'_, S> {
                 }
                 Ok(Step::More)
             }
-            Probe::Different => {
+            Probe::Different | Probe::Barrier => {
                 ext.divergent = true;
                 match ext.direction {
                     Direction::Seed => unreachable!("seed changes are identified per endpoint"),
@@ -313,7 +351,7 @@ impl<S: BlockSource> Search<'_, S> {
         if (self.index.files[a.file].size - ai * bs).min(bs)
             != (self.index.files[b.file].size - bi * bs).min(bs)
         {
-            return Ok(Probe::Different);
+            return Ok(Probe::Barrier);
         }
         let owner = &self.coverage.files[b.file];
         if owner.lookup_limit - owner.lookups < 2 {
@@ -337,13 +375,13 @@ impl<S: BlockSource> Search<'_, S> {
             }
             hashes[i] = hash;
         }
-        Ok(
-            if hashes[0] != BlockHash::Unwritten && hashes[0] == hashes[1] {
-                Probe::Equal
-            } else {
-                Probe::Different
-            },
-        )
+        Ok(if hashes.contains(&BlockHash::Unwritten) {
+            Probe::Barrier
+        } else if hashes[0] == hashes[1] {
+            Probe::Equal
+        } else {
+            Probe::Different
+        })
     }
 
     fn invalidate(&mut self, file: usize, issue: FileIssue) {
@@ -406,27 +444,47 @@ impl<S: BlockSource> Search<'_, S> {
         });
     }
 
-    fn complete(&mut self, ext: Extension) {
+    fn resolve(&mut self, seed: Seed) {
+        let size = self.bucket_sizes[self.bucket[seed.a]];
+        // Two-member buckets cannot hide a leaf pair; large buckets are not
+        // audited. Neither needs an extra record for each resolved seed.
+        if (3..=super::selection::CHECKED_MEMBERS).contains(&size) {
+            self.resolved.insert((seed.a, seed.b));
+        }
+    }
+
+    fn complete(&mut self, ext: Extension) -> Option<(u64, u64, u64)> {
         let bucket = self.bucket[ext.seed.a];
-        if ext.divergent && self.bucket_sizes[bucket] > 2 && !self.divergent_buckets[bucket] {
+        if ext.divergent && self.bucket_sizes[bucket] > 2 {
             self.divergent_buckets[bucket] = true;
-            self.coverage.counts.divergent_buckets += 1;
         }
         let (a, b) = (self.index.nodes[ext.seed.a], self.index.nodes[ext.seed.b]);
-        let bs = self.options.block_size;
         let (start_a, start_b, end_a) =
             (a.block - ext.left, b.block - ext.left, a.block + ext.right);
-        let size = self.index.files[a.file].size;
+        let len = self.range_len(ext.seed, start_a, end_a);
+        if len < self.options.min_size {
+            self.coverage.counts.below_min_size_segments += 1;
+            return None;
+        }
+        self.record_range(ext.seed, start_a, start_b, end_a);
+        Some((start_a, start_b, end_a))
+    }
+
+    fn range_len(&self, seed: Seed, start_a: u64, end_a: u64) -> u64 {
+        let bs = self.options.block_size;
+        let size = self.index.files[self.index.nodes[seed.a].file].size;
         let byte_end = if end_a == size.div_ceil(bs) {
             size
         } else {
             end_a * bs
         };
-        let len = byte_end - start_a * bs;
-        if len < self.options.min_size {
-            self.coverage.counts.below_min_size_segments += 1;
-            return;
-        }
+        byte_end - start_a * bs
+    }
+
+    fn record_range(&mut self, seed: Seed, start_a: u64, start_b: u64, end_a: u64) {
+        let (a, b) = (self.index.nodes[seed.a], self.index.nodes[seed.b]);
+        let bs = self.options.block_size;
+        let len = self.range_len(seed, start_a, end_a);
         self.completed.push(Completed {
             files: [a.file, b.file],
             candidate: Pair {
@@ -441,6 +499,11 @@ impl<S: BlockSource> Search<'_, S> {
                 len,
             },
         });
+        // Short bridged segments must not weaken the common interval of
+        // the sparse >=min_size proofs used to suppress discovery seeds.
+        if len < self.options.min_size {
+            return;
+        }
         // Merge sorted sparse positions, not logical blocks. The successful
         // extension already paid for every position examined here.
         let nodes = &self.index.nodes;

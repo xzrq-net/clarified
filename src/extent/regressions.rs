@@ -563,6 +563,116 @@ fn two_divergent_decoys_report_the_unexamined_leaf_relationship() {
 }
 
 #[test]
+fn repeated_hashes_on_other_diagonals_do_not_make_examined_clones_uncertain() {
+    let mut retired = Vec::new();
+    for repeated_hash in [false, true] {
+        let mut source = Store::default();
+        let mut original: Vec<_> = (1..=128).collect();
+        if repeated_hash {
+            // Four occurrences form one bucket, including short matches on
+            // the wrong diagonals. The unchanged clone ranges cover the
+            // unenumerated fourth-member pairing on the correct diagonal.
+            original[16] = 10_000;
+            original[80] = 10_000;
+        }
+        let mut clone = original.clone();
+        for (i, at) in [31, 63, 95].into_iter().enumerate() {
+            clone[at] = 20_000 + i as u32;
+        }
+        let files = [source.data(0, original), source.data(1, clone)];
+        let (candidates, coverage) = run(&files, &mut source, options(8));
+        assert!(!coverage.capped());
+        assert_eq!(coverage.counts.divergent_buckets, 0);
+        assert!(coverage.files.iter().all(|f| !f.selection_uncertain));
+        assert!(!coverage.incomplete());
+        assert_output_bound(&candidates, &coverage);
+        retired.push(retirements(&files, &source, &candidates));
+    }
+    assert_eq!(retired, [125, 125]);
+}
+
+#[test]
+fn an_enumerated_but_implied_pair_can_still_hide_a_longer_equal_run() {
+    let mut source = Store::default();
+    let mut real: Vec<_> = (1..=4).map(data).collect();
+    real.extend(std::iter::repeat_n(BlockHash::Zero, 12));
+    let mut decoy: Vec<_> = (1..=4).map(data).collect();
+    decoy.extend((100..112).map(data));
+    let files = [
+        source.insert(0, Content::Blocks(real.clone())),
+        source.insert(1, Content::Blocks(decoy)),
+        source.insert(2, Content::Blocks(real)),
+    ];
+    let (mut candidates, coverage) = run(&files, &mut source, options(4));
+    // Every three-member bucket enumerates all pairs. Nevertheless the two
+    // short predecessor proofs suppress the true A/C hub extension; their
+    // written-zero suffix cannot supply another sampled seed.
+    assert!(!coverage.capped());
+    assert!(coverage.counts.implied_seed_pairs > 0);
+    assert!(coverage.counts.divergent_buckets > 0);
+    assert!(coverage.files.iter().all(|f| f.selection_uncertain));
+    assert!(
+        !candidates
+            .iter()
+            .any(|c| { connects(c, files[0].id, files[2].id) && c.len_bytes() > 4 * BLOCK })
+    );
+    assert_eq!(retirements(&files, &source, &candidates), 8);
+    candidates.push(Candidate {
+        members: Members::Explicit(vec![
+            FilePos {
+                file: files[0].id,
+                offset: 0,
+            },
+            FilePos {
+                file: files[2].id,
+                offset: 0,
+            },
+        ]),
+        len: files[0].size,
+    });
+    assert_eq!(retirements(&files, &source, &candidates), 20);
+}
+
+#[test]
+fn two_files_with_reversed_decoys_keep_the_missing_straight_pair_uncertain() {
+    let mut source = Store::default();
+    let mut content: Vec<_> = (1..=64).rev().map(data).collect();
+    // The barrier prevents the examined reversed-copy diagonal from bridging
+    // into the straight copies. It also keeps repeated hashes far enough
+    // apart that all four occurrences survive index spacing.
+    content.extend(std::iter::repeat_n(BlockHash::Unwritten, 8));
+    content.extend((1..=64).map(data));
+    let files = [
+        source.insert(0, Content::Blocks(content.clone())),
+        source.insert(1, Content::Blocks(content)),
+    ];
+    let (mut candidates, coverage) = run(&files, &mut source, options(4));
+    assert!(!coverage.capped());
+    assert_eq!(coverage.counts.spacing_dropped_occurrences, 0);
+    assert!(coverage.counts.divergent_buckets > 0);
+    assert!(coverage.files.iter().all(|f| f.selection_uncertain));
+    assert!(candidates.iter().all(|c| {
+        c.members()
+            .all(|member| member.offset + c.len_bytes() <= 64 * BLOCK)
+    }));
+    assert_eq!(retirements(&files, &source, &candidates), 64);
+    candidates.push(Candidate {
+        members: Members::Explicit(vec![
+            FilePos {
+                file: files[0].id,
+                offset: 72 * BLOCK,
+            },
+            FilePos {
+                file: files[1].id,
+                offset: 72 * BLOCK,
+            },
+        ]),
+        len: 64 * BLOCK,
+    });
+    assert_eq!(retirements(&files, &source, &candidates), 128);
+}
+
+#[test]
 fn compressed_repetition_and_individual_blocks_choose_identical_spaced_members() {
     let mut compressed = Store::default();
     let files = [compressed.insert(

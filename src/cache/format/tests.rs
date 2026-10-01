@@ -125,7 +125,7 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(&bytes[398..406], &[3, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(&bytes[406..414], &24u64.to_le_bytes());
     assert_eq!(&bytes[414..422], &1u64.to_le_bytes());
-    assert_eq!(&bytes[422..426], &5u32.to_le_bytes());
+    assert_eq!(&bytes[422..426], &SamplingPolicy::VERSION.to_le_bytes());
     assert_eq!(&bytes[426..434], &8u64.to_le_bytes());
     assert_eq!(&bytes[434..438], &4096u32.to_le_bytes());
     assert_eq!(&bytes[438..442], &8u32.to_le_bytes());
@@ -468,16 +468,20 @@ fn cache_unknown_versions_sections_and_filesystems() {
     // A newer policy is preserved, not reinterpreted; an older one (or
     // this version with other caps, which a build that forgot to bump the
     // version wrote) is superseded: the run chooses again.
+    let newer = SamplingPolicy::VERSION + 1;
     assert_eq!(
-        decode(&change(&bytes, 422, &6u32.to_le_bytes()), FSID),
-        Err(Invalid::Policy { version: 6 })
+        decode(&change(&bytes, 422, &newer.to_le_bytes()), FSID),
+        Err(Invalid::Policy { version: newer })
     );
     let older = decode(&change(&bytes, 422, &3u32.to_le_bytes()), FSID).unwrap();
     assert_eq!((older.sampling, older.superseded_policy), (None, Some(3)));
     assert_eq!(older.fingerprints, example().fingerprints, "records kept");
     for cap in [434, 438, 442] {
         let other = decode(&change(&bytes, cap, &1u32.to_le_bytes()), FSID).unwrap();
-        assert_eq!((other.sampling, other.superseded_policy), (None, Some(5)));
+        assert_eq!(
+            (other.sampling, other.superseded_policy),
+            (None, Some(SamplingPolicy::VERSION))
+        );
     }
     let other = Owner {
         fsid: [1; 16],

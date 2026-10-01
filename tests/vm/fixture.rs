@@ -117,6 +117,8 @@ pub struct Config {
     pub mount_options: Vec<&'static str>,
     /// `mkfs.btrfs -U`: a chosen filesystem uuid (e.g. to clone one).
     pub uuid: Option<&'static str>,
+    /// The sparse image's size (the guest's tmpfs holds what is written).
+    pub image_bytes: u64,
 }
 
 impl Default for Config {
@@ -126,6 +128,7 @@ impl Default for Config {
             features: Vec::new(),
             mount_options: Vec::new(),
             uuid: None,
+            image_bytes: 1 << 30,
         }
     }
 }
@@ -172,7 +175,10 @@ impl Btrfs {
         fs::create_dir(&scratch).unwrap();
 
         let image = scratch.join("image");
-        File::create(&image).unwrap().set_len(1 << 30).unwrap();
+        File::create(&image)
+            .unwrap()
+            .set_len(config.image_bytes)
+            .unwrap();
         let mut mkfs = vec!["-q", "--csum", config.csum];
         for feature in &config.features {
             mkfs.extend(["-O", feature]);

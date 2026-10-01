@@ -55,18 +55,46 @@ impl Pause {
     }
 }
 
-/// From `CLARIFIED_TEST_SCAN_PAUSE_DIR`: before the scan surveys its first
-/// file, create `DIR/paused` and wait for a signal (the cancel flag). The
-/// scan hook is a plain `fn`, so the directory is read from the
-/// environment there.
+/// The scan's test hook, if the environment asks for one:
+///
+/// - `CLARIFIED_TEST_SCAN_PAUSE_DIR`: before the scan surveys its first
+///   file, create `DIR/paused` and wait for a signal (the cancel flag);
+/// - `CLARIFIED_TEST_WRITE_DURING_SCAN=PATH`: append a block to the file at
+///   PATH (as admitted) when the scan surveys it, and again when it is
+///   looked at again at the end of the scan: a file being written (only
+///   the first time if `CLARIFIED_TEST_WRITE_ONCE` is set: a file that
+///   changed, then settled).
+///
+/// The hook is a plain `fn`, so it reads the environment each time.
 pub fn scan_hook()
 -> Option<fn(clarified::scan::Stage, &clarified::walk::Inventory, clarified::walk::FileId)> {
-    std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR")?;
-    Some(|stage, _, _| {
-        if stage != clarified::scan::Stage::Survey {
+    if std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR").is_none()
+        && std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN").is_none()
+    {
+        return None;
+    }
+    Some(|stage, inventory, id| {
+        use clarified::scan::Stage;
+        if let Some(path) = std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN")
+            && (stage == Stage::Survey
+                || (stage == Stage::Settle
+                    && std::env::var_os("CLARIFIED_TEST_WRITE_ONCE").is_none()))
+            && inventory.path(id) == path.as_encoded_bytes()
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&[0x5a; 4096]).unwrap();
+        }
+        let Some(dir) = std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR") else {
+            return;
+        };
+        if stage != Stage::Survey {
             return;
         }
-        let dir = PathBuf::from(std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR").unwrap());
+        let dir = PathBuf::from(dir);
         let paused = dir.join("paused");
         if paused.exists() {
             return;

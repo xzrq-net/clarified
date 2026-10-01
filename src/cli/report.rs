@@ -8,11 +8,11 @@ use clarified::apply::{
     Retirement as Observed, Stop,
 };
 use clarified::events::{
-    Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
+    self, Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
     Completeness, Completion, Diagnostic, DiagnosticKind, Equality, Estimate, Event, EventPath,
-    Evidence, File, FileRange, Identity, Intent, Interruption, Mode, ObservedBytes, Operation,
-    Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary, Severity,
-    Subvolume, Totals, Unretired,
+    Evidence, File, FileRange, GroupOutcome, Identity, Intent, Interruption, Mode, ObservedBytes,
+    Operation, Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary,
+    Severity, Subvolume, Totals, Unretired,
 };
 use clarified::extent;
 use clarified::plan::{self, Obstacle, Plan, Shortfall};
@@ -23,13 +23,26 @@ use clarified::walk::{self, Reason, Role};
 /// The scan's and planner's findings, in the order the stream carries them.
 pub fn diagnostics(scan: &Scan, plan: &Plan) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    // Unprivileged, what other users keep from you is expected for the
+    // mode: a stable limit, not something a rerun or a fix would change.
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let other_owner = |owner: Option<u32>| {
+        !scan.inventory.scope().mode().is_root() && owner.is_some_and(|o| o != euid)
+    };
     for d in &scan.walk_diagnostics {
-        out.push(walk_diagnostic(d));
+        out.push(walk_diagnostic(d, other_owner(d.owner)));
     }
     let policy = scan.inventory.policy();
     for (id, record) in scan.inventory.files() {
         if record.role == Role::Neither {
-            out.push(neither(scan, id, record, policy));
+            out.push(neither(
+                scan,
+                id,
+                record,
+                policy,
+                other_owner(Some(record.uid)),
+            ));
         }
     }
     for d in &scan.diagnostics {
@@ -81,8 +94,23 @@ fn with_errno(text: &str, errno: Option<Errno>) -> String {
     }
 }
 
-fn walk_diagnostic(d: &walk::Diagnostic) -> Diagnostic {
+/// `other_owner`: the entry is another user's, in unprivileged mode.
+fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
     use walk::Code;
+    if d.code == Code::PermissionDenied && other_owner {
+        return Diagnostic {
+            reason: ReasonCode::OtherOwnerDenied,
+            severity: Severity::Info,
+            kind: DiagnosticKind::Skip,
+            count: 1,
+            file: Some(File {
+                identity: None,
+                location: EventPath(d.path.clone()),
+            }),
+            errno: errno_value(d.errno),
+            message: "another user's directory, closed to you (expected without root)".into(),
+        };
+    }
     let (reason, text) = match d.code {
         Code::Symlink => (ReasonCode::Symlink, "symlink not followed"),
         Code::Fifo => (ReasonCode::Fifo, "FIFO not opened"),
@@ -194,8 +222,20 @@ fn neither(
     id: walk::FileId,
     record: &walk::FileRecord,
     policy: walk::Policy,
+    other_owner: bool,
 ) -> Diagnostic {
     let reason = limiting(record.reasons, policy).expect("a file of role neither has a reason");
+    if reason == Reason::Unreadable && other_owner {
+        return Diagnostic {
+            reason: ReasonCode::OtherOwnerDenied,
+            severity: Severity::Info,
+            kind: DiagnosticKind::Skip,
+            count: 1,
+            file: Some(walk_file(scan, id)),
+            errno: None,
+            message: "another user's file, not readable by you (expected without root)".into(),
+        };
+    }
     let (severity, message) = match reason {
         Reason::Excluded => (Severity::Info, "excluded"),
         Reason::Swapfile => (Severity::Info, "active swapfile"),
@@ -227,9 +267,14 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
             use scan::Code;
             let (reason, text) = match code {
                 Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
+                Code::Busy => (
+                    ReasonCode::Busy,
+                    "being written: changed during the scan and still changing at its end; \
+                     left out",
+                ),
                 Code::Changed => (
                     ReasonCode::Changed,
-                    "changed during the scan; left for a later run",
+                    "changed during the scan, then settled; a rerun may include it",
                 ),
                 Code::Inline => (
                     ReasonCode::Inline,
@@ -273,7 +318,10 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
                     disk_bytenr,
                     disk_num_bytes,
                     ..
-                } => format!("allocation {disk_bytenr}+{disk_num_bytes}"),
+                } => format!(
+                    "allocation at {disk_bytenr} ({})",
+                    events::iec_bytes(disk_num_bytes)
+                ),
                 AllocIdentity::FileData { .. } => "allocation".to_owned(),
             };
             Diagnostic {
@@ -358,9 +406,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             c.capacity_dropped_occurrences,
             format!(
                 "partial matching: {} sampled blocks not indexed: the index is full \
-                 ({} entries fit this machine's memory budget); {missed}. The sampling \
-                 rate (1 in {}) is pinned for this filesystem in the cache: delete the \
-                 cache file to choose it again for this memory",
+                 (this run's memory budget holds {} entries, at 1 in {}); {missed}. \
+                 A larger memory budget would index them",
                 c.capacity_dropped_occurrences,
                 report.options.max_entries,
                 report.options.policy.modulus()
@@ -373,7 +420,7 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             Severity::Warning,
             u128::from(report.layouts_over_budget),
             format!(
-                "partial matching: {} files' extents did not fit this machine's memory \
+                "partial matching: {} files' extents did not fit this run's memory \
                  budget; their partial matches were left out",
                 report.layouts_over_budget
             ),
@@ -403,9 +450,10 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             u128::from(report.uncertain_files),
             format!(
                 "partial matching: matches among {} files may be incomplete (candidate \
-                 matches diverged, or the same data recurs at conflicting offsets); at most \
-                 {bound} bytes of their data are affected",
-                report.uncertain_files
+                 matches diverged, the same data recurs at conflicting offsets, or a bridge \
+                 across differing blocks stopped); at most {} of their data are affected",
+                report.uncertain_files,
+                events::iec_bytes(u64::try_from(bound).unwrap_or(u64::MAX))
             ),
         ));
     }
@@ -418,6 +466,31 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
                 "partial matching: {} candidate matches not compared: the work limit \
                  on block lookups was reached",
                 c.budget_skipped_seed_pairs,
+            ),
+        ));
+    }
+    if c.bridge_budget_stops != 0 {
+        out.push(notice(
+            ReasonCode::WorkLimit,
+            Severity::Info,
+            c.bridge_budget_stops,
+            format!(
+                "partial matching: {} bridges across differing blocks stopped at the work \
+                 limit; equal ranges beyond them may be missed",
+                c.bridge_budget_stops,
+            ),
+        ));
+    }
+    if c.bridge_capacity_stops != 0 {
+        out.push(notice(
+            ReasonCode::MemoryLimit,
+            Severity::Warning,
+            c.bridge_capacity_stops,
+            format!(
+                "partial matching: {} bridges across differing blocks stopped: the segments \
+                 they found didn't fit this run's memory budget; equal ranges beyond them \
+                 may be missed. A larger memory budget would follow them",
+                c.bridge_capacity_stops,
             ),
         ));
     }
@@ -909,6 +982,8 @@ pub struct Tally {
     retirement_unknown_reasons: BTreeSet<ReasonCode>,
     pending_bytes: u64,
     groups_failed: u64,
+    groups_stopped: u64,
+    predicted_bytes: u64,
     operations: u64,
     candidates: u64,
 }
@@ -924,6 +999,7 @@ impl Tally {
             }
             Event::Candidate(c) => {
                 self.candidates += 1;
+                self.predicted_bytes += c.predicted_retired_bytes.bytes;
                 for a in &c.actions {
                     self.candidate_bytes += a.destination.length;
                 }
@@ -940,8 +1016,10 @@ impl Tally {
                     self.deduped_bytes += a.deduped_bytes;
                     self.unknown_bytes += a.unknown_bytes;
                 }
-                if op.actions.iter().any(|a| a.outcome != Outcome::Ok) {
-                    self.groups_failed += 1;
+                match op.outcome() {
+                    GroupOutcome::Ok => {}
+                    GroupOutcome::Stopped => self.groups_stopped += 1,
+                    GroupOutcome::Failed => self.groups_failed += 1,
                 }
                 match op.retirement.retired_bytes {
                     ObservedBytes::Known { bytes } => self.retired_bytes += bytes,
@@ -1041,7 +1119,16 @@ impl Tally {
                 retired_bytes,
                 unknown_bytes: self.unknown_bytes,
                 pending_retired_bytes: self.pending_bytes,
+                predicted_retired_bytes: Estimate {
+                    bytes: self.predicted_bytes,
+                    basis: if root {
+                        ByteBasis::Allocation
+                    } else {
+                        ByteBasis::Logical
+                    },
+                },
                 groups_failed: self.groups_failed,
+                groups_stopped: self.groups_stopped,
             },
             reason_counts: self.reason_counts.clone(),
             interruption,
@@ -1484,5 +1571,47 @@ mod tests {
                 reason: ReasonCode::VerificationIncomplete
             }
         ));
+    }
+
+    #[test]
+    fn stopped_bridges_are_limits_or_memory_losses() {
+        let report = scan::SamplingReport {
+            options: scan::ExtentOptions {
+                min_size: 128 << 10,
+                policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
+                max_entries: 1024,
+            },
+            files: 2,
+            mirrors: 0,
+            counts: Some(clarified::extent::Counts {
+                bridge_budget_stops: 3,
+                bridge_capacity_stops: 2,
+                ..Default::default()
+            }),
+            invalidated_files: 0,
+            uncertain_files: 0,
+            uncertain_blocks: 0,
+            failed: None,
+            bridge_stops: Vec::new(),
+            star_classes: 0,
+            layouts_over_budget: 0,
+            mirrors_dropped: 0,
+            classes: 0,
+            runs: 0,
+        };
+        let found: Vec<(ReasonCode, Severity, u64)> = sampling_diagnostics(&report, 4096)
+            .into_iter()
+            .map(|d| (d.reason, d.severity, d.count))
+            .collect();
+        assert!(
+            found.contains(&(ReasonCode::WorkLimit, Severity::Info, 3)),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&(ReasonCode::MemoryLimit, Severity::Warning, 2)),
+            "{found:?}"
+        );
+        let coverage = Completeness::of(found.iter().map(|f| f.0).collect());
+        assert!(coverage.is_incomplete());
     }
 }

@@ -151,7 +151,7 @@ fn shifted_vm_images_share_their_common_range() {
     let vm1_path = fs.path("vm1.img");
     let vm2_path = fs.path("vm2.img");
     let pair = format!(
-        "  {} ← {}   20 MiB, estimated retirement 20 MiB\n      1 MiB–21 MiB ← 0 B–20 MiB\n",
+        "  {} ← {}   20 MiB, estimated retirement 20 MiB\n      1–21 MiB ← 0–20 MiB\n",
         vm2_path.display(),
         vm1_path.display()
     );
@@ -668,7 +668,8 @@ fn downgrade_to_v1(path: &std::path::Path) {
 }
 
 /// The first run that samples chooses M for its memory and pins it; later
-/// runs keep it whatever their memory, and say so. Without the cache, M is
+/// runs keep it, unless their budget no longer holds it: then a coarser M
+/// is pinned instead, with a notice (never a finer one). Without the cache, M is
 /// chosen anew each run, and isn't pinned. A version 1 cache keeps its
 /// rejections (its fingerprints are of an unrecorded checksum algorithm),
 /// has no policy pinned yet, and is written back as version 5 with the
@@ -721,6 +722,12 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     downgrade_to_v1(&cache_path(&fs));
     let migrated = run(&[], ample);
     assert_eq!(migrated.started()["cache"]["status"], "ready");
+    // An older format's checksum-derived records are dropped, and said so.
+    assert!(
+        (migrated.of_type("diagnostic").iter()).any(|d| d["reason"] == "cache_derived_dropped"),
+        "{:?}",
+        migrated.of_type("diagnostic")
+    );
     assert_eq!(u64_of(&migrated.started()["cache"]["entries"]), 0);
     assert_eq!(
         sampling(&migrated),
@@ -734,9 +741,18 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
         &5u32.to_le_bytes(),
         "written back as version 5"
     );
-    assert_eq!(sampling(&run(&[], tiny)), (1, true));
+    // A pinned M the budget no longer holds is re-pinned coarser, with a
+    // notice: never left to fill the index run after run.
+    let shrunk = run(&[], tiny);
+    assert_eq!(sampling(&shrunk), (m, false));
+    let warnings = shrunk.started()["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["reason"] == "sampling_repinned"),
+        "{warnings:?}"
+    );
+    assert_eq!(sampling(&run(&[], ample)), (m, true), "never refined");
 
-    // A policy an older clarified pinned (v4, before extension slices) is
+    // A policy an older clarified pinned (an older algorithm version) is
     // superseded, with a notice, never a reason to stop using the cache.
     let path = cache_path(&fs);
     let mut bytes = fs::read(&path).unwrap();
@@ -748,8 +764,9 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     }
     assert_eq!(&bytes[at..at + 4], &3u32.to_le_bytes());
     let version = at + 24;
-    assert_eq!(&bytes[version..version + 4], &5u32.to_le_bytes());
-    bytes[version..version + 4].copy_from_slice(&4u32.to_le_bytes());
+    let current = clarified::extent::SamplingPolicy::VERSION;
+    assert_eq!(&bytes[version..version + 4], &current.to_le_bytes());
+    bytes[version..version + 4].copy_from_slice(&(current - 1).to_le_bytes());
     let end = bytes.len() - 32;
     let trailer = blake3::hash(&bytes[..end]);
     bytes[end..].copy_from_slice(trailer.as_bytes());
@@ -764,7 +781,7 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
         warning["message"]
             .as_str()
             .unwrap()
-            .contains("policy v4 is from an older"),
+            .contains(&format!("policy v{} is from an older", current - 1)),
         "{warning}"
     );
     assert_eq!(sampling(&run(&[], ample)), (1, true));
@@ -1038,7 +1055,7 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     assert!(
         human
             .text()
-            .contains("coverage limited by policy: partial matching modelled"),
+            .contains("coverage limited: partial matching modelled"),
         "{}",
         human.text()
     );
@@ -1077,10 +1094,7 @@ fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
     );
     let human = run_on(&fs, &["--no-cache"]);
     let text = human.text();
-    assert!(
-        text.contains("chosen for this run only (no cache)"),
-        "{text}"
-    );
+    assert!(text.contains("for this run only (no cache)"), "{text}");
     assert!(!text.contains("pinned"), "{text}");
 }
 
@@ -1152,4 +1166,145 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     let repinned = json(&fs, &[], 0);
     assert_eq!(repinned.started()["sampling"]["pin"], "new");
     assert_eq!(matching_read(&repinned), 0);
+}
+
+/// Whether a diverged clone rewrote `block`: about `per_mille` in 1000 of
+/// those from `head` on, scattered (a hash of the block, no pattern).
+fn rewritten(seed: u64, head: u64, per_mille: u64, block: u64) -> bool {
+    let mut x = (seed ^ block.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    block >= head && x % 1000 < per_mille
+}
+
+/// `base.img`, `len` bytes, and `clone.img`: a full copy (allocations of
+/// its own), then blocks [`rewritten`] in place, the way a VM writes to its
+/// disk after cloning. Returns the number of blocks rewritten.
+fn diverged_clone(fs: &Btrfs, len: usize, rewrite: impl Fn(u64) -> bool, seed: u64) -> u64 {
+    const CHUNK: usize = 8 * MIB;
+    let files = ["base.img", "clone.img"].map(|name| File::create(fs.path(name)).unwrap());
+    for i in 0..len / CHUNK {
+        let data = random_bytes(seed * 1000 + i as u64, CHUNK);
+        for mut file in &files {
+            file.write_all(&data).unwrap();
+        }
+    }
+    for file in &files {
+        file.sync_all().unwrap();
+    }
+    let clone = OpenOptions::new()
+        .write(true)
+        .open(fs.path("clone.img"))
+        .unwrap();
+    let mut count = 0;
+    for block in (0..(len / BLOCK_USIZE) as u64).filter(|&b| rewrite(b)) {
+        let data = random_bytes(seed * 1_000_000 + block, BLOCK_USIZE);
+        clone.write_all_at(&data, block * BLOCK).unwrap();
+        count += 1;
+    }
+    clone.sync_all().unwrap();
+    fs.sync();
+    count
+}
+
+/// Bytes of the candidates' destination ranges.
+fn planned(stream: &Stream) -> u64 {
+    actions(stream).iter().map(|a| a.4).sum()
+}
+
+/// A 512 MiB VM image and a clone of it with scattered 4 KiB rewrites. The
+/// equal ranges between rewrites are mostly shorter than --min-size; they
+/// are found by bridging across the rewrites from an equal run at least
+/// that long. At 1% and 0.1% the default run plans every equal block,
+/// retires all of the clone's copy, frees that space, changes no content,
+/// and a second run plans and reads nothing. At 30% with an untouched first
+/// MiB to start from, it plans only equal blocks, as far as the
+/// fragmentation bound allows, and converges; at 30% throughout (no 128 KiB
+/// equal run) nothing is found, quickly.
+#[test]
+fn scattered_rewrites_of_a_cloned_vm_image_are_bridged() {
+    const LEN: u64 = 512 * MIB as u64;
+    // (rewritten in 1000, from block, seed)
+    for (per_mille, head, seed) in [
+        (10, 0, 1100),
+        (1, 0, 1101),
+        (300, 256, 1102),
+        (300, 0, 1103),
+    ] {
+        let fs = Btrfs::with(Config {
+            image_bytes: 3 << 30,
+            ..Config::default()
+        });
+        let rewrite = |b| rewritten(seed, head, per_mille, b);
+        let count = diverged_clone(&fs, LEN as usize, rewrite, seed);
+        let hashes = [hash(&fs, "base.img"), hash(&fs, "clone.img")];
+        let free_before = free_bytes(&fs);
+        let started = Instant::now();
+        let applied = json(&fs, &["--apply"], 0);
+        let took = started.elapsed();
+        let freed = free_bytes(&fs) - free_before;
+        let case = format!(
+            "{per_mille}/1000 from block {head}: {count} blocks rewritten; {took:?}; \
+             {} actions over {} bytes; retired {}, freed {freed}; read {}",
+            actions(&applied).len(),
+            planned(&applied),
+            retired(&applied),
+            matching_read(&applied),
+        );
+        eprintln!("{case}");
+        assert_eq!(
+            [hash(&fs, "base.img"), hash(&fs, "clone.img")],
+            hashes,
+            "{case}"
+        );
+        assert!(took < Duration::from_secs(120), "{case}");
+        assert_eq!(applied.finished()["coverage"]["status"], "complete");
+        for op in applied.operations() {
+            for action in op["actions"].as_array().unwrap() {
+                assert_eq!(action["outcome"], "ok", "{op}");
+            }
+        }
+        // Only equal ranges: blocks the clone kept, at the same offsets.
+        for (_, dst_offset, _, src_offset, len) in actions(&applied) {
+            assert_eq!(dst_offset, src_offset, "{case}");
+            for b in dst_offset / BLOCK..(dst_offset + len).div_ceil(BLOCK) {
+                assert!(!rewrite(b), "block {b}: {case}");
+            }
+        }
+        if head == 0 && per_mille == 300 {
+            assert!(applied.candidates().is_empty(), "{case}");
+            continue;
+        }
+        if per_mille == 300 {
+            // Equal ranges are found throughout, but how much the plan takes
+            // depends on the clone's layout (how writeback grouped its
+            // rewrites): the fragmentation bound refuses some redirections.
+            // What it plans it retires, exactly.
+            assert_eq!(predicted(&applied), retired(&applied), "{case}");
+            for u in applied.of_type("unretired") {
+                let reason = u["reason"].as_str().unwrap();
+                assert!(["no_source", "fragmentation"].contains(&reason), "{u}");
+            }
+        } else {
+            assert_eq!(planned(&applied), LEN - count * BLOCK, "{case}");
+            assert_eq!(retired(&applied), LEN, "{case}");
+        }
+        // Give or take metadata: the csum items alone of 512 MiB of data
+        // are 512 KiB.
+        let retired = retired(&applied);
+        assert!(
+            (retired..=retired + 2 * MIB as u64).contains(&freed),
+            "{case}"
+        );
+        let again = json(&fs, &["--apply"], 0);
+        assert!(again.candidates().is_empty(), "{case}");
+        // At 30%, ranges the plan didn't take may be confirmed again.
+        let reread = if per_mille == 300 { MIB as u64 } else { 0 };
+        assert!(
+            bytes_read(&again) <= reread,
+            "{case}; again read {}",
+            bytes_read(&again)
+        );
+    }
 }

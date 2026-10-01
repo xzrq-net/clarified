@@ -4,6 +4,7 @@
 //! the cache: it only ever holds hints.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clarified::apply::Rejection;
@@ -12,7 +13,7 @@ use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
 use clarified::extent::SamplingPolicy;
 use clarified::lock::LockError;
 use clarified::scan::{self, Scan};
-use clarified::sys::FsInfo;
+use clarified::sys::{Errno, FsInfo};
 
 pub enum State {
     /// `--no-cache`.
@@ -31,6 +32,56 @@ pub struct Opened {
     pub state: State,
     pub status: events::Cache,
     pub warning: Option<Notice>,
+    /// Records derived from checksums were dropped on load: a notice for
+    /// the stream, once the run has started.
+    pub dropped: Option<events::Diagnostic>,
+}
+
+/// The notice for checksum-derived records dropped on load.
+fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
+    let why = match cache.data.dropped_derived? {
+        cache::Dropped::OlderFormat => "written by an older clarified, which didn't record them",
+        cache::Dropped::OtherChecksum => {
+            "made for another checksum algorithm or sector size than the filesystem's now"
+        }
+    };
+    Some(events::Diagnostic {
+        reason: ReasonCode::CacheDerivedDropped,
+        severity: events::Severity::Info,
+        kind: events::DiagnosticKind::Notice,
+        count: 1,
+        file: None,
+        errno: None,
+        message: format!(
+            "cache {}: its fingerprints, range digests and block hashes were dropped ({why}); \
+             files are read once more to rebuild them",
+            shown(cache.path())
+        ),
+    })
+}
+
+/// A path in a message, reversibly escaped like every other path.
+fn shown(path: &Path) -> String {
+    events::escape(path.as_os_str().as_encoded_bytes())
+}
+
+/// `error`'s message, with its paths escaped (its `Display` shows them
+/// lossily).
+fn error_text(error: &Error) -> String {
+    let errno = |e: Errno| crate::cli::report::strerror(e);
+    match error {
+        Error::Held(path) => format!("{}: cache is locked by another run", shown(path)),
+        Error::Io { path, errno: e } => format!("{}: {}", shown(path), errno(*e)),
+        Error::Preserve { path, reason } => {
+            format!("{}: refusing replacement: {reason}", shown(path))
+        }
+        Error::Trust(LockError::Untrusted { path, problem }) => {
+            format!("{}: untrusted: {problem}", shown(path))
+        }
+        Error::Trust(LockError::Held { path }) => format!("{}: lock is held", shown(path)),
+        Error::Trust(LockError::Io { path, errno: e }) => format!("{}: {}", shown(path), errno(*e)),
+        Error::NoHome | Error::Clock | Error::Trust(LockError::NoRuntimeDir) => error.to_string(),
+    }
 }
 
 fn location(cache: &Cache) -> EventPath {
@@ -47,6 +98,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
             state: State::Disabled,
             status: events::Cache::Disabled,
             warning: None,
+            dropped: None,
         };
     }
     let cache = match Cache::open(fs) {
@@ -61,8 +113,9 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 },
                 warning: Some(Notice {
                     reason,
-                    message: format!("cache: {error}; running without it"),
+                    message: format!("cache: {}; running without it", error_text(&error)),
                 }),
+                dropped: None,
             };
         }
     };
@@ -77,23 +130,22 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 message: format!(
                     "cache {}: its partial-matching policy v{version} is from an older \
                      clarified; choosing one again (pinned when the cache is saved)",
-                    cache.path().display()
+                    shown(cache.path())
                 ),
             }),
+            dropped: dropped_notice(&cache),
             state: State::Ready(cache),
         },
         LoadStatus::Ignored(invalid @ Invalid::Corrupt(_)) => Opened {
             warning: Some(Notice {
                 reason: ReasonCode::CacheCorrupt,
-                message: format!(
-                    "cache {}: {invalid}; starting it over",
-                    cache.path().display()
-                ),
+                message: format!("cache {}: {invalid}; starting it over", shown(cache.path())),
             }),
             status: events::Cache::Ready {
                 location: location(&cache),
                 entries: 0,
             },
+            dropped: None,
             state: State::Ready(cache),
         },
         LoadStatus::Ignored(invalid) => {
@@ -107,12 +159,12 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                                 "cache {}: {invalid}; left alone, running without it (use that \
                                  version of clarified, or delete the file to start over with \
                                  this one)",
-                                cache.path().display()
+                                shown(cache.path())
                             )
                         }
                         _ => format!(
                             "cache {}: {invalid}; left alone, running without it",
-                            cache.path().display()
+                            shown(cache.path())
                         ),
                     },
                 }),
@@ -120,6 +172,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                     location: Some(location(&cache)),
                     reason,
                 },
+                dropped: None,
                 state: State::Held(cache),
             }
         }
@@ -164,6 +217,14 @@ impl State {
     pub fn pin_sampling(&mut self, policy: SamplingPolicy) {
         if let State::Ready(cache) = self {
             cache.data.sampling.get_or_insert(policy);
+        }
+    }
+
+    /// Replaces the pinned policy, if the cache is in use: the budget no
+    /// longer holds the pinned one.
+    pub fn repin_sampling(&mut self, policy: SamplingPolicy) {
+        if let State::Ready(cache) = self {
+            cache.data.sampling = Some(policy);
         }
     }
 
@@ -213,7 +274,7 @@ impl State {
             },
             Err(error) => CacheSave::Failed {
                 reason: error_reason(&error),
-                message: format!("{error}"),
+                message: error_text(&error),
             },
         }
     }

@@ -51,8 +51,8 @@ use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes,
-    ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
+    BlockHashes, BridgeStop, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions,
+    FileHashes, ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
 };
 use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
@@ -120,9 +120,9 @@ pub(super) struct Partial {
     /// Each matched file's (and mirror's) written blocks, and the unobserved
     /// rest of a failed stream: what its lost matches could retire at most.
     written: HashMap<walk::FileId, u128>,
-    /// Files whose matches the matcher itself reports uncertain (selection
-    /// or closure), and mirrors dropped when read again: their matches may
-    /// be lost.
+    /// Files whose matches the matcher itself reports uncertain (selection,
+    /// closure or a stopped bridge), and mirrors dropped when read again:
+    /// their matches may be lost.
     uncertain: HashSet<walk::FileId>,
     /// Each mirror's matched file: a mirror loses its matches with it.
     primary: HashMap<walk::FileId, walk::FileId>,
@@ -210,6 +210,7 @@ impl Scanner<'_> {
             uncertain_files: 0,
             uncertain_blocks: 0,
             failed: None,
+            bridge_stops: Vec::new(),
             classes: 0,
             runs: 0,
             star_classes: 0,
@@ -266,9 +267,10 @@ impl Scanner<'_> {
                 return (Partial::empty(), report);
             }
         };
-        report.uncertain_files = (coverage.files.iter())
-            .filter(|f| f.selection_uncertain || f.closure_uncertain)
-            .count() as u64;
+        let uncertain_of = |f: &extent::FileCoverage| {
+            f.selection_uncertain || f.closure_uncertain || f.bridge_uncertain
+        };
+        report.uncertain_files = coverage.files.iter().filter(|f| uncertain_of(f)).count() as u64;
         report.classes = found.len() as u64;
         // Coverage lists files in id order: entry order.
         let mut written = HashMap::new();
@@ -280,12 +282,18 @@ impl Scanner<'_> {
             primary.extend(mirrored.iter().map(|m| (m.id, entry.id)));
             for id in std::iter::once(entry.id).chain(mirrored.iter().map(|m| m.id)) {
                 written.insert(id, blocks);
-                if f.selection_uncertain || f.closure_uncertain {
+                if uncertain_of(f) {
                     uncertain.insert(id);
                 }
             }
         }
         report.counts = Some(coverage.counts);
+        report.bridge_stops = (coverage.bridge_stops.into_iter())
+            .map(|stop| BridgeStop {
+                files: stop.anchor.map(|p| entries[p.file.0].id),
+                stop,
+            })
+            .collect();
 
         let mut partial = Partial {
             ids: entries.iter().map(|e| e.id).collect(),

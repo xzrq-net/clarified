@@ -60,6 +60,7 @@ mod partial;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::Duration;
 
 use rustix::fs::Advice;
 
@@ -122,8 +123,9 @@ pub struct SamplingReport {
     /// diagnostic): their matches were dropped.
     pub invalidated_files: u64,
     /// Files whose matches may be incomplete beyond sampling: a bucket's
-    /// members diverged, or equality at conflicting alignments wasn't
-    /// closed (the matcher's selection and closure uncertainty).
+    /// members diverged, equality at conflicting alignments wasn't closed,
+    /// or a bridge across mismatches stopped (the matcher's selection,
+    /// closure and bridge uncertainty).
     pub uncertain_files: u64,
     /// The written blocks of the invalidated and uncertain files (and the
     /// unobserved rest of a failed stream): a ceiling on what their missed
@@ -132,6 +134,10 @@ pub struct SamplingReport {
     /// The matcher refused its input, which is a bug: no extent-level
     /// classes this run.
     pub failed: Option<String>,
+    /// Where bridges across mismatches stopped short: the gap limit, the
+    /// work limit, segment capacity or a failed file
+    /// ([`extent::Coverage::bridge_stops`]; their counts are in `counts`).
+    pub bridge_stops: Vec<BridgeStop>,
     /// Confirmed classes too varied for pairwise runs, modelled as stars:
     /// a second run may still find more in them (no P5 promise).
     pub star_classes: u64,
@@ -146,6 +152,14 @@ pub struct SamplingReport {
     pub runs: u64,
 }
 
+/// One of [`SamplingReport::bridge_stops`].
+#[derive(Clone, Debug)]
+pub struct BridgeStop {
+    /// The anchor's two files (`stop`'s own file ids are the matcher's).
+    pub files: [walk::FileId; 2],
+    pub stop: extent::BridgeStop,
+}
+
 /// Where the test hook is called.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +170,9 @@ pub enum Stage {
     Fingerprint,
     /// Before it is reopened to confirm it.
     Confirm,
+    /// At the end of the scan, before a file left out as changed is looked
+    /// at again ([`Scanner::settle_changed`]).
+    Settle,
 }
 
 /// What a cache supplies to a scan. Hints only: each is used where this
@@ -459,8 +476,12 @@ pub enum Code {
     /// Deleted since the walk, or (unprivileged) no longer at the path it
     /// was admitted by.
     Vanished,
-    /// Its content marker changed during the run.
+    /// Its content marker changed during the run (and had settled when
+    /// looked at again at the end of the scan: a rerun may include it).
     Changed,
+    /// It changed during the run and was still changing at the end of the
+    /// scan: being written. Left out; rerunning won't help while it is.
+    Busy,
     /// It has an inline extent: dedupe would copy it, not share it, so it
     /// takes neither role.
     Inline,
@@ -479,6 +500,7 @@ impl Code {
         match self {
             Code::Vanished => "vanished",
             Code::Changed => "changed",
+            Code::Busy => "busy",
             Code::Inline => "inline",
             Code::Unsupported => "unsupported",
             Code::Amplified => "amplified",
@@ -488,7 +510,7 @@ impl Code {
 
     pub fn severity(self) -> walk::Severity {
         match self {
-            Code::Vanished | Code::Inline => walk::Severity::Info,
+            Code::Vanished | Code::Inline | Code::Busy => walk::Severity::Info,
             Code::Changed | Code::Unsupported | Code::Amplified | Code::Error => {
                 walk::Severity::Warning
             }
@@ -527,6 +549,10 @@ impl From<Errno> for Problem {
         }
     }
 }
+
+/// A file left out as changed whose last change is this recent at the end
+/// of the scan is still being written ([`Scanner::settle_changed`]).
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// A file's data may cost this many times its disk bytes to read, plus
 /// [`AMPLIFICATION_SLACK`]. Compression alone stays under it (at most 128
@@ -671,6 +697,7 @@ pub fn scan_with(
         diagnostics,
         unmodelled: Vec::new(),
         left: HashSet::new(),
+        changed: HashMap::new(),
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
@@ -753,6 +780,7 @@ pub fn scan_with(
         };
         (confirmed, runs)
     };
+    scanner.settle_changed();
     let Scanner {
         fingerprints,
         hinted,
@@ -1065,6 +1093,9 @@ struct Scanner<'a> {
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.
     left: HashSet<walk::FileId>,
+    /// Files left out as changed, with their marker just after (`None` if
+    /// they couldn't be reopened).
+    changed: HashMap<walk::FileId, Option<ContentMarker>>,
     stats: Stats,
 }
 
@@ -1167,11 +1198,58 @@ impl Scanner<'_> {
             .collect()
     }
 
+    /// Looks again, at the end of the scan, at the files left out as
+    /// changed. One that changed again since it was left out, and last
+    /// within [`SETTLE`] of now, is still being written (`Busy`). The others
+    /// stay `Changed` (a rerun may include them): those that changed only
+    /// once, that have been quiet since, or that can't be looked at again
+    /// (their diagnostic stands). ctime is the system clock's (multigrain),
+    /// and no user can set it, so no wait is needed.
+    fn settle_changed(&mut self) {
+        if self.cancelled {
+            return;
+        }
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let recent = now.saturating_sub(SETTLE);
+        let recent = Timestamp {
+            sec: i64::try_from(recent.as_secs()).unwrap_or(i64::MAX),
+            nsec: recent.subsec_nanos(),
+        };
+        for i in 0..self.diagnostics.len() {
+            let Diagnostic::File {
+                file,
+                code: Code::Changed,
+                ..
+            } = self.diagnostics[i]
+            else {
+                continue;
+            };
+            self.hook(Stage::Settle, file);
+            if let Some(Some(then)) = self.changed.get(&file)
+                && let Ok(Reopen::Opened { stat, .. }) = self.inventory.reopen(file)
+                && ContentMarker::of(&stat) != *then
+                && stat.ctime >= recent
+                && let Diagnostic::File { code, .. } = &mut self.diagnostics[i]
+            {
+                *code = Code::Busy;
+            }
+        }
+    }
+
     fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
         if !self.left.insert(file) {
             return;
         }
         let Problem { code, errno } = problem;
+        if code == Code::Changed {
+            let then = match self.inventory.reopen(file) {
+                Ok(Reopen::Opened { stat, .. }) => Some(ContentMarker::of(&stat)),
+                _ => None,
+            };
+            self.changed.insert(file, then);
+        }
         self.diagnostics
             .push(Diagnostic::File { file, code, errno });
     }
