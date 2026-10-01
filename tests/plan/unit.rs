@@ -1063,3 +1063,127 @@ fn reflinks_of_the_hub_still_get_a_source() {
     assert_eq!(retired(&p), [(0, a.0)], "{:#?}", p.unretired);
     assert_eq!(p.groups[0].actions.len(), 33);
 }
+
+#[test]
+fn rejections_against_twins_are_carried_once() {
+    // F0 and F1 reference the same allocation (twins), the other 32 files
+    // their own; one run per block over all 34. A rejection between F2 and
+    // F1 is carried over to F0, F1's twin and the star's representative, once
+    // per run: before, each run appended the windows already carried back
+    // onto themselves, doubling them.
+    const RUNS: u64 = 28;
+    let mut w = World::default();
+    let content: Vec<u32> = (0..RUNS as u32).collect();
+    let shared = w.plain(&content);
+    let mut files = vec![
+        w.rw(RUNS, &[data(0, RUNS, shared, 0)]),
+        w.rw(RUNS, &[data(0, RUNS, shared, 0)]),
+    ];
+    for _ in 0..32 {
+        let own = w.plain(&content);
+        files.push(w.rw(RUNS, &[data(0, RUNS, own, 0)]));
+    }
+    for i in 0..RUNS {
+        let starts: Vec<_> = files.iter().map(|&f| (f, i)).collect();
+        w.run(&starts, 1);
+    }
+    w.reject(files[2], 0, files[1], 0, 1);
+    let start = std::time::Instant::now();
+    let p = plan(&w.model()).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    crate::sim::simulate(&w, &p).unwrap();
+}
+
+/// A and B share block 0 (allocation `s`); their block 1 holds 2 and 3. D's
+/// block 0 is pinned; its block 1 (allocation `d1`) holds 2, confirmed equal
+/// to A's, and found different from B's. Block 0 is one run of 18 members.
+/// Returns the plan's retirements and (A's block-1 allocation, `d1`).
+fn twins_outside_their_run(a_first: bool) -> (Vec<usize>, AllocId, AllocId) {
+    let mut w = World::default();
+    let s = w.plain(&[7]);
+    let a1 = w.plain(&[2]);
+    let b1 = w.plain(&[3]);
+    let d0 = w.alloc(&[7], Some(B), Kind::Outside);
+    let d1 = w.plain(&[2]);
+    let make = |w: &mut World, own: AllocId| w.rw(2, &[data(0, 1, s, 0), data(1, 1, own, 0)]);
+    let (a, b) = if a_first {
+        let a = make(&mut w, a1);
+        (a, make(&mut w, b1))
+    } else {
+        let b = make(&mut w, b1);
+        (make(&mut w, a1), b)
+    };
+    let d = w.rw(2, &[data(0, 1, d0, 0), data(1, 1, d1, 0)]);
+    let mut starts = vec![(a, 0), (b, 0), (d, 0)];
+    for _ in 0..15 {
+        let pad = w.plain(&[7]);
+        starts.push((w.rw(1, &[data(0, 1, pad, 0)]), 0));
+    }
+    w.run(&starts, 1);
+    w.equal(a, 1, d, 1, 1);
+    w.reject(b, 1, d, 1, 1);
+    let p = plan(&w.model()).unwrap();
+    crate::sim::simulate(&w, &p).unwrap();
+    let mut gone: Vec<usize> = p.groups.iter().map(|g| g.retires.0).collect();
+    gone.sort();
+    (gone, a1, d1)
+}
+
+#[test]
+fn rejections_carry_only_within_the_run_that_makes_twins() {
+    // Before, B1 != D1 was carried onto A (B's twin in block 0, and the
+    // star's representative when listed first) beyond block 0, cancelling
+    // A1 = D1.
+    let (first, a1, d1) = twins_outside_their_run(true);
+    let (second, ..) = twins_outside_their_run(false);
+    assert_eq!(first, second);
+    assert!(first.contains(&a1.0) || first.contains(&d1.0), "{first:?}");
+}
+
+/// Source-only A references allocation X = [1, 2, 3]; source-only B0..B2
+/// each reference one block of it; D holds its own copy. Three adjacent
+/// runs, one per block, of A, D, the matching Bi and 14 independent
+/// one-block source-only copies. Returns whether D's allocation is retired.
+fn adjacent_runs_through_twins(a_first: bool) -> bool {
+    let mut w = World::default();
+    let x = w.plain(&[1, 2, 3]);
+    let y = w.plain(&[1, 2, 3]);
+    let src = |w: &mut World, blocks: u64, at: u64| {
+        w.file(
+            blocks * B,
+            Role::SourceOnly,
+            owner(0),
+            &[data(0, blocks, x, at)],
+        )
+    };
+    let (a, bs) = if a_first {
+        let a = src(&mut w, 3, 0);
+        (a, [0, 1, 2].map(|i| src(&mut w, 1, i)))
+    } else {
+        let bs = [0, 1, 2].map(|i| src(&mut w, 1, i));
+        (src(&mut w, 3, 0), bs)
+    };
+    let d = w.rw(3, &[data(0, 3, y, 0)]);
+    for i in 0..3u64 {
+        let mut starts = vec![(a, i), (d, i), (bs[i as usize], 0)];
+        for _ in 0..14 {
+            let pad = w.plain(&[i as u32 + 1]);
+            starts.push((
+                w.file(B, Role::SourceOnly, owner(0), &[data(0, 1, pad, 0)]),
+                0,
+            ));
+        }
+        w.run(&starts, 1);
+    }
+    let p = plan(&w.model()).unwrap();
+    crate::sim::simulate(&w, &p).unwrap();
+    p.groups.iter().any(|g| g.retires == y)
+}
+
+#[test]
+fn adjacent_runs_make_one_piece_whichever_twin_they_name() {
+    // X's blocks are contiguous whether the runs' representative is A or
+    // the Bi: one physical piece, which the fragmentation bound accepts.
+    assert!(adjacent_runs_through_twins(true));
+    assert!(adjacent_runs_through_twins(false));
+}

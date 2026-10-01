@@ -185,7 +185,8 @@ fn build(spec: &Spec) -> World {
 }
 
 /// Copies of one nonempty file (reflinking some of its data, or in new
-/// allocations; some source-only), and one whole-file run over all of them.
+/// allocations; some source-only), and runs over all of them: one over the
+/// whole files, or adjacent ones over consecutive chunks.
 fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
     let nonempty: Vec<usize> = (0..w.model.files.len())
         .filter(|&f| w.model.files[f].size > 0)
@@ -205,7 +206,19 @@ fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
         };
         members.push(w.file(size, role, compat, &exts));
     }
-    w.class(&members);
+    // One run, or (one in two) adjacent runs over consecutive chunks.
+    let n = w.eof_blocks(members[0]);
+    let mut at = 0;
+    while at < n {
+        let len = if ch.next().is_multiple_of(2) {
+            n - at
+        } else {
+            (1 + ch.next() % 3).min(n - at)
+        };
+        let starts: Vec<_> = members.iter().map(|&f| (f, at)).collect();
+        w.run(&starts, len);
+        at += len;
+    }
 }
 
 /// A layout with the content of file `orig`, in new allocations of 1-6
@@ -696,6 +709,13 @@ fn generator_exercises_the_planner() {
             .iter()
             .any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
         hit("star run, plan", star && !p.groups.is_empty());
+        let stars = (w.model.equal.iter())
+            .filter(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX)
+            .count();
+        hit(
+            "adjacent star runs, plan",
+            stars > 1 && !p.groups.is_empty(),
+        );
         hit(
             "star run, multi-round",
             star && p.groups.iter().any(|g| g.round > 0),

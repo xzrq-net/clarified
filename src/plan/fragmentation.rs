@@ -16,9 +16,8 @@
 //! onto the contiguous one instead.
 //!
 //! A "piece" is a run of the file that references consecutive bytes of one
-//! allocation. Source pieces are counted as the planner chose them, so two
-//! physically contiguous pieces taken from different files count twice: an
-//! overcount, which errs on the conservative side.
+//! allocation, however many source files the actions that make it read
+//! from.
 
 /// The largest extent btrfs writes compressed data in.
 const COMPRESSED_EXTENT: u64 = 128 * 1024;

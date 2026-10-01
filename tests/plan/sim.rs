@@ -154,10 +154,10 @@ fn alone_retirable(
     any
 }
 
-/// The fewest source pieces covering dest blocks `run` of file `d`: a piece
-/// keeps one source file and alignment, and its source blocks reference
-/// consecutive blocks of one allocation other than `x`. `None` if some block
-/// has no source.
+/// The fewest physical source pieces covering dest blocks `run` of file
+/// `d`: a piece is a stretch of blocks each with some valid source, the
+/// sources referencing consecutive bytes of one allocation other than `x`
+/// (from any files). `None` if some block has no source.
 fn min_pieces(
     model: &Model,
     maps: &[Vec<Block>],
@@ -167,8 +167,9 @@ fn min_pieces(
     d: usize,
     run: &[usize],
 ) -> Option<usize> {
-    // Valid (source file, source block) for dest block run[k].
-    let sources = |k: usize| -> Vec<(usize, usize)> {
+    // The bytes (allocation, offset) some valid source of dest block run[k]
+    // references.
+    let sources = |k: usize| -> Vec<(usize, u64)> {
         let i = run[k] as u64;
         let mut v = Vec::new();
         for (s, smap) in maps.iter().enumerate() {
@@ -176,17 +177,18 @@ fn min_pieces(
                 continue;
             }
             for (j, &b) in smap.iter().enumerate() {
-                let ok = matches!(b, Block::Data(y, _) if y != x)
+                if let Block::Data(y, o) = b
+                    && y != x
                     && covers(equal, s, j as u64, d, i)
-                    && !covers(rejected, s, j as u64, d, i);
-                if ok {
-                    v.push((s, j));
+                    && !covers(rejected, s, j as u64, d, i)
+                {
+                    v.push((y, o));
                 }
             }
         }
         v
     };
-    let all: Vec<Vec<(usize, usize)>> = (0..run.len()).map(sources).collect();
+    let all: Vec<Vec<(usize, u64)>> = (0..run.len()).map(sources).collect();
     // best[k]: fewest pieces covering run[..k].
     let mut best = vec![usize::MAX; run.len() + 1];
     best[0] = 0;
@@ -194,19 +196,13 @@ fn min_pieces(
         if best[k] == usize::MAX {
             continue;
         }
-        for &(s, j) in &all[k] {
-            // Extend the piece starting at (s, j) as far as it stays valid.
+        for &(y, o) in &all[k] {
+            // Extend the piece over adjacent blocks with the next bytes.
             let mut end = k + 1;
-            while end < run.len() {
-                let (sj, prev) = (j + (end - k), j + (end - k) - 1);
-                let continues = all[end].contains(&(s, sj))
-                    && match (maps[s][prev], maps[s][sj]) {
-                        (Block::Data(a, o), Block::Data(b, p)) => a == b && p == o + 1,
-                        _ => false,
-                    };
-                if !continues {
-                    break;
-                }
+            while end < run.len()
+                && run[end] == run[end - 1] + 1
+                && all[end].contains(&(y, o + (end - k) as u64))
+            {
                 end += 1;
             }
             for e in k + 1..=end {

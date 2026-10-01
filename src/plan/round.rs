@@ -19,8 +19,14 @@ pub(super) struct Retirement {
 /// Remap `dst` blocks `dst_start..dst_start + len` (now referencing the
 /// retired allocation from `dst_alloc_off`) to what `src` blocks
 /// `src_start..` reference: `src_alloc` from `src_alloc_off`. In blocks.
+///
+/// One action. A physical piece (where the destination ends up referencing
+/// consecutive bytes of one allocation) may take several actions from
+/// different source files holding those bytes: all but its first have
+/// `continues` set.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
+    pub continues: bool,
     pub dst: usize,
     pub dst_start: u64,
     pub dst_alloc_off: u64,
@@ -98,7 +104,7 @@ fn worth_deferring(
     let fragments = refs
         .chunk_by(|a, b| a.0 == b.0)
         .zip(by_file)
-        .any(|(dest_refs, dest_pieces)| dest_pieces.len() > dest_refs.len());
+        .any(|(dest_refs, dest_pieces)| physical(dest_pieces) > dest_refs.len());
     let Some(x_bytes) = st.allocs[x].disk_bytes else {
         return false;
     };
@@ -243,12 +249,26 @@ fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
                 .iter()
                 .map(|&(_, i)| st.files[d].segs[i].len)
                 .sum();
-            fragmentation::acceptable(st.block_size, footprint, dest_refs.len(), dest_pieces.len())
+            fragmentation::acceptable(
+                st.block_size,
+                footprint,
+                dest_refs.len(),
+                physical(dest_pieces),
+            )
         })
 }
 
+/// Physical pieces among `pieces`.
+fn physical(pieces: &[Piece]) -> usize {
+    pieces.iter().filter(|p| !p.continues).count()
+}
+
 /// Covers one reference with source pieces, choosing at each position by
-/// `prefer`. `None` if some block has no valid source.
+/// `prefer` among the physical pieces that can start there: by what it costs
+/// (with `Prefer::Kept`), then by how far it reaches (which needs the fewest
+/// pieces), then by the lowest bytes. Decisions depend on bytes only: which
+/// of several files holding the same bytes an action reads from is settled
+/// last, by lowest (file, block). `None` if some block has no valid source.
 fn cover(
     st: &State,
     d: usize,
@@ -263,26 +283,69 @@ fn cover(
     let mut out = Vec::new();
     while pos < seg.end() {
         st.edges[d].covering(pos, &mut edges);
-        let best = edges
-            .iter()
+        let mut starts: Vec<Piece> = (edges.iter())
             .filter_map(|e| piece_at(st, d, seg, x, retired, e, pos))
-            .min_by_key(|p| {
-                let costs = prefer == Prefer::Kept && !kept[p.src_alloc];
-                // Physical identity before file identity, so file order only
-                // decides between sources of the very same bytes.
-                (
-                    costs,
-                    Reverse(p.len),
-                    p.src_alloc,
-                    p.src_alloc_off,
-                    p.src,
-                    p.src_start,
-                )
+            .collect();
+        // One start per distinct bytes: the action reaching furthest.
+        starts.sort_by_key(|p| {
+            (
+                p.src_alloc,
+                p.src_alloc_off,
+                Reverse(p.len),
+                p.src,
+                p.src_start,
+            )
+        });
+        starts.dedup_by_key(|p| (p.src_alloc, p.src_alloc_off));
+        let best = (starts.into_iter())
+            .map(|first| physical_piece(st, d, seg, x, retired, first, &mut edges))
+            .min_by_key(|parts| {
+                let first = &parts[0];
+                let costs = prefer == Prefer::Kept && !kept[first.src_alloc];
+                let reach: u64 = parts.iter().map(|p| p.len).sum();
+                (costs, Reverse(reach), first.src_alloc, first.src_alloc_off)
             })?;
-        pos += best.len;
-        out.push(best);
+        pos += best.iter().map(|p| p.len).sum::<u64>();
+        out.extend(best);
     }
     Some(out)
+}
+
+/// The physical piece starting with action `first`: continued, while the
+/// reference lasts, by actions from any file whose next blocks hold the next
+/// bytes of the same allocation (the longest such, then lowest (file,
+/// block)). Its extent depends on the bytes only.
+fn physical_piece(
+    st: &State,
+    d: usize,
+    seg: &Seg,
+    x: usize,
+    retired: &[bool],
+    first: Piece,
+    edges: &mut Vec<Edge>,
+) -> Vec<Piece> {
+    let mut parts = vec![first];
+    loop {
+        let last = parts[parts.len() - 1];
+        let next = last.dst_start + last.len;
+        if next >= seg.end() {
+            break;
+        }
+        st.edges[d].covering(next, edges);
+        let want = (last.src_alloc, last.src_alloc_off + last.len);
+        let more = (edges.iter())
+            .filter_map(|e| piece_at(st, d, seg, x, retired, e, next))
+            .filter(|p| (p.src_alloc, p.src_alloc_off) == want)
+            .min_by_key(|p| (Reverse(p.len), p.src, p.src_start));
+        match more {
+            Some(p) => parts.push(Piece {
+                continues: true,
+                ..p
+            }),
+            None => break,
+        }
+    }
+    parts
 }
 
 /// The longest valid piece starting at destination block `pos` (within
@@ -318,6 +381,7 @@ fn piece_at(
     // overlap, as the kernel requires.
     let len = e.end.min(seg.end()).min(pos + (src_seg.end() - s_block)) - pos;
     Some(Piece {
+        continues: false,
         dst: d,
         dst_start: pos,
         dst_alloc_off: seg.alloc_off + (pos - seg.start),

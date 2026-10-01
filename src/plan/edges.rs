@@ -127,6 +127,8 @@ pub(super) fn build(
     }
 
     let mut equal = EdgeSets::new();
+    // Rejections carried over to stars' representatives (`link_to_class`).
+    let mut carried = EdgeSets::new();
     for (index, run) in model.equal.iter().enumerate() {
         if let Err(problem) = check_shape(model, &run.members, run.len) {
             diags.push(Diagnostic::EqualDropped { index, problem });
@@ -153,9 +155,22 @@ pub(super) fn build(
             if part.len() <= ALL_PAIRS_MAX {
                 add_all_pairs(&mut equal, part, n);
             } else {
-                add_stars(&mut equal, &mut rejected, bs, files, keep, part, n);
+                add_stars(
+                    &mut equal,
+                    &rejected,
+                    &mut carried,
+                    bs,
+                    files,
+                    keep,
+                    part,
+                    n,
+                );
             }
         }
+    }
+    // Added only now, so no rejection is carried twice.
+    for (key, windows) in carried {
+        rejected.entry(key).or_default().extend(windows);
     }
 
     let mut edges = vec![Vec::new(); files.len()];
@@ -243,9 +258,11 @@ type Layout = Vec<(u64, u64, usize, u64)>;
 /// takes the hubs it isn't a twin of as sources, through one representative
 /// each: twins reference the same bytes, so any of them is as good a source.
 /// Edges go one way, from the hubs, so no twin gets sources another lacks.
+#[allow(clippy::too_many_arguments)]
 fn add_stars(
     equal: &mut EdgeSets,
-    rejected: &mut EdgeSets,
+    rejected: &EdgeSets,
+    carried: &mut EdgeSets,
     bs: u64,
     files: &[FileState],
     keep: &[(bool, usize)],
@@ -269,7 +286,7 @@ fn add_stars(
         for (l, ms) in &classes {
             if l != hub {
                 for &m in ms {
-                    link_to_class(equal, rejected, m, twins, n);
+                    link_to_class(equal, rejected, carried, m, twins, n);
                 }
             }
         }
@@ -277,11 +294,14 @@ fn add_stars(
 }
 
 /// Makes `m` take sources from the class `twins` through its first member,
-/// carrying over rejections between `m` and any twin: a twin references the
-/// same bytes, so content found different from one is different from all.
+/// carrying over (into `carried`) rejections between `m` and the other
+/// twins: within this run's `n` blocks a twin references the same bytes as
+/// the representative, so content found different from one there is
+/// different from the other. Outside them, twins may differ.
 fn link_to_class(
     equal: &mut EdgeSets,
-    rejected: &mut EdgeSets,
+    rejected: &EdgeSets,
+    carried: &mut EdgeSets,
     m: (usize, u64),
     twins: &[(usize, u64)],
     n: u64,
@@ -294,18 +314,20 @@ fn link_to_class(
         .push((m.1, m.1 + n));
     // `m`'s rejections against twins: few, found by `m`'s file.
     let range = (m.0, 0, i128::MIN)..=(m.0, usize::MAX, i128::MAX);
+    let (start, end) = (m.1, m.1 + n);
     let holes: Vec<(u64, u64)> = (rejected.range(range))
         .filter(|&(&(_, src, d), _)| {
-            twins
-                .binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))
-                .is_ok()
+            (src, d) != (rep.0, delta(rep))
+                && (twins.binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))).is_ok()
         })
-        .flat_map(|(_, windows)| windows.iter().copied())
+        .flat_map(|(_, windows)| windows.iter())
+        .map(|&(s, e)| (s.max(start), e.min(end)))
+        .filter(|&(s, e)| s < e)
         .collect();
-    rejected
-        .entry((m.0, rep.0, delta(rep)))
-        .or_default()
-        .extend(holes);
+    if !holes.is_empty() {
+        let windows = carried.entry((m.0, rep.0, delta(rep))).or_default();
+        windows.extend(holes);
+    }
 }
 
 fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
