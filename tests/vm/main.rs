@@ -18,6 +18,7 @@ mod fiemap;
 mod file;
 mod filesystem;
 mod fs_info;
+mod hardening;
 mod logical_ino;
 mod scan;
 mod subvol;
