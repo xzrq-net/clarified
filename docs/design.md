@@ -281,6 +281,21 @@ same stream.
 - `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
   to `FS_IOC_GETFLAGS`. It is detected from `GET_CSUMS` (one `NoDataSum` range)
   in both modes.
+- **Read-only mounts elsewhere.** Mounts are listed once, when the scope is
+  resolved (`listmount` + `statmount`), and the read-only ones on this
+  superblock are kept. A file at or under the root of such a mount is
+  source-only (`readonly_mount_elsewhere`) unless `--modify-readonly` is
+  given; a bind-mounted file counts too.
+  - A read-only mount whose root can't be identified (hidden by another mount,
+    mount point unreachable) makes *every* file source-only, with a warning
+    naming the mount. We can't tell which files it shows, so protecting all of
+    them is the only safe answer.
+  - Limits: mounts in other mount namespaces are invisible, mounts and
+    remounts after resolution are missed, and apply doesn't re-check.
+  - `statmount` and `listmount` (Linux 6.8+) are hard requirements. If they are
+    unavailable (for example refused by a seccomp filter), the run exits 1
+    naming the syscall. A non-btrfs PATH is detected with `fstatfs` first, so
+    it still exits 2.
 - Classification:
   - **Neither role:**
     - excluded paths;
