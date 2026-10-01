@@ -48,6 +48,11 @@ fn example() -> Data {
         }],
     }
 }
+fn encoded(data: &Data) -> Vec<u8> {
+    let mut data = data.clone();
+    let _ = prepare(&mut data, NOW, MAX_FILE_BYTES);
+    encode(&data, FSID)
+}
 fn reseal(bytes: &mut [u8]) {
     let end = bytes.len() - TRAILER;
     let hash = blake3::hash(&bytes[..end]);
@@ -63,7 +68,7 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 #[test]
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
-    let bytes = encode(&data, FSID, NOW).unwrap();
+    let bytes = encoded(&data);
     assert_eq!(bytes.len(), 357);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
@@ -85,7 +90,7 @@ fn cache_format_roundtrip_and_wire_layout() {
 
 #[test]
 fn cache_empty_format_and_expiry() {
-    let empty = encode(&Data::default(), FSID, NOW).unwrap();
+    let empty = encoded(&Data::default());
     assert_eq!(empty.len(), 128);
     assert_eq!(decode(&empty, FSID).unwrap(), Data::default());
     let mut data = example();
@@ -102,7 +107,7 @@ fn cache_empty_format_and_expiry() {
             ..rejection
         })
         .collect();
-    let read = decode(&encode(&data, FSID, NOW).unwrap(), FSID).unwrap();
+    let read = decode(&encoded(&data), FSID).unwrap();
     assert_eq!(
         read.fingerprints
             .iter()
@@ -121,25 +126,41 @@ fn cache_empty_format_and_expiry() {
 
 #[test]
 fn cache_all_truncations_and_single_bit_corruptions() {
-    let bytes = encode(&example(), FSID, NOW).unwrap();
+    let bytes = encoded(&example());
     for end in 0..bytes.len() {
-        assert!(decode(&bytes[..end], FSID).is_err(), "cut {end}");
+        let result = decode(&bytes[..end], FSID);
+        if end < 16 {
+            assert_eq!(result, Err(Invalid::WrongMagic));
+        } else {
+            assert!(matches!(result, Err(Invalid::Corrupt(_))), "cut {end}");
+        }
     }
     for at in 0..bytes.len() {
         for bit in 0..8 {
             let mut corrupt = bytes.clone();
             corrupt[at] ^= 1 << bit;
-            assert!(decode(&corrupt, FSID).is_err(), "byte {at} bit {bit}");
+            let result = decode(&corrupt, FSID);
+            match at {
+                0..16 => assert_eq!(result, Err(Invalid::WrongMagic)),
+                16..20 => assert!(matches!(result, Err(Invalid::Version(_)))),
+                _ => assert!(
+                    matches!(result, Err(Invalid::Corrupt(_))),
+                    "byte {at} bit {bit}: {result:?}"
+                ),
+            }
         }
     }
     let mut extra = bytes.clone();
     extra.push(0);
-    assert!(decode(&extra, FSID).is_err());
+    assert!(matches!(
+        decode(&extra, FSID),
+        Err(Invalid::Corrupt("file length"))
+    ));
 }
 
 #[test]
 fn cache_rejects_resealed_bad_framing_and_values() {
-    let bytes = encode(&example(), FSID, NOW).unwrap();
+    let bytes = encoded(&example());
     for (offset, value) in [
         (20, u32::MAX.to_le_bytes().to_vec()),          // section count
         (40, u64::MAX.to_le_bytes().to_vec()),          // file size
@@ -164,7 +185,7 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 
 #[test]
 fn cache_unknown_versions_sections_and_filesystems() {
-    let bytes = encode(&example(), FSID, NOW).unwrap();
+    let bytes = encoded(&example());
     assert_eq!(
         decode(&change(&bytes, 16, &2u32.to_le_bytes()), FSID),
         Err(Invalid::Version(2))
@@ -187,19 +208,100 @@ fn cache_unknown_versions_sections_and_filesystems() {
 }
 
 #[test]
-fn cache_encode_validates_records_and_budget() {
+fn cache_save_drops_invalid_records_and_counts_them() {
     let mut data = example();
-    data.rejections[0].value.src_offset = u64::MAX;
-    assert!(encode(&data, FSID, NOW).is_err());
-    data = example();
-    data.fingerprints[0].value.fingerprint.marker.ctime.nsec = u32::MAX;
-    assert!(encode(&data, FSID, NOW).is_err());
-    data = example();
-    data.rejections = vec![data.rejections[0]; MAX_FILE_BYTES / REJECTION + 1];
-    assert_eq!(encode(&data, FSID, NOW), Err(Invalid::TooLarge));
-    let mut oversized = vec![0; MAX_FILE_BYTES + 1];
-    oversized[..16].copy_from_slice(MAGIC);
-    assert_eq!(decode(&oversized, FSID), Err(Invalid::TooLarge));
+    let mut bad_file = data.fingerprints[0];
+    bad_file.value.fingerprint.marker.ctime.nsec = u32::MAX;
+    data.fingerprints.push(bad_file);
+    let valid = data.rejections[0];
+    for bad in [
+        Rejection {
+            src_offset: u64::MAX,
+            ..valid.value
+        },
+        Rejection {
+            len: 0,
+            ..valid.value
+        },
+        Rejection {
+            dst_marker: bad_file.value.fingerprint.marker,
+            ..valid.value
+        },
+    ] {
+        data.rejections.push(Seen {
+            value: bad,
+            ..valid
+        });
+    }
+    let report = prepare(&mut data, NOW, MAX_FILE_BYTES);
+    assert_eq!(
+        report,
+        SaveReport {
+            invalid: 4,
+            ..SaveReport::default()
+        }
+    );
+    assert_eq!(data, example());
+    assert_eq!(decode(&encode(&data, FSID), FSID), Ok(data));
+}
+
+#[test]
+fn cache_capacity_evicts_oldest_across_record_types() {
+    assert_eq!(MAX_FILE_BYTES, 1 << 30);
+    let mut data = example();
+    let file = data.fingerprints[0];
+    let rejection = data.rejections[0];
+    data.fingerprints = [NOW - 4, NOW - 2, NOW]
+        .map(|last_seen| Seen { last_seen, ..file })
+        .to_vec();
+    data.rejections = [NOW - 5, NOW - 3, NOW - 1]
+        .map(|last_seen| Seen {
+            last_seen,
+            ..rejection
+        })
+        .to_vec();
+    let exact_two_records = OVERHEAD + FINGERPRINT + REJECTION;
+    let report = prepare(&mut data, NOW, exact_two_records);
+    assert_eq!(
+        report,
+        SaveReport {
+            evicted: 4,
+            ..SaveReport::default()
+        }
+    );
+    assert_eq!(data.fingerprints[0].last_seen, NOW);
+    assert_eq!(data.rejections[0].last_seen, NOW - 1);
+    assert_eq!(encode(&data, FSID).len(), exact_two_records);
+    assert_eq!(
+        prepare(&mut data, NOW, exact_two_records),
+        SaveReport::default()
+    );
+    assert_eq!(prepare(&mut data, NOW, OVERHEAD).evicted, 2);
+    assert_eq!(data, Data::default());
+}
+
+#[test]
+fn cache_capacity_ties_and_invalid_expired_records() {
+    let mut data = example();
+    let expired = Seen {
+        last_seen: NOW - MAX_AGE,
+        ..data.fingerprints[0]
+    };
+    data.fingerprints.push(expired);
+    let mut invalid = data.rejections[0];
+    invalid.value.len = 0;
+    data.rejections.push(invalid);
+    let report = prepare(&mut data, NOW, OVERHEAD + REJECTION);
+    assert_eq!(
+        report,
+        SaveReport {
+            expired: 1,
+            invalid: 1,
+            evicted: 1
+        }
+    );
+    assert!(data.fingerprints.is_empty());
+    assert_eq!(data.rejections.len(), 1);
 }
 
 proptest! {
@@ -207,7 +309,7 @@ proptest! {
     #[test]
     fn cache_arbitrary_bytes_are_bounded(bytes in prop::collection::vec(any::<u8>(), 0..8192)) {
         let _ = decode(&bytes, FSID);
-        let mut framed = encode(&example(), FSID, NOW).unwrap();
+        let mut framed = encoded(&example());
         let count = bytes.len().min(framed.len() - 16 - TRAILER);
         framed[16..16 + count].copy_from_slice(&bytes[..count]);
         reseal(&mut framed);

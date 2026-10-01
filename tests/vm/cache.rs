@@ -13,6 +13,7 @@ use clarified::apply::Rejection;
 use clarified::cache::{
     Cache, Data, Error, FileFingerprint, Invalid, LoadStatus, MAX_AGE, MAX_FILE_BYTES, Seen,
 };
+use clarified::lock::LockError;
 use clarified::scan::{ContentMarker, Digest, Fingerprint};
 use clarified::sys::{self, FsInfo, Timestamp};
 use clarified::walk::Identity;
@@ -84,7 +85,7 @@ fn cache_unprivileged_xdg_and_home_default() {
     case("xdg");
 }
 #[test]
-fn cache_preexisting_temps_are_not_opened_or_removed() {
+fn cache_reclaims_only_locked_uuid_temps() {
     case("temps");
 }
 #[test]
@@ -109,6 +110,8 @@ fn cache_child() {
         || case == "user"
         || case == "user_default"
         || case == "user_refused"
+        || case == "parked"
+        || case == "crash_save"
     {
         let info = sys::fs_info(File::open("/var/cache").unwrap().as_fd()).unwrap();
         match case.as_str() {
@@ -118,7 +121,25 @@ fn cache_child() {
                 assert_eq!(cache.load_status(), &LoadStatus::Loaded);
                 assert_eq!(cache.data, data());
                 cache.data.fingerprints[0].value.fingerprint.digest = Digest([9; 32]);
-                cache.save().unwrap();
+                let _ = cache.save().unwrap();
+            }
+            "crash_save" => {
+                let mut cache = Cache::open(&info).unwrap();
+                cache.data = data();
+                let _ = cache.save_with_hook(|| {
+                    println!("TEMP_READY");
+                    std::io::stdout().flush().unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                });
+            }
+            "parked" => {
+                println!("EXEC_READY");
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
             }
             "holder" => {
                 let _cache = Cache::open(&info).unwrap();
@@ -130,9 +151,11 @@ fn cache_child() {
             }
             _ => as_user(USER, USER, || {
                 if case == "user_refused" {
-                    assert!(Cache::open(&info).is_err());
+                    let problem = std::env::var("CLARIFIED_CACHE_PROBLEM").unwrap();
+                    trust(Cache::open(&info), &problem);
                     return;
                 }
+                rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o377));
                 let mut cache = Cache::open(&info).unwrap();
                 let expected = if case == "user_default" {
                     "/var/home/.cache/clarified"
@@ -140,8 +163,19 @@ fn cache_child() {
                     "/var/user/new/cache/clarified"
                 };
                 assert_eq!(cache.path().parent().unwrap(), Path::new(expected));
+                for path in if case == "user_default" {
+                    vec!["/var/home/.cache"]
+                } else {
+                    vec!["/var/user/new", "/var/user/new/cache"]
+                } {
+                    let m = fs::metadata(path).unwrap();
+                    assert_eq!((m.uid(), m.mode() & 0o7777), (USER, 0o700));
+                }
+                // Cache and apply locks must coexist at the same base.
+                let runtime = Path::new(expected).parent().unwrap();
+                let _run_lock = clarified::lock::RunLock::acquire_in(runtime, &info).unwrap();
                 cache.data = data();
-                cache.save().unwrap();
+                let _ = cache.save().unwrap();
                 let path = cache.path().to_owned();
                 drop(cache);
                 assert_eq!(Cache::open(&info).unwrap().data, data());
@@ -179,6 +213,9 @@ fn cache_child() {
         "temps" => temps(&info),
         "expiry" => expiry(&info),
         "failed_replace" => failed_replace(&info),
+        "cloexec" => cloexec(&info),
+        "root_parent" => root_parent(&info),
+        "changes" => changes(&info),
         other => panic!("unknown case {other}"),
     }
 }
@@ -243,11 +280,14 @@ fn paths(info: &FsInfo) -> (PathBuf, PathBuf) {
     let cache = Cache::open(info).unwrap();
     (cache.path().to_owned(), cache.lock_path().to_owned())
 }
-fn refused(info: &FsInfo) {
-    assert!(
-        matches!(Cache::open(info), Err(Error::Trust(_))),
-        "untrusted path accepted"
-    );
+fn trust<T: std::fmt::Debug>(result: Result<T, Error>, expected: &str) {
+    match result {
+        Err(Error::Trust(LockError::Untrusted { problem, .. })) => assert_eq!(problem, expected),
+        other => panic!("expected trust failure {expected:?}: {other:?}"),
+    }
+}
+fn refused(info: &FsInfo, expected: &str) {
+    trust(Cache::open(info), expected);
 }
 
 fn roundtrip(info: &FsInfo, fs: &Btrfs) {
@@ -262,7 +302,7 @@ fn roundtrip(info: &FsInfo, fs: &Btrfs) {
     assert_eq!(cache.files().count(), 1);
     let lock_inode = fs::metadata(cache.lock_path()).unwrap().ino();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     let sb = sys::superblock(sys::statx(fs.root_fd()).unwrap().mnt_id).unwrap();
     let own: Vec<_> = cache.files().collect();
     assert_eq!(own.len(), 2);
@@ -273,7 +313,7 @@ fn roundtrip(info: &FsInfo, fs: &Btrfs) {
     let mut old = File::open(cache.path()).unwrap();
     let first = fs::read(cache.path()).unwrap();
     cache.data.fingerprints[0].value.fingerprint.digest = Digest([8; 32]);
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     let new = fs::read(cache.path()).unwrap();
     let mut old_bytes = Vec::new();
     old.read_to_end(&mut old_bytes).unwrap();
@@ -302,16 +342,16 @@ fn ancestors(info: &FsInfo) {
     // /var is an ancestor of the held base. Sticky does not excuse write bits.
     for mode in [0o775, 0o777, 0o1777] {
         perms("/var", mode);
-        refused(info);
+        refused(info, "writable by group or others");
     }
     perms("/var", 0o755);
     chown("/var", Some(USER), None).unwrap();
-    refused(info);
+    refused(info, "owned by another user");
     chown("/var", Some(0), None).unwrap();
     run("umount", &["/var/cache"]);
     fs::rename("/var/cache", "/var/real").unwrap();
     symlink("/var/real", "/var/cache").unwrap();
-    refused(info);
+    refused(info, "a symlink on the path");
     assert!(!Path::new("/var/real/clarified").exists());
 }
 
@@ -319,14 +359,14 @@ fn unsafe_files(info: &FsInfo) {
     let (path, lock_path) = paths(info);
     let dir = path.parent().unwrap();
     perms(dir, 0o750);
-    refused(info);
+    refused(info, "mode is not 0700");
     perms(dir, 0o700);
     chown(dir, Some(USER), None).unwrap();
-    refused(info);
+    refused(info, "owned by another user");
     chown(dir, Some(0), None).unwrap();
     fs::rename(dir, "/var/cache/kept").unwrap();
     symlink("/var/cache/kept", dir).unwrap();
-    refused(info);
+    refused(info, "not a directory");
     fs::remove_file(dir).unwrap();
     fs::rename("/var/cache/kept", dir).unwrap();
     for target in [&path, &lock_path] {
@@ -334,7 +374,14 @@ fn unsafe_files(info: &FsInfo) {
             fs::remove_file(target).unwrap();
         }
         symlink("/dev/zero", target).unwrap();
-        refused(info);
+        refused(
+            info,
+            if target == &lock_path {
+                "a symlink"
+            } else {
+                "not a regular file"
+            },
+        );
         fs::remove_file(target).unwrap();
         rustix::fs::mknodat(
             rustix::fs::CWD,
@@ -344,7 +391,7 @@ fn unsafe_files(info: &FsInfo) {
             0,
         )
         .unwrap();
-        refused(info);
+        refused(info, "not a regular file");
         fs::remove_file(target).unwrap();
         // A device is pinned and rejected without executing its open handler.
         rustix::fs::mknodat(
@@ -355,18 +402,18 @@ fn unsafe_files(info: &FsInfo) {
             rustix::fs::makedev(1, 5),
         )
         .unwrap();
-        refused(info);
+        refused(info, "not a regular file");
         fs::remove_file(target).unwrap();
         private_file(target, b"not ours");
         perms(target, 0o640);
-        refused(info);
+        refused(info, "mode is not 0600");
         perms(target, 0o600);
         chown(target, Some(USER), None).unwrap();
-        refused(info);
+        refused(info, "owned by another user");
         chown(target, Some(0), None).unwrap();
         let alias = Path::new("/var/cache/alias");
         fs::hard_link(target, alias).unwrap();
-        refused(info);
+        refused(info, "link count is not one");
         fs::remove_file(alias).unwrap();
         fs::remove_file(target).unwrap();
     }
@@ -391,7 +438,7 @@ fn preserve(info: &FsInfo) {
     fs::remove_file(&path).unwrap();
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
     for (offset, value) in [(16, 2u32), (48, 3), (52, 2)] {
@@ -438,7 +485,7 @@ fn reseal(bytes: &mut [u8]) {
 fn corruption(info: &FsInfo) {
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     let path = cache.path().to_owned();
     drop(cache);
     let mut bytes = fs::read(&path).unwrap();
@@ -451,7 +498,7 @@ fn corruption(info: &FsInfo) {
     ));
     assert_eq!(cache.data, Data::default());
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     drop(cache);
     assert_eq!(Cache::open(info).unwrap().data, data());
 }
@@ -459,20 +506,20 @@ fn corruption(info: &FsInfo) {
 fn recheck(info: &FsInfo) {
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     let path = cache.path().to_owned();
     let original = fs::read(&path).unwrap();
     perms("/var", 0o777);
-    assert!(cache.save().is_err());
+    trust(cache.save(), "writable by group or others");
     perms("/var", 0o755);
     perms(path.parent().unwrap(), 0o750);
-    assert!(cache.save().is_err());
+    trust(cache.save(), "directory owner or mode changed");
     perms(path.parent().unwrap(), 0o700);
     perms(&path, 0o640);
-    assert!(cache.save().is_err());
+    trust(cache.save(), "mode is not 0600");
     perms(&path, 0o600);
     chown(&path, Some(USER), None).unwrap();
-    assert!(cache.save().is_err());
+    trust(cache.save(), "owned by another user");
     chown(&path, Some(0), None).unwrap();
     assert_eq!(fs::read(&path).unwrap(), original);
     private_file(&path, b"now a different application owns this file");
@@ -483,19 +530,19 @@ fn recheck(info: &FsInfo) {
     );
     fs::remove_file(&path).unwrap();
     symlink("/etc/passwd", &path).unwrap();
-    assert!(cache.save().is_err());
+    trust(cache.save(), "not a regular file");
     fs::remove_file(&path).unwrap();
     fs::remove_file(cache.lock_path()).unwrap();
     private_file(cache.lock_path(), b"");
-    assert!(cache.save().is_err());
+    trust(cache.save(), "link count is not one");
 }
 
 fn concurrent(info: &FsInfo) {
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     success(child("held"));
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     success(child("held")); // rename did not replace the lock
     let lock_ino = fs::metadata(cache.lock_path()).unwrap().ino();
     drop(cache);
@@ -518,7 +565,7 @@ fn concurrent(info: &FsInfo) {
     assert!(matches!(Cache::open(info), Err(Error::Held(_))));
     holder.kill().unwrap();
     holder.wait().unwrap();
-    Cache::open(info).unwrap().save().unwrap();
+    let _ = Cache::open(info).unwrap().save().unwrap();
 }
 
 fn xdg(_info: &FsInfo) {
@@ -528,7 +575,8 @@ fn xdg(_info: &FsInfo) {
         perms(dir, 0o700);
     }
     let mut cmd = child("user");
-    cmd.env("XDG_CACHE_HOME", "/var/user/new/cache");
+    cmd.env("XDG_CACHE_HOME", "/var/user/new/cache")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
     success(cmd);
     for xdg in [None, Some(""), Some("relative")] {
         let mut cmd = child("user_default");
@@ -538,9 +586,13 @@ fn xdg(_info: &FsInfo) {
         }
         success(cmd);
     }
-    for path in ["/tmp/cache", "/var/user/../user/cache"] {
+    for (path, problem) in [
+        ("/tmp/cache", "writable by group or others"),
+        ("/var/user/../user/cache", "not an absolute path without .."),
+    ] {
         let mut cmd = child("user_refused");
-        cmd.env("XDG_CACHE_HOME", path);
+        cmd.env("XDG_CACHE_HOME", path)
+            .env("CLARIFIED_CACHE_PROBLEM", problem);
         success(cmd);
     }
     // Every ancestor matters even when the final parent is privately owned.
@@ -550,15 +602,18 @@ fn xdg(_info: &FsInfo) {
     fs::create_dir("/var/foreign/private").unwrap();
     chown("/var/foreign/private", Some(USER), None).unwrap();
     let mut cmd = child("user_refused");
-    cmd.env("XDG_CACHE_HOME", "/var/foreign/private");
+    cmd.env("XDG_CACHE_HOME", "/var/foreign/private")
+        .env("CLARIFIED_CACHE_PROBLEM", "owned by another user");
     success(cmd);
     symlink("/var/user", "/var/link").unwrap();
     let mut cmd = child("user_refused");
-    cmd.env("XDG_CACHE_HOME", "/var/link/new");
+    cmd.env("XDG_CACHE_HOME", "/var/link/new")
+        .env("CLARIFIED_CACHE_PROBLEM", "a symlink on the path");
     success(cmd);
     perms("/var/user", 0o775);
     let mut cmd = child("user_refused");
-    cmd.env("XDG_CACHE_HOME", "/var/user/new/cache");
+    cmd.env("XDG_CACHE_HOME", "/var/user/new/cache")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
     success(cmd);
     // A directory bound onto its own child has equal parent/child (dev,
     // ino) on different mounts. That must not hide an unsafe grandparent.
@@ -571,40 +626,87 @@ fn xdg(_info: &FsInfo) {
         &["--bind", "/var/unsafe/owned", "/var/unsafe/owned/self"],
     );
     let mut cmd = child("user_refused");
-    cmd.env("XDG_CACHE_HOME", "/var/unsafe/owned/self");
+    cmd.env("XDG_CACHE_HOME", "/var/unsafe/owned/self")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
     success(cmd);
     // Missing directories below that alias must not be created, either.
     let mut cmd = child("user_refused");
-    cmd.env("XDG_CACHE_HOME", "/var/unsafe/owned/self/missing");
+    cmd.env("XDG_CACHE_HOME", "/var/unsafe/owned/self/missing")
+        .env("CLARIFIED_CACHE_PROBLEM", "writable by group or others");
     success(cmd);
     assert!(!Path::new("/var/unsafe/owned/missing").exists());
     // Other users cannot read root's fingerprint file or its directory.
     let root_info = sys::fs_info(File::open("/var/cache").unwrap().as_fd()).unwrap();
     let mut root = Cache::open(&root_info).unwrap();
     root.data = data();
-    root.save().unwrap();
+    let _ = root.save().unwrap();
     as_user(USER, USER, || {
-        assert!(File::open(root.path()).is_err());
-        assert!(fs::read_dir(root.path().parent().unwrap()).is_err());
+        assert_eq!(
+            File::open(root.path()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::read_dir(root.path().parent().unwrap())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     });
 }
 
 fn temps(info: &FsInfo) {
-    let mut cache = Cache::open(info).unwrap();
-    let dir = cache.path().parent().unwrap();
+    let cache = Cache::open(info).unwrap();
+    let dir = cache.path().parent().unwrap().to_owned();
+    let prefix = format!(".cache-{}-", info.uuid());
     let victim = Path::new("/var/victim");
     private_file(victim, b"untouched");
-    let stale = dir.join(format!(".cache-{}-0.tmp", std::process::id()));
-    symlink(victim, &stale).unwrap();
-    cache.data = data();
-    cache.save().unwrap();
+    let own = dir.join(format!("{prefix}123-0.tmp"));
+    let own_link = dir.join(format!("{prefix}123-1.tmp"));
+    private_file(&own, b"interrupted write");
+    symlink(victim, &own_link).unwrap();
+    let mut other_info = *info;
+    other_info.fsid[0] ^= 1;
+    let other = Cache::open(&other_info).unwrap();
+    let live_other = dir.join(format!(".cache-{}-123-0.tmp", other_info.uuid()));
+    private_file(&live_other, b"another uuid's active write");
+    let lookalike = dir.join(format!("{prefix}123-2.tmp.extra"));
+    private_file(&lookalike, b"not a temp");
+    success(child("held")); // A contender must not clean the holder's temps.
+    assert!(own.exists());
+    assert!(own_link.is_symlink());
+    drop(cache);
+    let mut cache = Cache::open(info).unwrap();
+    assert!(!own.exists());
+    assert!(!own_link.is_symlink());
+    assert!(live_other.exists());
+    assert!(lookalike.exists());
     assert_eq!(fs::read(victim).unwrap(), b"untouched");
-    assert!(stale.is_symlink());
-    let entries: Vec<_> = fs::read_dir(cache.path().parent().unwrap())
-        .unwrap()
-        .collect();
-    assert_eq!(entries.len(), 3); // cache, lock, untouched stale temp
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    drop(cache);
+    // An actual SIGKILL after temp fsync leaves a temp that the next holder removes.
+    let mut writer = ready_child("crash_save", "TEMP_READY");
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+    let count = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .count()
+    };
+    assert_eq!(count(), 2); // lookalike + orphan
+    let cache = Cache::open(info).unwrap();
+    assert_eq!(count(), 1);
+    assert_eq!(cache.data, data());
+    drop(other);
 }
+
 fn expiry(info: &FsInfo) {
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
@@ -614,7 +716,7 @@ fn expiry(info: &FsInfo) {
     };
     cache.data.fingerprints.push(expired);
     cache.data.rejections[0].last_seen = now() - MAX_AGE;
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     assert_eq!(cache.data.fingerprints.len(), 1);
     assert!(cache.data.rejections.is_empty());
     drop(cache);
@@ -626,7 +728,7 @@ fn expiry(info: &FsInfo) {
 fn failed_replace(info: &FsInfo) {
     let mut cache = Cache::open(info).unwrap();
     cache.data = data();
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     let original = fs::read(cache.path()).unwrap();
     let inode = fs::metadata(cache.path()).unwrap().ino();
     cache.data.fingerprints[0].value.fingerprint.digest = Digest([12; 32]);
@@ -642,6 +744,100 @@ fn failed_replace(info: &FsInfo) {
         2
     );
     run("chattr", &["-i", cache.path().to_str().unwrap()]);
-    cache.save().unwrap();
+    let _ = cache.save().unwrap();
     assert_ne!(fs::read(cache.path()).unwrap(), original);
+}
+
+#[test]
+fn cache_lock_and_pins_do_not_survive_exec() {
+    case("cloexec");
+}
+#[test]
+fn cache_root_does_not_create_system_parents() {
+    case("root_parent");
+}
+#[test]
+fn cache_reports_specific_concurrent_trust_changes() {
+    case("changes");
+}
+
+fn ready_child(case: &str, ready: &str) -> std::process::Child {
+    use std::io::BufRead;
+    let mut child = child(case)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    assert!(
+        std::io::BufReader::new(stdout)
+            .lines()
+            .any(|l| l.unwrap() == ready)
+    );
+    child
+}
+fn cloexec(info: &FsInfo) {
+    let mut cache = Cache::open(info).unwrap();
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    let debug = format!("{cache:?}");
+    assert!(debug.contains("fingerprints: 1"));
+    assert!(debug.contains("rejections: 1"));
+    assert!(!debug.contains("digest") && !debug.contains("ContentMarker"));
+    let mut exec_child = ready_child("parked", "EXEC_READY");
+    drop(cache);
+    let cache = Cache::open(info); // Old non-CLOEXEC dup kept this locked.
+    exec_child.kill().unwrap();
+    exec_child.wait().unwrap();
+    drop(cache.unwrap());
+}
+fn root_parent(info: &FsInfo) {
+    run("umount", &["/var/cache"]);
+    fs::remove_dir("/var/cache").unwrap();
+    assert!(matches!(
+        Cache::open(info),
+        Err(Error::Trust(LockError::Io {
+            errno: sys::Errno::NOENT,
+            ..
+        }))
+    ));
+    assert!(!Path::new("/var/cache").exists());
+    assert_eq!(fs::metadata("/var").unwrap().mode() & 0o7777, 0o755);
+}
+fn changes(info: &FsInfo) {
+    let mut cache = Cache::open(info).unwrap();
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    as_user(USER, USER, || trust(cache.save(), "effective user changed"));
+    let path = cache.path().to_owned();
+    let dir = path.parent().unwrap().to_owned();
+    fs::rename(&dir, "/var/cache/old").unwrap();
+    fs::create_dir(&dir).unwrap();
+    perms(&dir, 0o700);
+    trust(cache.save(), "directory was replaced");
+    fs::remove_dir(&dir).unwrap();
+    fs::rename("/var/cache/old", &dir).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let replacement = dir.join("replacement");
+    trust(
+        cache.save_with_hook(|| {
+            private_file(&replacement, &bytes);
+            fs::rename(&replacement, &path).unwrap();
+        }),
+        "changed during save",
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    // Initial and current inode remain pinned; intermediate saves don't leak fds.
+    let initial = cache.files().nth(1).unwrap();
+    for _ in 0..16 {
+        let _ = cache.save().unwrap();
+        assert!(cache.files().count() <= 3);
+        assert_eq!(cache.files().nth(1).unwrap(), initial);
+    }
+    let mut invalid = cache.data.rejections[0];
+    invalid.value.len = 0;
+    cache.data.rejections.push(invalid);
+    assert_eq!(cache.save().unwrap().invalid, 1);
+    drop(cache);
+    assert_eq!(Cache::open(info).unwrap().data.rejections.len(), 1);
 }

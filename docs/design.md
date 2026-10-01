@@ -536,9 +536,10 @@ authorization. A wrong entry costs a wasted compare, a missed opportunity, or a
 skipped retry.
 
 - **Location.** Root uses `/var/cache/clarified/`; users use
-  `$XDG_CACHE_HOME/clarified/`, defaulting to `$HOME/.cache/clarified/`. There is one file per filesystem uuid. There is
-  no path flag, so the tool can never be pointed at an arbitrary file to
-  overwrite; `--no-cache` disables it.
+  `$XDG_CACHE_HOME/clarified/`, defaulting to `$HOME/.cache/clarified/`.
+  There is one file per filesystem uuid. There is no path flag, so the tool can never be pointed at an arbitrary file to
+  overwrite; `--no-cache` disables it. Root requires `/var/cache` to exist;
+  missing user cache parents are created with mode 0700.
 - **Trust check**, descriptor-based, applied before reading and before writing:
   - the cache directory and every ancestor are owned by root or the effective
     user and are not group- or world-writable (sticky-bit directories are not
@@ -548,11 +549,13 @@ skipped retry.
     link, because the cache holds content hashes of other users' files;
   - ancestors reached through different mounts are told apart by unique mount
     id, so binding a directory onto its own child can't end the check early;
-  - files are created with `O_EXCL` or `O_TMPFILE` and installed by rename.
+  - temporary files are created with `O_EXCL` and installed by rename after
+    file fsync, followed by directory fsync. Temp names include the filesystem
+    UUID; the next lock holder removes that UUID's stale temps with `unlinkat`.
 
   A failed check prints a warning and the run proceeds uncached. An existing
   file without our magic header is never replaced.
-- **Locks.** A separate lock file, `<uuid>.lock`, is never renamed and is held
+- **Locks.** A separate lock file, `<uuid>.cache.lock`, is never renamed and is held
   while reading and writing the cache. The run lock for apply lives at
   `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/` (user).
   - The path must be absolute, free of symlinks and `..`.
@@ -573,9 +576,13 @@ skipped retry.
 - **Format** (`src/cache/format.rs` is the byte-level contract).
   - Explicit little-endian fields and versioned sections, with a BLAKE3 trailer
     that catches corruption, not tampering; the trust check covers tampering.
-  - Files are capped at 64 MiB, and every length is checked against the file
-    size before anything is allocated.
-  - A recognizable but corrupt cache is reported and may be replaced. A file of
+  - Files are capped at 1 GiB, and every length is checked against the file
+    size before record allocation. Save removes invalid/expired entries, then
+    evicts the oldest entries across fingerprints and rejections until it fits.
+    Invalid and capacity-evicted record counts are reported by `SaveReport`.
+  - For v1, length and BLAKE3 are verified before interpreting the filesystem
+    UUID, so header corruption is recoverable. A recognizable but corrupt
+    cache is reported and may be replaced. A file of
     an unknown version, or with unknown sections, is ignored and never
     overwritten, so a newer tool's pinned policy survives an older one.
   - M4 sections (pinned sampling policy, sampled hashes) require a version bump

@@ -20,7 +20,7 @@
 //! The kernel drops the lock when the holder exits, however it exits.
 
 use std::fmt;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags};
@@ -140,34 +140,15 @@ fn trusted_owner_and_mode(stat: &rustix::fs::Stat, euid: u32) -> Result<(), &'st
 }
 
 /// Checks `dir` (opened from `path`) and every directory above it, up to
-/// the process's root.
+/// the process's root. Equal (dev, ino) alone does not identify that root:
+/// a directory bound onto its own child has the same inode on a different
+/// mount, and ancestors above the bind mount still require checks.
 pub(crate) fn check_ancestors(
     dir: BorrowedFd<'_>,
     path: &Path,
     euid: u32,
 ) -> Result<(), LockError> {
-    check_ancestors_impl(dir, path, euid, false)
-}
-
-/// The cache also distinguishes mount aliases when detecting the process
-/// root. Binding a directory onto its own child gives child and parent the
-/// same (dev, ino), but different mounts; higher ancestors still need checks.
-/// Keep the run lock's existing behavior separate from the cache change.
-pub(crate) fn check_ancestors_with_mounts(
-    dir: BorrowedFd<'_>,
-    path: &Path,
-    euid: u32,
-) -> Result<(), LockError> {
-    check_ancestors_impl(dir, path, euid, true)
-}
-
-fn check_ancestors_impl(
-    dir: BorrowedFd<'_>,
-    path: &Path,
-    euid: u32,
-    distinguish_mounts: bool,
-) -> Result<(), LockError> {
-    let mut current = rustix::io::dup(dir).map_err(|errno| LockError::Io {
+    let mut current = rustix::io::fcntl_dupfd_cloexec(dir, 0).map_err(|errno| LockError::Io {
         path: path.to_owned(),
         errno,
     })?;
@@ -188,9 +169,8 @@ fn check_ancestors_impl(
         let parent = rustix::fs::openat(&current, "..", flags, Mode::empty()).map_err(io)?;
         let parent_stat = rustix::fs::fstat(&parent).map_err(io)?;
         if (parent_stat.st_dev, parent_stat.st_ino) == (stat.st_dev, stat.st_ino)
-            && (!distinguish_mounts
-                || sys::statx(parent.as_fd()).map_err(io)?.mnt_id
-                    == sys::statx(current.as_fd()).map_err(io)?.mnt_id)
+            && sys::statx(parent.as_fd()).map_err(io)?.mnt_id
+                == sys::statx(current.as_fd()).map_err(io)?.mnt_id
         {
             return Ok(());
         }
@@ -227,7 +207,7 @@ pub(crate) fn open_private_dir(
         Err(Errno::EXIST) => false,
         Err(errno) => return Err(io(errno)),
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::BENEATH;
     let dir =
         rustix::fs::openat2(parent, name, flags, Mode::empty(), resolve).map_err(|errno| {
@@ -236,18 +216,58 @@ pub(crate) fn open_private_dir(
                 errno => io(errno),
             }
         })?;
-    if created {
-        // The umask may have narrowed it; it must be exactly 0700.
-        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700)).map_err(io)?;
-    }
     let stat = rustix::fs::fstat(&dir).map_err(io)?;
+    if stat.st_uid != euid {
+        return Err(untrusted(path, "owned by another user"));
+    }
+    if created {
+        // Even mode 0000 is pinnable with O_PATH. Fix the new directory
+        // before opening for reading; fchmod alone does not accept O_PATH.
+        chmod_pinned_dir(dir.as_fd()).map_err(io)?;
+    }
+    let stat = private_stat(dir.as_fd(), 0o700).map_err(io)?;
     if stat.st_uid != euid {
         return Err(untrusted(path, "owned by another user"));
     }
     if stat.st_mode & 0o7777 != 0o700 {
         return Err(untrusted(path, "mode is not 0700"));
     }
-    Ok(dir)
+    sys::reopen(dir.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY).map_err(io)
+}
+
+fn chmod_pinned_dir(fd: BorrowedFd<'_>) -> Result<(), Errno> {
+    // rustix's chmodat uses fchmodat, which does not support AT_EMPTY_PATH.
+    // SAFETY: the path is a valid NUL-terminated string and fd pins the
+    // directory. Integers are widened to syscall(2)'s argument type.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_fchmodat2,
+            libc::c_long::from(fd.as_raw_fd()),
+            c"".as_ptr(),
+            0o700 as libc::c_long,
+            libc::c_long::from(libc::AT_EMPTY_PATH),
+        )
+    };
+    if ret < 0 {
+        Err(Errno::from_io_error(&std::io::Error::last_os_error())
+            .expect("a failed syscall sets errno"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Another first opener may see the interval between creation with a
+/// restrictive umask and the creator's chmod. Retry once for a strictly
+/// narrower mode; never repair a pre-existing object or accept wider modes.
+fn private_stat(fd: BorrowedFd<'_>, mode: u32) -> Result<rustix::fs::Stat, Errno> {
+    let stat = rustix::fs::fstat(fd)?;
+    let actual = stat.st_mode & 0o7777;
+    if actual != mode && actual & !mode == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        rustix::fs::fstat(fd)
+    } else {
+        Ok(stat)
+    }
 }
 
 /// Opens (creating if needed) the lock file in `dir` and checks it is the
@@ -282,7 +302,7 @@ pub(crate) fn open_lock_file(
         }
         Err(errno) => return Err(io(errno)),
     };
-    let stat = rustix::fs::fstat(&fd).map_err(io)?;
+    let stat = private_stat(fd.as_fd(), 0o600).map_err(io)?;
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::RegularFile => {}
         FileType::Symlink => return Err(untrusted(path, "a symlink")),

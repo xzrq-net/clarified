@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -8,14 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 
-use super::{CacheFile, Data, Error, Invalid, LoadStatus, MAX_FILE_BYTES, format, io, untrusted};
+use super::{
+    CacheFile, Data, Error, Invalid, LoadStatus, MAX_FILE_BYTES, SaveReport, format, io, untrusted,
+};
 use crate::lock;
 use crate::sys::{self, Errno, FsInfo};
 
 /// One locked read/update/save transaction. No descriptors for writing cache
 /// contents escape this module. The separate lock file is never renamed or
 /// unlinked, including on errors. Dropping the handle releases its flock.
-#[derive(Debug)]
 pub struct Cache {
     dir: OwnedFd,
     lock: OwnedFd,
@@ -24,17 +26,30 @@ pub struct Cache {
     lock_path: PathBuf,
     euid: u32,
     fsid: [u8; 16],
+    temp_prefix: String,
     status: LoadStatus,
-    /// Pinned inodes keep keys valid even after atomic replacement.
+    /// Lock, initial cache inode, latest replacement: at most three pins.
     files: Vec<(OwnedFd, CacheFile)>,
     /// Loaded hints, empty for missing/ignored files. Mutate these while the
     /// handle holds the lock, then call `save`.
     pub data: Data,
 }
 
+impl fmt::Debug for Cache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cache")
+            .field("path", &self.path)
+            .field("status", &self.status)
+            .field("fingerprints", &self.data.fingerprints.len())
+            .field("rejections", &self.data.rejections.len())
+            .field("pinned_files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
 struct Loaded {
     file: OwnedFd,
-    data: Result<Data, Invalid>,
+    bytes: Result<Vec<u8>, Invalid>,
 }
 
 impl Cache {
@@ -53,7 +68,7 @@ impl Cache {
         let dir = lock::open_private_dir(parent.as_fd(), &dir_path, euid)?;
         sync_dir(parent.as_fd()).map_err(|errno| io(&base, errno))?;
         let path = dir_path.join(format!("{}.cache", fs.uuid()));
-        let lock_path = dir_path.join(format!("{}.lock", fs.uuid()));
+        let lock_path = dir_path.join(format!("{}.cache.lock", fs.uuid()));
         let lock = lock::open_lock_file(dir.as_fd(), &lock_path, euid)?;
         check_file(lock.as_fd(), &lock_path, euid)?;
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
@@ -62,7 +77,8 @@ impl Cache {
             Err(errno) => return Err(io(&lock_path, errno)),
         }
         let lock_key = file_key(lock.as_fd()).map_err(|errno| io(&lock_path, errno))?;
-        let lock_pin = rustix::io::dup(&lock).map_err(|errno| io(&lock_path, errno))?;
+        let lock_pin =
+            rustix::io::fcntl_dupfd_cloexec(&lock, 0).map_err(|errno| io(&lock_path, errno))?;
         let mut cache = Self {
             dir,
             lock,
@@ -71,13 +87,18 @@ impl Cache {
             lock_path,
             euid,
             fsid: fs.fsid,
+            temp_prefix: format!(".cache-{}-", fs.uuid()),
             status: LoadStatus::Missing,
             files: vec![(lock_pin, lock_key)],
             data: Data::default(),
         };
         cache.check_trust()?;
+        cache.remove_stale_temps()?;
         if let Some(loaded) = cache.read()? {
-            cache.status = match loaded.data {
+            cache.status = match loaded
+                .bytes
+                .and_then(|bytes| format::decode(&bytes, cache.fsid))
+            {
                 Ok(data) => {
                     cache.data = data;
                     LoadStatus::Loaded
@@ -100,7 +121,9 @@ impl Cache {
         &self.status
     }
 
-    /// Keys on the cache's actual filesystem, with live pins until drop.
+    /// Lock, initial cache inode and current replacement on their actual
+    /// filesystem (at most three). Refresh these keys after every save:
+    /// intermediate replacements are unpinned when superseded.
     /// Match the superblock first, then `(subvol, ino)` on btrfs. No mount-id
     /// comparison: bind mounts must not bypass exclusion.
     pub fn files(&self) -> impl Iterator<Item = CacheFile> + '_ {
@@ -117,20 +140,38 @@ impl Cache {
     /// the old file intact; failure after rename means the new file may be
     /// visible but crash durability is unknown. Report the error in either
     /// case. Failed saves never write through an existing inode.
-    pub fn save(&mut self) -> Result<(), Error> {
+    /// In-memory entries are normalized before I/O, even on a later failure.
+    /// Report the returned invalid/evicted counts on success; on failure,
+    /// report the error and proceed uncached.
+    pub fn save(&mut self) -> Result<SaveReport, Error> {
+        self.save_inner(|| {})
+    }
+
+    /// Deterministic race injection for the VM tests. All trust/replacement
+    /// checks still run after the hook, before rename.
+    #[cfg(feature = "vm-tests")]
+    #[doc(hidden)]
+    pub fn save_with_hook(&mut self, before_replace: impl FnOnce()) -> Result<SaveReport, Error> {
+        self.save_inner(before_replace)
+    }
+
+    fn save_inner(&mut self, before_replace: impl FnOnce()) -> Result<SaveReport, Error> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Clock)?
             .as_secs();
         self.check_trust()?;
         let existing = self.replaceable()?;
-        let bytes = format::encode(&self.data, self.fsid, now).map_err(Error::Encode)?;
-        let mut temp = Temp::create(self.dir.as_fd(), &self.dir_path)?;
+        let report = format::prepare(&mut self.data, now, MAX_FILE_BYTES);
+        let bytes = format::encode(&self.data, self.fsid);
+        let mut temp = Temp::create(self.dir.as_fd(), &self.dir_path, &self.temp_prefix)?;
         let mut file = File::from(temp.file);
         file.write_all(&bytes)
             .map_err(|e| io(&self.path, errno(e)))?;
         file.sync_all().map_err(|e| io(&self.path, errno(e)))?;
-        let new_key = file_key(file.as_fd()).map_err(|e| io(&self.path, e))?;
+        let new_pin = sys::reopen(file.as_fd(), OFlags::PATH).map_err(|e| io(&self.path, e))?;
+        let new_key = file_key(new_pin.as_fd()).map_err(|e| io(&self.path, e))?;
+        before_replace();
         // Checks apply immediately before replacement, too. A trusted owner
         // can have changed permissions or replaced a file since load.
         self.check_trust()?;
@@ -153,9 +194,35 @@ impl Cache {
         .map_err(|e| io(&self.path, e))?;
         temp.cleanup.active = false;
         // Retain the installed inode even if the directory fsync fails.
-        self.files.push((file.into(), new_key));
+        if self.files.len() == 3 {
+            self.files[2] = (new_pin, new_key);
+        } else {
+            self.files.push((new_pin, new_key));
+        }
         rustix::fs::fsync(&self.dir).map_err(|e| io(&self.dir_path, e))?;
-        self.data = format::decode(&bytes, self.fsid).map_err(Error::Encode)?;
+        Ok(report)
+    }
+
+    /// Only our uuid's exact reserved temp namespace, under its exclusive
+    /// lock. unlinkat never follows a link, and other uuids may be saving.
+    fn remove_stale_temps(&self) -> Result<(), Error> {
+        let mut entries =
+            rustix::fs::Dir::read_from(&self.dir).map_err(|e| io(&self.dir_path, e))?;
+        let mut removed = false;
+        for entry in &mut entries {
+            let entry = entry.map_err(|e| io(&self.dir_path, e))?;
+            let name = entry.file_name();
+            if stale_name(name.to_bytes(), self.temp_prefix.as_bytes()) {
+                match rustix::fs::unlinkat(&self.dir, name, AtFlags::empty()) {
+                    Ok(()) => removed = true,
+                    Err(Errno::NOENT | Errno::ISDIR) => {}
+                    Err(e) => return Err(io(&self.dir_path, e)),
+                }
+            }
+        }
+        if removed {
+            rustix::fs::fsync(&self.dir).map_err(|e| io(&self.dir_path, e))?;
+        }
         Ok(())
     }
 
@@ -169,12 +236,11 @@ impl Cache {
         if lock::geteuid() != self.euid {
             return Err(untrusted(&self.dir_path, "effective user changed"));
         }
-        lock::check_ancestors_with_mounts(self.dir.as_fd(), &self.dir_path, self.euid)?;
         let stat = rustix::fs::fstat(&self.dir).map_err(|e| io(&self.dir_path, e))?;
         if stat.st_uid != self.euid || stat.st_mode & 0o7777 != 0o700 {
             return Err(untrusted(&self.dir_path, "directory owner or mode changed"));
         }
-        let named = open_trusted_dir(&self.dir_path, self.euid)?;
+        let named = lock::open_trusted_dir(&self.dir_path, self.euid)?;
         if !same(self.dir.as_fd(), named.as_fd()).map_err(|e| io(&self.dir_path, e))? {
             return Err(untrusted(&self.dir_path, "directory was replaced"));
         }
@@ -200,20 +266,17 @@ impl Cache {
         )
         .map_err(|e| io(&self.path, e))?;
         let mut file = File::from(fd);
-        let result = read_bytes(&mut file)
-            .map_err(|e| io(&self.path, errno(e)))?
-            .and_then(|bytes| format::decode(&bytes, self.fsid));
-        Ok(Some(Loaded {
-            file: pin,
-            data: result,
-        }))
+        let bytes = read_bytes(&mut file).map_err(|e| io(&self.path, errno(e)))?;
+        Ok(Some(Loaded { file: pin, bytes }))
     }
 
     fn replaceable(&self) -> Result<Option<OwnedFd>, Error> {
         let Some(loaded) = self.read()? else {
             return Ok(None);
         };
-        if let Err(reason) = loaded.data
+        if let Err(reason) = loaded
+            .bytes
+            .and_then(|bytes| format::inspect(&bytes, self.fsid).map(|_| ()))
             && !matches!(reason, Invalid::Corrupt(_))
         {
             return Err(Error::Preserve {
@@ -239,16 +302,14 @@ fn location(euid: u32, xdg: Option<OsString>, home: Option<OsString>) -> Result<
     Ok(home.join(".cache"))
 }
 
-/// Preserve the shared path checks, then use mount-aware root detection.
-fn open_trusted_dir(path: &Path, euid: u32) -> Result<OwnedFd, lock::LockError> {
-    let dir = lock::open_trusted_dir(path, euid)?;
-    lock::check_ancestors_with_mounts(dir.as_fd(), path, euid)?;
-    Ok(dir)
-}
-
 /// Walk back to an existing, trusted parent, then create each missing
 /// component relative to its checked fd. No create_dir_all/path-based writes.
 fn create_base(path: &Path, euid: u32) -> Result<OwnedFd, Error> {
+    // System cache parents are administrator-managed. Never create /var or
+    // /var/cache with a user's private-directory policy.
+    if euid == 0 {
+        return lock::open_trusted_dir(path, euid).map_err(Into::into);
+    }
     if !path.is_absolute()
         || !path
             .components()
@@ -259,7 +320,7 @@ fn create_base(path: &Path, euid: u32) -> Result<OwnedFd, Error> {
     let mut existing = path;
     let mut missing = Vec::new();
     let mut parent = loop {
-        match open_trusted_dir(existing, euid) {
+        match lock::open_trusted_dir(existing, euid) {
             Ok(fd) => break fd,
             Err(lock::LockError::Io {
                 errno: Errno::NOENT,
@@ -276,7 +337,7 @@ fn create_base(path: &Path, euid: u32) -> Result<OwnedFd, Error> {
     for child in missing.into_iter().rev() {
         let fd = lock::open_private_dir(parent.as_fd(), child, euid)?;
         sync_dir(parent.as_fd()).map_err(|e| io(child, e))?;
-        lock::check_ancestors_with_mounts(fd.as_fd(), child, euid)?;
+        lock::check_ancestors(fd.as_fd(), child, euid)?;
         parent = fd;
     }
     Ok(parent)
@@ -383,6 +444,23 @@ fn read_bytes(file: &mut File) -> std::io::Result<Result<Vec<u8>, Invalid>> {
     Ok(Ok(bytes))
 }
 
+fn stale_name(name: &[u8], prefix: &[u8]) -> bool {
+    let Some(suffix) = name
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(b".tmp"))
+    else {
+        return false;
+    };
+    let Some(dash) = suffix.iter().position(|&b| b == b'-') else {
+        return false;
+    };
+    let (pid, seq) = (&suffix[..dash], &suffix[dash + 1..]);
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.iter().all(u8::is_ascii_digit)
+        && seq.iter().all(u8::is_ascii_digit)
+}
+
 struct Temp<'a> {
     file: OwnedFd,
     cleanup: Cleanup<'a>,
@@ -400,12 +478,13 @@ impl Drop for Cleanup<'_> {
     }
 }
 impl<'a> Temp<'a> {
-    fn create(dir: BorrowedFd<'a>, path: &Path) -> Result<Self, Error> {
+    fn create(dir: BorrowedFd<'a>, path: &Path, prefix: &str) -> Result<Self, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Stale files from a crash are harmless. Never open or remove one.
+        // Cleanup on lock acquisition removed old files for this uuid.
+        // O_EXCL still refuses anything that appeared since then.
         for _ in 0..128 {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".cache-{}-{n}.tmp", std::process::id());
+            let name = format!("{prefix}{}-{n}.tmp", std::process::id());
             let mode = Mode::from_raw_mode(0o600);
             let flags =
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -449,7 +528,10 @@ mod tests {
                 Path::new("/home/user/.cache")
             );
         }
-        assert!(loc(1000, None, Some("relative")).is_err());
-        assert!(loc(1000, None, None).is_err());
+        assert!(matches!(
+            loc(1000, None, Some("relative")),
+            Err(Error::NoHome)
+        ));
+        assert!(matches!(loc(1000, None, None), Err(Error::NoHome)));
     }
 }

@@ -11,3 +11,5 @@ compares unique mount IDs before stopping. Its VM regression constructs this
 layout. Switch the run lock to that traversal and add its own regression.
 The cache task explicitly required identical run-lock behavior, so this
 change remains separate; current run-lock tests still pass.
+
+Closed: Run-lock checks now use mount IDs; writable/foreign-owned ancestors hidden by a bind alias are rejected. New cache_lock VM regressions and existing lock tests pass.

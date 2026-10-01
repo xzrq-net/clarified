@@ -22,7 +22,7 @@
 //! There are no on-disk Rust layouts, usize values or variable-sized records.
 //! Validate the byte budget and exact section lengths before allocating.
 
-use super::{Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, Seen};
+use super::{Data, FileFingerprint, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen};
 use crate::apply::Rejection;
 use crate::scan::{ContentMarker, Digest, Fingerprint};
 use crate::sys::Timestamp;
@@ -41,7 +41,10 @@ fn corrupt(problem: &'static str) -> Invalid {
     Invalid::Corrupt(problem)
 }
 
-pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
+/// Validate the header/checksum and all section framing without allocating
+/// records. Replacement only needs to distinguish corruption from a format
+/// whose semantics this writer does not own.
+pub(super) fn inspect(bytes: &[u8], fsid: [u8; 16]) -> Result<&[u8], Invalid> {
     if !bytes.starts_with(MAGIC) {
         return Err(Invalid::WrongMagic);
     }
@@ -54,9 +57,7 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
         return Err(Invalid::Version(version));
     }
     let sections = r.u32()?;
-    if r.array::<16>()? != fsid {
-        return Err(Invalid::Filesystem);
-    }
+    let stored_fsid = r.array::<16>()?;
     if r.u64()? != bytes.len() as u64 {
         return Err(corrupt("file length"));
     }
@@ -66,6 +67,9 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
     if blake3::hash(body).as_bytes() != trailer {
         return Err(corrupt("BLAKE3 mismatch"));
+    }
+    if stored_fsid != fsid {
+        return Err(Invalid::Filesystem);
     }
     // A future section must not be dropped even if the writer forgot to bump
     // the enclosing version. Check every framed section before interpretation.
@@ -86,7 +90,11 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     if sections != 2 || !sections_reader.0.is_empty() {
         return Err(corrupt("section framing"));
     }
-    let mut r = Reader(&body[HEADER..]);
+    Ok(&body[HEADER..])
+}
+
+pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
+    let mut r = Reader(inspect(bytes, fsid)?);
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
     for _ in 0..count {
@@ -136,56 +144,115 @@ pub(super) fn decode(bytes: &[u8], fsid: [u8; 16]) -> Result<Data, Invalid> {
     })
 }
 
-pub(super) fn encode(data: &Data, fsid: [u8; 16], now: u64) -> Result<Vec<u8>, Invalid> {
-    let fresh = |seen: u64| now.saturating_sub(seen) < MAX_AGE;
-    let files = data.fingerprints.iter().filter(|v| fresh(v.last_seen));
-    let rejected = data.rejections.iter().filter(|v| fresh(v.last_seen));
-    let nf = files.clone().count();
-    let nr = rejected.clone().count();
-    let size = nf
-        .checked_mul(FINGERPRINT)
-        .and_then(|n| nr.checked_mul(REJECTION).and_then(|r| n.checked_add(r)))
-        .and_then(|n| n.checked_add(OVERHEAD))
-        .filter(|&n| n <= MAX_FILE_BYTES)
-        .ok_or(Invalid::TooLarge)?;
+/// Normalize in place, then evict oldest-first across both record types.
+/// A tie evicts fingerprints before rejections, preserving retry suppression.
+/// Sorting only occurs on overflow and uses no proportional scratch allocation.
+pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
+    assert!((OVERHEAD..=MAX_FILE_BYTES).contains(&limit));
+    let mut report = SaveReport::default();
+    prune(&mut data.fingerprints, now, &mut report, |f| {
+        valid_marker(f.fingerprint.marker)
+    });
+    prune(&mut data.rejections, now, &mut report, |r| {
+        check_rejection(r).is_ok()
+    });
+    let mut size = encoded_size(data);
+    if size > limit as u128 {
+        data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
+        data.rejections.sort_unstable_by_key(|v| v.last_seen);
+        let (mut nf, mut nr) = (0, 0);
+        while size > limit as u128 {
+            let file = data.fingerprints.get(nf);
+            let rejection = data.rejections.get(nr);
+            if file.is_some_and(|f| rejection.is_none_or(|r| f.last_seen <= r.last_seen)) {
+                nf += 1;
+                size -= FINGERPRINT as u128;
+            } else {
+                nr += 1;
+                size -= REJECTION as u128;
+            }
+        }
+        data.fingerprints.drain(..nf);
+        data.rejections.drain(..nr);
+        report.evicted = nf + nr;
+    }
+    report
+}
+
+fn prune<T>(
+    entries: &mut Vec<Seen<T>>,
+    now: u64,
+    report: &mut SaveReport,
+    valid: impl Fn(&T) -> bool,
+) {
+    entries.retain_mut(|v| {
+        if !valid(&v.value) {
+            report.invalid += 1;
+            return false;
+        }
+        if now.saturating_sub(v.last_seen) >= MAX_AGE {
+            report.expired += 1;
+            return false;
+        }
+        v.last_seen = v.last_seen.min(now);
+        true
+    });
+}
+
+fn encoded_size(data: &Data) -> u128 {
+    OVERHEAD as u128
+        + data.fingerprints.len() as u128 * FINGERPRINT as u128
+        + data.rejections.len() as u128 * REJECTION as u128
+}
+
+/// Only called on the data just returned by prepare, under an exclusive borrow.
+pub(super) fn encode(data: &Data, fsid: [u8; 16]) -> Vec<u8> {
+    let size = encoded_size(data);
+    assert!(size <= MAX_FILE_BYTES as u128);
+    let size = size as usize;
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
     w.u32(2);
     w.0.extend(fsid);
     w.u64(size as u64);
-    w.section(1, nf, FINGERPRINT);
-    for entry in files {
+    w.section(1, data.fingerprints.len(), FINGERPRINT);
+    for entry in &data.fingerprints {
         let FileFingerprint {
             identity,
             fingerprint,
         } = entry.value;
-        w.u64(entry.last_seen.min(now));
+        w.u64(entry.last_seen);
         w.identity(identity);
-        w.marker(fingerprint.marker)?;
+        w.marker(fingerprint.marker);
         w.0.push(u8::from(fingerprint.nodatasum));
         w.0.extend(fingerprint.digest.0);
     }
-    w.section(2, nr, REJECTION);
-    for entry in rejected {
+    w.section(2, data.rejections.len(), REJECTION);
+    for entry in &data.rejections {
         let v = entry.value;
-        check_rejection(&v)?;
-        w.u64(entry.last_seen.min(now));
+        w.u64(entry.last_seen);
         w.identity(v.src);
-        w.marker(v.src_marker)?;
+        w.marker(v.src_marker);
         w.u64(v.src_offset);
         w.identity(v.dst);
-        w.marker(v.dst_marker)?;
+        w.marker(v.dst_marker);
         w.u64(v.dst_offset);
         w.u64(v.len);
     }
     w.0.extend(*blake3::hash(&w.0).as_bytes());
     debug_assert_eq!(w.0.len(), size);
-    Ok(w.0)
+    w.0
+}
+
+fn valid_marker(v: ContentMarker) -> bool {
+    v.mtime.nsec < 1_000_000_000 && v.ctime.nsec < 1_000_000_000
 }
 
 fn check_rejection(r: &Rejection) -> Result<(), Invalid> {
-    if r.len == 0
+    if !valid_marker(r.src_marker)
+        || !valid_marker(r.dst_marker)
+        || r.len == 0
         || r.src_offset
             .checked_add(r.len)
             .is_none_or(|end| end > r.src_marker.size)
@@ -268,16 +335,13 @@ impl Writer {
         self.u64(v.ino);
         self.u32(v.generation);
     }
-    fn marker(&mut self, v: ContentMarker) -> Result<(), Invalid> {
+    fn marker(&mut self, v: ContentMarker) {
+        debug_assert!(valid_marker(v));
         self.u64(v.size);
         for t in [v.mtime, v.ctime] {
-            if t.nsec >= 1_000_000_000 {
-                return Err(corrupt("timestamp nanoseconds"));
-            }
             self.0.extend(t.sec.to_le_bytes());
             self.u32(t.nsec);
         }
-        Ok(())
     }
     fn section(&mut self, kind: u32, count: usize, width: usize) {
         self.u32(kind);

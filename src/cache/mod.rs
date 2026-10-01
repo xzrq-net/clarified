@@ -7,14 +7,15 @@
 //!
 //! Root ignores the environment and uses `/var/cache/clarified`. Other users
 //! use absolute `XDG_CACHE_HOME`, or `$HOME/.cache` when unset/empty/relative.
-//! Every ancestor is checked through descriptors; missing base directories
-//! are created only beneath checked parents. See [`crate::lock`] for the
+//! Every ancestor is checked through descriptors; missing user base directories
+//! are created only beneath checked parents. Root requires /var/cache to exist. See [`crate::lock`] for the
 //! shared trust rules. Cache files additionally must have exactly one link.
 //!
 //! [`Cache::files`] supplies filesystem-qualified `(subvol, ino)` keys for
 //! the future walk hook: on the walk's superblock, classify these as Neither.
-//! It includes the lock and every cache inode installed/read by this handle,
-//! pinned until drop to prevent inode reuse. Refresh after save. The cache's
+//! It includes the lock, initial cache inode and current cache inode (at most
+//! three). Initial pins live until drop; intermediate replacements are unpinned
+//! when superseded. Refresh keys after save. The cache's
 //! filesystem can differ from the filesystem whose hints it holds.
 //!
 //! Format and upgrade policy are documented in `format.rs`. M4 must bump the
@@ -36,8 +37,8 @@ use crate::walk::Identity;
 pub use storage::Cache;
 
 /// Maximum serialized file size, including framing and BLAKE3 trailer.
-/// Both read and save enforce this limit (64 MiB).
-pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Both read and save enforce this limit (1 GiB).
+pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 /// Entries unseen for this many seconds expire when saved.
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
@@ -45,6 +46,16 @@ pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 pub struct Data {
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
+}
+
+/// Records removed during save preparation. Report nonzero `invalid` and
+/// `evicted` counts: they represent discarded hints, not corrupt disk data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use = "report invalid or capacity-evicted cache records"]
+pub struct SaveReport {
+    pub expired: usize,
+    pub invalid: usize,
+    pub evicted: usize,
 }
 
 /// `last_seen` is UTC seconds since the Unix epoch. Integration should refresh
@@ -104,7 +115,7 @@ impl fmt::Display for Invalid {
                 write!(f, "unsupported cache section {kind} version {version}")
             }
             Self::Filesystem => f.write_str("cache belongs to another filesystem"),
-            Self::TooLarge => f.write_str("cache exceeds 64 MiB"),
+            Self::TooLarge => f.write_str("cache exceeds 1 GiB"),
             Self::Corrupt(problem) => write!(f, "corrupt cache: {problem}"),
         }
     }
@@ -124,8 +135,6 @@ pub enum Error {
         path: PathBuf,
         reason: Invalid,
     },
-    /// In-memory data cannot be encoded; no replacement occurred.
-    Encode(Invalid),
     /// The clock predates the Unix epoch; no replacement occurred.
     Clock,
 }
@@ -140,7 +149,6 @@ impl fmt::Display for Error {
             Self::Preserve { path, reason } => {
                 write!(f, "{}: refusing replacement: {reason}", path.display())
             }
-            Self::Encode(reason) => reason.fmt(f),
             Self::Clock => f.write_str("system clock predates the Unix epoch"),
         }
     }

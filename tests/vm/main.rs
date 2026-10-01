@@ -8,6 +8,7 @@ mod fixture;
 
 mod apply;
 mod cache;
+mod cache_lock;
 mod cli;
 mod csum;
 mod csums;
