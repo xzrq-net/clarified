@@ -61,9 +61,12 @@ filesystems other than btrfs, converting zero-filled data to holes.
   or *neither* (see Walk, Classification); an excluded file takes neither
   role. Two files can be paired only if they are *pair-compatible*: the same
   `NODATASUM` and, by default, the same owner.
-- **Kept allocation.** One the plan can't retire even considered on its own,
-  for example because a source-only or preallocated reference holds it.
-  Sharing from it costs nothing, so the planner prefers it as a source.
+- **Pinned allocation.** One no choice of sources can retire: a source-only
+  or preallocated reference holds it, or its census is incomplete.
+- **Kept allocation.** One that stays this round whatever the planner does:
+  pinned, not retirable even considered on its own (no source, or over the
+  fragmentation bound), or already used as a source. Sharing from it costs
+  nothing, so the planner prefers it as a source.
 - **Class.** A set of members (file, offset) whose content is equal over a
   given length: the unit nomination hands to the planner. A set of N
   identical files is one class.
@@ -275,8 +278,8 @@ walk → survey → fingerprint → nominate → confirm → model + census → 
 - **Walk** pins and classifies every entry and admits files with their roles.
   In root mode the filesystem is then synced (`syncfs`), so recent writes
   reach the extent tree and their census can be taken.
-- **Survey** reopens each candidate file, reads its content marker and extent
-  layout, and finds mirrors.
+- **Survey** reopens candidate files and reads their extent layouts, from
+  which mirrors are found.
 - **Fingerprint** gives every logical block its native btrfs csum; the cache
   supplies unchanged files' results.
 - **Nominate** turns equal fingerprints into classes: whole files by hash
@@ -422,15 +425,18 @@ stream.
 
 ### Survey
 
-Files that could take part (a set of same-size files, or for partial
-matching every file at least `--min-size` long) are reopened through the
-walk's inventory. The survey reads the content marker, the extent layout
-(file extent items in root mode, `GET_CSUMS` + FIEMAP otherwise) and the
-`NODATASUM` flag, and checks the marker again after them. A whole-file set
-goes on only if it has two pair-compatible members, one a possible
-destination, that don't all reference the same bytes already; sets that stop
-here are reported as compared by size only.
+The survey reopens files through the walk's inventory and reads their extent
+layout (file extent items in root mode, `GET_CSUMS` + FIEMAP otherwise).
 
+- **Whole-file.** A same-size set is surveyed only if it has two or more
+  members and one may be a destination; otherwise it is reported unread. Each
+  member's content marker, layout and `NODATASUM` flag are read, and the
+  marker is checked again after them. A set goes on only if its members
+  don't all reference the same bytes already.
+- **Partial matching** surveys every file at least `--min-size` long,
+  reusing the whole-file survey where one exists. Otherwise it reads a cheap
+  layout without extent generations, and reads generations only for files
+  whose layouts look alike, to find mirrors.
 - **Write wait.** Before reading extent items, root mode waits for the
   file's in-flight writes to reach them (a FIEMAP sync). Files in read-only
   subvolumes skip that wait when the filesystem sync after the walk
@@ -440,11 +446,10 @@ here are reported as compared by size only.
   Snapshots make most files such files. The wait takes the inode lock shared
   and uninterruptibly, so a writer holding it while blocked (say, on a buffer
   backed by a stalled FUSE mount) would stall the scan (theoretical).
-- **Mirrors** (root mode) are found here. A mirror gets no cache record of its
-  own; it takes its digest from its representative every run. Mirrors, and
-  files whose fingerprint comes from the cache, aren't reopened again at the
-  fingerprint step.
-- Partial matching reuses this survey instead of surveying long files again.
+- **Mirrors** (see Concepts) are found from the survey's layouts. A mirror
+  gets no cache record of its own; it takes its digest from its
+  representative every run. Mirrors, and files whose fingerprint comes from
+  the cache, aren't reopened at the fingerprint step.
 
 ### Fingerprint
 
@@ -569,10 +574,8 @@ across short differences; connected matches are emitted as classes.
 
 #### Integration
 
-1. Reuse the survey of every file at least `--min-size` long.
-2. Match only one file of each mirror set; the rest follow it. On later runs,
-   files that an apply turned into mirrors are matched through their
-   representative.
+1. Survey every file at least `--min-size` long (see Survey).
+2. Match only one file of each mirror set; the rest follow it.
 3. Stream only data spans; holes are recorded as block counts, never hashed.
    Lookups use cached 256-block windows (one `GET_CSUMS` call, or reads for
    compressed, nodatasum, zero-csum and EOF blocks). Each stream and window
@@ -610,8 +613,7 @@ then join a class, be chosen as the source, and turn every real dedupe into
 - **Census before confirm** (weak csums only). Survey → fingerprint →
   nominate → provisional model and plan (which take the census once per
   allocation) → confirm → final model. A class is left unread only if every
-  one of its allocations is kept for a reason no choice of sources can change:
-  a source-only or preallocated reference, or an incomplete census. Such
+  one of its allocations is pinned (see Concepts). Such
   classes are reported as unretired with `equality: unconfirmed`. Skipping
   every class the provisional plan didn't act on would be wrong: confirmation
   can split a class, a split class gets other pairings, and so the
@@ -626,6 +628,10 @@ It treats that input as untrusted: malformed input is never fatal, and the
 offending file, run or rejection is dropped with a diagnostic, always in the
 direction of planning less.
 
+Unprivileged mode models each file's data as one allocation of its own, of
+unknown disk size; hence rule 1's whole-file condition, logical bytes in
+rule 8, and root-only deferral.
+
 **Census input.** An allocation's census is one of three forms:
 
 - `Listed`: root mode. The `LOGICAL_INO_V2` refs, resolved to (file, offset)
@@ -635,8 +641,9 @@ direction of planning less.
   finishes, so retirement is only delayed, and verify reports it as
   `pending`. Deleted subvolumes the cleaner hasn't started on still appear as
   `Outside`, so their allocations are not planned (the safe direction).
-- `Unknown`: the census was truncated or returned `ENOENT`; in unprivileged
-  mode, FIEMAP shows `SHARED` or `UNWRITTEN` somewhere in the file.
+- `Unknown`: the census was truncated or returned `ENOENT`, or wasn't taken
+  because nothing could retire the allocation anyway; in unprivileged mode,
+  FIEMAP shows `SHARED` or `UNWRITTEN` somewhere in the file.
 - `AssertedUnshared`: unprivileged mode, when FIEMAP shows neither anywhere
   in the file. Once a planned remap shares such an allocation, later rounds
   no longer treat it as complete.
@@ -711,10 +718,10 @@ quadratic, so large classes are linked sparsely, independently of walk order.
   members get all pairs. Larger parts are grouped by layout (which allocation
   bytes each block references), so twins such as a file and its reflink are
   always treated alike and file ids never enter a choice. Every member takes
-  two *hub* groups, other than its own, as sources, through one
+  as sources the (up to two) *hub* groups other than its own, through one
   representative each:
   1. the best by a layout-only score: a copy the fragmentation bound accepts,
-     then the most blocks in kept allocations, then the most written blocks,
+     then the most blocks in pinned allocations, then the most written blocks,
      then retirement order;
   2. the group whose written blocks differ most from the first's.
 
@@ -806,7 +813,8 @@ warnings (`run_started.warnings`) and apply outcomes don't affect it.
 - **limited** (exit 0): known and not actionable; the limits are listed.
   - partial matching's caps: `bucket_capped`, `work_limit` (including
     bridging stopped by the work allowance) and `class_size_limit`. A later
-    run may still find more after the last two (P5);
+    run may still find more after the last two (see P5, which also excepts
+    `memory_limit`);
   - files being written during the run (`busy`): a file dropped as changed
     that changed again within 1 s of the scan's end;
   - in unprivileged mode, other users' entries closed to the user
@@ -905,9 +913,8 @@ skipped retry.
     - They replace reads only. Each run still asks `GET_CSUMS` for the file's
       structure and still brackets with the marker, so the matcher sees the
       same stream.
-    - Confirmation never uses them: strong-csum confirmation re-derives
-      csums, and weak-csum confirmation reads the bytes unless it has a
-      cached digest.
+    - Confirmation never uses them: it re-derives csums (strong csums) or
+      reads the bytes (weak csums), unless it has a cached range digest.
     - In-run memory for them is capped at 256 MiB (allocated capacity,
       checked every 4096 blocks); files past the cap are read again.
   - **Save** removes invalid and expired records, then, when over the 1 GiB
