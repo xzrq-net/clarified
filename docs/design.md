@@ -61,10 +61,10 @@ filesystems other than btrfs, converting zero-filled data to holes.
   or *neither* (see Walk, Classification); an excluded file takes neither
   role. Two files can be paired only if they are *pair-compatible*: the same
   `NODATASUM` and, by default, the same owner.
-- **Pinned allocation.** One no choice of sources can retire: a source-only
+- **Held allocation.** One no choice of sources can retire: a source-only
   or preallocated reference holds it, or its census is incomplete.
 - **Kept allocation.** One that stays this round whatever the planner does:
-  pinned, not retirable even considered on its own (no source, or over the
+  held, not retirable even considered on its own (no source, or over the
   fragmentation bound), or already used as a source. Sharing from it costs
   nothing, so the planner prefers it as a source.
 - **Class.** A set of members (file, offset) whose content is equal over a
@@ -613,7 +613,7 @@ then join a class, be chosen as the source, and turn every real dedupe into
 - **Census before confirm** (weak csums only). Survey → fingerprint →
   nominate → provisional model and plan (which take the census once per
   allocation) → confirm → final model. A class is left unread only if every
-  one of its allocations is pinned (see Concepts). Such
+  one of its allocations is held (see Concepts). Such
   classes are reported as unretired with `equality: unconfirmed`. Skipping
   every class the provisional plan didn't act on would be wrong: confirmation
   can split a class, a split class gets other pairings, and so the
@@ -721,7 +721,7 @@ quadratic, so large classes are linked sparsely, independently of walk order.
   as sources the (up to two) *hub* groups other than its own, through one
   representative each:
   1. the best by a layout-only score: a copy the fragmentation bound accepts,
-     then the most blocks in pinned allocations, then the most written blocks,
+     then the most blocks in held allocations, then the most written blocks,
      then retirement order;
   2. the group whose written blocks differ most from the first's.
 
