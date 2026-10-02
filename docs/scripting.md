@@ -50,17 +50,18 @@ Save the stream and the exit code first:
 clarified --json /data > run.jsonl; echo $?
 ```
 
-The sample outputs come from three runs:
+The sample outputs are real, from three runs on `/data`, in this order:
 
 - the report in the [README example](../README.md#example);
-- an apply on a subvolume whose qgroup limit refuses every dedupe;
+- an apply on a filesystem with three 256 KiB copies of a file in subvolume
+  `q`, whose qgroup limit refuses every dedupe;
 - a report on a single 256 MiB file of 0xFF bytes, which runs into partial
   matching's fixed limits.
 
 **Did the run complete, and is its report complete?**
 
 ```sh
-jq -nR '[inputs | fromjson? | select(.type == "run_finished")]
+jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
   | if length == 0 then {completion: "unknown (no run_finished)"}
     else .[0] | {completion, coverage: .coverage.status, knowledge: .knowledge.status,
                  why: ((.coverage.reasons // []) + (.knowledge.reasons // []) | unique)}
@@ -113,7 +114,7 @@ jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 **What failed, and why?**
 
 ```sh
-jq -n '[inputs] as $ev
+jq -cn '[inputs] as $ev
   | ($ev | map(select(.type == "candidate") | {key: (.group_id | tostring), value: .}) | from_entries) as $cand
   | $ev[] | select(.type == "operation") | .group_id as $g
   | .actions[] | select(.outcome != "ok") | .action_id as $a
@@ -122,7 +123,9 @@ jq -n '[inputs] as $ev
                    | .destination.file | .path // .path_b64)}' run.jsonl
 ```
 ```json
-{"group": 1, "outcome": "error", "reason": "quota", "errno": 122, "destination": "/data/q/f3"}
+{"group":1,"outcome":"error","reason":"quota","errno":122,"destination":"/data/q/f3"}
+{"group":2,"outcome":"error","reason":"quota","errno":122,"destination":"/data/q/f2"}
+{"group":3,"outcome":"error","reason":"quota","errno":122,"destination":"/data/q/f1"}
 ```
 
 | outcome | meaning | example reasons |
@@ -140,7 +143,7 @@ get a `run_stopped` diagnostic and `completion: fatal_error`.
 cause is a concurrent reflink or snapshot. This doesn't affect the exit code.
 
 ```sh
-jq -n '[inputs] as $ev
+jq -cn '[inputs] as $ev
   | ($ev | map(select(.type == "candidate") | {key: (.group_id | tostring), value: .predicted_retired_bytes.bytes}) | from_entries) as $pred
   | $ev[] | select(.type == "operation" and all(.actions[]; .outcome == "ok"))
   | select(.retirement.retired_bytes.status == "known"
@@ -151,13 +154,26 @@ jq -n '[inputs] as $ev
 **What did the scan skip or warn about?**
 
 ```sh
+jq -c 'select(.type == "run_started") | .warnings[]' run.jsonl   # about the setup
 jq -c 'select(.type == "diagnostic" and .severity != "info")
   | {reason, severity, count, path: (.file | if . then .path // .path_b64 else null end), message}' run.jsonl
 jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authoritative counts
 ```
+```json
+{"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
+{"already_shared":1,"source_only":4}
+{"quota":3}
+{"bucket_capped":2040,"uncertain_matches":1,"class_size_limit":1}
+```
+
+The first line is from the qgroup run; none of the three runs has a
+warning-level diagnostic. The `reason_counts` lines are one per run.
+`reason_counts` also counts reasons that are not diagnostics: `quota` here
+counts failed actions, `already_shared` and `source_only` count `unretired`
+records.
 
 Limits (`bucket_capped`, `work_limit`, `class_size_limit`, `busy`,
-`other_owner_denied`) are info-level, so the first command doesn't list them;
+`other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
 they show up in `reason_counts` and `coverage.reasons`. Routine info-level
 skips (symlinks, inline files, …) come as one diagnostic per reason (with a
 `count` and no file when there are several); pass `-v` to get one per file.
@@ -178,13 +194,12 @@ jq -r 'select(.type == "candidate") | .actions[]
 **Why is duplicate data left alone?**
 
 ```sh
-jq -n '[inputs | select(.type == "unretired")] | group_by(.reason)
+jq -cn '[inputs | select(.type == "unretired")] | group_by(.reason)
   | map({reason: .[0].reason, records: length, bytes: (map(.bytes.bytes) | add),
          duplicated: (map(.duplicated_bytes // 0) | add)})' run.jsonl
 ```
 ```json
-[{"reason": "already_shared", "records": 1, "bytes": 41943040, "duplicated": 41943040},
- {"reason": "source_only", "records": 4, "bytes": 134217728, "duplicated": 134217728}]
+[{"reason":"already_shared","records":1,"bytes":41943040,"duplicated":41943040},{"reason":"source_only","records":4,"bytes":134217728,"duplicated":134217728}]
 ```
 
 `bytes` is the allocations' size on disk (root mode), or file data;
