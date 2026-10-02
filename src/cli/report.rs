@@ -354,7 +354,7 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
             count: 1,
             file: None,
             errno: errno_value(Some(errno)),
-            message: with_errno("syncing the filesystem before scanning failed", Some(errno)),
+            message: with_errno("syncing the filesystem after the walk failed", Some(errno)),
         },
     }
 }

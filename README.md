@@ -21,9 +21,9 @@ Build with `cargo build --release` or `nix build`.
 
 ## Example
 
-`/data` holds a `home` subvolume, a read-only snapshot of it (`notes*.bin` were
-written after the snapshot), and two VM images where `vm2.img` is mostly
-`vm1.img` shifted by 32 MiB.
+`/data`, on a filesystem with about 41 GiB in use, holds a `home` subvolume,
+a read-only snapshot of it (`notes*.bin` were written after the snapshot),
+and two VM images where `vm2.img` is mostly `vm1.img` shifted by 32 MiB.
 
 ```
 # clarified /data
@@ -109,8 +109,8 @@ and never punches holes.
 **Side effects, even when only reporting.** Report-only writes nothing but
 its cache, but:
 
-- Root mode runs `syncfs` before scanning (and after apply), which writes back
-  all dirty data on the filesystem.
+- Root mode runs `syncfs` after walking the tree (and after apply), which
+  writes back all dirty data on the filesystem.
 - Checksum lookups flush the file's dirty pages; opening a file breaks a
   write lease on it.
 - An unprivileged run can update atime on other users' files.
@@ -188,7 +188,8 @@ reread only changed files.
 The cache holds only hints: a wrong entry can cost savings, never data. If it
 is unusable (bad permissions, newer format, in use by another run), the run
 warns and continues without it. Entries expire 30 days after they were
-last computed; using an entry doesn't renew it. To reset, delete the file named at the top of the output.
+last computed; using an entry doesn't renew it. To reset, delete the file
+named at the top of the output.
 
 ## Exit codes
 
