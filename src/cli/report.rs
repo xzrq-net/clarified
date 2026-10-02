@@ -320,7 +320,7 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
                 CensusGap::Delayed => "references not yet committed (recent writes)",
                 CensusGap::Reallocated => "allocation freed and reused during the scan",
                 CensusGap::Stale => "references changed during the scan",
-                CensusGap::Error(_) => "census failed",
+                CensusGap::Error(_) => "listing its references failed",
             };
             let errno = match gap {
                 CensusGap::Error(errno) => Some(errno),
@@ -354,10 +354,7 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
             count: 1,
             file: None,
             errno: errno_value(Some(errno)),
-            message: with_errno(
-                "committing the filesystem before the census failed",
-                Some(errno),
-            ),
+            message: with_errno("syncing the filesystem before scanning failed", Some(errno)),
         },
     }
 }
@@ -508,8 +505,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             u128::from(report.uncertain_files),
             format!(
                 "partial matching: matches among {} files may be incomplete (candidate \
-                 matches diverged, the same data recurs at conflicting offsets, or a bridge \
-                 across differing blocks stopped); at most {} of their data are affected",
+                 matches diverged, the same data recurs at conflicting offsets, or extending a \
+                 match past differing blocks stopped); at most {} of their data are affected",
                 report.uncertain_files,
                 events::iec_bytes(u64::try_from(bound).unwrap_or(u64::MAX))
             ),
@@ -533,8 +530,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             Severity::Info,
             c.bridge_budget_stops,
             format!(
-                "partial matching: {} bridges across differing blocks stopped at the work \
-                 limit; equal ranges beyond them may be missed",
+                "partial matching: {} attempts to extend a match past differing blocks stopped \
+                 at the work limit; equal ranges beyond them may be missed",
                 c.bridge_budget_stops,
             ),
         ));
@@ -545,9 +542,9 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             Severity::Warning,
             c.bridge_capacity_stops,
             format!(
-                "partial matching: {} bridges across differing blocks stopped: the segments \
-                 they found didn't fit this run's memory budget; equal ranges beyond them \
-                 may be missed. A larger memory budget would follow them",
+                "partial matching: {} attempts to extend a match past differing blocks stopped: \
+                 what they found didn't fit this run's memory budget; equal ranges beyond \
+                 them may be missed. A larger memory budget would follow them",
                 c.bridge_capacity_stops,
             ),
         ));
@@ -558,8 +555,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             Severity::Info,
             u128::from(report.star_classes),
             format!(
-                "partial matching: {} classes of equal ranges have too many distinct copies \
-                 to plan pairwise; a later run may find more to share among them",
+                "partial matching: {} sets of equal ranges have too many copies to pair each \
+                 with every other; a later run may find more to share among them",
                 report.star_classes
             ),
         ));

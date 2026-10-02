@@ -211,16 +211,17 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 if let Some(from) = chosen.repinned_from {
                     cache.state.repin_sampling(chosen.policy);
                     let pinned = if matches!(cache.status, events::Cache::Ready { .. }) {
-                        "pinned in its place when the cache is saved"
+                        "to be kept in the cache for later runs"
                     } else {
                         "for this run"
                     };
                     warnings.push(Notice {
                         reason: ReasonCode::SamplingRepinned,
                         message: format!(
-                            "partial matching: the pinned sampling rate (1 in {from}) needs more \
-                             index memory than {}; using 1 in {} instead, {pinned}. Matches \
-                             converge again under the new rate after one more run",
+                            "partial matching: the sampling rate kept in the cache (1 in {from}) needs \
+                             more index memory than {}; using 1 in {} instead, {pinned}. The \
+                             next run may still find new matches under the new rate; after \
+                             that, results settle",
                             budget_text(chosen.budget),
                             chosen.policy.modulus()
                         ),

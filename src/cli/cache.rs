@@ -53,8 +53,8 @@ fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
         file: None,
         errno: None,
         message: format!(
-            "cache {}: its fingerprints, range digests and block hashes were dropped ({why}); \
-             files are read once more to rebuild them",
+            "cache {}: its content hashes were dropped ({why}); files are read once more to \
+             rebuild them",
             shown(cache.path())
         ),
     })
@@ -130,7 +130,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 reason: ReasonCode::CacheVersion,
                 message: format!(
                     "cache {}: its partial-matching policy v{version} is from an older \
-                     clarified; choosing one again (pinned when the cache is saved)",
+                     clarified; choosing one again (to be kept in the cache for later runs)",
                     shown(cache.path())
                 ),
             }),

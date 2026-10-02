@@ -1248,7 +1248,7 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     assert!(
         text.contains(concat!(
             "plan: nothing to dedupe\n",
-            "not retired; checksums match, but nothing could be retired, so contents were not compared:\n",
+            "not retired; checksums match, but no space could be freed, so contents were not compared:\n",
             "  768 KiB in 3 allocations: also referenced by source-only files (read-only subvolume)\n",
         )),
         "{text}"

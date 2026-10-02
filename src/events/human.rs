@@ -465,8 +465,8 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.session.unconfirmed_actions != 0 {
                 writeln!(
                     self.stdout,
-                    "  {} with checksum-only evidence; not confirmed by reading",
-                    count(self.session.unconfirmed_actions, "action", "actions")
+                    "  {} matched by checksum only; not confirmed by reading",
+                    count(self.session.unconfirmed_actions, "range", "ranges")
                 )?;
             }
         }
@@ -508,7 +508,7 @@ impl<O: Write, E: Write> Human<O, E> {
             let title = match section {
                 Section::Equal => Some("not retired, though equal data exists:"),
                 Section::Unconfirmed => Some(
-                    "not retired; checksums match, but nothing could be retired, \
+                    "not retired; checksums match, but no space could be freed, \
                      so contents were not compared:",
                 ),
                 Section::Shared | Section::NotCompared => None,
@@ -728,14 +728,14 @@ impl<O: Write, E: Write> Human<O, E> {
             if unreported != 0 {
                 writeln!(
                     self.stdout,
-                    "{} without operation results (run stopped)",
+                    "{} without results (the run stopped)",
                     count(unreported, "group", "groups")
                 )?;
             }
             if self.retirement_shortfall != 0 {
                 writeln!(
                     self.stdout,
-                    "retirement shortfall: {} (allocations still present; cause unknown)",
+                    "retired {} less than estimated (allocations still present; cause unknown)",
                     bytes(self.retirement_shortfall)
                 )?;
             }
@@ -764,7 +764,9 @@ impl<O: Write, E: Write> Human<O, E> {
             } if expired + invalid + evicted != 0 => {
                 let mut dropped = Vec::new();
                 if *expired != 0 {
-                    dropped.push(format!("{expired} unseen for 30 days"));
+                    dropped.push(format!(
+                        "{expired} expired (last computed 30 or more days ago)"
+                    ));
                 }
                 if *invalid != 0 {
                     dropped.push(format!("{invalid} invalid"));
@@ -835,7 +837,7 @@ impl<O: Write, E: Write> Human<O, E> {
             self.stdout,
             "mode        {}",
             match start.mode {
-                Mode::Root => "root: exact reference census; whole-file",
+                Mode::Root => "root: whole-file",
                 Mode::Unprivileged => "unprivileged: whole-file",
             }
         )?;
@@ -843,10 +845,16 @@ impl<O: Write, E: Write> Human<O, E> {
             write!(self.stdout, " and partial")?;
         }
         writeln!(self.stdout, " matching")?;
+        if start.mode == Mode::Root {
+            writeln!(
+                self.stdout,
+                "            counts every reference to the data (snapshots, reflinks) to predict the space freed"
+            )?;
+        }
         if start.mode == Mode::Unprivileged {
             writeln!(
                 self.stdout,
-                "            destinations must be owned or writable, with no shared or unwritten ranges"
+                "            destinations must be owned or writable, with no shared or preallocated data"
             )?;
             writeln!(
                 self.stdout,
@@ -873,8 +881,8 @@ impl<O: Write, E: Write> Human<O, E> {
                     let blocks = start.policies.min_size / start.filesystem.block_size.max(1);
                     writeln!(
                         self.stdout,
-                        "sampling    1 in {modulus} blocks indexed: a {} match of distinct \
-                         blocks is found with {} probability",
+                        "sampling    1 in {modulus} blocks indexed: a {} match is found with {} \
+                         probability if its blocks differ from each other",
                         bytes(start.policies.min_size),
                         hit_probability(*modulus, blocks)
                     )?;
@@ -891,12 +899,12 @@ impl<O: Write, E: Write> Human<O, E> {
                 match pin {
                     Pin::Cached => writeln!(
                         self.stdout,
-                        "            pinned for this filesystem in the cache; delete the cache \
+                        "            kept from an earlier run (in the cache); delete the cache \
                          file to choose again"
                     )?,
                     Pin::New => writeln!(
                         self.stdout,
-                        "            chosen to fit {budget}; pinned when the cache is saved"
+                        "            chosen to fit {budget}; to be kept in the cache for later runs"
                     )?,
                     Pin::None => writeln!(
                         self.stdout,

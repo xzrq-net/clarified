@@ -1056,7 +1056,7 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     assert!(
         human
             .text()
-            .contains("coverage limited: partial matching modelled"),
+            .contains("coverage limited: partial matching skipped some pairings"),
         "{}",
         human.text()
     );
@@ -1096,7 +1096,7 @@ fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
     let human = run_on(&fs, &["--no-cache"]);
     let text = human.text();
     assert!(text.contains("for this run only (no cache)"), "{text}");
-    assert!(!text.contains("pinned"), "{text}");
+    assert!(!text.contains("kept in the cache"), "{text}");
 }
 
 /// What partial matching read to hash blocks (streams and lookups).

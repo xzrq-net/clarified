@@ -232,9 +232,9 @@ Nested records
   and the `uncertain_bytes` bound. Human output shows it only if verbose.
 * `run_finished.cache`: `status: unused` exactly when `run_started.cache`
   is not `ready`; otherwise `status: saved` with `entries` (records now in
-  the file) and the records dropped before writing, `expired` (unseen for
-  30 days), `invalid` (malformed) and `evicted` (the oldest, to fit 1 GiB);
-  or `status: failed` with `reason` and `message` (the cache file is
+  the file) and the records dropped before writing, `expired` (last
+  derived, not merely used, 30 or more days ago), `invalid` (malformed) and
+  `evicted` (the oldest, to fit 1 GiB); or `status: failed` with `reason` and `message` (the cache file is
   unchanged, or if the failure came after the atomic replacement, holds
   this run's records without a durability guarantee). The cache only holds
   hints, so neither outcome affects coverage, knowledge or the exit code.

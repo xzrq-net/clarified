@@ -49,7 +49,8 @@ pub use storage::Cache;
 /// Maximum serialized file size, including framing and BLAKE3 trailer.
 /// Both read and save enforce this limit (1 GiB).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
-/// Entries unseen for this many seconds expire when saved.
+/// Entries last derived this many seconds ago or more expire when saved
+/// (using an entry doesn't renew it; `merge.rs`).
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,7 +206,7 @@ impl fmt::Display for Invalid {
             }
             Self::Policy { version } => write!(
                 f,
-                "cache pins partial-matching policy v{version}, from a newer clarified"
+                "cache holds partial-matching policy v{version}, from a newer clarified"
             ),
             Self::Filesystem => f.write_str("cache belongs to another filesystem"),
             Self::TooLarge => f.write_str("cache exceeds 1 GiB"),

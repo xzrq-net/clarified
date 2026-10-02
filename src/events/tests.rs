@@ -546,7 +546,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
             "matching    equal ranges of 128 KiB or more, at any offset\n\
              sampling    every block indexed\n\
              \x20           chosen to fit this run's 512 MiB memory budget (a quarter of \
-             physical memory); pinned when the cache is saved\n"
+             physical memory); to be kept in the cache for later runs\n"
         ),
         "{out}"
     );
@@ -581,7 +581,9 @@ fn retirement_shortfall_is_reported_without_changing_success() {
     let (out, _) = human_output(&events, false);
     assert!(out.contains("done: 1 group applied, 128 KiB deduped\n"));
     assert!(
-        out.contains("retirement shortfall: 64 KiB (allocations still present; cause unknown)")
+        out.contains(
+            "retired 64 KiB less than estimated (allocations still present; cause unknown)"
+        )
     );
     assert!(!out.contains("failed:"));
     assert!(!out.contains("0 B"));
@@ -620,7 +622,7 @@ fn unknown_remaps_are_not_counted_as_applied_groups() {
     let (out, _) = human_output(&events, false);
     assert!(!out.contains("group applied"));
     assert!(
-        out.contains("uncertain: 128 KiB of file data (EOF tail sharing could not be verified)")
+        out.contains("uncertain: 128 KiB of file data (sharing of a file's last partial block could not be verified)")
     );
     assert!(!out.contains("failed:"));
 }
@@ -671,7 +673,7 @@ fn report_only_does_not_claim_retirement_or_require_operations() {
     ];
     let (out, _) = human_output(&events, false);
     assert!(out.starts_with("clarified 0.1.0 — REPORT ONLY:"));
-    assert!(out.contains("1 action with checksum-only evidence; not confirmed by reading\n"));
+    assert!(out.contains("1 range matched by checksum only; not confirmed by reading\n"));
     assert!(!out.contains("retired"));
     assert!(!out.contains("knowledge"));
     let json = json_output(&events);
@@ -794,7 +796,7 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     assert!(
         human_output(&events, false)
             .0
-            .contains("uncertain: 4 KiB of file data (EOF tail sharing could not be verified)")
+            .contains("uncertain: 4 KiB of file data (sharing of a file's last partial block could not be verified)")
     );
 }
 
@@ -1370,7 +1372,7 @@ fn failures_are_counted_even_when_all_outcomes_are_known() {
         assert!(
             human_output(&events, false)
                 .0
-                .contains("failed: 1 group (retirement group stopped before completion)")
+                .contains("failed: 1 group (group stopped before completion)")
         );
         assert!(json_output(&events).contains("\"groups_failed\":1"));
     }
@@ -1647,11 +1649,11 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             "plan: nothing to dedupe\n",
             "not retired, though equal data exists:\n",
             "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
-            "not retired; checksums match, but nothing could be retired, so contents were not compared:\n",
+            "not retired; checksums match, but no space could be freed, so contents were not compared:\n",
             "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
-            "cache: 14 entries saved; dropped 1 unseen for 30 days, 2 oldest, to fit 1 GiB\n",
+            "cache: 14 entries saved; dropped 1 expired (last computed 30 or more days ago), 2 oldest, to fit 1 GiB\n",
         )),
         "{out}"
     );
@@ -1846,16 +1848,19 @@ fn sampling_status_states_the_detection_chance_and_the_pin() {
     let out = line(4, Pin::Cached, ready());
     assert!(
         out.contains(
-            "1 in 4 blocks indexed: a 128 KiB match of distinct blocks is found with ≥ 99.9% probability"
+            "1 in 4 blocks indexed: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"
         ),
         "{out}"
     );
     assert!(out.contains(
-        "pinned for this filesystem in the cache; delete the cache file to choose again"
+        "kept from an earlier run (in the cache); delete the cache file to choose again"
     ));
     let out = line(512, Pin::New, ready());
     assert!(out.contains("found with ≥ 6.0% probability"), "{out}");
-    assert!(out.contains("pinned when the cache is saved"), "{out}");
+    assert!(
+        out.contains("to be kept in the cache for later runs"),
+        "{out}"
+    );
     let out = line(512, Pin::None, unused);
     assert!(out.contains("for this run only (no cache)"), "{out}");
     assert!(!out.contains("pinned"), "{out}");

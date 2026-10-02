@@ -496,8 +496,9 @@ pub enum CacheSave {
     /// No cache was in use: disabled, or unavailable at the start.
     Unused,
     /// Replaced atomically, holding `entries` records. Before writing,
-    /// `expired` records unseen for 30 days were dropped, `invalid` ones
-    /// (malformed) too, and `evicted` ones, the oldest, to fit 1 GiB.
+    /// `expired` records (last derived 30 or more days ago; use doesn't
+    /// renew them) were dropped, `invalid` ones (malformed) too, and
+    /// `evicted` ones, the oldest, to fit 1 GiB.
     Saved {
         entries: u64,
         expired: u64,

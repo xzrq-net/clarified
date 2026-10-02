@@ -29,10 +29,11 @@ written after the snapshot), and two VM images where `vm2.img` is mostly
 # clarified /data
 clarified 0.1.0 — REPORT ONLY: no dedupe will be applied (pass --apply to dedupe)
 filesystem  ddacb290-4ebe-4503-ac6f-82d7473fb661 (crc32c)
-mode        root: exact reference census; whole-file and partial matching
+mode        root: whole-file and partial matching
+            counts every reference to the data (snapshots, reflinks) to predict the space freed
 matching    equal ranges of 128 KiB or more, at any offset
-sampling    1 in 8 blocks indexed: a 128 KiB match of distinct blocks is found with ≥ 98.6% probability
-            chosen to fit this run's 4 GiB memory budget (a quarter of physical memory); pinned when the cache is saved
+sampling    1 in 8 blocks indexed: a 128 KiB match is found with ≥ 98.6% probability if its blocks differ from each other
+            chosen to fit this run's 4 GiB memory budget (a quarter of physical memory); to be kept in the cache for later runs
 scope       /data
 cache       /var/cache/clarified/ddacb290-4ebe-4503-ac6f-82d7473fb661.cache (0 entries)
 subvolume   256    /data
@@ -46,7 +47,7 @@ plan: 2 file pairs in 3 groups would retire an estimated 264 MiB (260 MiB of fil
       32–100 MiB ← 0–68 MiB
       104–288 MiB ← 72–256 MiB
   /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
-not retired; checksums match, but nothing could be retired, so contents were not compared:
+not retired; checksums match, but no space could be freed, so contents were not compared:
   128 MiB in 4 allocations: also referenced by source-only files (read-only subvolume)
 already shared: 1 set of equal files (40 MiB of copies that take no extra space)
 ```
@@ -187,7 +188,7 @@ reread only changed files.
 The cache holds only hints: a wrong entry can cost savings, never data. If it
 is unusable (bad permissions, newer format, in use by another run), the run
 warns and continues without it. Entries expire 30 days after they were
-computed. To reset, delete the file named at the top of the output.
+last computed; using an entry doesn't renew it. To reset, delete the file named at the top of the output.
 
 ## Exit codes
 
