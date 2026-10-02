@@ -33,7 +33,7 @@ Conventions
   or `status: unknown`, `known_bytes` (an observed lower bound) and `reason`;
   or `status: not_applicable` and `reason`.
 
-Terms: an *allocation* is a data extent on disk; to *retire* it is to free it
+Terms: an *allocation* (above) is a data extent on disk; to *retire* it is to free it
 by redirecting every reference to it. Its *census* is the list of every
 reference to it. A *destination* has its data replaced by a reference to
 equal data in a *source*. A *group* is the set of actions that together
@@ -56,8 +56,10 @@ Stream
    each group runs;
 6. `run_finished`, last.
 
-Report-only runs emit no operations. A fatal or interrupted run may finish
-with missing operations; its knowledge is then incomplete. **A missing
+Report-only runs emit no operations. A fatal or interrupted apply still
+emits one operation per group; groups it didn't reach have actions
+`skipped` with `run_stopped` or `interrupted` (`missing_operation` in
+knowledge is a consistency check). **A missing
 `run_finished` means the outcome is unknown**, whatever came before; the tool
 validates its own stream, and a violation ends it without a finish.
 
@@ -68,25 +70,32 @@ Read `run_finished` in this order:
 
 | check | value | exit code | meaning |
 |---|---|---|---|
-| (record missing) | | 1, 2 or none | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
-| `completion` | `interrupted`, `fatal_error` | 1 | the run didn't finish; an interrupted scan plans nothing. Wins over everything below |
+| (record missing) | | any, or none if killed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
+| `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done; an interrupted scan plans nothing. Wins over everything below |
 | `coverage.status` | `incomplete` | 3 | something in scope wasn't examined and a rerun or a fix may help; `coverage.reasons` say what |
-| `totals.groups_failed` | > 0 | 3 | some planned groups failed or were skipped; see the `operation` records |
+| `totals.groups_failed` | > 0 | 3 | some planned groups failed or were skipped; see the `operation` records. Preflight skips (`changed`, `vanished`, `remapped`, …) usually mean the tree changed under the run, and a rerun will likely succeed |
 | `coverage.status` | `limited` | 0 | known, expected gaps (see Coverage) |
-| `knowledge.status` | `incomplete` | (none) | some outcome is unknown; `unprivileged` and `pending_deletion` are normal, others are worth a look |
 | otherwise | | 0 | success, including nothing to do |
 
-Knowledge never affects the exit code. Space actually freed is
-`totals.retired_bytes` (root mode); `totals.pending_retired_bytes` is freed
-on top once the btrfs cleaner finishes. In unprivileged mode freed space is
-unknown; `totals.deduped_bytes` is the data shared.
+`knowledge.status: incomplete` means some outcome is unknown; it never
+affects the exit code. Its reasons `unprivileged` and `pending_deletion` are
+normal; others are worth a look.
+
+Space actually freed (root mode) is `totals.retired_bytes.bytes` when its
+`status` is `known`; when `unknown`, `known_bytes` is a lower bound.
+`totals.pending_retired_bytes` is freed on top once the btrfs cleaner
+finishes. In unprivileged mode freed space is unknown;
+`totals.deduped_bytes` is the data shared. A report-only run's estimate of
+what it would free is `totals.predicted_retired_bytes.bytes`.
 
 **Where a file's fate is reported.** A file left out by the walk or scan
-gets a `diagnostic` (kind `skip`), aggregated per reason with `file: null`
-unless `-v`. Duplicate data the plan leaves alone is an `unretired` record
-(`files`, `blocker`). A planned group that didn't run has `operation`
-actions with outcome `skipped`; join on `group_id` and `action_id` with the
-`candidate` to find the files.
+gets a `diagnostic` (kind `skip`): warning-level skips always name the file;
+info-level ones are aggregated per reason (`file: null`) unless `-v`. Files
+partial matching dropped are only counted (`run_finished.sampling`).
+Duplicate data the plan leaves alone is an `unretired` record (`files`,
+`blocker`). A planned group that didn't complete has non-`ok` `operation`
+actions; join on `group_id` and `action_id` with the `candidate` to find the
+files.
 
 Records
 -------
@@ -373,7 +382,6 @@ diagnostic it means some partial matches were missed.
 ### `diagnostic` records
 
 Coverage column: see [Coverage and knowledge](#coverage-and-knowledge).
-Diagnostics emitted during apply never reach `coverage.reasons`.
 
 `file` is set for per-file diagnostics. Unless `-v` is given, routine skips
 (severity `info`, kind `skip`, with a file) are aggregated: one record per
@@ -449,7 +457,7 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `run_stopped` | notice | **error** | none (emitted after coverage is fixed) | An errno stopped the whole run (see the rule under `operation.actions[].reason`; `errno` set). `completion` is `fatal_error`. This is the only diagnostic with `error` severity. |
+| `run_stopped` | notice | **error** | none | An errno stopped the whole run (see the rule under `operation.actions[].reason`; `errno` set). `completion` is `fatal_error`. This is the only diagnostic with `error` severity. |
 
 ### `subvolume.access.reasons` (`role: source_only`)
 
@@ -520,7 +528,7 @@ remaining groups get `run_stopped`.
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `swapfile` | error, partial, skipped | ETXTBSY: the file is an active swapfile. |
 | `io_error` | error, partial, skipped | EIO. Stops the run. |
-| `no_space` | error, partial, skipped | ENOSPC. Stops the run. |
+| `no_space` | error, partial, skipped | ENOSPC. Stops the run when a call fails with it. |
 | `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only. Stops the run when a call fails with it; also a preflight skip (below). |
 | `error` | error, partial, skipped | Any other errno (`errno` set). From a call, stops the run unless the errno is EPERM or EINVAL; from preflight, only ENOMEM and EUCLEAN stop it. For example, EMFILE in preflight skips a group with more files than the fd budget. |
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
@@ -529,7 +537,7 @@ remaining groups get `run_stopped`.
 | `file_size_limit` | skipped, partial | The next call would pass the soft `RLIMIT_FSIZE`; the group stopped. |
 | `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
 | `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
-| `changed` | skipped | Preflight: a file's size, mtime or ctime changed since the scan. Rerun. |
+| `changed` | skipped | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. |
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `already_shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it would retire nothing. |
