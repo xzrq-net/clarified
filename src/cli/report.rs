@@ -442,7 +442,7 @@ pub fn partial_unavailable(problem: &str) -> Diagnostic {
         count: 1,
         file: None,
         errno: None,
-        message: format!("partial matching disabled: {problem}; only whole files were matched"),
+        message: format!("partial matching disabled: {problem}"),
     }
 }
 

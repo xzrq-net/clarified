@@ -1315,7 +1315,9 @@ fn unprivileged_reflinked_copies_are_already_shared() {
 #[test]
 fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
     use rustix::process::Signal;
-    for json in [true, false] {
+    // With partial matching on, and with no index fitting the memory budget
+    // (partial matching off, its loss already a coverage reason).
+    for (json, no_index) in [(true, false), (false, false), (true, true), (false, true)] {
         let fs = Btrfs::new();
         fs.subvolume("vol");
         let data = random_bytes(117, 16 * BLOCK_USIZE);
@@ -1332,8 +1334,10 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
         let mut command = command(&args);
         command
             .env("CLARIFIED_TEST_SCAN_PAUSE_DIR", &dir)
-            .env("CLARIFIED_TEST_INDEX_BYTES", "0")
             .stdout(fs::File::create(&stdout).unwrap());
+        if no_index {
+            command.env("CLARIFIED_TEST_INDEX_BYTES", "0");
+        }
         let child = fixture::spawn(&mut command).unwrap();
         wait_for(&dir.join("paused"));
         let so_far = fs::read_to_string(&stdout).unwrap();
@@ -1367,10 +1371,19 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
             // What the scan established before the signal is kept.
             assert_eq!(finished["cache"]["status"], "saved", "{finished}");
             assert_eq!(finished["interruption"]["signal"], libc::SIGINT);
+            let (reasons, sampling) = if no_index {
+                (
+                    serde_json::json!(["memory_limit", "interrupted"]),
+                    "disabled",
+                )
+            } else {
+                (serde_json::json!(["interrupted"]), "stopped")
+            };
             assert_eq!(
                 finished["coverage"],
-                serde_json::json!({"status": "incomplete", "reasons": ["memory_limit", "interrupted"]})
+                serde_json::json!({"status": "incomplete", "reasons": reasons})
             );
+            assert_eq!(finished["sampling"]["status"], sampling, "{finished}");
         } else {
             let text = out.text();
             assert!(text.contains("interrupted by signal 2"), "{text}");

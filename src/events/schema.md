@@ -158,8 +158,9 @@ Fields in serialization order:
   `index_entries`) describe the sampling for diagnosis; see
   `docs/design.md`.
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
-  They never affect coverage, knowledge or `reason_counts`; a loss they
-  announce is also reported as a diagnostic (`memory_limit`).
+  They never affect coverage, knowledge or `reason_counts`; when partial
+  matching can't start (`memory_limit`), a diagnostic reports the coverage
+  loss too.
 
 ### `progress`
 
@@ -348,11 +349,13 @@ coverage loss. The rule:
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
-* any warning-level diagnostic from the scan or plan makes it `incomplete`
-  (exit 3), except `exclude_unreached`. Its reasons include at least one
+* any warning-level diagnostic emitted before apply (from the walk, scan,
+  plan, or the startup choice of sampling) makes it `incomplete` (exit 3),
+  except `exclude_unreached`. Its reasons include at least one
   that is not a limit, and may list limits too. An interrupted scan makes it
   `incomplete`, adding `interrupted` to the reasons of the diagnostics
-  emitted;
+  emitted. A file still being written when the scan was interrupted stays
+  `changed` (a finished scan would report it as `busy`);
 * info-level diagnostics that aren't limits, `run_started.warnings`, and
   apply-phase diagnostics don't affect it.
 

@@ -812,11 +812,14 @@ empty) and the rules.
 Coverage says whether everything in scope was examined under the declared
 policy: the options, so partial matching in root mode unless
 `--whole-files`, even when the memory budget left it off. The rule: a
-limit reason makes it `limited`; any warning-level diagnostic from the scan
-or plan makes it `incomplete`, except `exclude_unreached`; an interrupted
-scan adds `interrupted` to those reasons. Info-level diagnostics that aren't
+limit reason makes it `limited`; any warning-level diagnostic emitted before
+apply (walk, scan, plan, or the startup choice of sampling) makes it
+`incomplete`, except `exclude_unreached`; an interrupted scan adds
+`interrupted` to those reasons (a file still being written then stays
+`changed`: the settle step that would call it `busy` is skipped). Info-level diagnostics that aren't
 limits, startup warnings (`run_started.warnings`) and apply outcomes don't
-affect it; a loss a startup warning announces has its own diagnostic too.
+affect it; when partial matching can't start, a `memory_limit` diagnostic
+reports that loss alongside the startup warning.
 A reason code names one cause wherever it appears: `memory_limit` always
 means the memory budget cost partial-matching coverage, some or all of it.
 
