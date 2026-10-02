@@ -54,3 +54,15 @@ renderer rules split to rendering.md. Human output reworded away from
 internal terms. Opus subagents reviewed every round (accuracy vs code and
 cold reading, three rounds per doc); findings that need code or schema
 changes are filed as issues.
+
+## 2026-10-01 follow-ups from the docs pass
+
+Schema 6: partial matching that can't start for lack of memory now makes
+coverage incomplete (a defensive path: the 256 MiB budget floor makes it
+unreachable outside tests), `memory_limit` has one meaning, the unprivileged
+preflight skip is `shared`, interrupted scans keep earlier coverage reasons,
+never-emitted reason codes removed. The user has never used the tool, so
+the contract's version history was dropped. The fragmentation bound was
+validated on 24 realistic VM scenarios; the study found larger misses in
+the matcher (scattered divergence at 128K min-size, unreported) and the
+retirement order (database-like layouts), filed for later.
