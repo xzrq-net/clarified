@@ -50,8 +50,9 @@
 //!    work O(T log(K+2)+F log(F+1)) for T stream records. Storage is
 //!    O(K+E+F), including witnesses and tasks, excluding caller-retained output.
 //!    Classes stream.
-//! 8. Pin both sampling policy and min_size for P5, with stable ids/content and
-//!    other options and no capacity/work loss. Coverage records both values.
+//! 8. P5 needs the same sampling policy (pinned in the cache) and min_size (an
+//!    unchanged option), with stable ids/content and other options and no
+//!    capacity/work loss. Coverage records both values.
 //!    Sampling probability is per distinct native hash, not per block.
 //!
 //! # Coverage and trust boundaries

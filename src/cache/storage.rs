@@ -341,7 +341,7 @@ fn getegid() -> u32 {
 }
 
 /// Root's parents are administrator-managed and strict. User paths use the
-/// q3rxng fallback: gid == egid, without trying to enumerate NSS membership.
+/// own-group fallback: gid == egid, without trying to enumerate NSS membership.
 /// This is not proof of a private group: a shared primary group can affect
 /// hints, causing extra work/missed opportunities, never authorizing dedupe.
 /// Only non-root caches use this exception. Their final directory/files stay

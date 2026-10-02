@@ -38,10 +38,9 @@ fn set(signal: libc::c_int, handler: libc::sighandler_t) -> libc::c_int {
     }
 }
 
-/// Installs the handlers. Until then the default disposition applies: a
-/// signal during the scan kills the process, which is safe because nothing
-/// has been modified yet, and immediate, because the scan has no
-/// cancellation points.
+/// Installs the handlers, before the walk. Until then the default
+/// disposition applies: a signal during startup kills the process, which is
+/// safe because nothing has been modified yet.
 ///
 /// - The first SIGINT or SIGTERM sets [`CANCEL`] and restores the default
 ///   action for both, so a second one of either kind kills the process at
