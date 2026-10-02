@@ -5,17 +5,10 @@ stdout. Each object has a `type`. The schema version (currently 5) is in
 `run_started.schema_version`; the full contract is
 [src/events/schema.md](../src/events/schema.md).
 
-**Record order:**
-
-1. `run_started`, perhaps followed by a cache notice (`diagnostic`);
-2. `subvolume` and `progress` records while scanning (with `-v`, also
-   per-file info-level `diagnostic` records);
-3. `diagnostic` records for the scan and plan;
-4. every `candidate` (a planned group) and `unretired` (duplicate data the
-   plan leaves alone);
-5. apply only: a `progress` record, perhaps a `run_stopped` diagnostic, then
-   one `operation` per candidate group;
-6. `run_finished`.
+Records arrive in a fixed order: `run_started`, then `subvolume` and
+`progress` while scanning, diagnostics, every `candidate` and `unretired`,
+then (apply only) one `operation` per candidate, and `run_finished` last.
+Details in the contract's [Stream](../src/events/schema.md#stream) section.
 
 **Rules for consumers:**
 
@@ -26,8 +19,8 @@ stdout. Each object has a `type`. The schema version (currently 5) is in
   kernel support and a held run lock print `clarified: …` on stderr. Always
   check the exit code. Stderr can also carry a startup warning.
 - **Branch on `reason` codes, never on `message` text.** The codes are listed
-  in `ReasonCode` in [src/events/mod.rs](../src/events/mod.rs). New codes and
-  fields may appear within a schema version.
+  in the contract's [Reason codes](../src/events/schema.md#reason-codes)
+  section. New codes and fields may appear within a schema version.
 - **Paths** are `{"path": …}`, or `{"path_b64": …}` for names that are not
   valid UTF-8. Use `.path // .path_b64`.
 - **Integers are exact u64.** jq 1.7 or later and Python keep them exact when

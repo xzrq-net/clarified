@@ -1,6 +1,7 @@
 //! Producer-independent output records and streaming renderers.
 //!
-//! The wire contract and examples are in [`schema`].
+//! The wire contract is in [`schema`]; how producers and renderers keep it,
+//! and the human output, in [`rendering`].
 //! Producers supply observations; these records confer no filesystem authority.
 
 mod human;
@@ -22,6 +23,9 @@ pub const SCHEMA_VERSION: u64 = 5;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
+
+#[doc = include_str!("rendering.md")]
+pub mod rendering {}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
