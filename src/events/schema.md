@@ -1,10 +1,10 @@
-JSONL output contract, version 5
+JSONL output contract, version 6
 ================================
 
 `clarified --json` writes one JSON object per line to stdout, and nothing
 else goes there. This is the contract for consuming it. The schema version is
-in `run_started.schema_version`; [Changes](#changes) lists what each version
-changed. Recipes: [docs/scripting.md](../../docs/scripting.md).
+in `run_started.schema_version`. Recipes:
+[docs/scripting.md](../../docs/scripting.md).
 
 Conventions
 -----------
@@ -135,8 +135,10 @@ Fields in serialization order:
   `cross_owner`, `include_nocow`. `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`, unless a
   `memory_limit` warning in `run_started.warnings` says the memory budget
-  can't hold any index. `min_size` is the shortest equal range partial
-  matching looks for (`--min-size`); 0 with whole files.
+  can't hold any index. Such a run still declared partial matching, so a
+  `memory_limit` diagnostic makes its coverage incomplete. `min_size` is the
+  shortest equal range partial matching looks for (`--min-size`); 0 with
+  whole files.
 * `cache`: one of
   - `status: disabled` (`--no-cache`);
   - `status: ready` with `location` (the cache file) and `entries` (records
@@ -156,7 +158,8 @@ Fields in serialization order:
   `index_entries`) describe the sampling for diagnosis; see
   `docs/design.md`.
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
-  They never affect coverage, knowledge or `reason_counts`.
+  They never affect coverage, knowledge or `reason_counts`; a loss they
+  announce is also reported as a diagnostic (`memory_limit`).
 
 ### `progress`
 
@@ -335,8 +338,9 @@ Coverage and knowledge
 `status: limited`, with a nonempty `reasons` list of limits only.
 
 **Coverage** says whether everything in scope was examined under the declared
-policy; it doesn't claim to find every possible duplicate. Sampling itself is
-not a coverage loss. The rule:
+policy (the options: partial matching in root mode unless `--whole-files`);
+it doesn't claim to find every possible duplicate. Sampling itself is not a
+coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
   nothing fixed: partial matching's caps (`bucket_capped`, `work_limit`,
@@ -347,7 +351,8 @@ not a coverage loss. The rule:
 * any warning-level diagnostic from the scan or plan makes it `incomplete`
   (exit 3), except `exclude_unreached`. Its reasons include at least one
   that is not a limit, and may list limits too. An interrupted scan makes it
-  exactly `incomplete`, `[interrupted]`;
+  `incomplete`, adding `interrupted` to the reasons of the diagnostics
+  emitted;
 * info-level diagnostics that aren't limits, `run_started.warnings`, and
   apply-phase diagnostics don't affect it.
 
@@ -374,11 +379,21 @@ that the kernel will accept candidates or claiming to have measured savings.
 Reason codes
 ------------
 
-Grouped by where they appear; a code can appear in several places, with a
-meaning that depends on the place. In particular `memory_limit` as a
-`run_started` warning means partial matching was switched off for the run
-(`policies.whole_files` is then true and coverage is unaffected), while as a
-diagnostic it means some partial matches were missed.
+Grouped by where they appear. A code names one cause wherever it appears;
+only `error` is generic (its place and message say what failed). In
+particular:
+
+* `memory_limit`: the memory budget cost partial-matching coverage, some of
+  it (a diagnostic) or all of it (a `run_started` warning, together with a
+  diagnostic).
+* `swapfile` (an active swapfile; ETXTBSY) and `readonly_mount` (a
+  read-only mount; EROFS): the same code whether the cause kept a file from
+  its role (an admission skip, a source-only subvolume, a preflight skip) or
+  made a dedupe call fail. The record says which (a `skip` diagnostic, or
+  an action's `outcome`); `reason_counts` adds them all.
+* `already_shared` (the copies reference the same extents: nothing to do)
+  is not `shared` (unprivileged: the data shows FIEMAP `SHARED` with
+  something unknown, so deduping it may free nothing).
 
 ### `diagnostic` records
 
@@ -435,7 +450,7 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `memory_limit` | notice | warning | incomplete | The index or the extents didn't fit the memory budget, or extending a match didn't fit. Some partial matches are missed. More memory (RAM, or the cgroup's `memory.max`) fixes it. |
+| `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index or the extents didn't fit, or extending a match didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
 | `bucket_capped` | notice | info | **limited** | Sampled blocks of very common content weren't indexed (over the bucket or per-file cap). This is a fixed policy cap. |
 | `work_limit` | notice | info | **limited** | Candidate matches weren't compared, or match extensions stopped, at the work limit. This is a fixed policy cap. |
 | `class_size_limit` | notice | info | **limited** | Sets of equal ranges had too many copies to pair exhaustively and were paired through two hub copies. A later run may find more among them. |
@@ -541,7 +556,7 @@ remaining groups get `run_stopped`.
 | `changed` | skipped | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. |
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
-| `already_shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it would retire nothing. |
+| `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
 | `allocation_changed` | skipped | Preflight, root: an allocation the group names was freed or reused. Rerun. |
 | `census_changed` | skipped | Preflight, root: the allocation to retire has new references (a new reflink or snapshot). Rerun. |
 | `census_unknown` | skipped | Preflight, root: the allocation's references couldn't all be listed. |
@@ -592,7 +607,7 @@ coverage.
 | `readonly_mount_elsewhere` | This filesystem is mounted read-only elsewhere (at a located root, or at one that couldn't be identified, in which case every file is source-only). The message says whether `--modify-readonly` waives it. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `sampling_repinned` | The cache's pinned sampling rate needs more index memory than this run's budget, so a coarser one is used (and pinned if the cache is ready). Expect new matches on the next run, then results settle. |
-| `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). |
+| `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt` | The cache file was corrupt and is being started over. `cache.status` is `ready` with `entries: 0`. |
 | `cache_version` | With `cache.status: unavailable`: as `run_started.cache.reason`. With `ready`: the cache's partial-matching policy is from an older clarified, so a new one is chosen. |
@@ -601,9 +616,8 @@ coverage.
 
 #### `coverage.reasons`
 
-The diagnostic codes above marked limited or incomplete, or exactly
-`[interrupted]` when the scan was interrupted (earlier warnings then stay in
-the diagnostics and `reason_counts` only).
+The diagnostic codes above marked limited or incomplete, and `interrupted`
+when the scan was interrupted.
 
 #### `totals.retired_bytes.reason`
 
@@ -624,33 +638,3 @@ code.
 | `cache_foreign`, `cache_version`, `cache_too_large` | The file on disk changed into something clarified won't replace (it is preserved). |
 | `io_error` | An I/O error while writing or replacing the file. |
 | `error` | An unexpected failure, such as a clock before 1970. |
-
-Changes
--------
-
-Each entry lists breaking changes first. "Later in version N" marks
-additions made after the version was first released.
-
-* **Version 5.** Breaking: `totals.groups_failed` no longer counts groups the
-  run's stop left unfinished; they are in the new `totals.groups_stopped`.
-  New limit codes `busy` (split from `changed`: a file still being written)
-  and `other_owner_denied` (split from `permission_denied` and `unreadable`
-  in unprivileged mode); such files used to make coverage `incomplete`
-  (exit 3) and now make it `limited` (exit 0). Added
-  `totals.predicted_retired_bytes`, `sampling.memory_budget`, and the
-  `sampling_repinned` and `cache_derived_dropped` notices. Later in
-  version 5: `unretired.duplicated_bytes`.
-* **Version 4.** Breaking: coverage `status: limited`, which `bucket_capped`
-  and `work_limit` now produce instead of `incomplete`. Added the
-  `class_size_limit` reason, `filesystem.block_size`, `sampling.pin`, and
-  `run_finished.sampling`'s `star_classes`, `layouts_dropped` and
-  `mirrors_dropped`.
-* **Version 3.** Breaking: `unretired` also describes copies whose equality
-  was not established (`unretired.equality`, new). Added
-  `run_finished.cache`. Later in version 3, with partial matching:
-  `sampling.per_file_limit` and `sampling.index_entries`, range `size`,
-  `run_finished.sampling`, and the `work_limit` and `uncertain_matches`
-  reasons.
-* **Version 2.** Breaking: subvolumes moved out of `run_started` into
-  `subvolume` records (so the status comes before the scan). Added
-  `unretired` records.

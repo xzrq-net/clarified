@@ -1,7 +1,7 @@
 # Scripting with `--json`
 
 `--json` writes one JSON object per line to stdout, and nothing else goes to
-stdout. Each object has a `type`. The schema version (currently 5) is in
+stdout. Each object has a `type`. The schema version (currently 6) is in
 `run_started.schema_version`; the full contract is
 [src/events/schema.md](../src/events/schema.md).
 

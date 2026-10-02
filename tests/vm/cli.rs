@@ -1309,7 +1309,9 @@ fn unprivileged_reflinked_copies_are_already_shared() {
 
 /// The status comes out before the scan starts (here: held at its first
 /// file); a signal during the scan ends the run cleanly with what was found
-/// so far, exit 1, and nothing planned.
+/// so far, exit 1, and nothing planned. Coverage keeps what the run had
+/// already lost besides the interruption: here partial matching, for which
+/// the memory budget holds no index.
 #[test]
 fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
     use rustix::process::Signal;
@@ -1330,6 +1332,7 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
         let mut command = command(&args);
         command
             .env("CLARIFIED_TEST_SCAN_PAUSE_DIR", &dir)
+            .env("CLARIFIED_TEST_INDEX_BYTES", "0")
             .stdout(fs::File::create(&stdout).unwrap());
         let child = fixture::spawn(&mut command).unwrap();
         wait_for(&dir.join("paused"));
@@ -1366,7 +1369,7 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
             assert_eq!(finished["interruption"]["signal"], libc::SIGINT);
             assert_eq!(
                 finished["coverage"],
-                serde_json::json!({"status": "incomplete", "reasons": ["interrupted"]})
+                serde_json::json!({"status": "incomplete", "reasons": ["memory_limit", "interrupted"]})
             );
         } else {
             let text = out.text();

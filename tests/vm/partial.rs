@@ -996,6 +996,47 @@ fn json_budget(fs: &Btrfs, args: &[&str], budget: u64) -> Stream {
     Stream::parse(&out)
 }
 
+/// A memory budget that can't hold any index leaves partial matching off:
+/// the run matches whole files only, says so up front, and reports the
+/// coverage lost as `memory_limit` (incomplete, exit 3), as it does when
+/// the budget costs some partial matches.
+#[test]
+fn partial_matching_that_cannot_start_leaves_coverage_incomplete() {
+    let fs = Btrfs::new();
+    let data = random_bytes(1040, 256 << 10);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let mut command = crate::cli::command(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    command.env("CLARIFIED_TEST_INDEX_BYTES", "0");
+    let out = output(command);
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let started = stream.started();
+    assert_eq!(started["policies"]["whole_files"], true, "{started}");
+    assert_eq!(started["policies"]["min_size"], 0, "{started}");
+    assert_eq!(started["sampling"]["status"], "disabled", "{started}");
+    let warnings = started["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["reason"] == "memory_limit"),
+        "{warnings:?}"
+    );
+    let lost: Vec<&serde_json::Value> = (stream.of_type("diagnostic").into_iter())
+        .filter(|d| d["reason"] == "memory_limit")
+        .collect();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(lost[0]["severity"], "warning");
+    let finished = stream.finished();
+    assert_eq!(
+        finished["coverage"],
+        serde_json::json!({"status": "incomplete", "reasons": ["memory_limit"]})
+    );
+    assert_eq!(finished["sampling"]["status"], "disabled");
+    assert_eq!(finished["reason_counts"]["memory_limit"], 1);
+    // Whole files are still matched.
+    assert_eq!(stream.candidates().len(), 1);
+}
+
 fn bytes_read(stream: &Stream) -> u64 {
     let progress = stream.of_type("progress");
     u64_of(&progress.last().unwrap()["bytes_read"])

@@ -205,6 +205,10 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         )));
     }
     let root = mode.is_root();
+    // Why partial matching, declared, can't run at all: then only whole
+    // files are matched, which the warning says up front and a diagnostic
+    // reports as lost coverage.
+    let mut partial_unavailable = None;
     let sampling = if root && !args.whole_files {
         match sampling::choose(cache.state.pinned_sampling(), scope.fs_fd(), fs.sectorsize) {
             Ok(chosen) => {
@@ -231,11 +235,14 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 }
                 Some(chosen)
             }
-            Err(message) => {
+            Err(problem) => {
                 warnings.push(Notice {
                     reason: ReasonCode::MemoryLimit,
-                    message: format!("partial matching disabled: {message}"),
+                    message: format!(
+                        "partial matching disabled: {problem}; only whole files are matched"
+                    ),
                 });
+                partial_unavailable = Some(problem);
                 None
             }
         }
@@ -391,7 +398,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         };
         // Routine skips are counted, one aggregate per reason, unless
         // verbose: per-file events only then.
-        report::diagnostics(&scan, &plan, |d| {
+        report::diagnostics(&scan, &plan, partial_unavailable.as_deref(), |d| {
             if !args.verbose && report::Routine::is_routine(&d) {
                 routine.count(&d);
                 Ok(())
@@ -408,13 +415,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         for unretired in report::unretired(&scan, &plan) {
             stream.emit(Event::Unretired(unretired))?;
         }
-        let coverage = if interrupted_scan {
-            events::Completeness::Incomplete {
-                reasons: vec![ReasonCode::Interrupted],
-            }
-        } else {
-            stream.tally.coverage()
-        };
+        let coverage = stream.tally.coverage(interrupted_scan);
 
         let completion = match &lock {
             _ if interrupted_scan => Completion::Interrupted,

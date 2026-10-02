@@ -132,8 +132,9 @@ In priority order. Each is a promise the tests check.
   unchanged tree plans nothing. Planning iterates to a fixed point within a run
   (Plan, rule 7), and range pairings the kernel has already rejected are
   remembered (see Cache). Exceptions, each reported:
-  - partial matching's losses: `memory_limit`, `work_limit`, and large
-    classes paired through hubs (`class_size_limit`);
+  - partial matching's losses: `memory_limit` (including partial matching
+    not running at all), `work_limit`, and large classes paired through hubs
+    (`class_size_limit`);
   - without a usable cache (`--no-cache`, or the cache reported unavailable
     in `run_started`), a rejected pairing is re-tried once per run;
   - a remembered rejection expires after 30 days, and the pairing is re-tried
@@ -512,7 +513,11 @@ across short differences; connected matches are emitted as classes.
   `memory.max`, clamped to 256 MiB–16 GiB. The index costs an estimated
   512 B per entry (`extent::BYTES_PER_ENTRY`, which allows for seeds and
   bridge witnesses); member layouts count against the budget at 256 B per
-  extent, and files past it are left out with a `memory_limit` warning.
+  extent, and files past it are left out with a `memory_limit` warning. A
+  budget that can't hold any index (unreachable above the 256 MiB floor;
+  tests force it) leaves partial matching off for the run: whole files only,
+  announced in `run_started.warnings`, and coverage incomplete
+  (`memory_limit`).
 - **Choosing and pinning M.** On the first run, M follows from the budget and
   the filesystem's used bytes, and is pinned in the cache with the caps
   (bucket and per-file occurrence caps, see Bounds) and the policy version
@@ -805,10 +810,15 @@ empty) and the rules.
 ## Coverage
 
 Coverage says whether everything in scope was examined under the declared
-policy. The rule: a limit reason makes it `limited`; any warning-level
-diagnostic from the scan or plan makes it `incomplete`, except
-`exclude_unreached`. Info-level diagnostics that aren't limits, startup
-warnings (`run_started.warnings`) and apply outcomes don't affect it.
+policy: the options, so partial matching in root mode unless
+`--whole-files`, even when the memory budget left it off. The rule: a
+limit reason makes it `limited`; any warning-level diagnostic from the scan
+or plan makes it `incomplete`, except `exclude_unreached`; an interrupted
+scan adds `interrupted` to those reasons. Info-level diagnostics that aren't
+limits, startup warnings (`run_started.warnings`) and apply outcomes don't
+affect it; a loss a startup warning announces has its own diagnostic too.
+A reason code names one cause wherever it appears: `memory_limit` always
+means the memory budget cost partial-matching coverage, some or all of it.
 
 - **limited** (exit 0): known and not actionable; the limits are listed.
   - partial matching's caps: `bucket_capped`, `work_limit` (including
@@ -823,7 +833,7 @@ warnings (`run_started.warnings`) and apply outcomes don't affect it.
   fix can help. Examples: an interruption, the user's own unreadable entries,
   root-mode permission errors, `too_deep`, an unreached subvolume, an unknown
   census, a one-off change during the scan (`changed`), or `memory_limit`
-  (including bridging stopped by capacity).
+  (including bridging stopped by capacity, and no index fitting at all).
 
 ## Cache
 

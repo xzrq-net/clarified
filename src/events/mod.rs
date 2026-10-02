@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 5;
+pub const SCHEMA_VERSION: u64 = 6;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -210,8 +210,9 @@ pub struct Progress {
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub bytes_read: u64,
-    /// Cached hints used instead of reading: a file's fingerprint and its
-    /// confirmation digest count once each.
+    /// Cached hints used instead of reading data: a file's fingerprint, a
+    /// confirmation digest (of a file, or of a range with partial matching)
+    /// and a file's block hashes for partial matching count once each.
     pub cache_hits: u64,
 }
 
@@ -441,7 +442,8 @@ pub struct RunFinished {
     pub coverage: Completeness,
     pub knowledge: Completeness,
     pub totals: Totals,
-    /// Authoritative occurrence counts; includes diagnostics suppressed by -v.
+    /// Authoritative occurrence counts: a diagnostic counts its `count`, so
+    /// skips aggregated (without -v) count as their per-file records would.
     pub reason_counts: BTreeMap<ReasonCode, u64>,
     pub interruption: Option<Interruption>,
     /// What became of the cache this run (`run_started` said how it began).
@@ -472,8 +474,9 @@ pub enum SamplingSummary {
         classes: u64,
         confirmed: u64,
         /// Sampled blocks not indexed: over a hot bucket's or a file's
-        /// limit, and over the memory limit. Seed pairs not extended: over
-        /// the work limit. Each has a warning diagnostic.
+        /// limit (`bucket_capped`, info), and over the memory budget
+        /// (`memory_limit`, warning). Seed pairs not compared: over the work
+        /// limit (`work_limit`, info).
         bucket_dropped: u64,
         memory_dropped: u64,
         work_skipped: u64,
@@ -655,14 +658,13 @@ reason_codes! {
     PermissionDenied => "permission_denied", ExcludeUnreached => "exclude_unreached",
     Error => "error", ReadonlySubvolume => "readonly_subvolume",
     ReadonlyMount => "readonly_mount", Immutable => "immutable",
-    AppendOnly => "append_only", Nocow => "nocow", CrossOwner => "cross_owner",
-    Swapfile => "swapfile", Inline => "inline", Hole => "hole", Preallocated => "preallocated",
+    AppendOnly => "append_only", Nocow => "nocow",
+    Swapfile => "swapfile", Inline => "inline", Preallocated => "preallocated",
     AlreadyShared => "already_shared", Unsupported => "unsupported",
-    Changed => "changed", CensusUnknown => "census_unknown", OutsideScope => "outside_scope",
-    Unconfirmed => "unconfirmed", BucketCapped => "bucket_capped",
+    Changed => "changed", CensusUnknown => "census_unknown", BucketCapped => "bucket_capped",
     MemoryLimit => "memory_limit", CacheUntrusted => "cache_untrusted",
     CacheCorrupt => "cache_corrupt", CacheVersion => "cache_version",
-    QgroupsEnabled => "qgroups_enabled", GetCsumsUnavailable => "get_csums_unavailable",
+    QgroupsEnabled => "qgroups_enabled",
     Different => "different", SendInProgress => "send_in_progress",
     Quota => "quota", GroupStopped => "group_stopped", Interrupted => "interrupted",
     UncertainTail => "uncertain_tail", VerificationIncomplete => "verification_incomplete",
@@ -674,7 +676,7 @@ reason_codes! {
     OwnerChanged => "owner_changed", Remapped => "remapped",
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
     RunStopped => "run_stopped", FileSizeLimit => "file_size_limit", NoSpace => "no_space",
-    NotImplemented => "not_implemented", NotAttempted => "not_attempted",
+    NotAttempted => "not_attempted",
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
     NoSource => "no_source", Fragmentation => "fragmentation",
     NoDestination => "no_destination", Shared => "shared",

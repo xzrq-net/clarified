@@ -32,10 +32,12 @@ pub fn other_owner(root: bool, owner: Option<u32>) -> bool {
 /// The scan's and planner's findings, in the order the stream carries
 /// them, each passed to `emit` as it is built (no list of them is kept:
 /// routine skips can number millions). Those the scan's observer took
-/// as they happened are not among them.
+/// as they happened are not among them. `unavailable`: why partial
+/// matching, declared, couldn't run at all (see [`partial_unavailable`]).
 pub fn diagnostics<E>(
     scan: &Scan,
     plan: &Plan,
+    unavailable: Option<&str>,
     mut emit: impl FnMut(Diagnostic) -> Result<(), E>,
 ) -> Result<(), E> {
     let root = scan.inventory.scope().mode().is_root();
@@ -51,6 +53,9 @@ pub fn diagnostics<E>(
     }
     for d in &scan.diagnostics {
         emit(scan_diagnostic(scan, d))?;
+    }
+    if let Some(problem) = unavailable {
+        emit(partial_unavailable(problem))?;
     }
     if let Some(report) = &scan.sampling {
         let block = scan.inventory.scope().fs_info().sectorsize;
@@ -421,6 +426,23 @@ fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {
         file,
         errno: None,
         message: format!("planner left out malformed input: {problem}"),
+    }
+}
+
+/// The memory budget can't hold any partial-matching index (`problem` says
+/// why), so a run declared to match partially matches whole files only.
+/// The `run_started` warning announces that; this diagnostic reports the
+/// lost coverage (incomplete), like every other `memory_limit`
+/// (docs/design.md "Coverage").
+pub fn partial_unavailable(problem: &str) -> Diagnostic {
+    Diagnostic {
+        reason: ReasonCode::MemoryLimit,
+        severity: Severity::Warning,
+        kind: DiagnosticKind::Notice,
+        count: 1,
+        file: None,
+        errno: None,
+        message: format!("partial matching disabled: {problem}; only whole files were matched"),
     }
 }
 
@@ -876,7 +898,7 @@ fn mismatch_reason(m: Mismatch, policy: walk::Policy) -> (ReasonCode, Option<Err
             limiting(reasons, policy).map_or(ReasonCode::Changed, reason_code)
         }
         Mismatch::Mapping(_) => ReasonCode::Remapped,
-        Mismatch::Shared(_) => ReasonCode::AlreadyShared,
+        Mismatch::Shared(_) => ReasonCode::Shared,
         Mismatch::Allocation(_) => ReasonCode::AllocationChanged,
         Mismatch::Census => ReasonCode::CensusChanged,
         Mismatch::CensusUnknown => ReasonCode::CensusUnknown,
@@ -1111,9 +1133,11 @@ impl Tally {
     }
 
     /// Coverage as of now: call before apply, whose notices concern
-    /// execution, not coverage.
-    pub fn coverage(&self) -> Completeness {
-        Completeness::of(self.coverage.iter().copied().collect())
+    /// execution, not coverage. An interrupted scan adds `interrupted` to
+    /// the reasons its diagnostics gave.
+    pub fn coverage(&self, interrupted_scan: bool) -> Completeness {
+        let interrupted = interrupted_scan.then_some(ReasonCode::Interrupted);
+        Completeness::of(self.coverage.iter().copied().chain(interrupted).collect())
     }
 
     pub fn finish(
@@ -1220,8 +1244,8 @@ mod tests {
 
     use clarified::apply::{Failure, Tail};
     use clarified::events::{
-        Cache, Capabilities, Filesystem, Intent, Jsonl, Mode, Policies, RunStarted, Sampling,
-        ScopeKind,
+        Cache, Capabilities, Filesystem, Human, HumanOptions, Intent, Jsonl, Mode, Notice,
+        Policies, RunStarted, Sampling, ScopeKind,
     };
 
     use super::*;
@@ -1530,7 +1554,7 @@ mod tests {
                 ReasonCode::Nocow,
             ),
             (Mismatch::Mapping(file), ReasonCode::Remapped),
-            (Mismatch::Shared(file), ReasonCode::AlreadyShared),
+            (Mismatch::Shared(file), ReasonCode::Shared),
             (
                 Mismatch::Allocation(plan::AllocId(0)),
                 ReasonCode::AllocationChanged,
@@ -1720,5 +1744,140 @@ mod tests {
             ]
         );
         assert_eq!(out[1].message, "inline data (3 entries; -v lists them)");
+    }
+
+    /// Partial matching declared but unable to start (no index fits the
+    /// memory budget): whole files only, said up front by a warning, and
+    /// coverage incomplete (exit 3) through a `memory_limit` diagnostic,
+    /// which both renderers accept alongside the whole-file policy.
+    #[test]
+    fn partial_matching_that_cannot_start_makes_coverage_incomplete() {
+        let mut start = started(true);
+        start.intent = Intent::ReportOnly;
+        start.warnings.push(Notice {
+            reason: ReasonCode::MemoryLimit,
+            message: "partial matching disabled: no index fits".into(),
+        });
+        let lost = partial_unavailable("no index fits");
+        assert_eq!(
+            (lost.reason, lost.severity, lost.count, lost.file.is_none()),
+            (ReasonCode::MemoryLimit, Severity::Warning, 1, true)
+        );
+        let mut events = vec![Event::RunStarted(start), Event::Diagnostic(lost)];
+        let mut tally = Tally::default();
+        for event in &events {
+            tally.record(event);
+        }
+        let coverage = tally.coverage(false);
+        assert!(
+            matches!(&coverage, Completeness::Incomplete { reasons } if *reasons == [ReasonCode::MemoryLimit]),
+            "{coverage:?}"
+        );
+        let finished = tally.finish(
+            coverage,
+            Completion::Completed,
+            None,
+            CacheSave::Unused,
+            SamplingSummary::Disabled,
+        );
+        assert_eq!(finished.exit_code(), 3);
+        assert_eq!(
+            finished.reason_counts.get(&ReasonCode::MemoryLimit),
+            Some(&1)
+        );
+        events.push(Event::RunFinished(finished));
+        let mut jsonl = Jsonl::new(Vec::new());
+        let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
+        for event in &events {
+            jsonl
+                .emit(event)
+                .unwrap_or_else(|e| panic!("{e}: {event:?}"));
+            human
+                .emit(event)
+                .unwrap_or_else(|e| panic!("{e}: {event:?}"));
+        }
+        let out = String::from_utf8(human.into_inner().0).unwrap();
+        assert!(
+            out.contains("mode        root: whole-file matching\n")
+                && out.contains("warning     partial matching disabled: no index fits\n")
+                && out.contains("coverage incomplete: partial matching was short of memory\n"),
+            "{out}"
+        );
+    }
+
+    /// An interrupted scan's coverage is `interrupted` plus whatever its
+    /// diagnostics had already cost, limits included.
+    #[test]
+    fn an_interrupted_scan_keeps_earlier_coverage_reasons() {
+        let notice = |reason, severity| {
+            Event::Diagnostic(Diagnostic {
+                reason,
+                severity,
+                kind: DiagnosticKind::Notice,
+                count: 1,
+                file: None,
+                errno: None,
+                message: "m".into(),
+            })
+        };
+        let mut start = started(true);
+        start.intent = Intent::ReportOnly;
+        start.policies.whole_files = false;
+        start.policies.min_size = 128 << 10;
+        start.sampling = Sampling::Enabled {
+            policy: "extent-v1".into(),
+            modulus: 1,
+            bucket_limit: 1,
+            per_file_limit: 1,
+            index_entries: 1,
+            memory_budget: events::MemoryBudget {
+                bytes: 1 << 20,
+                source: events::BudgetSource::Ram,
+            },
+            pinned: false,
+            pin: events::Pin::None,
+        };
+        let mut events = vec![Event::RunStarted(start)];
+        let mut tally = Tally::default();
+        tally.record(&events[0]);
+        assert!(tally.coverage(false).is_complete());
+        assert!(matches!(
+            tally.coverage(true),
+            Completeness::Incomplete { reasons } if reasons == [ReasonCode::Interrupted]
+        ));
+        for event in [
+            notice(ReasonCode::MemoryLimit, Severity::Warning),
+            notice(ReasonCode::WorkLimit, Severity::Info),
+            notice(ReasonCode::UncertainMatches, Severity::Info),
+        ] {
+            tally.record(&event);
+            events.push(event);
+        }
+        let coverage = tally.coverage(true);
+        let Completeness::Incomplete { reasons } = &coverage else {
+            panic!("{coverage:?}");
+        };
+        let mut expected = vec![
+            ReasonCode::Interrupted,
+            ReasonCode::MemoryLimit,
+            ReasonCode::WorkLimit,
+        ];
+        expected.sort();
+        assert_eq!(*reasons, expected);
+        let finished = tally.finish(
+            coverage,
+            Completion::Interrupted,
+            Some(2),
+            CacheSave::Unused,
+            SamplingSummary::Stopped,
+        );
+        assert_eq!(finished.exit_code(), 1);
+        events.push(Event::RunFinished(finished));
+        let mut jsonl = Jsonl::new(Vec::new());
+        for event in &events {
+            jsonl
+                .emit(event)
+                .unwrap_or_else(|e| panic!("{e}: {event:?}"));
+        }
     }
 }
