@@ -31,8 +31,8 @@ If present, use the `deeds` tool and skill for task tracking.
 - GPT reviews framed as "adversarial"/attack reproduction have hit a
   server-side `cyberPolicy` stop twice; neutral "correctness review" framing
   works.
-- Do not read other dedupe projects' source (duperemove, bees, …). Kernel
-  source (`~/src/linux-7.2.5`) and btrfs-progs are fine.
+- Kernel source is in `~/src/linux-7.2.5`; btrfs-progs in `~/src/btrfs-progs`.
+  Other dedupers' source may be read (checkouts in `~/src/`).
 - Host has no loop devices; real-btrfs tests run in a KVM guest via `vm CMD...`
   (devshell; usage and limits in the header of `nix/vm/run.sh`). ~0.5 s per
   boot; host-built binaries run unchanged. The project dir is 9p inside the
