@@ -12,7 +12,8 @@ If present, use the `deeds` tool and skill for task tracking.
 ## Key inter-session context, maintained by agents
 
 - Design: `docs/design.md` (properties P1–P6, kernel facts, pipeline; kept
-  as-built). User docs: `README.md`. JSONL contract: `src/events/schema.md`.
+  as-built). User docs: `README.md` (kept short; detail belongs in design.md) and
+  `docs/scripting.md` (jq recipes). JSONL contract: `src/events/schema.md`.
   The user's objective and decisions live in the objective-tier deeds issue
   (closed when M1–M5 landed; reopen for follow-up work).
 - Module map: `sys` (ioctls) → `walk` (admission) → `scan` (layout, census,
