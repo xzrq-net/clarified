@@ -6,10 +6,10 @@ when the design changes. User-facing behaviour is in the
 [README](../README.md), the JSONL contract in
 [src/events/schema.md](../src/events/schema.md).
 
-Map: Objective, invariants and properties (P1–P6) → Concepts → Kernel facts →
-Modes → Pipeline, stage by stage (Walk and scope, Fingerprint, Nominate,
-Confirm, Plan, Apply, Verify) → Coverage → Cache → Output → Testing →
-Rejected alternatives.
+Map: Objective → Platform invariants → Concepts → Properties (P1–P6) →
+Kernel facts → Modes → Pipeline, stage by stage (Walk and scope, Survey,
+Fingerprint, Nominate, Confirm, Plan, Apply, Verify) → Coverage → Cache →
+Output → Code shape → Testing → Rejected alternatives.
 
 ## Objective
 
@@ -39,6 +39,49 @@ filesystems other than btrfs, converting zero-filled data to holes.
    subvolumes), lease and modify files they control, and they can craft file
    contents and names.
 
+## Concepts
+
+- **Allocation.** A data extent on disk, identified by (disk_bytenr,
+  disk_num_bytes, extent item generation); the generation tells a reused
+  address apart.
+- **Reference.** A file range pointing into an allocation: (root, inode, file
+  offset, extent offset, length). One allocation can have many: reflinks,
+  snapshots, partial overwrites ("bookends").
+- **Census.** The complete list of an allocation's references. Root mode takes
+  it with `LOGICAL_INO_V2`; it can be *unknown* (truncated, or the allocation
+  is too recent). Unprivileged mode only has FIEMAP's `SHARED` flag.
+- **Retire.** Free an allocation by redirecting every reference to it.
+- **Identity.** (subvolume id, inode number, inode generation). Hardlinks
+  collapse to one identity.
+- **Content marker.** (size, mtime, ctime) of a file, taken before and after
+  reading it; a result is kept only if the marker didn't change.
+- **Admitted.** Reached through the given paths on the walked mount, and
+  classified when reached.
+- **Roles.** Each admitted file is *source and destination*, *source only*,
+  or *neither* (see Walk, Classification); an excluded file takes neither
+  role. Two files can be paired only if they are *pair-compatible*: the same
+  `NODATASUM` and, by default, the same owner.
+- **Kept allocation.** One the plan can't retire even considered on its own,
+  for example because a source-only or preallocated reference holds it.
+  Sharing from it costs nothing, so the planner prefers it as a source.
+- **Class.** A set of members (file, offset) whose content is equal over a
+  given length: the unit nomination hands to the planner. A set of N
+  identical files is one class.
+- **Mirror.** A file whose extents are identical to another's (same disk
+  addresses *and* extent item generations), for example a reflink or an
+  untouched snapshot copy. It holds exactly its representative's bytes, so it
+  is fingerprinted and matched once, through the representative. Root mode
+  only: FIEMAP has no generations, and freed addresses are reused. Datasum
+  files only: NOCOW data can be overwritten in place
+  (`can_nocow_file_extent`).
+- **Action / group / round.** An *action* redirects one destination range to
+  an equal source range. A *(retirement) group* is the set of actions that
+  together redirect every reference to one allocation. The planner plans in
+  *rounds*: each round plans against the model as updated by the previous
+  rounds' simulated remaps, until a round plans nothing.
+- **Coverage.** Whether everything in scope was examined: `complete`,
+  `limited` or `incomplete` (see Coverage).
+
 ## Properties
 
 In priority order. Each is a promise the tests check.
@@ -46,9 +89,9 @@ In priority order. Each is a promise the tests check.
 - **P1 Content.** We never change file contents. Guaranteed by invariant 1: we
   write file data in no other way.
 - **P2 Scope and side effects.**
-  - Dedupe destinations are inodes *admitted* during this run's walk (see
-    Concepts). Admission authorizes the inode, so a later rename out of scope
-    does not revoke it; hardlinks make path-based promises meaningless anyway.
+  - Dedupe destinations are admitted files with the destination role.
+    Admission authorizes the inode, so a later rename out of scope does not
+    revoke it (see Walk, Scope is evaluated when an entry is reached).
   - Excluded paths and files on a read-only walked mount are never
     destinations. Read-only subvolumes and read-only mounts elsewhere are not
     either, unless `--modify-readonly` is given.
@@ -69,26 +112,27 @@ In priority order. Each is a promise the tests check.
 - **P3 Retirement, not churn.**
   - We only plan dedupe that is predicted to *retire whole allocations*:
     every reference to a destination allocation is redirected, and every such
-    reference is admitted, modifiable and kernel-compatible with its source.
+    reference is admitted, a permitted destination and pair-compatible with
+    its source.
   - Before acting, we revalidate.
   - We never turn holes or preallocated ranges into references.
   - Races can still prevent retirement. When they do, we report it honestly; we
     do not promise it cannot happen.
 - **P4 Truthful reporting.** We keep three quantities distinct:
   - *candidate* bytes (destination bytes the plan would remap);
-  - *deduped* bytes (kernel compare succeeded and the remap was applied,
-    computed from our own request arithmetic, never from `bytes_deduped`);
+  - *deduped* bytes (kernel compare succeeded and the remap was applied);
   - *retired* bytes (allocations observed to be gone afterwards; root only).
 
   Estimates are labelled as such, and anything unknown is reported as unknown.
 - **P5 Convergence.** A second run with unchanged options and an unchanged
   sampling policy (pinned in the cache, reported in `run_started`) over an
-  unchanged tree plans nothing. Planning iterates to a fixed point within a run,
-  and range pairings the kernel has already rejected are remembered (see
-  Cache). Exceptions, each reported:
-  - capacity loss (`memory_limit`) and large classes planned as stars
-    (`class_size_limit`);
-  - with `--no-cache`, a rejected pairing is re-tried once per run;
+  unchanged tree plans nothing. Planning iterates to a fixed point within a run
+  (Plan, rule 7), and range pairings the kernel has already rejected are
+  remembered (see Cache). Exceptions, each reported:
+  - partial matching's losses: `memory_limit`, `work_limit`, and large
+    classes paired through hubs (`class_size_limit`);
+  - without a usable cache (`--no-cache`, or the cache reported unavailable
+    in `run_started`), a rejected pairing is re-tried once per run;
   - a remembered rejection expires after 30 days, and the pairing is re-tried
     once.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
@@ -102,48 +146,9 @@ In priority order. Each is a promise the tests check.
     reflink followed by a chown, are outside our control: we promise no new
     disclosure, not the absence of existing sharing.
 
-## Concepts
-
-- **Allocation.** A data extent on disk, identified by (disk_bytenr,
-  disk_num_bytes, extent item generation); the generation tells a reused
-  address apart.
-- **Reference.** A file range pointing into an allocation: (root, inode, file
-  offset, extent offset, length). One allocation can have many: reflinks,
-  snapshots, partial overwrites ("bookends").
-- **Census.** The complete list of an allocation's references. Root mode takes
-  it with `LOGICAL_INO_V2`; it can be *unknown* (truncated, or the allocation
-  is too recent). Unprivileged mode only has FIEMAP's `SHARED` flag.
-- **Retire.** Free an allocation by redirecting every reference to it.
-- **Identity.** (subvolume id, inode number, inode generation). Hardlinks
-  collapse to one identity.
-- **Content marker.** (size, mtime, ctime) of a file, taken before and after
-  reading it; a result is kept only if the marker didn't change.
-- **Roles.** Each admitted file is *source and destination*, *source only*,
-  or *neither* (see Walk, Classification). Pairs also need compatible
-  attributes: the same `NODATASUM` and, by default, the same owner.
-- **Admitted.** Reached through the given paths, on the walked mount, not
-  excluded, and classified at that moment.
-- **Class.** A set of members (file, offset) whose content is equal over a
-  given length (`EqualRun`): the unit nomination hands to the planner. A
-  whole-file group of N copies is one class.
-- **Mirror.** A file whose extent layout is identical to another's (same
-  disk addresses *and* the same extent item generations): a reflink or an
-  unchanged snapshot copy. Root mode only, datasum files only: FIEMAP
-  addresses are reused after frees, and NOCOW/nodatasum data can be
-  overwritten in place (`can_nocow_file_extent`), so neither proves equal
-  bytes. A mirror holds exactly its representative's bytes, so it is
-  fingerprinted and matched once, through the representative.
-- **Action / group / round.** An *action* redirects one destination range to
-  an equal source range. A *(retirement) group* is the set of actions that
-  together redirect every reference to one allocation. The planner plans in
-  *rounds*: each round plans against the model as updated by the previous
-  rounds' simulated remaps, until a round plans nothing.
-- **Coverage.** Whether everything in scope was examined: `complete`,
-  `limited` or `incomplete` (see Coverage).
-
 ## Kernel facts that shape the design
 
-Verified against the Linux 7.2.5 source. The minimum kernel is the one that
+Verified against the Linux 7.2.5 source. The minimum kernel is 7.2, which
 introduced `BTRFS_IOC_GET_CSUMS`. The tool checks for it at startup, along
 with a supported csum algorithm, and refuses to run with a clear message
 otherwise. There is no read-everything fallback mode.
@@ -154,6 +159,7 @@ otherwise. There is no read-everything fallback mode.
   set on the ioctl path), an unaligned length that doesn't end at destination
   EOF is silently rounded down, yet `bytes_deduped` reports the requested length
   (`generic_remap_check_len`, `remap_range.c:133`; `vfs_dedupe_file_range`).
+  Deduped bytes therefore come from our own request arithmetic (see Verify).
 - One call is capped at 1 GiB of length (`remap_range.c:530`). btrfs loops in
   16 MiB pieces internally (`reflink.c:20`, `:732`) and remaps item by item
   within a piece. A failed call can therefore leave part of its range
@@ -208,7 +214,8 @@ otherwise. There is no read-everything fallback mode.
   - `SHARED` is set when another inode or root, or the same inode at a
     different backref offset, references the allocation;
   - references with the same backref offset merge and do not set `SHARED`.
-    This happens with prealloc tails of a written extent (`backref.c:268-327`);
+    This happens with prealloc tails of a written extent (`backref.c:268-327`),
+    hence unprivileged mode's `UNWRITTEN` condition;
   - for compressed extents it reports logical length, not allocation size;
   - delalloc ranges carry no sharing info, so use `FIEMAP_FLAG_SYNC`.
 - `LOGICAL_INO_V2` (`CAP_SYS_ADMIN`):
@@ -218,8 +225,7 @@ otherwise. There is no read-everything fallback mode.
   - returns `ENOENT` for allocations still in delayed refs, i.e. recent writes;
   - omits refs only from roots the cleaner is already dropping
     (`BTRFS_ROOT_DELETING`, `backref.c:620`). Deleted subvolumes the cleaner
-    hasn't started on are still listed. Verify detects pending ones through
-    orphan items in the root tree.
+    hasn't started on are still listed (see Plan, Census input).
   - Truncated or `ENOENT` means *unknown*, never *complete*.
 - `TREE_SEARCH_V2` needs `CAP_SYS_ADMIN`. `open_by_handle_at` needs
   `CAP_DAC_READ_SEARCH`. btrfs handles encode (root, inode, generation) and do
@@ -245,7 +251,8 @@ files). The probe runs a trivial tree search, a `LOGICAL_INO_V2` of address 0,
 and decodes a file handle through the same permission path that regular-file
 reopen uses (not the `O_DIRECTORY` route that namespaced `CAP_SYS_ADMIN` also
 unlocks, `fs/fhandle.c:301-346`). `EPERM` from any probe means unprivileged
-mode; any other error aborts the run. The chosen mode is printed up front.
+mode; any error other than a probe's expected answer (`ENOENT` for address 0)
+aborts the run. The chosen mode is printed up front.
 
 | | root | unprivileged |
 |---|---|---|
@@ -261,26 +268,28 @@ mode; any other error aborts the run. The chosen mode is printed up front.
 ## Pipeline
 
 ```
-walk → survey → fingerprint → nominate (whole-file, then partial)
-     → [weak csums: provisional plan + census → confirm] → plan ⟲
+walk → survey → fingerprint → nominate → confirm → model + census → plan ⟲
      → [apply → verify] → report
 ```
 
 - **Walk** pins and classifies every entry and admits files with their roles.
   In root mode the filesystem is then synced (`syncfs`), so recent writes
   reach the extent tree and their census can be taken.
-- **Survey** reads each file's extent layout (tree search in root mode,
-  `GET_CSUMS` + FIEMAP otherwise) and finds mirrors.
+- **Survey** reopens each candidate file, reads its content marker and extent
+  layout, and finds mirrors.
 - **Fingerprint** gives every logical block its native btrfs csum; the cache
   supplies unchanged files' results.
 - **Nominate** turns equal fingerprints into classes: whole files by hash
   sequence, then (root, unless `--whole-files`) equal ranges by sampled
   matching.
-- **Confirm** reads candidates whose equality rests on a weak csum. On
-  weak-csum filesystems a provisional plan with the census runs first, so
-  that classes no plan could act on are not read at all.
-- **Plan** builds the model of allocations and references and plans
-  retirement groups in rounds until nothing changes.
+- **Confirm** reads candidates whose equality a collision-resistant csum
+  doesn't establish: every class on crc32c and xxhash64 filesystems, and
+  extent classes on every filesystem. On weak-csum filesystems a provisional
+  model and plan (with the census) run first, so that classes no plan could
+  act on are not read at all.
+- **Model + census, plan.** The scan builds the model of allocations and
+  references, taking each allocation's census; the planner plans retirement
+  groups in rounds until nothing changes.
 - **Apply** runs one group at a time after preflight; **verify** observes
   what was freed.
 
@@ -298,11 +307,11 @@ stream.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles. A
   nonexistent exclude is a usage error (exit 2): an exclude is protective, so
   a typo must not silently dedupe the tree it was meant to protect. A PATH at
-  or under an exclude is an error. Excludes match pinned inodes by
-  `(subvol, ino)` on the scope's filesystem, not by path prefix, so excluding
-  a file excludes all of its hardlinks; excludes on another filesystem never
-  match. An exclude the walk never reaches produces an `exclude_unreached`
-  warning.
+  or under an exclude is an error. Excludes match pinned inodes (the `O_PATH`
+  handles, see below) by `(subvol, ino)` on the scope's filesystem, not by
+  path prefix, so excluding a file excludes all of its hardlinks; excludes on
+  another filesystem never match. An exclude the walk never reaches produces
+  an `exclude_unreached` warning.
 - **`--filesystem` (root only).** Every subvolume of the filesystem containing
   the single PATH, including subvolumes that aren't mounted. This is an
   explicit grant of filesystem-wide destination authority, which is why a plain
@@ -360,9 +369,9 @@ stream.
     couldn't be pinned anyway.
 
   Anything else is never opened for I/O.
-- ioctls fail with `EBADF` on `O_PATH` fds. Flags (NOCOW), `GET_SUBVOL_INFO`
-  and `GET_CSUMS` therefore run on the reopened regular-file fd, and
-  classification completes after the reopen.
+- ioctls fail with `EBADF` on `O_PATH` fds. Flags (NOCOW) and `GET_CSUMS`
+  therefore run on the reopened regular-file fd, `GET_SUBVOL_INFO` on the
+  reopened directory fd, and classification completes after the reopen.
 - **Identity.** statx doesn't expose the inode generation;
   `name_to_handle_at` is unprivileged and the btrfs handle carries it. A
   hardlinked inode is one identity, displayed under, and taking the role of,
@@ -411,6 +420,32 @@ stream.
 - **Pair compatibility:** source and destination must agree on `NODATASUM`,
   and must have the same owner unless `--cross-owner` is given.
 
+### Survey
+
+Files that could take part (a set of same-size files, or for partial
+matching every file at least `--min-size` long) are reopened through the
+walk's inventory. The survey reads the content marker, the extent layout
+(file extent items in root mode, `GET_CSUMS` + FIEMAP otherwise) and the
+`NODATASUM` flag, and checks the marker again after them. A whole-file set
+goes on only if it has two pair-compatible members, one a possible
+destination, that don't all reference the same bytes already; sets that stop
+here are reported as compared by size only.
+
+- **Write wait.** Before reading extent items, root mode waits for the
+  file's in-flight writes to reach them (a FIEMAP sync). Files in read-only
+  subvolumes skip that wait when the filesystem sync after the walk
+  succeeded: the sync covered every earlier write, and any later write bumps
+  mtime/ctime even through an fd opened before the subvolume became read-only
+  (`btrfs_write_check`), which every later use of the layout re-checks.
+  Snapshots make most files such files. The wait takes the inode lock shared
+  and uninterruptibly, so a writer holding it while blocked (say, on a buffer
+  backed by a stalled FUSE mount) would stall the scan (theoretical).
+- **Mirrors** (root mode) are found here. A mirror gets no cache record of its
+  own; it takes its digest from its representative every run. Mirrors, and
+  files whose fingerprint comes from the cache, aren't reopened again at the
+  fingerprint step.
+- Partial matching reuses this survey instead of surveying long files again.
+
 ### Fingerprint
 
 - **One block hash domain.** The native btrfs data csum of each logical block:
@@ -419,9 +454,9 @@ stream.
     bytes), nodatasum data, and csums that came back zero.
 
   Compressed and uncompressed copies of the same data therefore match without
-  reading the uncompressed side. Discovery reads use
-  `posix_fadvise(NOREUSE)`, so streaming through the filesystem doesn't push
-  useful pages out of the cache.
+  reading the uncompressed side. These reads use `posix_fadvise(NOREUSE)`, so
+  streaming through the filesystem doesn't push useful pages out of the
+  cache.
 - **Block kinds.**
   - Holes and prealloc are marked as such and never matched. `GET_CSUMS`
     reports both as `Zeroed`; FIEMAP's `UNWRITTEN` flag tells them apart and
@@ -436,65 +471,31 @@ stream.
     for all four algorithms by `tests/vm/csum.rs`; see `extent_writepage` in
     `fs/btrfs/extent_io.c` and `btrfs_truncate_inode_items` in
     `fs/btrfs/inode-item.c`.
-- **Snapshot-heavy trees.**
-  - Mirrors (see Concepts) are fingerprinted once. A mirror gets no cache
-    record of its own; it takes its digest from its representative every run.
-    Mirrors, and files whose fingerprint comes from the cache, aren't reopened
-    at the fingerprint step; the survey re-checks their size, mtime and ctime
-    after reading the layout.
-  - Partial matching reuses the whole-file survey instead of surveying long
-    files again.
-  - In root mode, files in read-only subvolumes skip the per-file FIEMAP
-    write wait (`FIEMAP_FLAG_SYNC`), but only when the filesystem sync after
-    the walk succeeded. That sync covers every earlier write, and any later
-    write bumps mtime/ctime even through an fd opened before the subvolume
-    became read-only (`btrfs_write_check`). Every later use of the layout
-    re-checks those times. Read-write files still wait.
-- **Change bracketing.** We `statx` before and after fingerprinting and keep the
-  result only if the content marker is unchanged. Multigrain timestamps make
-  this sound for ordinary writes. The inode transid is deliberately not part
-  of the marker: tree search sees it only after btrfs flushes delayed inode
-  updates, and our own dedupes change it. Known limits:
-  - **Direct-IO overwrites.** They stamp ctime before their data is flushed
-    (`fs/btrfs/direct-io.c:874`, `file.c:1062`). A bracket that lands in that
-    window can keep a stale fingerprint. Only files the racer can write are
-    affected, and the kernel compare still protects content.
-  - **FIEMAP stalls** (theoretical). FIEMAP takes the inode lock shared, and
-    the wait can't be interrupted. A buffered writer whose source buffer is
-    backed by FUSE could stall the scan.
+- **Change bracketing.** The result is kept only if the content marker is
+  unchanged since the survey. Multigrain timestamps make this sound for
+  ordinary writes. The inode transid is deliberately not part of the marker:
+  tree search sees it only after btrfs flushes delayed inode updates, and our
+  own dedupes change it. Known limit: **direct-IO overwrites** stamp ctime
+  before their data is flushed (`fs/btrfs/direct-io.c:874`, `file.c:1062`).
+  A bracket that lands in that window can keep a stale fingerprint. Only
+  files the racer can write are affected, and the kernel compare still
+  protects content.
 
 ### Nominate
 
-Nomination hands the planner equal content as classes. The planner does not
-close equality across separate classes, so each class must state everything
-known about its members (see Plan, Large classes, for how classes become
-pairings).
+Nomination hands the planner equal content as classes. The planner pairs
+files only within a class; it never infers A = C from A = B in one class and
+B = C in another. So each class must list every member known to be equal.
 
 **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
 then by the sequence of block hashes.
 
 **Extent-level (root mode, unless `--whole-files`).** The matcher is
 `src/extent`, a pure module whose header lists its numbered invariants;
-`src/scan/partial.rs` feeds it.
-
-#### Integration
-
-1. Survey every file at least `--min-size` long.
-2. Find mirrors. Only one of each set is matched; the rest follow it. Files
-   that become mirrors after apply stop being streamed.
-3. Stream only data spans; holes are counts. Lookups use cached 256-block
-   windows (one `GET_CSUMS` call, or reads for compressed, nodatasum,
-   zero-csum and EOF blocks). Each stream and window fill is bracketed by the
-   content marker.
-4. Post-process classes: drop those with no possible destination, drop those
-   that restate a whole-file class, and cut sub-ranges where every member
-   already shares bytes. The cut is what lets a converged second run read
-   nothing.
-5. Hand classes to Confirm.
-
-Whole-file classes stay in the same model as an exact special case (no
-sampling, no minimum size). Retirement is counted per allocation, so a
-twice-stated equality never double-counts.
+`src/scan/partial.rs` feeds it. In outline: each file's sampled block hashes
+are streamed into an index; each bucket of equal sampled hashes yields seed
+pairs; seeds are extended by looking up neighbouring hashes, and bridged
+across short differences; connected matches are emitted as classes.
 
 #### Sampling policy and memory
 
@@ -508,12 +509,12 @@ twice-stated equality never double-counts.
   bridge witnesses); member layouts count against the budget at 256 B per
   extent, and files past it are left out with a `memory_limit` warning.
 - **Choosing and pinning M.** On the first run, M follows from the budget and
-  the filesystem's used bytes, and is pinned in the cache with the caps and
-  the policy version (`SamplingPolicy::VERSION`, bumped whenever sampling
-  changes), so it doesn't drift with free RAM. `run_started` reports it and
-  the status block states the detection probability for a `--min-size`
-  match. `--min-size` is not pinned: it is a user option, and P5 already
-  assumes unchanged options.
+  the filesystem's used bytes, and is pinned in the cache with the caps
+  (bucket and per-file occurrence caps, see Bounds) and the policy version
+  (`SamplingPolicy::VERSION`, bumped whenever sampling changes), so it
+  doesn't drift with free RAM. `run_started` reports it and the status block
+  states the detection probability for a `--min-size` match. `--min-size` is
+  not pinned: it is a user option, and P5 already assumes unchanged options.
 - **Re-pinning.** If the budget can no longer hold the pinned M (for example
   under a smaller cgroup), M is re-pinned coarser with a `sampling_repinned`
   warning. It is never refined automatically; deleting the cache chooses
@@ -538,18 +539,19 @@ twice-stated equality never double-counts.
   between them enter the class output even when shorter than `--min-size`.
   This is what retires diverged clones: a VM image copied and then rewritten
   in scattered places. A 512 MiB clone with 1% of its blocks rewritten
-  retires completely. Stopping at the gap limit is the boundary of the
-  promise, not a loss; budget and capacity stops are losses (`work_limit`,
-  `memory_limit`).
+  retires completely. The gap limit is by design and not reported; stops for
+  work or memory are (`work_limit`, `memory_limit`).
 - **Output is classes, not pairs.**
   - Connected matches become classes over their common intervals; nested
     intervals give several classes.
   - Periodic data within one file becomes classes of tiles.
   - `--min-size` filters *maximal* matches. Slices the planner composes from
     them may be shorter; the fragmentation bound governs those.
-- **Uncertainty.** Diverging bucket neighbours can hide a pair the matcher
-  never enumerated. Every pair in a bucket must be explained by a completed
-  search or a retained witness; one that isn't is reported as
+- **Uncertainty.** Seeds link each occurrence only to the centre and to its
+  predecessor, so other pairs in a bucket are found only through those
+  links, which fails when the extensions diverge. Every pair in a bucket must
+  therefore be explained by a completed search or a retained *witness* (a
+  record of a completed extension); one that isn't is reported as
   `uncertain_matches`, with an upper bound on the data affected, rather than
   silently. Clean clones report none.
 
@@ -565,43 +567,64 @@ twice-stated equality never double-counts.
 - **Changes during a run.** A file that changes or vanishes during lookups
   invalidates only its own seeds; its bucket neighbours are re-linked.
 
+#### Integration
+
+1. Reuse the survey of every file at least `--min-size` long.
+2. Match only one file of each mirror set; the rest follow it. On later runs,
+   files that an apply turned into mirrors are matched through their
+   representative.
+3. Stream only data spans; holes are recorded as block counts, never hashed.
+   Lookups use cached 256-block windows (one `GET_CSUMS` call, or reads for
+   compressed, nodatasum, zero-csum and EOF blocks). Each stream and window
+   fill is bracketed by the content marker.
+4. Post-process classes: drop those with no possible destination, drop those
+   that restate a whole-file class, and cut sub-ranges where every member
+   already shares bytes. The cut is what lets a converged second run read
+   nothing.
+5. Hand classes to Confirm, as runs sized for the planner (see Plan, Large
+   classes).
+
+Whole-file classes stay in the same model as an exact special case (no
+sampling, no minimum size). Retirement is counted per allocation, so a
+twice-stated equality never double-counts.
+
 ### Confirm
 
-Weak csums (crc32c, xxhash64) can be crafted to collide. A crafted member could
-then join a group, win the source rank, and turn every real dedupe into `EBADE`.
+Weak csums (crc32c, xxhash64) can be crafted to collide. A crafted file could
+then join a class, be chosen as the source, and turn every real dedupe into
+`EBADE`.
 
 - **Gate.** Candidates become planner input only through confirmation (a
-  `Confirmed` value with a private constructor). The matcher trusts the
-  scan's confirmation digests to come from the files' bytes.
+  `Confirmed` value with a private constructor, `src/extent/confirmation.rs`),
+  which trusts the digests the scan supplies to come from the files' bytes.
 - When the filesystem's csum algorithm is not collision resistant, nominated
   ranges are confirmed by reading and comparing a keyed BLAKE3 hash before
   planning. This reads only candidates, and only their data spans, since
-  sparseness is already equal within a class. The kernel compare that follows
-  then mostly hits the page cache: confirmation reads don't use `NOREUSE`.
+  sparseness is already equal within a class. Confirmation reads don't use
+  `NOREUSE`, so the kernel compare that follows mostly hits the page cache.
 - sha256 and blake2b filesystems skip confirmation for whole-file classes.
   Extent classes are always confirmed: on strong csums by re-deriving native
   csums over the range (which reads compressed blocks).
 - The confirm key lives in the 0600 cache, so confirm digests can be reused
   across runs while the content marker is unchanged.
 - **Census before confirm** (weak csums only). Survey → fingerprint →
-  nominate → provisional plan (which takes the census once per allocation) →
-  confirm → final model. A class is left unread only if every one of its
-  allocations is pinned in a way no choice of sources can change: a
-  source-only or preallocated reference, or an incomplete census. Such classes
-  are reported as unretired with `equality: unconfirmed`. Skipping every class
-  the provisional plan didn't act on would be wrong: confirmation can split a
-  class, a split class gets other pairings, and so the provisional plan's
-  source choices prove nothing about the final one.
+  nominate → provisional model and plan (which take the census once per
+  allocation) → confirm → final model. A class is left unread only if every
+  one of its allocations is kept for a reason no choice of sources can change:
+  a source-only or preallocated reference, or an incomplete census. Such
+  classes are reported as unretired with `equality: unconfirmed`. Skipping
+  every class the provisional plan didn't act on would be wrong: confirmation
+  can split a class, a split class gets other pairings, and so the
+  provisional plan's source choices prove nothing about the final one.
 - Report-only output marks unconfirmed candidates as such, if any remain.
 
 ### Plan
 
-The planner is a pure function over a model of allocations and their
-references (see Concepts). Root mode gets references from tree search;
-`LOGICAL_INO_V2` supplies the census, and tree search the lengths. The
-planner treats its builders' output as untrusted: malformed input is never
-fatal, and the offending file, run or rejection is dropped with a diagnostic,
-always in the direction of planning less.
+The planner is a pure function over the model the scan builds (see
+Concepts): references from tree search, the census from `LOGICAL_INO_V2`.
+It treats that input as untrusted: malformed input is never fatal, and the
+offending file, run or rejection is dropped with a diagnostic, always in the
+direction of planning less.
 
 **Census input.** An allocation's census is one of three forms:
 
@@ -612,12 +635,13 @@ always in the direction of planning less.
   finishes, so retirement is only delayed, and verify reports it as
   `pending`. Deleted subvolumes the cleaner hasn't started on still appear as
   `Outside`, so their allocations are not planned (the safe direction).
-- `Unknown`: the census was truncated or returned `ENOENT`.
-- `AssertedUnshared`: unprivileged mode, from FIEMAP showing no `SHARED` and
-  no `UNWRITTEN` anywhere in the file. Once a planned remap shares such an
-  allocation, later rounds no longer treat it as complete.
+- `Unknown`: the census was truncated or returned `ENOENT`; in unprivileged
+  mode, FIEMAP shows `SHARED` or `UNWRITTEN` somewhere in the file.
+- `AssertedUnshared`: unprivileged mode, when FIEMAP shows neither anywhere
+  in the file. Once a planned remap shares such an allocation, later rounds
+  no longer treat it as complete.
 
-**Rules.**
+**Rules.** The numbers are cited in code comments.
 
 1. A destination allocation is planned only if:
    - its census is complete;
@@ -628,75 +652,81 @@ always in the direction of planning less.
    Unprivileged whole-file mode also needs the whole file covered.
 2. No allocation is both retired and used as a source within one round.
 3. Source choice is greedy, not optimal.
-   - **Retirement order.** Allocations are tried for retirement least efficient
-     first: fewest logical blocks served per disk byte. Ties go to the larger
-     allocation, then the higher model index. Builders list allocations in
-     `disk_bytenr` order, so ties keep the lower address.
-   - Each round starts by marking allocations that can't be retired even on
-     their own as "stays anyway"; sources are preferred among those.
-   - **Source preference.** At each block, the planner prefers a source whose
-     allocation stays anyway, then the longest reach.
+   - **Retirement order.** Allocations are tried for retirement least
+     efficient first: fewest logical blocks served per disk byte. Ties: the
+     larger first, then the higher `disk_bytenr` first, so the lower-address
+     copy tends to stay. The order depends only on layout, never on walk
+     order.
+   - Each round starts by marking kept allocations (see Concepts).
+   - **Source preference.** At each block, the planner prefers a source in a
+     kept allocation, then the longest reach.
    - A block can still be remapped in two rounds. Avoiding that in general
      needs lookahead, which is not worth the cost.
-4. **Fragmentation bound** (`src/plan/fragmentation.rs`).
-   - The bound is judged per *stretch*: a run of adjacent destination blocks
-     that all reference the allocation being retired. Pieces are counted
-     *physically*: a run referencing consecutive bytes of one allocation is
-     one piece, however many source files supply it. After the remap, a
-     stretch may be in at most `max(current pieces, 1 + ceil((L − block) /
-     128 KiB))` pieces, where L is the stretch's length. Ordinary compressed
-     sources therefore pass. Diverged clones pass too: each rewritten block
-     cuts the clone into short stretches, and each stretch is judged on its
-     own growth.
-   - A per-file rule caps growth: the pieces gained, summed over a
-     destination file's stretches in a group, may not exceed
-     `ceil(footprint / 128 KiB)`, the extent-boundary density of an ordinary
-     compressed copy. This refuses a deliberately fragmented source even when
-     every stretch is short (for example every third block rewritten, with a
-     source in 4 KiB allocations).
-   - The bound is evaluated before splitting into actions, so splitting can't
-     bypass it. The planner prefers the fewest pieces whenever a contiguous
-     source exists, and when the bound refuses, it retries with the fewest
-     possible pieces. This also stops an attacker from steering victims onto
-     a deliberately fragmented copy.
-   - A retirement that would increase a destination's pieces is deferred to
-     the end of its round if it would pin at least as many source bytes as it
-     retires, so the less fragmenting alternative goes first.
-   - Stretches lined up adversarially so that each straddles a compressed
-     source's 128 KiB extent boundary can still be refused. That is a missed
-     opportunity, never a wrong action.
-5. Ranges are block aligned, except a final range ending at both files' EOF.
-6. Ranges whose source and destination already map the same disk bytes are not
+   - **Fragmentation bound** (`src/plan/fragmentation.rs`). A remap may leave
+     a destination no more fragmented than it already is, or than an
+     ordinary compressed copy of the same data (btrfs compressed extents are
+     at most 128 KiB).
+     - The bound is judged per *stretch*: a run of adjacent destination
+       blocks that all reference the allocation being retired. Pieces are
+       counted *physically*: a run referencing consecutive bytes of one
+       allocation is one piece, however many source files supply it. After
+       the remap, a stretch may be in at most `max(current pieces, 1 +
+       ceil((L − block) / 128 KiB))` pieces, where L is the stretch's
+       length. Ordinary compressed sources therefore pass. Diverged clones
+       pass too: each rewritten block cuts the clone into short stretches,
+       and each stretch is judged on its own growth.
+     - A per-file rule caps growth: the pieces gained, summed over a
+       destination file's stretches in a group, may not exceed
+       `ceil(footprint / 128 KiB)`. This refuses a deliberately fragmented
+       source even when every stretch is short (for example every third
+       block rewritten, with a source in 4 KiB allocations).
+     - The bound is evaluated before splitting into actions, so splitting
+       can't bypass it. When it refuses the preferred sources, the planner
+       retries with the fewest possible pieces, regardless of keeping. This
+       also stops an attacker from steering victims onto a deliberately
+       fragmented copy.
+     - In root mode, a retirement that would add pieces to some stretch is
+       deferred to the end of its round if the source allocations it would
+       newly keep are, in disk size, at least as large as the allocation it
+       retires, so the less fragmenting alternative goes first.
+     - Stretches lined up adversarially so that each straddles a compressed
+       source's 128 KiB extent boundary can still be refused. That is a
+       missed opportunity, never a wrong action.
+4. Ranges are block aligned, except a final range ending at both files' EOF.
+5. Ranges whose source and destination already map the same disk bytes are not
    planned. This follows from rule 2.
-7. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
+6. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
    content markers) are not planned.
-8. **Fixed point.** The planner applies its plan to an in-memory model and
+7. **Fixed point.** The planner applies its plan to an in-memory model and
    replans until no new action appears, so a single run converges (P5).
-9. **Predicted retired bytes** are the sum of planned destination allocation
+8. **Predicted retired bytes** are the sum of planned destination allocation
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
 
 **Large classes.** Linking every member of a class to every other is
-quadratic, so classes become pairings by size, keeping edges linear while
-staying independent of walk order:
+quadratic, so large classes are linked sparsely, independently of walk order.
 
-- up to 16 copies: all pairs;
-- up to 32 groups of copies referencing distinct bytes: linear pairwise links
-  (mirrors don't count toward the limit);
-- beyond that, the planner splits the class by pair compatibility. Parts of
-  up to 16 members get all pairs. Larger parts are grouped by layout (which
-  allocation bytes each block references), so twins such as a file and its
-  reflink are always treated alike and file ids never enter a choice. Every
-  member takes two *hub* groups, other than its own, as sources, through one
+- **In the planner** (`src/plan/edges.rs`), any run of up to 16 members gets
+  all pairs. A larger run is split by pair compatibility; parts of up to 16
+  members get all pairs. Larger parts are grouped by layout (which allocation
+  bytes each block references), so twins such as a file and its reflink are
+  always treated alike and file ids never enter a choice. Every member takes
+  two *hub* groups, other than its own, as sources, through one
   representative each:
   1. the best by a layout-only score: a copy the fragmentation bound accepts,
-     then the most blocks in never-retirable allocations, then the most
-     written blocks, then retirement order;
+     then the most blocks in kept allocations, then the most written blocks,
+     then retirement order;
   2. the group whose written blocks differ most from the first's.
 
   Hubs are re-chosen every round, so a retirement in round 0 can't leave
-  copies sourceless. Such classes are reported as `class_size_limit`
-  (coverage `limited`), and P5 is not promised for them.
+  copies sourceless.
+- **For extent-level classes** (`runs_of` in `src/scan/partial.rs`), copies
+  are first grouped by the bytes they reference. With more than 16 copies
+  but at most 32 groups, the class is handed over as two-member runs linking
+  every copy to one representative of every group, so pairing stays
+  complete. Beyond 32 groups it is handed over as one run, gets the
+  planner's hubs, and is reported as `class_size_limit` (coverage
+  `limited`); P5 is not promised for it.
 
 Property tests (`tests/plan`) derive post-remap references independently, by
 simulating the remap, and check retirement, P5 (plan → simulate → plan is
@@ -704,20 +734,22 @@ empty) and the rules.
 
 ### Apply
 
-- With `--apply`, the per-filesystem run lock (see Cache, Locks) is taken
-  *before* the scan, so a held lock fails fast and no other apply changes the
+- With `--apply`, the run lock (see Cache, Locks) is taken *before* the scan,
+  so a held lock fails fast and no other apply by the same user changes the
   tree under the scan. Report-only runs never take it.
 - Process one retirement group at a time.
   1. **Preflight the whole group.** Reopen every source and destination (by
      handle, or by re-walking the admission path and verifying identity).
-     Re-read both sides' extent mappings. In root mode, re-run the census.
-     Re-check policy attributes (owner, NOCOW, immutable, subvolume read-only,
-     the file's own mount read-only) and the content marker. Renaming, chmod
-     or chattr bumps ctime, so they cancel the group as `changed`, even in
-     root mode; a rename of a parent directory does not. Any mismatch cancels
-     the group, with a reason. Attribute changes in the window between
-     preflight and the ioctl are not covered (a known limitation in the
-     README).
+     Re-read both sides' extent mappings. In root mode, re-run the census; in
+     unprivileged mode, re-check that destinations show no `SHARED` or
+     `UNWRITTEN`. Re-check the content marker, the owner and the role
+     attributes (NOCOW, immutable, append-only, verity, subvolume read-only,
+     the file's own mount read-only, unprivileged write access). Renaming,
+     chmod or chattr bumps ctime, so they cancel the group as `changed`, even
+     in root mode; a rename of a parent directory does not. Any mismatch
+     cancels the group, with a reason. Attribute changes in the window
+     between preflight and the ioctl are not covered (a known limitation in
+     the README).
      - Groups from round 1 onward may rely on sharing that round 0 created.
        Preflight compares against the mappings the plan expects, which
        include that sharing; it must not reject FIEMAP `SHARED` that it
@@ -753,11 +785,11 @@ empty) and the rules.
   item is gone, or whose generation changed because the address was reused.
   Verify first commits with `syncfs`, which also writes back all dirty data on
   the filesystem.
-- Failed and stopped groups are observed too: their allocation is reported as
-  `gone` (freed, but not counted as retired by this run, which didn't redirect
-  every reference), `remains`, `pending` or unknown.
-- Allocations held only by subvolumes pending deletion are reported as
-  `pending`.
+- Failed and stopped groups that may have remapped something are observed
+  too: their allocation is reported as `gone` (freed, but not counted as
+  retired by this run, which didn't redirect every reference), `remains`,
+  `pending` or unknown. Groups cancelled at preflight or never reached are
+  not observed.
 - Unprivileged mode reports retired bytes as unknown.
 - Later observations are reported separately from the ioctl outcome. For
   example, a source rewritten after our remap does not turn a success into a
@@ -766,16 +798,15 @@ empty) and the rules.
 ## Coverage
 
 Coverage says whether everything in scope was examined under the declared
-policy. The rule: a limit reason makes it `limited`; any warning- or
-error-level diagnostic from the scan or plan makes it `incomplete`, except
+policy. The rule: a limit reason makes it `limited`; any warning-level
+diagnostic from the scan or plan makes it `incomplete`, except
 `exclude_unreached`. Info-level diagnostics that aren't limits, startup
 warnings (`run_started.warnings`) and apply outcomes don't affect it.
 
-- **limited** (exit 0): stable and not actionable, so a rerun won't change
-  them; the limits are listed.
-  - consequences of the pinned sampling policy: `bucket_capped`,
-    `work_limit` (including bridging stopped by the work allowance) and
-    `class_size_limit`;
+- **limited** (exit 0): known and not actionable; the limits are listed.
+  - partial matching's caps: `bucket_capped`, `work_limit` (including
+    bridging stopped by the work allowance) and `class_size_limit`. A later
+    run may still find more after the last two (P5);
   - files being written during the run (`busy`): a file dropped as changed
     that changed again within 1 s of the scan's end;
   - in unprivileged mode, other users' entries closed to the user
@@ -794,10 +825,10 @@ skipped retry.
 
 - **Location.** Root uses `/var/cache/clarified/`; users use
   `$XDG_CACHE_HOME/clarified/` when it is absolute, else
-  `$HOME/.cache/clarified/`. There is one file per filesystem uuid. There is
-  no path flag, so the tool can never be pointed at an arbitrary file to
-  overwrite; `--no-cache` disables it. Root requires `/var/cache` to exist;
-  missing user cache parents are created with mode 0700.
+  `$HOME/.cache/clarified/`. There is one file per filesystem uuid, and no
+  path flag (see Rejected alternatives); `--no-cache` disables it. Root
+  requires `/var/cache` to exist; missing user cache parents are created with
+  mode 0700.
 - **Trust check**, descriptor-based, applied before reading and before writing:
   - the cache directory and every ancestor are owned by root or the effective
     user and are not group- or world-writable (sticky-bit directories are not
@@ -825,7 +856,7 @@ skipped retry.
 - **Locks.** A separate lock file, `<uuid>.cache.lock`, is never renamed and
   is held while reading and writing the cache. The run lock for apply lives
   at `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/`
-  (user).
+  (user), so it excludes applies by the same user.
   - The path must be absolute, free of symlinks and `..`.
   - Each ancestor must pass the same trust check as the cache.
   - The lock is taken with `LOCK_NB`, so a held lock fails immediately: an
@@ -837,8 +868,8 @@ skipped retry.
   - sampled block hashes, with the sampling policy that produced them (entries
     sampled more coarsely than the current run needs are refreshed).
 - **Hints.** A fingerprint (and its confirm digest) is used only when
-  identity, content marker and nodatasum all match. The file is still reopened
-  at the survey and its marker re-checked after the layout read.
+  identity, content marker and nodatasum all match; the survey has re-checked
+  the marker after reading the layout.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every
   block pairing inside that window at that alignment, including equal
@@ -874,8 +905,9 @@ skipped retry.
     - They replace reads only. Each run still asks `GET_CSUMS` for the file's
       structure and still brackets with the marker, so the matcher sees the
       same stream.
-    - Strong-csum confirmation never uses them; weak-csum confirmation reads
-      the bytes anyway.
+    - Confirmation never uses them: strong-csum confirmation re-derives
+      csums, and weak-csum confirmation reads the bytes unless it has a
+      cached digest.
     - In-run memory for them is capped at 256 MiB (allocated capacity,
       checked every 4096 blocks); files past the cap are read again.
   - **Save** removes invalid and expired records, then, when over the 1 GiB
@@ -884,7 +916,7 @@ skipped retry.
     rejections outlive bulk hints.
 - **Expiry and hint lifetime.**
   - `last_seen` is the time a run last *derived* a record: it read the file to
-    fingerprint it, or recorded a kernel verdict.
+    fingerprint or confirm it, or recorded a kernel verdict.
   - Using a record as a hint never renews it. Records 30 days old or more stop
     being used as hints at load and are dropped on save, so a wrong hint
     (including one that wrongly keeps equal files apart, which no kernel
@@ -903,25 +935,20 @@ skipped retry.
 
 ## Output
 
-Options and the output's shape are in the README. Design rules:
+Options and the output's shape are in the README; the JSONL records and
+fields in [src/events/schema.md](../src/events/schema.md). Design rules:
 
 - The human output starts with a status block (mode, scope, policies, cache,
   sampling) and warns about conditions that change what apply can do, such
   as qgroups being enabled (each dedupe has an accounting cost) or a
   read-only mount in scope. Progress goes to stderr; filenames are printed
   with control characters escaped.
-- JSONL: one JSON object per line with a `type` field; stdout carries nothing
-  else. Records and fields are specified in
-  [src/events/schema.md](../src/events/schema.md).
-- **Paths** appear as a `path` string when they are valid UTF-8, and as
-  `path_b64` otherwise.
+- JSONL: one object per line; stdout carries nothing else. Integers are
+  exact JSON numbers, not decimal strings: jq ≥1.7 and Python keep u64
+  exactly, and strings would make every consumer convert.
 - Routine info-level skips (inline files, symlinks, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
-  `-v` they are streamed per file as they happen. Warnings are always per
-  file.
-- All integers are JSON numbers holding exact u64 values, not decimal
-  strings: jq ≥1.7 and Python keep them exactly, and strings would make every
-  consumer convert.
+  `-v` they are streamed per file as they happen.
 - A missing `run_finished`, or a `candidate` with no `operation` in apply mode,
   means the knowledge is incomplete.
 
@@ -933,10 +960,10 @@ events in `report.rs`). Top-level modules, roughly in pipeline order:
 - `sys`: raw ioctls and structs, size-asserted against the kernel headers;
 - `mode`: the root/unprivileged probe;
 - `walk`: pinning, classification and admission;
-- `scan`: survey, census, fingerprints, whole-file and partial nomination
-  (`scan/partial.rs`), confirmation; it uses `extent` (the pure matcher),
-  `layout` (extent tree readers shared with apply) and `csum` (native
-  algorithms);
+- `scan`: survey, census, model, fingerprints, whole-file and partial
+  nomination (`scan/partial.rs`), confirmation; it uses `extent` (the pure
+  matcher), `layout` (extent tree readers shared with apply) and `csum`
+  (native algorithms);
 - `plan`: the pure planner;
 - `apply`: preflight, dedupe calls, verify;
 - `events`: the event types and the human and JSONL renderers;
@@ -981,5 +1008,6 @@ events in `report.rs`). Top-level modules, roughly in pipeline order:
   the common case. It can be added if a real use appears.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the
   interface.
-- *`--cache PATH` / `--rebuild-cache`*: the path flag was a misuse vector
-  (overwriting arbitrary files), and rebuilding is `rm` of the printed path.
+- *`--cache PATH` / `--rebuild-cache`*: a cache path flag would be a misuse
+  vector (pointing the tool at an arbitrary file to overwrite), and
+  rebuilding is `rm` of the printed path.
