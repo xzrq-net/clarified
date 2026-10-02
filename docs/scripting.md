@@ -69,7 +69,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 - `completion` is `completed`, `interrupted` or `fatal_error`. An interrupted
   scan plans nothing, so check it before trusting any total.
 - `coverage` is `complete`, `limited` or `incomplete` (see
-  [Exit codes](../README.md#exit-codes)). `knowledge` is never `limited`.
+  [Outcome at a glance](../src/events/schema.md#outcome-at-a-glance)). `knowledge` is never `limited`.
 - `knowledge: incomplete` with `why: ["unprivileged"]` is the normal result of
   an unprivileged apply, which can't observe freed space.
 
