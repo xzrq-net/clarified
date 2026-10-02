@@ -1,5 +1,4 @@
-//! The `clarified` binary end to end (docs/design.md "CLI", "Output
-//! events", "Testing"): the real executable against real btrfs, as root and
+//! The `clarified` binary end to end (docs/design.md "Output", "Testing"): the real executable against real btrfs, as root and
 //! as an unprivileged user.
 //!
 //! Oracles are independent of the tool where it matters: contents are

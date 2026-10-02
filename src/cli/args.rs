@@ -1,4 +1,4 @@
-//! The command line (docs/design.md "CLI").
+//! The command line (README.md "Usage").
 
 use std::path::PathBuf;
 

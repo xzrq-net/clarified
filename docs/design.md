@@ -956,8 +956,9 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
 - Routine info-level skips (inline files, symlinks, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
   `-v` they are streamed per file as they happen.
-- A missing `run_finished`, or a `candidate` with no `operation` in apply mode,
-  means the knowledge is incomplete.
+- A missing `run_finished` means the outcome is unknown. A `candidate` with
+  no `operation` in apply mode would make knowledge incomplete; the producer
+  emits one operation per group, so this is a consistency check.
 
 ## Code shape
 

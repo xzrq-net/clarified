@@ -42,3 +42,15 @@ read-only mounts elsewhere protected, user-cache trust relaxed for common
 home layouts, per-entry memory on snapshot-heavy trees cut from ~820 B to
 ~210 B. GPT `cyberPolicy` stops happened twice on attack-reproduction
 reviews; reviews continued via opus.
+
+## 2026-10-01 user-facing docs pass
+
+README cut from 759 to ~250 lines; jq recipes moved to docs/scripting.md and
+their samples re-derived from VM runs. design.md restructured as-built
+(concepts, survey, coverage sections; process history removed; several
+stale facts found by review against the code). schema.md rebuilt as a
+consumer contract with an outcome table and a full reason-code reference;
+renderer rules split to rendering.md. Human output reworded away from
+internal terms. Opus subagents reviewed every round (accuracy vs code and
+cold reading, three rounds per doc); findings that need code or schema
+changes are filed as issues.

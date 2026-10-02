@@ -13,3 +13,5 @@ subagents review over a few rounds.
 Scope chosen: everything a user of the tool reads besides the README:
 docs/design.md (linked from the README for "the rest"), the human output's
 wording, docs/scripting.md samples, src/events/schema.md.
+
+Closed: README, scripting.md, design.md, schema.md, human output done; follow-ups filed (3ya76b, qm8act, veher2, plus the reason-code overloading nit).

@@ -1,7 +1,7 @@
 Producer and renderer rules
 ===========================
 
-The consumer-facing contract is [`schema`](crate::events::schema). These are the
+The consumer-facing contract is [schema.md](schema.md). These are the
 rules producers and the two renderers follow to keep it.
 
 Producers and validation

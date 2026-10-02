@@ -21,7 +21,7 @@ Build with `cargo build --release` or `nix build`.
 
 ## Example
 
-`/data`, on a filesystem with about 41 GiB in use, holds a `home` subvolume,
+`/data`, on a filesystem with about 100 GiB in use, holds a `home` subvolume,
 a read-only snapshot of it (`notes*.bin` were written after the snapshot),
 and two VM images where `vm2.img` is mostly `vm1.img` shifted by 32 MiB.
 
@@ -107,7 +107,7 @@ PATHs. clarified never deletes, hardlinks, defragments or recompresses files,
 and never punches holes.
 
 **Side effects, even when only reporting.** Report-only writes nothing but
-its cache, but:
+its cache (and its lock file), but:
 
 - Root mode runs `syncfs` after walking the tree (and after apply), which
   writes back all dirty data on the filesystem.
@@ -133,8 +133,8 @@ warns when qgroups are enabled.
 Root mode needs `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH` (root in a user
 namespace usually gets unprivileged mode). Without them, clarified can't see
 who else references data, so files in a snapshot or reflinked elsewhere can't
-be destinations, and freed space is reported as unknown (`knowledge
-incomplete`, which by itself doesn't affect the exit code).
+be destinations, and after `--apply` freed space is reported as unknown
+(`knowledge incomplete`, which by itself doesn't affect the exit code).
 
 ## Usage
 

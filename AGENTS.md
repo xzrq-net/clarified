@@ -11,16 +11,20 @@ If present, use the `deeds` tool and skill for task tracking.
 
 ## Key inter-session context, maintained by agents
 
-- Design: `docs/design.md` (properties P1–P6, kernel facts, pipeline; kept
-  as-built). User docs: `README.md` (kept short; detail belongs in design.md) and
-  `docs/scripting.md` (jq recipes). JSONL contract: `src/events/schema.md`.
-  The user's objective and decisions live in the objective-tier deeds issue
-  (closed when M1–M5 landed; reopen for follow-up work).
-- Module map: `sys` (ioctls) → `walk` (admission) → `scan` (layout, census,
-  fingerprints, whole-file + `partial` nomination, confirm) with `extent`
-  (pure matcher) and `layout` (shared tree readers) → `plan` (pure planner;
-  `tests/plan` has an independent simulator) → `apply` (preflight, dedupe,
-  verify) → `events` (renderers) ← `cli`. `cache` and `lock` hold state.
+- Docs, each with one job: `README.md` (users; kept short), `docs/scripting.md`
+  (jq recipes, samples from real VM runs), `src/events/schema.md` (the JSONL
+  contract, including every reason code), `src/events/rendering.md`
+  (producer/renderer rules and the human output), `docs/design.md`
+  (properties P1–P6, concepts, kernel facts, pipeline; kept as-built; code
+  comments cite its section names and plan rule numbers). Session history
+  goes to `docs/log.md`, never into the others. The user's original objective
+  is deeds issue `rh6pnr` (closed).
+- Module map: `sys` (ioctls), `mode` (probe) → `walk` (admission) → `scan`
+  (survey, census, model, fingerprints, whole-file + `partial` nomination,
+  confirm) with `extent` (pure matcher), `layout` (shared tree readers) and
+  `csum` → `plan` (pure planner; `tests/plan` has an independent simulator)
+  → `apply` (preflight, dedupe, verify) → `events` (renderers) ← `cli`.
+  `cache` and `lock` hold state.
 - Planner/extent changes: keep the property tests' oracles independent and
   re-run them at high case counts; the planner must stay walk-order
   independent (`retirements_ignore_walk_order`).
@@ -34,7 +38,8 @@ If present, use the `deeds` tool and skill for task tracking.
   boot; host-built binaries run unchanged. The project dir is 9p inside the
   guest, so create scratch btrfs images under the guest's /tmp. Fixtures must
   write data with write(), not `cp`/`cat` (they reflink on btrfs).
-- `scripts/check` is the full gate: fmt, clippy `-D warnings`, host tests,
+- `scripts/check` is the full gate: fmt, clippy `-D warnings`, rustdoc
+  `-D warnings` (guards schema.md/rendering.md links), host tests,
   then `tests/vm` (feature `vm-tests`) as root in the VM via the `vm` cargo
   runner. Extra args filter VM tests. Fixture: `tests/vm/fixture.rs`.
 - The binary's code is `src/cli/` (bin-only; library values → events in

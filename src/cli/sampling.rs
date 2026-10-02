@@ -1,5 +1,5 @@
 //! The extent matcher's sampling policy for a run (docs/design.md
-//! "Nominate": Policy). The first run that samples a filesystem chooses the
+//! "Sampling policy and memory"). The first run that samples a filesystem chooses the
 //! modulus M from a memory budget and the filesystem's used space, and the
 //! cache pins it: later runs keep it, so that the sample (and so the plan,
 //! P5) doesn't drift. A run whose budget can no longer hold the pinned M

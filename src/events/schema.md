@@ -4,7 +4,7 @@ JSONL output contract, version 5
 `clarified --json` writes one JSON object per line to stdout, and nothing
 else goes there. This is the contract for consuming it. The schema version is
 in `run_started.schema_version`; [Changes](#changes) lists what each version
-changed. Recipes: `docs/scripting.md`.
+changed. Recipes: [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
 -----------
@@ -70,7 +70,7 @@ Read `run_finished` in this order:
 
 | check | value | exit code | meaning |
 |---|---|---|---|
-| (record missing) | | any, or none if killed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
+| (record missing) | | 1 or 2; none if killed or crashed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
 | `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done; an interrupted scan plans nothing. Wins over everything below |
 | `coverage.status` | `incomplete` | 3 | something in scope wasn't examined and a rerun or a fix may help; `coverage.reasons` say what |
 | `totals.groups_failed` | > 0 | 3 | some planned groups failed or were skipped; see the `operation` records. Preflight skips (`changed`, `vanished`, `remapped`, …) usually mean the tree changed under the run, and a rerun will likely succeed |
@@ -89,7 +89,8 @@ finishes. In unprivileged mode freed space is unknown;
 what it would free is `totals.predicted_retired_bytes.bytes`.
 
 **Where a file's fate is reported.** A file left out by the walk or scan
-gets a `diagnostic` (kind `skip`): warning-level skips always name the file;
+gets a `diagnostic` (kind `skip`): warning-level skips are never aggregated
+(all but `census_unknown`, which is about an allocation, name the file);
 info-level ones are aggregated per reason (`file: null`) unless `-v`. Files
 partial matching dropped are only counted (`run_finished.sampling`).
 Duplicate data the plan leaves alone is an `unretired` record (`files`,

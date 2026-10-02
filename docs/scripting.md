@@ -129,7 +129,8 @@ jq -cn '[inputs] as $ev
 | `partial` | this action remapped some bytes, then stopped | |
 
 After the first non-ok action, the rest of its group is not attempted.
-Apply can also stop the whole run after `ENOSPC`, `EIO` or `EROFS`: you then
+Apply can also stop the whole run (see the contract's
+[errno rule](../src/events/schema.md#operationactionsreason)): you then
 get a `run_stopped` diagnostic and `completion: fatal_error`.
 
 **Which groups succeeded but freed less than predicted?** (root) The usual

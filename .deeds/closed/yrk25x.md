@@ -9,3 +9,5 @@ definition of candidate bytes (code: planned destination lengths,
 src/cli/report.rs), sampling policy version stated as both v5 and v6.
 Audience: contributors and curious users; also the agents' design context
 (AGENTS.md), so keep reasoning and kernel facts, cut process history.
+
+Closed: design.md restructured as-built; three review rounds.

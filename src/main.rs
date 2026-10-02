@@ -1,4 +1,4 @@
-//! `clarified`: see `cli` and docs/design.md "CLI".
+//! `clarified`: see `cli` and README.md "Usage".
 
 mod cli;
 

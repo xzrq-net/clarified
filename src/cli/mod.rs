@@ -1,5 +1,5 @@
 //! The command-line tool: resolve the scope, scan, plan, report, and with
-//! `--apply` dedupe and verify (docs/design.md "Pipeline", "CLI").
+//! `--apply` dedupe and verify (docs/design.md "Pipeline", "Output").
 
 pub mod args;
 mod cache;

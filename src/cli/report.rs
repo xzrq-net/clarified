@@ -1,4 +1,4 @@
-//! Library values → events (docs/design.md "Output events";
+//! Library values → events (docs/design.md "Output";
 //! `src/events/schema.md`). Pure mapping; the renderers check the result.
 
 use std::collections::{BTreeMap, BTreeSet};
