@@ -1,11 +1,15 @@
 use super::InvalidInput;
 use crate::csum::Checksum;
 
-/// Memory to plan for per entry: an estimate, not a limit (`max_entries` is
-/// enforced). An indexed block takes 32 bytes and its two links 24 each, a
-/// range kept about 100 while classes are closed; growing vectors take up to
-/// three times that for a moment, but not all at once.
-pub const BYTES_PER_ENTRY: usize = 256;
+/// Memory per entry (`max_entries` is enforced): an indexed block, at 32
+/// bytes, and its two links, at 24 each. Before there are links, counting
+/// repeats in a file (`Stream::seen`) can take 100 per block of that file: more
+/// than this in all only if one file fills most of the index.
+pub const BYTES_PER_ENTRY: usize = 80;
+
+/// Entries that a range kept counts as: about 120 bytes while its links are
+/// still there, or while classes are closed.
+pub(super) const ENTRIES_PER_RANGE: usize = 2;
 
 /// Which block hashes are sampled. Kept unchanged between runs (P5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +66,10 @@ pub struct IndexBudget {
 
 impl IndexBudget {
     /// The smallest power-of-two M with which a sample of `blocks` blocks is
-    /// expected to fill at most half the budget: M is pinned, and the
-    /// filesystem may grow.
+    /// expected to fill at most half the budget. The caller knows the blocks
+    /// used on disk, and more may be indexed: compressed files are matched by
+    /// their logical blocks, and copies that differ a little (snapshots of a
+    /// file being changed) each in full.
     ///
     /// Use only when creating a policy. On later runs keep the cached policy
     /// and set `Options::max_entries` from the available budget instead.

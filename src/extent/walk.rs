@@ -34,7 +34,7 @@ pub(super) fn walk_all<S: BlockSource>(
         steps: 0,
         allowance: 0,
         cut_short: false,
-        room: options.max_entries,
+        room: options.max_entries / policy::ENTRIES_PER_RANGE,
         out_of_room: false,
     };
     let mut matches: Vec<Match> = Vec::new();

@@ -434,10 +434,11 @@ fn a_full_index_is_counted() {
     );
     let options = Options {
         policy: SamplingPolicy::new(1).unwrap(),
-        max_entries: 21,
+        max_entries: 22,
         ..options
     };
-    // The files' 40 blocks overfill the index, but block 0 of both is in it.
+    // The files' 40 blocks overfill the index, but block 0 of both is in it, and
+    // the ten ranges take 20 entries.
     let (_, coverage) = World::new([alternate(100), alternate(200)]).find(options);
     assert_eq!(coverage.matches_dropped, 0);
 }
@@ -637,12 +638,12 @@ fn a_match_of_many_ranges_is_cut_to_the_room_left() {
         holey.extend([BlockHash::Unwritten, BlockHash::Zero]);
     }
     let bounded = Options {
-        max_entries: 2,
+        max_entries: 4,
         ..options(1)
     };
     let (found, coverage) = World::new([holey.clone(), holey]).find(bounded);
-    // Two ranges fit; of their classes, of two members each, one does.
-    assert_eq!((matched(&found), coverage.matches_dropped), (1, 2));
+    // Two ranges fit, and their classes, of two members each.
+    assert_eq!((matched(&found), coverage.matches_dropped), (2, 1));
     assert!(coverage.steps < 10, "{coverage:?}");
 }
 

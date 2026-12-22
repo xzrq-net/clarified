@@ -37,8 +37,8 @@
 //!
 //! Work: at most [`STEPS_PER_BLOCK`] comparisons per written block of a file,
 //! charged to the later file of a pair, whose other pairs may go without.
-//! Memory: `max_entries` bounds the indexed blocks, the ranges kept and the
-//! members of all classes, each.
+//! Memory: `max_entries` bounds the indexed blocks, twice the ranges kept, and
+//! the members of all classes, each.
 
 mod classes;
 mod index;
@@ -123,8 +123,8 @@ pub struct Options {
     /// aligned.
     pub min_size: u64,
     pub policy: SamplingPolicy,
-    /// Bounds the indexed blocks, the ranges kept and the members of all
-    /// classes, each.
+    /// Bounds the indexed blocks, twice the ranges kept, and the members of
+    /// all classes, each.
     pub max_entries: usize,
 }
 

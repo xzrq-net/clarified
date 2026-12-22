@@ -564,15 +564,16 @@ rewritten ones matters as much as a long run.
   holds.
 - **Memory budget.** A quarter of the smaller of RAM and the lowest `memory.max`
   of the process's cgroup and its ancestors, at most 16 GiB. It bounds the index
-  and the layouts kept for matching, not the whole process. The index costs an
-  estimated 256 B per entry (`extent::BYTES_PER_ENTRY`); member layouts count
+  and the layouts kept for matching, not the whole process. The index costs 80 B
+  per entry (`extent::BYTES_PER_ENTRY`); member layouts count
   against the budget at 256 B per extent, and files that don't fit are left out
   with a `memory_limit` warning. A budget that can't hold any index leaves
   partial matching off for the run: whole files only, announced in
   `run_started.warnings`, and coverage incomplete (`memory_limit`).
 - **Choosing and pinning M.** The first run takes the smallest power of two at
   which the filesystem's used bytes are expected to fill at most half the
-  index, and pins it in the cache, so that it doesn't drift with free RAM.
+  index (compressed files and slightly changed copies have more blocks to index
+  than they use on disk), and pins it in the cache, so that it doesn't drift with free RAM.
   `run_started` reports it, and the status block gives the chance of finding a
   `--min-size` match unless M is 1. `--min-size` is not pinned: it is a user
   option, and P5 already assumes unchanged options.
@@ -592,9 +593,9 @@ rewritten ones matters as much as a long run.
 - **Work.** A file is compared with those before it in walk order, and with
   itself, for at most 32 times its *written* blocks (`work_limit` beyond), so
   holes and sparse files can't inflate the allowance.
-- **Memory.** The blocks indexed, the ranges found and the members of all
-  classes are each limited to the entries the budget holds (`memory_limit`
-  beyond).
+- **Memory.** The blocks indexed, the ranges found (two entries each) and the
+  members of all classes are each limited to the entries the budget holds
+  (`memory_limit` beyond).
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
   all; more are reported as `bucket_capped`.
 - **Changes during a run.** A file that changes or vanishes during lookups

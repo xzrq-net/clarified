@@ -91,8 +91,14 @@ pub(super) fn build<S: BlockSource>(
 /// it: linear in the bucket, and one diverging copy (even the first) doesn't
 /// cut the others off from each other.
 fn seeds(occurrences: &[Occurrence], options: Options, coverage: &mut Coverage) -> Vec<Seed> {
-    let mut seeds = Vec::new();
-    for bucket in occurrences.chunk_by(|x, y| x.key == y.key) {
+    let buckets = || occurrences.chunk_by(|x, y| x.key == y.key);
+    // Allocated once: growing would need the old and the new at a time.
+    let links = |bucket: &[Occurrence]| match bucket.len().min(BUCKET_CAP) {
+        1 => 0,
+        n => 2 * n - 3,
+    };
+    let mut seeds = Vec::with_capacity(buckets().map(links).sum());
+    for bucket in buckets() {
         coverage.common_blocks_dropped += bucket.len().saturating_sub(BUCKET_CAP) as u64;
         let bucket = &bucket[..bucket.len().min(BUCKET_CAP)];
         let mut link = |a: Occurrence, b: Occurrence| {

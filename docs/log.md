@@ -149,3 +149,10 @@ from 117 s to 33 s, and the whole run, with confirmation gone too, from 633 s to
 calls on 300,000 files with cached metadata (Ryzen 9950X3D): 34,000 on one
 thread, 66,000 on two, 128,000 on four, 167,000-223,000 on eight, 102,000 on
 sixteen. Not measured: uncached metadata and spinning disks.
+
+The user asked why a 128 KiB match was found with only 64% probability: 1 block
+in 32 was sampled on a filesystem with 2.28 TiB in use, though the index was 11%
+full. An index entry was budgeted at 256 B; it takes 80 (measured: 83 at worst
+shapes). Now 1 in 8 there, 98.6%. Report-only as root on that home directory, 1 in 32 against
+1 in 8: 7.6M and 30.5M blocks indexed, 776k and 1,134k classes, 138.37 and
+138.43 GB to dedupe, 4.6 and 4.7 GB peak memory, 210 s and 207 s.
