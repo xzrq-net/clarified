@@ -28,6 +28,12 @@ ln -s /proc/self/mounts /etc/mtab
 # (e.g. btrfs requesting crypto-xxhash64 at mount time).
 ln -s "$MODULES" /lib/modules
 command -v modprobe >/proc/sys/kernel/modprobe
+
+# Written data stays in memory until something syncs it, so that how a test
+# file is split into allocations doesn't depend on timing or load.
+echo 95 >/proc/sys/vm/dirty_ratio
+echo 90 >/proc/sys/vm/dirty_background_ratio
+echo 0 >/proc/sys/vm/dirty_writeback_centisecs
 modprobe -a btrfs loop
 
 ninep=trans=virtio,version=9p2000.L,msize=512000
