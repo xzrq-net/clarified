@@ -109,6 +109,9 @@ pub struct Applied {
     pub groups: Vec<GroupResult>,
     /// Why the run stopped before the end of the plan, if it did.
     pub stopped: Option<Stop>,
+    /// Committing the remaps (`syncfs`, before verification) failed: every
+    /// retirement is unknown, and the filesystem is in trouble.
+    pub commit_failed: Option<Errno>,
     /// The kernel's `DIFFERS` verdicts, for the cache's rejection evidence.
     pub rejections: Vec<Rejection>,
 }
@@ -373,10 +376,11 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         }
     }
     options.hook(Stage::Verify);
-    verify::run(&ctx, plan, options, &mut groups);
+    let commit_failed = verify::run(&ctx, plan, options, &mut groups);
     Applied {
         groups,
         stopped,
+        commit_failed,
         rejections,
     }
 }

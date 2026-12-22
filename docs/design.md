@@ -803,7 +803,8 @@ empty) and the rules.
 - *Retired* bytes (root only) are planned destination allocations whose extent
   item is gone, or whose generation changed because the address was reused.
   Verify first commits with `syncfs`, which also writes back all dirty data on
-  the filesystem.
+  the filesystem. If that fails, retirement is unknown and the run ends as a
+  fatal error (exit 1), like an `EIO` during apply.
 - Failed and stopped groups that may have remapped something are observed
   too: their allocation is reported as `gone` (freed, but not counted as
   retired by this run, which didn't redirect every reference), `remains`,

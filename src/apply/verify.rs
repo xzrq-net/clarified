@@ -12,13 +12,14 @@ use crate::walk::Reopen;
 
 /// Observes tails and retirement, group by group. A cancel set during
 /// verification (not one that stopped the run, which verification must
-/// still follow) leaves the remaining groups unobserved.
+/// still follow) leaves the remaining groups unobserved. Returns the errno
+/// if the commit before them failed: then no retirement is observed.
 pub(super) fn run(
     ctx: &Context<'_>,
     plan: &Plan,
     options: &Options<'_>,
     groups: &mut [GroupResult],
-) {
+) -> Option<Errno> {
     let cancelled_before = options.cancelled();
     let interrupted = || !cancelled_before && options.cancelled();
     let remapped = groups.iter().any(GroupResult::may_have_remapped);
@@ -56,6 +57,7 @@ pub(super) fn run(
             }
         };
     }
+    committed.err()
 }
 
 /// Root mode: whether planned allocation `alloc` is gone.

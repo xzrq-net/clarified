@@ -1030,6 +1030,36 @@ fn failed_groups_exit_3() {
     assert!(text.contains("failed: 2 groups (quota)"), "{text}");
 }
 
+/// The commit after apply fails: the errno is reported, what was freed is
+/// unknown, and the run fails, though every dedupe succeeded.
+#[test]
+fn a_failed_commit_after_apply_is_fatal() {
+    let fs = Btrfs::new();
+    let data = random_bytes(112, 16 * BLOCK_USIZE);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    let mut command = command(&[
+        OsStr::new("--apply"),
+        OsStr::new("--json"),
+        fs.root().as_os_str(),
+    ]);
+    command.env("CLARIFIED_TEST_SHUTDOWN_AT_VERIFY", fs.root());
+    let out = output(command);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let diagnostics = stream.of_type("diagnostic");
+    let failed = (diagnostics.iter())
+        .find(|d| d["reason"] == "verification_incomplete")
+        .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    assert_eq!(failed["severity"], "error", "{failed}");
+    assert!(u64_of(&failed["errno"]) != 0, "{failed}");
+    let finished = stream.finished();
+    assert_eq!(finished["completion"], "fatal_error");
+    assert_eq!(finished["totals"]["groups_failed"], 0, "{finished}");
+    assert_eq!(finished["totals"]["retired_bytes"]["status"], "unknown");
+}
+
 /// `--apply --json` on `fs`, with the test-only hook pausing at `at`
 /// (`call:N` of group 0, or `observe:N`) until a signal arrives.
 fn paused_apply(fs: &Btrfs, dir: &Path, at: &str) -> std::process::Child {

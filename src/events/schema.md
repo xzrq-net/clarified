@@ -50,8 +50,8 @@ Stream
 3. `diagnostic` records for the scan and plan;
 4. every `candidate` (a planned group) and `unretired` (duplicate data the
    plan leaves alone);
-5. apply only: an `apply` `progress` record, perhaps a `run_stopped`
-   diagnostic, then one `operation` per candidate group, each complete with
+5. apply only: an `apply` `progress` record, perhaps `run_stopped` and
+   `verification_incomplete` diagnostics, then one `operation` per candidate group, each complete with
    its verified retirement. Operations are emitted after apply ends, not as
    each group runs;
 6. `run_finished`, last.
@@ -71,7 +71,7 @@ Read `run_finished` in this order:
 | check | value | exit code | meaning |
 |---|---|---|---|
 | (record missing) | | 1 or 2; none if killed or crashed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
-| `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done; an interrupted scan plans nothing. Wins over everything below |
+| `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done (committing it can fail); an interrupted scan plans nothing. Wins over everything below |
 | `coverage.status` | `incomplete` | 3 | something in scope wasn't examined and a rerun or a fix may help; `coverage.reasons` say what |
 | `totals.groups_failed` | > 0 | 3 | some planned groups failed or were skipped; see the `operation` records. Preflight skips (`changed`, `vanished`, `remapped`, …) usually mean the tree changed under the run, and a rerun will likely succeed |
 | `coverage.status` | `limited` | 0 | known, expected gaps (see Coverage) |
@@ -475,7 +475,9 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `run_stopped` | notice | **error** | none | An errno stopped the whole run (see the rule under `operation.actions[].reason`; `errno` set). `completion` is `fatal_error`. This is the only diagnostic with `error` severity. |
+| `run_stopped` | notice | **error** | none | An errno stopped the whole run (see the rule under `operation.actions[].reason`; `errno` set). `completion` is `fatal_error`. |
+| `verification_incomplete` | notice | **error** | none | Syncing the filesystem after apply, before verification, failed (`errno` set): the dedupe calls' outcomes stand, but the space freed is unknown and the filesystem needs a look. `completion` is `fatal_error`. |
+| `verification_incomplete` | notice | warning | none | Observing the allocations of `count` groups failed with `errno`, so whether they were freed is unknown. No effect on the exit code. |
 
 ### `subvolume.access.reasons` (`role: source_only`)
 
@@ -574,7 +576,7 @@ same reason and `errno`.
 | `not_attempted` | not_applicable | No action in the group remapped anything, or might have. |
 | `unprivileged` | unknown | Unprivileged apply: retirement can't be observed. `known_bytes` is 0. |
 | `group_stopped` | unknown | Root: the allocation is gone, but the group didn't complete, so freeing it isn't attributed to this run. |
-| `verification_incomplete` | unknown | Root: verification couldn't observe the allocation. |
+| `verification_incomplete` | unknown | Root: verification couldn't observe the allocation. A `verification_incomplete` diagnostic gives the errno, unless a signal cut verification short. |
 
 ### `candidate.allocations.reason`
 

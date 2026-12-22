@@ -431,6 +431,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                     if let Some(pause) = &pause {
                         pause.at(stage);
                     }
+                    test_hooks::shutdown_at_verify(stage);
                 };
                 #[cfg(feature = "vm-tests")]
                 {
@@ -443,10 +444,14 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
                     stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
                 }
+                for unverified in report::unverified(&applied) {
+                    stream.emit(Event::Diagnostic(unverified))?;
+                }
                 for operation in report::operations(&applied, policy, root) {
                     stream.emit(Event::Operation(operation))?;
                 }
                 match applied.stopped {
+                    _ if applied.commit_failed.is_some() => Completion::FatalError,
                     Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
                     Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
                     None => Completion::Completed,

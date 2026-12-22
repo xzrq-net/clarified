@@ -122,3 +122,24 @@ pub fn resolved_pause() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// From `CLARIFIED_TEST_SHUTDOWN_AT_VERIFY=PATH`: shut down the btrfs PATH
+/// is on before verification, so that its commit fails.
+pub fn shutdown_at_verify(stage: Stage) {
+    let Some(path) = std::env::var_os("CLARIFIED_TEST_SHUTDOWN_AT_VERIFY") else {
+        return;
+    };
+    if stage != Stage::Verify {
+        return;
+    }
+    // include/uapi/linux/btrfs.h: _IOR('X', 125, __u32).
+    const BTRFS_IOC_SHUTDOWN: libc::Ioctl = libc::_IOR::<u32>(b'X' as u32, 125);
+    const NO_LOG_FLUSH: u32 = 2;
+    let root = std::fs::File::open(path).unwrap();
+    // SAFETY: the ioctl reads one u32.
+    let ret = unsafe {
+        use std::os::fd::AsRawFd;
+        libc::ioctl(root.as_raw_fd(), BTRFS_IOC_SHUTDOWN, &NO_LOG_FLUSH)
+    };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+}

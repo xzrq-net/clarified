@@ -1040,6 +1040,40 @@ pub fn fatal_stop(errno: Errno) -> Diagnostic {
     }
 }
 
+/// Why retirements couldn't be observed: the failed commit, or one notice
+/// per errno, counting groups. An interrupted verification isn't one;
+/// `completion` says that.
+pub fn unverified(applied: &Applied) -> Vec<Diagnostic> {
+    let notice = |severity, count, errno, text: &str| Diagnostic {
+        reason: ReasonCode::VerificationIncomplete,
+        severity,
+        kind: DiagnosticKind::Notice,
+        count,
+        file: None,
+        errno: errno_value(Some(errno)),
+        message: with_errno(text, Some(errno)),
+    };
+    if let Some(errno) = applied.commit_failed {
+        let text = "syncing the filesystem after apply failed; the space freed is unknown";
+        return vec![notice(Severity::Error, 1, errno, text)];
+    }
+    let mut groups: BTreeMap<i32, u64> = BTreeMap::new();
+    for group in &applied.groups {
+        if let Observed::Unknown(errno) = group.retirement
+            && errno != Errno::INTR
+        {
+            *groups.entry(errno.raw_os_error()).or_default() += 1;
+        }
+    }
+    let text = "observing whether an allocation was freed failed";
+    (groups.into_iter())
+        .map(|(errno, count)| {
+            let errno = Errno::from_raw_os_error(errno);
+            notice(Severity::Warning, count, errno, text)
+        })
+        .collect()
+}
+
 /// Running totals over the emitted stream, for `run_finished`.
 #[derive(Default)]
 pub struct Tally {
@@ -1344,6 +1378,7 @@ mod tests {
                 retirement,
             }],
             stopped: stop,
+            commit_failed: None,
             rejections: Vec::new(),
         };
         let operation = operations(&applied, walk::Policy::default(), root).remove(0);
