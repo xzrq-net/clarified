@@ -258,8 +258,10 @@ including skipped and unattempted ones.
   | `error` | the call failed; `unknown_bytes` may be nonzero (it may have remapped part of the range) |
   | `partial` | some bytes remapped, then stopped; can include successful actions of a stopped group |
 
-  Non-ok outcomes always have a reason. After the first non-ok action, the
-  rest of the group is not attempted.
+  Non-ok outcomes always have a reason. After the first call in which an
+  action fails or differs, the rest of the group is not attempted. One call
+  can carry several actions (same source range), so actions after the first
+  non-`ok` one can still be `ok`, and more than one can fail.
 * `retirement`: `retired_bytes` (an observation) and `pending_bytes`
   (allocation bytes held only by subvolumes pending deletion, freed once the
   btrfs cleaner drops them; not included in `retired_bytes`). Observations

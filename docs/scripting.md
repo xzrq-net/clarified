@@ -128,7 +128,7 @@ jq -cn '[inputs] as $ev
 | `error` | the call failed | `quota`, `send_in_progress`, `no_space`, `io_error` |
 | `partial` | this action remapped some bytes, then stopped | |
 
-After the first non-ok action, the rest of its group is not attempted.
+After the first call that fails or differs, the rest of its group is not attempted.
 Apply can also stop the whole run (see the contract's
 [errno rule](../src/events/schema.md#operationactionsreason)): you then
 get a `run_stopped` diagnostic and `completion: fatal_error`.

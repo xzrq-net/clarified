@@ -118,7 +118,11 @@ In priority order. Each is a promise the tests check.
     reference is admitted, a permitted destination and pair-compatible with
     its source.
   - Before acting, we revalidate.
-  - We never turn holes or preallocated ranges into references.
+  - We never plan to turn holes or preallocated ranges into references, and
+    preflight re-checks. Known race: a range that another process punches or
+    preallocates between preflight and the ioctl reads as zeros, so if the
+    source is zeros too, the kernel's compare passes and the hole or
+    preallocation is replaced by a reference.
   - Races can still prevent retirement. When they do, we report it honestly; we
     do not promise it cannot happen.
 - **P4 Truthful reporting.** We keep three quantities distinct:
@@ -888,6 +892,9 @@ skipped retry.
   (user), so it excludes applies by the same user.
   - The path must be absolute, free of symlinks and `..`.
   - Each ancestor must pass the same trust check as the cache.
+  - Root in containers with a `/run` of their own, or a user with several
+    runtime directories, can hold several of these locks at once. That
+    costs wasted work, not safety.
   - The lock is taken with `LOCK_NB`, so a held lock fails immediately: an
     apply can run for hours, and waiting would just fail later.
 - **Per-file content.**

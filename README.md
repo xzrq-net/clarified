@@ -128,7 +128,7 @@ warns when qgroups are enabled.
 
 | | root | unprivileged |
 |---|---|---|
-| matching | whole files and ranges at any offset | whole files only |
+| matching | whole files, and ranges at any block-aligned offset | whole files only |
 | destinations | as in [Safety](#safety) | also no shared or preallocated data |
 | freed space | predicted, then observed | unknown |
 | `--filesystem` | yes | no |
@@ -167,10 +167,15 @@ All PATHs must be on one btrfs filesystem.
 - **`--include-nocow`**: sharing NOCOW data makes later in-place writes
   copy-on-write, which defeats the point of NOCOW.
 - **`--modify-readonly`** leaves snapshot contents intact but rewrites their
-  extents and inode items, so incremental sends from them change.
+  extents and inode items, so incremental sends from them change. A dedupe
+  into a subvolume and a `btrfs send` of it exclude each other: one of them
+  fails with `EAGAIN` (clarified skips the rest of the group; a failed send
+  has to be started again).
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1
-at once. Without root, `--apply` needs `XDG_RUNTIME_DIR` for that lock.
+at once. The lock is a file in `/run/clarified` (root) or `XDG_RUNTIME_DIR`
+(required without root), so it doesn't stop another user's run, or one that
+sees another runtime directory, such as in a container.
 
 ### Partial matching
 
@@ -239,6 +244,10 @@ for the full contract.
   call**, and read-only mounts elsewhere are taken as they were at startup,
   in this mount namespace. A file made immutable or a subvolume made read-only in
   between can still be a destination.
+- **`--exclude` and read-only mounts elsewhere are only looked for between a
+  PATH and the root of the mount it is on.** If a subtree of an excluded or
+  read-only tree is bind-mounted writable elsewhere and you give that mount as
+  PATH, its files can be destinations.
 - One filesystem per run; no daemon or scheduler.
 
 [docs/design.md](docs/design.md) covers the rest, including how the pipeline
