@@ -502,7 +502,7 @@ impl scan::Observer for ScanObserver<'_> {
         code: scan::Code,
         errno: Option<Errno>,
     ) -> bool {
-        // Warnings (and `changed`, which may yet become `busy`) are kept.
+        // Warnings are kept.
         if code.severity() != walk::Severity::Info {
             return true;
         }

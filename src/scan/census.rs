@@ -23,6 +23,17 @@ pub enum CensusGap {
     Error(Errno),
 }
 
+impl CensusGap {
+    /// Someone wrote or freed the data during the scan, as on any filesystem
+    /// in use.
+    pub fn is_concurrent(self) -> bool {
+        matches!(
+            self,
+            CensusGap::Delayed | CensusGap::Reallocated | CensusGap::Stale
+        )
+    }
+}
+
 /// The references to `alloc` (`LOGICAL_INO_V2` with `IGNORE_OFFSET`), as
 /// long as the extent tree holds the data allocation `alloc` identifies
 /// before and after the call.

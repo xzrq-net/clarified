@@ -190,3 +190,12 @@ is out of scope:
   and reflink that shares their extents, not only the files matched.
 - With `--filesystem`, subvolumes under an exclude are no longer listed one by
   one.
+- An allocation written or freed during the scan is an ordinary skip too
+  (`allocation_changed`). As `census_unknown` it had made every root run on the
+  home directory exit 3.
+
+Report-only on that home directory, now 9.14M files, as root: 251 s, from 213 s
+for the version before this round on the same day. All of the difference is
+matching, as 1 block in 4 is now sampled instead of 1 in 8. It finds no more
+there (139.09 and 139.07 GB to dedupe) but a 128 KiB match is practically
+certain to be found (99.99%, from 98.6%). Unprivileged: 77 s, from 97 s.

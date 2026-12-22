@@ -80,8 +80,7 @@ pub fn diagnostics<E>(
     Ok(())
 }
 
-/// Routine skips: per-file, info level (symlinks, inline files, excluded
-/// entries, …), nothing to act on. Unless verbose, they are counted per
+/// Routine skips: info level (symlinks, inline files, excluded entries, …), nothing to act on. Unless verbose, they are counted per
 /// reason in constant memory: a reason seen once is reported as that one
 /// event, a reason seen more often as one aggregate.
 #[derive(Default)]
@@ -92,7 +91,7 @@ pub struct Routine {
 
 impl Routine {
     pub fn is_routine(d: &Diagnostic) -> bool {
-        d.severity == Severity::Info && d.kind == DiagnosticKind::Skip && d.file.is_some()
+        d.severity == Severity::Info && d.kind == DiagnosticKind::Skip
     }
 
     pub fn count(&mut self, d: &Diagnostic) {
@@ -322,44 +321,52 @@ fn neither(
     }
 }
 
+/// An allocation that isn't retired as its references aren't known.
+fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
+    let why = match gap {
+        CensusGap::Truncated => "too many references to list",
+        CensusGap::Delayed => "references not yet committed (recent writes)",
+        CensusGap::Reallocated => "allocation freed and reused during the scan",
+        CensusGap::Stale => "references changed during the scan",
+        CensusGap::Error(_) => "listing its references failed",
+    };
+    let errno = match gap {
+        CensusGap::Error(errno) => Some(errno),
+        _ => None,
+    };
+    let at = match alloc {
+        AllocIdentity::Extent {
+            disk_bytenr,
+            disk_num_bytes,
+            ..
+        } => format!(
+            "allocation at {disk_bytenr} ({})",
+            events::iec_bytes(disk_num_bytes)
+        ),
+        AllocIdentity::FileData { .. } => "allocation".to_owned(),
+    };
+    let (reason, severity) = if gap.is_concurrent() {
+        (ReasonCode::AllocationChanged, Severity::Info)
+    } else {
+        (ReasonCode::CensusUnknown, Severity::Warning)
+    };
+    Diagnostic {
+        reason,
+        severity,
+        kind: DiagnosticKind::Skip,
+        count: 1,
+        file: None,
+        errno: errno_value(errno),
+        message: with_errno(&format!("{at}: not retired: {why}"), errno),
+    }
+}
+
 fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
     match *d {
         scan::Diagnostic::File { file, code, errno } => {
             left_out(&scan.inventory, file, code, errno)
         }
-        scan::Diagnostic::Census { alloc, gap } => {
-            let why = match gap {
-                CensusGap::Truncated => "too many references to list",
-                CensusGap::Delayed => "references not yet committed (recent writes)",
-                CensusGap::Reallocated => "allocation freed and reused during the scan",
-                CensusGap::Stale => "references changed during the scan",
-                CensusGap::Error(_) => "listing its references failed",
-            };
-            let errno = match gap {
-                CensusGap::Error(errno) => Some(errno),
-                _ => None,
-            };
-            let at = match alloc {
-                AllocIdentity::Extent {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    ..
-                } => format!(
-                    "allocation at {disk_bytenr} ({})",
-                    events::iec_bytes(disk_num_bytes)
-                ),
-                AllocIdentity::FileData { .. } => "allocation".to_owned(),
-            };
-            Diagnostic {
-                reason: ReasonCode::CensusUnknown,
-                severity: Severity::Warning,
-                kind: DiagnosticKind::Skip,
-                count: 1,
-                file: None,
-                errno: errno_value(errno),
-                message: with_errno(&format!("{at}: not retired: {why}"), errno),
-            }
-        }
+        scan::Diagnostic::Census { alloc, gap } => census_gap(alloc, gap),
         scan::Diagnostic::Sync { errno } => Diagnostic {
             reason: ReasonCode::Error,
             severity: Severity::Warning,
@@ -1562,6 +1569,27 @@ mod tests {
                 finished.totals.retired_bytes,
                 ObservedBytes::Unknown { known_bytes: 7, reason } if reason == summary
             ));
+        }
+    }
+
+    /// On a filesystem in use there are always some allocations just written.
+    #[test]
+    fn allocations_in_use_do_not_affect_coverage() {
+        let alloc = AllocIdentity::Extent {
+            disk_bytenr: 4096,
+            disk_num_bytes: 4096,
+            generation: None,
+        };
+        for (gap, affects) in [
+            (CensusGap::Delayed, false),
+            (CensusGap::Reallocated, false),
+            (CensusGap::Stale, false),
+            (CensusGap::Truncated, true),
+            (CensusGap::Error(Errno::IO), true),
+        ] {
+            let d = census_gap(alloc, gap);
+            assert_eq!(affects_coverage(&d), affects, "{gap:?}");
+            assert_eq!(Routine::is_routine(&d), !affects, "{gap:?}");
         }
     }
 

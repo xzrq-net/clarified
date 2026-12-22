@@ -158,10 +158,10 @@ fn generation_of(lookup: ExtentLookup) -> sys::Result<Option<u64>> {
 /// Why [`census`] has no references.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoCensus {
-    /// `alloc` wasn't the allocation of that generation to begin with.
+    /// `alloc` isn't the allocation of that generation, or stopped being it
+    /// meanwhile.
     Allocation,
-    /// The census is truncated or finds nothing, or the allocation is no
-    /// longer the same one afterwards.
+    /// It has too many references to list.
     Unknown,
 }
 
@@ -179,10 +179,10 @@ pub(super) fn census(
                 refs.dedup();
                 Ok(refs)
             }
-            shared::Census::ChangedBefore(_) => Err(NoCensus::Allocation),
-            shared::Census::Truncated
+            shared::Census::ChangedBefore(_)
             | shared::Census::NotFound
-            | shared::Census::ChangedAfter(_) => Err(NoCensus::Unknown),
+            | shared::Census::ChangedAfter(_) => Err(NoCensus::Allocation),
+            shared::Census::Truncated => Err(NoCensus::Unknown),
         },
     )
 }

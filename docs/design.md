@@ -825,12 +825,12 @@ coverage, some or all of it.
 - **incomplete** (exit 3 if nothing worse happened): transient or actionable
   causes, where a rerun or a fix can help. Examples: an interruption, the user's
   own unreadable entries, root-mode permission errors, `too_deep`, an unreached
-  subvolume, an unknown census, or `memory_limit` (including no index fitting at all).
+  subvolume, a census too long to list, or `memory_limit` (including no index fitting at all).
 
 Files in use don't affect it. Policing other programs is out of scope: a file
 that changes or vanishes during the scan is left out and counted (`changed`,
-`vanished`), and a group whose files or extents changed after the scan is
-skipped (`totals.groups_skipped`). Neither is a failure, and the next run looks
+`vanished`), an allocation that does is not retired (`allocation_changed`), and a group whose files or extents changed after the scan is
+skipped (`totals.groups_skipped`). None is a failure, and the next run looks
 again.
 
 ## Cache

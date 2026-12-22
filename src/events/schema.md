@@ -372,7 +372,7 @@ particular:
 Coverage column: see [Coverage](#coverage).
 
 `file` is set for per-file diagnostics. Unless `-v` is given, routine skips
-(severity `info`, kind `skip`, with a file) are aggregated: one record per
+(severity `info`, kind `skip`) are aggregated: one record per
 reason, with `file: null` and the total `count`. A reason seen only once keeps
 its file.
 
@@ -415,7 +415,8 @@ its file.
 | `amplified` | skip | warning | incomplete | The file's logical data spans far more than its disk footprint, so it wasn't read. |
 | `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
 | `error` | notice | warning | incomplete | Per file: another scan error (`errno` set). With `file: null`: syncing the filesystem after the walk failed. |
-| `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, recent uncommitted writes, reused, changed, or an errno), so it won't be retired. A later run may succeed. |
+| `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, or an errno), so it won't be retired. |
+| `allocation_changed` | skip | info | none | `file: null`. One allocation was written, freed or got other references during the scan: it is in use, so it won't be retired. |
 
 #### Partial matching (root mode without `--whole-files`; aggregates with `file: null`, and a reason can repeat: sum `count` or use `reason_counts`)
 

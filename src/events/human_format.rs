@@ -112,6 +112,7 @@ pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
         Excluded => count(n, "excluded path", "excluded paths"),
         Vanished => count(n, "vanished path", "vanished paths"),
         Changed => count(n, "file in use", "files in use"),
+        AllocationChanged => count(n, "extent in use", "extents in use"),
         OtherOwnerDenied => count(
             n,
             "entry closed to you (another user's)",
