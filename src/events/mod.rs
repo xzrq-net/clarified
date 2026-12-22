@@ -164,7 +164,7 @@ pub enum Sampling {
 }
 
 /// The index memory budget of a run: a quarter of the memory the process
-/// may use, within fixed bounds.
+/// may use, up to a fixed bound.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct MemoryBudget {
     pub bytes: u64,
@@ -179,7 +179,7 @@ pub enum BudgetSource {
     Ram,
     /// The cgroup's `memory.max`, lower than physical memory.
     Cgroup,
-    /// The budget's lower or upper bound.
+    /// The budget's fixed upper bound.
     Bound,
 }
 
