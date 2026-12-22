@@ -132,6 +132,11 @@ pub enum ScopeError {
         root: Vec<u8>,
         exclude: Vec<u8>,
     },
+    /// The PATHs are on several mounts, and the one `path` is on is
+    /// ID-mapped.
+    MixedIdMappings {
+        path: Vec<u8>,
+    },
     /// Probing the mode failed (not with `EPERM`, which means unprivileged).
     Probe(Errno),
     /// `--filesystem` needs root mode; the probe found less.
@@ -198,6 +203,7 @@ impl Scope {
         let Some(superblock) = superblock else {
             return Err(ScopeError::NoPaths);
         };
+        check_owners_comparable(&roots)?;
         let excludes = excludes
             .iter()
             .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
@@ -505,6 +511,27 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
         key: same_fs.then(|| inode_key(&stat)),
         reached: false,
     })
+}
+
+/// Refuses roots whose owners can't be compared. statx reports owners as
+/// the mount maps them, so through two mounts with different ID mappings
+/// two owners can read as the same uid, and their files would be paired.
+/// One mount maps no two owners to one uid. Mappings themselves can't be
+/// compared, so any on one of several mounts is refused.
+fn check_owners_comparable(roots: &[Root]) -> Result<(), ScopeError> {
+    let one_mount = roots.iter().all(|r| r.mnt_id() == roots[0].mnt_id());
+    if one_mount {
+        return Ok(());
+    }
+    for root in roots {
+        let mount = sys::mount_info(root.mnt_id()).map_err(statmount_error(&root.path))?;
+        if mount.idmapped {
+            return Err(ScopeError::MixedIdMappings {
+                path: root.path.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a root that is, or lies under, an exclude: `ancestors` are the

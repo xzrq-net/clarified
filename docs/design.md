@@ -146,6 +146,10 @@ In priority order. Each is a promise the tests check.
   - A file whose owner reads as the overflow uid (an idmapped mount or user
     namespace with no mapping for its owner) takes no part in dedupe, even
     with `--cross-owner` (`unknown_owner`).
+  - statx reports owners as the mount maps them, so two owners can read as
+    the same uid through differently ID-mapped mounts. PATHs on more than one
+    mount are a usage error if any of those mounts is ID-mapped.
+    `--filesystem` walks a copy of the mount without the mapping.
   - Allocations that are *already* shared across owners, for example by a
     reflink followed by a chown, are outside our control: we promise no new
     disclosure, not the absence of existing sharing.

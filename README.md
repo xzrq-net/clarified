@@ -101,6 +101,9 @@ reference to equal data elsewhere; a *source* is only read.
 | swapfile, inline data, owner unmapped (idmapped mount, user namespace) | skipped | |
 | `--exclude`d | never read | |
 
+Owners are compared as the mount shows them, so PATHs on several mounts are
+refused if one of those mounts is ID-mapped, even with `--cross-owner`.
+
 If PATH itself is on a read-only mount, every file is source only. The walk
 crosses subvolumes but not mounts, and doesn't follow symlinks below your
 PATHs. clarified never deletes, hardlinks, defragments or recompresses files,

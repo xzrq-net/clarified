@@ -733,6 +733,12 @@ fn idmapped_mounts_never_pair_different_owners() {
         "{unknown:?}"
     );
 
+    // Next to another mount, its uids can't be compared: a usage error.
+    let both = clarified(&[fs.path("p1"), idmapped.0.clone()]);
+    assert_eq!(both.code(), 2, "{}", both.stderr);
+    let refused = format!("{} is on an ID-mapped mount", to_str(&idmapped.0));
+    assert!(both.stderr.contains(&refused), "{}", both.stderr);
+
     let stream = json(&[idmapped.0.as_os_str()], 0);
     let found = pairs(&stream);
     let pair: Vec<BTreeSet<&str>> = (found.iter())

@@ -65,6 +65,9 @@ pub struct MountInfo {
     pub superblock: Superblock,
     /// The mount itself is read-only (`MOUNT_ATTR_RDONLY`).
     pub readonly: bool,
+    /// It has an ID mapping (`MOUNT_ATTR_IDMAP`): owners seen through it
+    /// are not the filesystem's own.
+    pub idmapped: bool,
     /// Where it is mounted, as a path from the caller's root; `None` if it
     /// is not reachable from there.
     pub mount_point: Option<Vec<u8>>,
@@ -126,6 +129,7 @@ pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
             magic: head.sb_magic,
         },
         readonly: head.mnt_attr & uapi::MOUNT_ATTR_RDONLY != 0,
+        idmapped: head.mnt_attr & uapi::MOUNT_ATTR_IDMAP != 0,
         mount_point,
     })
 }

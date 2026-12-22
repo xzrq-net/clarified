@@ -671,6 +671,12 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
             path(&root),
             path(&exclude)
         )),
+        ScopeError::MixedIdMappings { path: p } => Fatal::usage(format!(
+            "{} is on an ID-mapped mount and another PATH is on a different mount: file \
+             owners can't be compared across them. Run once per mount, or give all PATHs \
+             through one mount",
+            path(&p)
+        )),
         ScopeError::Probe(errno) => {
             Fatal::new(format!("probing privileges failed: {}", strerror(errno)))
         }
