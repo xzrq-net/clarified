@@ -544,7 +544,6 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         work_skipped: 0,
         layouts_dropped: 0,
         classes_dropped: 0,
-        mirrors_dropped: 0,
         bytes_read: 0,
     };
     let events = [
@@ -1744,7 +1743,6 @@ fn sampling_states_the_detection_chance() {
             work_skipped: 0,
             layouts_dropped: 0,
             classes_dropped: 0,
-            mirrors_dropped: 0,
             bytes_read: 0,
         };
         human_output(

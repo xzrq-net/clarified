@@ -252,19 +252,19 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         error: None,
     };
     let hints = cache.hints();
-    let scanned = scan::scan_with(scope, fd_budget, options, &hints, &mut observer);
+    let scanned = scan::scan_with(scope, fd_budget, options, hints.as_ref(), &mut observer);
     drop(hints);
     let ScanObserver {
         error, mut routine, ..
     } = observer;
     if let Some(fatal) = error {
         // What the scan established is kept, though it can't be reported.
-        if let Ok(scan) = &scanned {
-            let _ = cache.save(scan, &[]);
+        if let Ok(scan) = scanned {
+            let _ = cache.save(&scan.inventory, scan.learned, Vec::new());
         }
         return Err(fatal);
     }
-    let scan = scanned.map_err(|error| match error {
+    let mut scan = scanned.map_err(|error| match error {
         scan::ScanError::UnsupportedCsum(csum) => {
             Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
         }
@@ -280,10 +280,10 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // Reports, plans and applies. A failure (of output, say) ends the run,
     // but only once the cache has kept what the run established.
     let mut rejections = Vec::new();
-    let reported = (|rejections: &mut Vec<apply::Rejection>| {
+    let reported = (|scan: &mut scan::Scan, rejections: &mut Vec<apply::Rejection>| {
         stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
         let interrupted_scan = scan.cancelled || signals::received().is_some();
-        let plan = if interrupted_scan {
+        let mut plan = if interrupted_scan {
             // Nothing is planned from a partial scan; what it found is reported.
             plan::Plan::default()
         } else {
@@ -292,7 +292,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         };
         // Routine skips are counted, one aggregate per reason, unless
         // verbose: per-file events only then.
-        report::diagnostics(&scan, &plan, partial_unavailable.as_deref(), |d| {
+        report::diagnostics(scan, &plan, partial_unavailable.as_deref(), |d| {
             if !args.verbose && report::Routine::is_routine(&d) {
                 routine.count(&d);
                 Ok(())
@@ -303,11 +303,16 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         for aggregate in std::mem::take(&mut routine).aggregates() {
             stream.emit(Event::Diagnostic(aggregate))?;
         }
-        for candidate in report::candidates(&scan, &plan) {
+        for candidate in report::candidates(scan, &plan) {
             stream.emit(Event::Candidate(candidate))?;
         }
-        report::unretired(&scan, &plan, |u| stream.emit(Event::Unretired(u)))?;
+        report::unretired(scan, &plan, |u| stream.emit(Event::Unretired(u)))?;
         let coverage = stream.tally.coverage(interrupted_scan);
+        // Reported: applying, which can take long, doesn't need it.
+        scan.unmodelled = Vec::new();
+        plan.unretired = Vec::new();
+        scan.walk_diagnostics = Vec::new();
+        scan.diagnostics = Vec::new();
 
         let completion = match &lock {
             _ if interrupted_scan => Completion::Interrupted,
@@ -343,7 +348,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                     }
                 };
                 options.progress = &progress;
-                let mut applied = apply::apply(&scan, &plan, lock, &options);
+                let mut applied = apply::apply(scan, &plan, lock, &options);
                 *rejections = std::mem::take(&mut applied.rejections);
                 let (_, written, _) = output.into_inner();
                 written?;
@@ -365,9 +370,13 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             }
         };
         Ok((coverage, completion))
-    })(&mut rejections);
+    })(&mut scan, &mut rejections);
     // Saved after interruption too: what was established stays established.
-    let cache_save = cache.save(&scan, &rejections);
+    let sampling = report::sampling(&scan, partial);
+    let scan::Scan {
+        inventory, learned, ..
+    } = scan;
+    let cache_save = cache.save(&inventory, learned, rejections);
     let (coverage, completion) = reported?;
     // A signal that came too late to stop a group (during verification,
     // while reporting, or while saving the cache) still interrupted the
@@ -381,7 +390,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         completion,
         signals::received(),
         cache_save,
-        report::sampling(&scan, partial),
+        sampling,
     );
     let code = finished.exit_code();
     stream.emit(Event::RunFinished(finished))?;
@@ -430,6 +439,16 @@ impl ScanObserver<'_> {
         }
         true
     }
+
+    /// [`ScanObserver::routine`] of `make`'s diagnostic, whose reason is
+    /// `reason`: not made if it would only be counted.
+    fn routine_of(
+        &mut self,
+        reason: ReasonCode,
+        make: impl FnOnce() -> events::Diagnostic,
+    ) -> bool {
+        (!self.verbose && self.routine.count_again(reason, 1)) || self.routine(make())
+    }
 }
 
 impl scan::Observer for ScanObserver<'_> {
@@ -449,7 +468,7 @@ impl scan::Observer for ScanObserver<'_> {
         self.last_progress = Some(now);
         let phase = match phase {
             scan::Phase::Walk => Phase::Walk,
-            scan::Phase::Fingerprint => Phase::Scan,
+            scan::Phase::Survey | scan::Phase::Fingerprint => Phase::Scan,
             scan::Phase::Match => Phase::Match,
         };
         self.emit(Event::Progress(report::progress(phase, stats)));
@@ -457,6 +476,13 @@ impl scan::Observer for ScanObserver<'_> {
 
     fn cancelled(&mut self) -> bool {
         self.error.is_some() || signals::CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn skipped(&mut self, entry: &walk::Skipped<'_>) -> bool {
+        let (reason, _) = report::walk_reason(entry.code, None);
+        !self.routine_of(reason, || {
+            report::walk_diagnostic(&entry.diagnostic(), false)
+        })
     }
 
     fn walk_diagnostic(&mut self, d: walk::Diagnostic) -> Option<walk::Diagnostic> {
@@ -476,7 +502,8 @@ impl scan::Observer for ScanObserver<'_> {
         if code.severity() != walk::Severity::Info {
             return true;
         }
-        !self.routine(report::left_out(inventory, file, code, errno))
+        let (reason, _) = report::left_out_reason(code, errno);
+        !self.routine_of(reason, || report::left_out(inventory, file, code, errno))
     }
 }
 

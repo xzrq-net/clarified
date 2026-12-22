@@ -21,7 +21,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clarified::sys::{FiemapFlags, fiemap};
 use serde_json::Value;
 
-use crate::fixture::{self, BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, random_bytes, run};
+use crate::fixture::{
+    self, BLOCK, BLOCK_USIZE, Btrfs, Config, RunLock, USER, compressible_bytes, random_bytes, run,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_clarified");
 /// A second unprivileged user, for cross-owner pairs.
@@ -1348,9 +1350,13 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
     // With partial matching on, and with no index fitting the memory budget
     // (partial matching off, its loss already a coverage reason).
     for (json, no_index) in [(true, false), (false, false), (true, true), (false, true)] {
-        let fs = Btrfs::new();
+        // Compressed: reading it is worth remembering.
+        let fs = Btrfs::with(Config {
+            mount_options: vec!["compress-force=zstd"],
+            ..Config::default()
+        });
         fs.subvolume("vol");
-        let data = random_bytes(117, 16 * BLOCK_USIZE);
+        let data = compressible_bytes(16 * BLOCK_USIZE);
         for name in ["vol/a", "vol/b"] {
             fs.write(name, &data);
         }

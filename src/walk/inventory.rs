@@ -3,14 +3,15 @@
 //! step 1).
 
 use std::collections::HashMap;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::{FileType, OFlags};
 
 use super::classify::{Policy, Reasons, Role};
+use super::look::open_file;
 use super::scope::{Root, Scope};
-use super::{PIN, STRICT, open_file, with_noatime};
-use crate::sys::{self, BtrfsFid, Errno, FileHandle, Stat};
+use super::{PIN, STRICT, with_noatime};
+use crate::sys::{self, BtrfsFid, Errno, FileHandle, Pin, Stat, Timestamp};
 
 /// A file's identity: stable across renames, never shared by two inodes
 /// (the generation tells apart inodes that reuse a number).
@@ -21,6 +22,36 @@ pub struct Identity {
     pub generation: u32,
 }
 
+/// A file's content as of a moment: equal markers taken before and after
+/// reading mean nothing changed in between. Multigrain timestamps give a
+/// write after an observed ctime a new ctime (docs/design.md "Kernel
+/// facts").
+///
+/// Not sound against direct-IO overwrites: they stamp mtime and ctime when
+/// they start (`btrfs_direct_write`, fs/btrfs/direct-io.c:874, via
+/// `file_modified`), before the data lands, and hold the inode lock only
+/// shared, as reads do. A marker taken after the stamp and a hash taken
+/// before the data landed agree with a later marker. Only someone who can
+/// write the file can do that, so at worst a file they control joins a
+/// class it doesn't belong to, and the kernel's compare refuses the dedupe
+/// (`EBADE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContentMarker {
+    pub size: u64,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
+}
+
+impl ContentMarker {
+    pub(crate) fn of(stat: &Stat) -> ContentMarker {
+        ContentMarker {
+            size: stat.size,
+            mtime: stat.mtime,
+            ctime: stat.ctime,
+        }
+    }
+}
+
 /// Index of a [`FileRecord`] in its [`Inventory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId(u32);
@@ -28,6 +59,12 @@ pub struct FileId(u32);
 impl FileId {
     pub fn index(self) -> usize {
         self.0 as usize
+    }
+
+    /// The first `count` ids.
+    #[cfg(test)]
+    pub(crate) fn sequence(count: usize) -> Vec<FileId> {
+        (0..count as u32).map(FileId).collect()
     }
 }
 
@@ -67,6 +104,39 @@ pub struct FileRecord {
     dir: DirId,
     /// Empty for a PATH argument that is itself a file.
     name: Name,
+    /// The [`ContentMarker`], packed: there can be tens of millions of
+    /// records.
+    size: u64,
+    mtime_sec: i64,
+    ctime_sec: i64,
+    mtime_nsec: u32,
+    ctime_nsec: u32,
+}
+
+impl FileRecord {
+    /// The content marker, as of the walk.
+    pub fn marker(&self) -> ContentMarker {
+        ContentMarker {
+            size: self.size,
+            mtime: Timestamp {
+                sec: self.mtime_sec,
+                nsec: self.mtime_nsec,
+            },
+            ctime: Timestamp {
+                sec: self.ctime_sec,
+                nsec: self.ctime_nsec,
+            },
+        }
+    }
+}
+
+/// What the walk found of a file it admits.
+pub(super) struct NewFile {
+    pub identity: Identity,
+    pub uid: u32,
+    pub marker: ContentMarker,
+    pub reasons: Reasons,
+    pub role: Role,
 }
 
 /// A directory on an admission path. Roots have no parent and no name.
@@ -116,6 +186,8 @@ pub struct Inventory {
     /// `(subvol, ino)` → record, for hardlink collapse and for looking up
     /// backrefs, which carry no generation.
     index: Index,
+    /// The most files, and directories, there may be.
+    limit: usize,
 }
 
 /// A vector grown a chunk at a time: one record per file, and doubling
@@ -180,13 +252,27 @@ impl Inventory {
             names: Vec::new(),
             subvolumes: Vec::new(),
             index: Index::Walking(HashMap::new()),
+            limit: u32::MAX as usize,
         }
+    }
+
+    /// Lowers the limit from the most that ids can number.
+    #[cfg(feature = "vm-tests")]
+    pub(super) fn limit(&mut self, files: usize) {
+        self.limit = self.limit.min(files);
+    }
+
+    /// No id is left for another file or directory.
+    pub(super) fn is_full(&self) -> bool {
+        self.files.len().max(self.dirs.len()) >= self.limit
     }
 
     /// The walk is done: no files are added from now on. Trims what was
     /// sized for growth.
     pub(super) fn seal(&mut self) {
-        let mut sorted: Vec<FileId> = (0..self.files.len() as u32).map(FileId).collect();
+        // The map goes first: it is larger than what replaces it.
+        self.index = Index::Sorted(Vec::new());
+        let mut sorted: Vec<FileId> = self.files().map(|(id, _)| id).collect();
         sorted.sort_unstable_by_key(|&id| {
             let identity = self.file(id).identity;
             (identity.subvol, identity.ino)
@@ -222,6 +308,13 @@ impl Inventory {
 
     pub fn len(&self) -> usize {
         self.files.len()
+    }
+
+    /// Bytes held, once the walk is done.
+    pub(crate) fn bytes(&self) -> usize {
+        self.len() * (size_of::<FileRecord>() + size_of::<FileId>())
+            + size_of_val(&self.dirs[..])
+            + self.names.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -307,15 +400,14 @@ impl Inventory {
         self.find(identity.subvol, identity.ino).is_some()
     }
 
-    pub(super) fn push_file(
-        &mut self,
-        identity: Identity,
-        uid: u32,
-        reasons: Reasons,
-        role: Role,
-        dir: DirId,
-        name: &[u8],
-    ) -> FileId {
+    pub(super) fn push_file(&mut self, file: NewFile, dir: DirId, name: &[u8]) -> FileId {
+        let NewFile {
+            identity,
+            uid,
+            marker,
+            reasons,
+            role,
+        } = file;
         let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
         let Index::Walking(map) = &mut self.index else {
             panic!("a file added after the walk");
@@ -330,6 +422,11 @@ impl Inventory {
             reasons,
             dir,
             name,
+            size: marker.size,
+            mtime_sec: marker.mtime.sec,
+            ctime_sec: marker.ctime.sec,
+            mtime_nsec: marker.mtime.nsec,
+            ctime_nsec: marker.ctime.nsec,
         });
         id
     }
@@ -366,7 +463,8 @@ impl Inventory {
                 next => next?,
             };
         }
-        let stat = sys::statx(pin.as_fd())?;
+        let pin = Pin::new(pin)?;
+        let stat = *pin.stat();
         assert_eq!(stat.mnt_id, root.mnt_id(), "RESOLVE_NO_XDEV left the mount");
         let wanted = record.identity;
         if stat.file_type != FileType::RegularFile
@@ -379,7 +477,7 @@ impl Inventory {
         if stat.nlink == 0 {
             return Ok(Reopen::Gone); // deleted, still pinned (a file root)
         }
-        let fd = open_file(pin.as_fd())?;
+        let fd = open_file(&pin)?;
         Ok(Reopen::Opened { fd, stat })
     }
 }
@@ -409,10 +507,9 @@ fn reopen_by_handle(record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
         generation: wanted.generation,
     };
     let handle = FileHandle::btrfs(fid, root.mnt_id());
-    let mount_fd: BorrowedFd<'_> = root.fd.as_fd();
     let opened = with_noatime(|noatime| {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | noatime;
-        sys::open_by_handle(mount_fd, &handle, flags)
+        root.mount().open_by_handle(&handle, flags)
     });
     let fd = match opened {
         // btrfs_get_dentry: no such root, inode, or generation.
@@ -441,6 +538,12 @@ pub(super) fn btrfs_fid(handle: &FileHandle) -> BtrfsFid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One per file: check what grows it.
+    #[test]
+    fn records_are_compact() {
+        assert_eq!(size_of::<FileRecord>(), 80);
+    }
 
     #[test]
     fn long_paths_are_looked_up_in_pieces() {

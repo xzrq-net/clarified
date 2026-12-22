@@ -1,27 +1,30 @@
 //! A run's hints in, its findings back (docs/design.md "Cache"). Pure: no
 //! I/O, so the bookkeeping rules are tested on the host.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::storage::now;
-use super::{Cache, Data, FileFingerprint, FileHashes, MAX_AGE, Seen};
+use super::{Cache, Data, MAX_AGE, Seen};
 use crate::apply::Rejection;
-use crate::scan::{Cached, ContentMarker};
+use crate::scan::{Cached, ContentMarker, Learned};
 use crate::walk::Identity;
 
 /// What a run learned that the cache didn't have.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Findings {
-    pub fingerprints: Vec<FileFingerprint>,
-    pub hashes: Vec<FileHashes>,
+    pub learned: Learned,
     /// The kernel said these ranges differ.
     pub rejections: Vec<Rejection>,
 }
 
 impl Cache {
     /// [`Data::record`], as of now.
-    pub fn record(&mut self, findings: Findings, exists: impl Fn(Identity) -> bool) -> bool {
-        self.data.record(now(), findings, exists)
+    pub fn record(
+        &mut self,
+        findings: Findings,
+        current: impl Fn(Identity) -> Option<ContentMarker>,
+    ) -> bool {
+        self.data.record(now(), findings, current)
     }
 }
 
@@ -42,65 +45,61 @@ impl Data {
         }
     }
 
-    /// Folds in a run's findings at time `now`. `exists`: whether the run saw
-    /// the file. Returns whether anything is worth saving.
+    /// Folds in a run's findings at time `now`. `current`: the marker of a file
+    /// that the run saw. Returns whether anything is worth saving.
     ///
-    /// - A finding replaces its file's entry.
-    /// - A rejection goes once either file is found changed (a marker never
-    ///   comes back: ctime only moves on).
+    /// - A finding replaces its file's entry, of either kind.
+    /// - Entries go once a file of theirs is seen changed (a marker never comes
+    ///   back: ctime only moves on). That alone is not worth saving.
     /// - A new rejection drops what is known of both its files: whatever
     ///   paired them was wrong or outdated, so the next run looks afresh.
-    /// - Entries of files that still exist are renewed.
+    /// - Entries whose files still hold them are renewed.
     pub fn record(
         &mut self,
         now: u64,
         findings: Findings,
-        exists: impl Fn(Identity) -> bool,
+        current: impl Fn(Identity) -> Option<ContentMarker>,
     ) -> bool {
         let Findings {
-            fingerprints,
-            hashes,
+            learned: Learned {
+                fingerprints,
+                hashes,
+            },
             rejections,
         } = findings;
-        let renewed = renew(&mut self.fingerprints, now, |f| exists(f.identity))
-            | renew(&mut self.hashes, now, |h| exists(h.identity))
+        let holds = |file, marker| current(file) == Some(marker);
+        let renewed = renew(&mut self.fingerprints, now, |f| {
+            holds(f.identity, f.fingerprint.marker)
+        }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker))
             | renew(&mut self.rejections, now, |r| {
-                exists(r.src) && exists(r.dst)
+                holds(r.src, r.src_marker) && holds(r.dst, r.dst_marker)
             });
         if fingerprints.is_empty() && hashes.is_empty() && rejections.is_empty() {
             return renewed;
         }
 
-        let markers: HashMap<Identity, ContentMarker> = (fingerprints.iter())
-            .map(|f| (f.identity, f.fingerprint.marker))
-            .chain(hashes.iter().map(|h| (h.identity, h.marker)))
-            .collect();
-        let changed = |file, marker| markers.get(&file).is_some_and(|&m| m != marker);
-        let refuted: HashSet<Identity> = (rejections.iter()).flat_map(|r| [r.src, r.dst]).collect();
-
+        let changed = |file, marker| current(file).is_some_and(|now| now != marker);
         let mut new: HashSet<Rejection> = rejections.iter().copied().collect();
         self.rejections.retain(|Seen { value: r, .. }| {
             !changed(r.src, r.src_marker) && !changed(r.dst, r.dst_marker) && !new.contains(r)
         });
+
+        let refuted: HashSet<Identity> = (rejections.iter()).flat_map(|r| [r.src, r.dst]).collect();
+        let replaced: HashSet<Identity> = (fingerprints.iter().map(|f| f.identity))
+            .chain(hashes.iter().map(|h| h.identity))
+            .chain(refuted.iter().copied())
+            .collect();
+        let stays = |file, marker| !replaced.contains(&file) && !changed(file, marker);
+        (self.fingerprints).retain(|e| stays(e.value.identity, e.value.fingerprint.marker));
+        (self.hashes).retain(|e| stays(e.value.identity, e.value.marker));
+
+        let fingerprints = (fingerprints.into_iter()).filter(|f| !refuted.contains(&f.identity));
+        self.fingerprints.extend(fingerprints.map(seen(now)));
+        let hashes = (hashes.into_iter()).filter(|h| !refuted.contains(&h.identity));
+        self.hashes.extend(hashes.map(seen(now)));
         // Once each, should a run find one twice.
         let rejections = rejections.into_iter().filter(|r| new.remove(r));
         self.rejections.extend(rejections.map(seen(now)));
-
-        let found: HashSet<Identity> = fingerprints.iter().map(|f| f.identity).collect();
-        (self.fingerprints).retain(|Seen { value: f, .. }| {
-            !found.contains(&f.identity) && !refuted.contains(&f.identity)
-        });
-        let fingerprints = (fingerprints.into_iter()).filter(|f| !refuted.contains(&f.identity));
-        self.fingerprints.extend(fingerprints.map(seen(now)));
-
-        let found: HashSet<Identity> = hashes.iter().map(|h| h.identity).collect();
-        self.hashes.retain(|Seen { value: h, .. }| {
-            !found.contains(&h.identity)
-                && !refuted.contains(&h.identity)
-                && !changed(h.identity, h.marker)
-        });
-        let hashes = (hashes.into_iter()).filter(|h| !refuted.contains(&h.identity));
-        self.hashes.extend(hashes.map(seen(now)));
         true
     }
 }
@@ -112,13 +111,13 @@ fn seen<T>(now: u64) -> impl Fn(T) -> Seen<T> {
     }
 }
 
-/// Dates entries past half their life now, if their files exist. Whether
-/// there were any. Not expired ones: the run didn't use them.
-fn renew<T>(entries: &mut [Seen<T>], now: u64, exists: impl Fn(&T) -> bool) -> bool {
+/// Dates entries past half their life now, if they still hold. Whether there
+/// were any. Not expired ones: the run didn't use them.
+fn renew<T>(entries: &mut [Seen<T>], now: u64, holds: impl Fn(&T) -> bool) -> bool {
     let mut renewed = false;
     for entry in entries {
         let age = now.saturating_sub(entry.last_seen);
-        if (MAX_AGE / 2..MAX_AGE).contains(&age) && exists(&entry.value) {
+        if (MAX_AGE / 2..MAX_AGE).contains(&age) && holds(&entry.value) {
             entry.last_seen = now;
             renewed = true;
         }
@@ -129,6 +128,7 @@ fn renew<T>(entries: &mut [Seen<T>], now: u64, exists: impl Fn(&T) -> bool) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::{FileFingerprint, FileHashes};
     use crate::csum::Checksum;
     use crate::scan::{BlockHashes, Digest, Fingerprint};
     use crate::sys::Timestamp;
@@ -185,64 +185,116 @@ mod tests {
         }
     }
 
+    /// Files with odd numbers were fingerprinted, the others' block hashes read.
     fn findings(files: &[(u64, i64)], rejections: &[Rejection]) -> Findings {
+        let of = |odd| (files.iter().copied()).filter(move |(ino, _)| (ino % 2 == 1) == odd);
         Findings {
-            fingerprints: files.iter().map(|&(i, t)| fingerprint(i, t)).collect(),
-            hashes: files.iter().map(|&(i, t)| hashes(i, t)).collect(),
+            learned: Learned {
+                fingerprints: of(true).map(|(i, t)| fingerprint(i, t)).collect(),
+                hashes: of(false).map(|(i, t)| hashes(i, t)).collect(),
+            },
             rejections: rejections.to_vec(),
         }
     }
 
-    /// (file, last changed, last seen) of the fingerprints, which the block
-    /// hashes must match.
+    /// (file, last changed, last seen) of the fingerprints and block hashes.
     fn entries(data: &Data) -> Vec<(u64, i64, u64)> {
-        let fingerprints: Vec<_> = (data.fingerprints.iter())
-            .map(|e| {
-                let marker = e.value.fingerprint.marker;
-                (e.value.identity.ino, marker.mtime.sec, e.last_seen)
-            })
-            .collect();
-        let hashes: Vec<_> = (data.hashes.iter())
-            .map(|e| (e.value.identity.ino, e.value.marker.mtime.sec, e.last_seen))
-            .collect();
-        assert_eq!(fingerprints, hashes);
-        fingerprints
+        let fingerprints = (data.fingerprints.iter()).map(|e| {
+            let marker = e.value.fingerprint.marker;
+            (e.value.identity.ino, marker.mtime.sec, e.last_seen)
+        });
+        let hashes = (data.hashes.iter())
+            .map(|e| (e.value.identity.ino, e.value.marker.mtime.sec, e.last_seen));
+        let mut entries: Vec<_> = fingerprints.chain(hashes).collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    /// The files that a run saw, and when each last changed.
+    fn current(files: &[(u64, i64)]) -> impl Fn(Identity) -> Option<ContentMarker> + '_ {
+        |file| {
+            let found = files.iter().find(|(ino, _)| *ino == file.ino)?;
+            Some(marker(found.1))
+        }
     }
 
     #[test]
     fn a_changed_file_replaces_its_entry() {
+        for unchanged in [2, 3] {
+            for changed in [1, 4] {
+                let mut data = Data::default();
+                let first = [(changed, 1), (unchanged, 1)];
+                assert!(data.record(10, findings(&first, &[]), current(&first)));
+                let second = [(changed, 2), (unchanged, 1)];
+                assert!(data.record(20, findings(&second[..1], &[]), current(&second)));
+                let mut expected = [(changed, 2, 20), (unchanged, 1, 10)];
+                expected.sort_unstable();
+                assert_eq!(entries(&data), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_has_one_entry() {
         let mut data = Data::default();
-        assert!(data.record(10, findings(&[(1, 1), (2, 1)], &[]), |_| true));
-        assert!(data.record(20, findings(&[(1, 2)], &[]), |_| true));
-        assert_eq!(entries(&data), [(2, 1, 10), (1, 2, 20)]);
+        let files = [(1, 1)];
+        let read = |fingerprints, hashes| Findings {
+            learned: Learned {
+                fingerprints,
+                hashes,
+            },
+            rejections: Vec::new(),
+        };
+        data.record(10, read(vec![fingerprint(1, 1)], vec![]), current(&files));
+        data.record(20, read(vec![], vec![hashes(1, 1)]), current(&files));
+        assert_eq!((data.fingerprints.len(), data.hashes.len()), (0, 1));
+        data.record(30, read(vec![fingerprint(1, 1)], vec![]), current(&files));
+        assert_eq!((data.fingerprints.len(), data.hashes.len()), (1, 0));
+    }
+
+    /// Not even if nothing was learned of it again.
+    #[test]
+    fn entries_of_changed_files_go() {
+        let mut data = Data::default();
+        let old = [(1, 1), (2, 1), (3, 1), (4, 1)];
+        data.record(10, findings(&old, &[]), current(&old));
+        // 3 and 4 weren't seen; 5 is new.
+        let now = [(1, 2), (2, 2), (5, 1)];
+        data.record(20, findings(&now[2..], &[]), current(&now));
+        assert_eq!(entries(&data), [(3, 1, 10), (4, 1, 10), (5, 1, 20)]);
     }
 
     #[test]
     fn entries_live_while_their_files_do() {
         let mut data = Data::default();
         let half = MAX_AGE / 2;
-        data.record(0, findings(&[(1, 1), (2, 1)], &[]), |_| true);
-        let first_exists = |file: Identity| file.ino == 1;
+        let all = [(1, 1), (2, 1), (3, 1), (4, 1)];
+        data.record(0, findings(&all, &[]), current(&all));
+        // The others are gone, or changed.
+        let left = [(1, 1), (2, 1), (3, 2)];
         // Nothing learned and nothing past half its life: nothing to save.
-        assert!(!data.record(half - 1, Findings::default(), first_exists));
-        assert_eq!(entries(&data), [(1, 1, 0), (2, 1, 0)]);
-        assert!(data.record(half, Findings::default(), first_exists));
-        assert_eq!(entries(&data), [(1, 1, half), (2, 1, 0)]);
-        assert_eq!(data.hints(MAX_AGE - 1).files.len(), 2);
-        let hints = data.hints(MAX_AGE);
-        assert_eq!((hints.files.len(), hints.hashes.len()), (1, 1));
-        assert!(hints.files.contains_key(&identity(1)));
+        assert!(!data.record(half - 1, Findings::default(), current(&left)));
+        assert_eq!(entries(&data), all.map(|(file, t)| (file, t, 0)));
+        assert!(data.record(half, Findings::default(), current(&left)));
+        assert_eq!(
+            entries(&data),
+            [(1, 1, half), (2, 1, half), (3, 1, 0), (4, 1, 0)]
+        );
+        let count = |now| (data.hints(now).files.len(), data.hints(now).hashes.len());
+        assert_eq!((count(MAX_AGE - 1), count(MAX_AGE)), ((2, 2), (1, 1)));
+        assert!(data.hints(MAX_AGE).files.contains_key(&identity(1)));
         // Expired entries were no hints, and don't come back.
-        assert!(!data.record(half + MAX_AGE, Findings::default(), |_| true));
+        assert!(!data.record(half + MAX_AGE, Findings::default(), current(&all)));
     }
 
     #[test]
     fn a_rejection_outdates_what_paired_its_files() {
         let mut data = Data::default();
-        data.record(10, findings(&[(1, 1), (2, 1), (3, 1)], &[]), |_| true);
+        let all = [(1, 1), (2, 1), (3, 1)];
+        data.record(10, findings(&all, &[]), current(&all));
         let r = rejection(1, 2);
         // Even what this run learned.
-        data.record(20, findings(&[(2, 1)], &[r, r]), |_| true);
+        data.record(20, findings(&[(2, 1)], &[r, r]), current(&all));
         assert_eq!(entries(&data), [(3, 1, 10)]);
         let at = |last_seen| {
             [Seen {
@@ -253,12 +305,13 @@ mod tests {
         assert_eq!(data.rejections, at(20));
         assert_eq!(data.hints(20).rejections, [r]);
         // The same verdict again: one entry.
-        data.record(30, findings(&[], &[r]), |_| true);
+        data.record(30, findings(&[], &[r]), current(&all));
         assert_eq!(data.rejections, at(30));
         // It holds while both files are unchanged.
-        data.record(40, findings(&[(1, 1)], &[]), |_| true);
+        data.record(40, findings(&[(1, 1)], &[]), current(&all));
         assert_eq!(data.rejections, at(30));
-        data.record(50, findings(&[(2, 2)], &[]), |_| true);
+        let changed = [(1, 1), (2, 2)];
+        data.record(50, findings(&[(3, 1)], &[]), current(&changed));
         assert_eq!(data.rejections, []);
     }
 }

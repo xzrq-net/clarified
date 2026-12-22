@@ -3,9 +3,11 @@
 //! unprivileged mode. The scan's view: a file with an item it can't model
 //! (inline, unparseable, encrypted) takes no part.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::os::fd::BorrowedFd;
+use std::sync::LazyLock;
 
 use super::Problem;
 use crate::layout::{self as shared, AllocAddr, ExtentLookup, FileItem};
@@ -23,6 +25,15 @@ pub(super) struct AllocKey {
     /// `None` if the extent tree had no such data allocation when the
     /// layout was read (freed since, or still a delayed ref): unidentified.
     pub generation: Option<u64>,
+}
+
+impl AllocKey {
+    fn addr(self) -> AllocAddr {
+        AllocAddr {
+            disk_bytenr: self.disk_bytenr,
+            disk_num_bytes: self.disk_num_bytes,
+        }
+    }
 }
 
 /// Where an extent's bytes live, as precisely as the mode can tell.
@@ -76,95 +87,42 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// Root mode: the file extent items of inode `ino` of subvolume
-    /// `subvol`, open as `fd`, after waiting for its writes to reach them
-    /// (if `wait`), with the identity of each allocation they reference.
-    ///
-    /// The wait takes the inode lock shared and uninterruptibly
-    /// (`btrfs_fiemap`), like FIEMAP in unprivileged mode: a writer holding
-    /// it exclusively while blocked (say, copying from a buffer backed by a
-    /// stalled FUSE mount) stalls the scan with it. Not reproduced.
+    /// Root mode: the file extent items of inode `ino` of subvolume `subvol`,
+    /// with the identity of each allocation they reference if `identify`
+    /// (which takes a tree search each).
     pub fn from_items(
         fd: BorrowedFd<'_>,
         subvol: u64,
         ino: u64,
         block: u64,
-        wait: bool,
-    ) -> Result<Layout, Problem> {
-        Layout::read_items(fd, subvol, ino, block, wait, true)
-    }
-
-    /// [`Layout::from_items`] without looking up allocation generations:
-    /// every allocation is unidentified (`generation: None`), so the layout
-    /// has no [`Layout::reuse_key`]. One tree search instead of one more per
-    /// allocation, for a first look at many files.
-    pub fn from_items_unidentified(
-        fd: BorrowedFd<'_>,
-        subvol: u64,
-        ino: u64,
-        block: u64,
-        wait: bool,
-    ) -> Result<Layout, Problem> {
-        Layout::read_items(fd, subvol, ino, block, wait, false)
-    }
-
-    fn read_items(
-        fd: BorrowedFd<'_>,
-        subvol: u64,
-        ino: u64,
-        block: u64,
-        wait: bool,
         identify: bool,
     ) -> Result<Layout, Problem> {
-        if wait {
-            sys::sync_extents(fd)?;
-        }
         let mut items = shared::file_items(fd, subvol, ino, 0, u64::MAX);
-        let mut generations: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut generations: HashMap<AllocAddr, Option<u64>> = HashMap::new();
         let mut extents = Vec::new();
         while let Some(item) = items.next()? {
-            let offset = item.offset;
-            let (ptr, prealloc) = match kind(&item)? {
-                FileExtentKind::Inline { .. } => return Err(super::Code::Inline.into()),
-                FileExtentKind::Hole { .. } => continue,
-                FileExtentKind::Regular(ptr) => (ptr, false),
-                FileExtentKind::Prealloc(ptr) => (ptr, true),
-            };
-            extents.push((offset, ptr, prealloc));
-            let key = (ptr.disk_bytenr, ptr.disk_num_bytes);
-            generations.entry(key).or_insert(None);
-        }
-        if identify {
-            for (&(disk_bytenr, disk_num_bytes), generation) in &mut generations {
-                let alloc = AllocAddr {
-                    disk_bytenr,
-                    disk_num_bytes,
-                };
-                *generation = alloc_generation(fd, alloc)?;
+            if let Some((mut extent, _)) = extent(&item)? {
+                if identify && let Place::Item { alloc, .. } = &mut extent.place {
+                    alloc.generation = match generations.entry(alloc.addr()) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(new) => *new.insert(alloc_generation(fd, alloc.addr())?),
+                    };
+                }
+                extents.push(extent);
             }
         }
-        let extents = (extents.into_iter())
-            .map(|(offset, ptr, prealloc)| Extent {
-                offset,
-                len: ptr.num_bytes,
-                prealloc,
-                place: Place::Item {
-                    alloc: AllocKey {
-                        disk_bytenr: ptr.disk_bytenr,
-                        disk_num_bytes: ptr.disk_num_bytes,
-                        generation: generations[&(ptr.disk_bytenr, ptr.disk_num_bytes)],
-                    },
-                    offset: ptr.offset,
-                },
-            })
-            .collect();
         checked(extents, false, block)
     }
 
     /// The layout as FIEMAP tells it: of the whole file, past EOF included, in
     /// unprivileged mode, or of the extents in `range`. The
     /// `SYNC` flag writes back and waits first, so delalloc left over means
-    /// a write raced the call. See [`Layout::from_items`] on the lock.
+    /// a write raced the call.
+    ///
+    /// The wait takes the inode lock shared and uninterruptibly
+    /// (`btrfs_fiemap`): a writer holding it exclusively while blocked (say,
+    /// copying from a buffer backed by a stalled FUSE mount) stalls the scan
+    /// with it. Not reproduced.
     pub fn from_fiemap(
         fd: BorrowedFd<'_>,
         range: Range<u64>,
@@ -198,54 +156,6 @@ impl Layout {
         checked(extents, shared, block)
     }
 
-    /// The one rule for the identical-layout shortcut: files with equal keys
-    /// have the same content, so the digest of one holds for
-    /// the other. `None` where that can't be told:
-    ///
-    /// - Unprivileged layouts don't identify allocations.
-    /// - Every extent must name an identified allocation. Equal keys then
-    ///   mean the same allocations, referenced from the same offsets, with
-    ///   the same extents preallocated.
-    /// - The file must have data csums (not `NODATASUM`). btrfs never
-    ///   overwrites data that has csums in place (`can_nocow_file_extent`,
-    ///   fs/btrfs/inode.c:1878-1897), so an allocation's bytes are fixed
-    ///   while it exists; only `NODATASUM` (NOCOW) data is. A preallocated
-    ///   range is written in place too, but that turns its item into a
-    ///   regular one (a different key), and shared prealloc is copied
-    ///   instead (the same function's cross-reference check).
-    pub fn reuse_key(&self, nodatasum: bool) -> Option<&[Extent]> {
-        let identified = |e: &Extent| {
-            matches!(
-                e.place,
-                Place::Item {
-                    alloc: AllocKey {
-                        generation: Some(_),
-                        ..
-                    },
-                    ..
-                }
-            )
-        };
-        (!nodatasum && self.extents.iter().all(identified)).then_some(&self.extents)
-    }
-
-    /// Like [`Layout::reuse_key`], but for telling, in the report only, that
-    /// files share all their data right now. Unprivileged layouts qualify
-    /// when FIEMAP shows them shared and nothing is compressed (a compressed
-    /// extent's address doesn't say which part of it is referenced): equal
-    /// physical addresses observed in one scan are then the same blocks.
-    /// (Address reuse in between could only mislabel files that are no
-    /// destinations anyway.)
-    pub fn sharing_key(&self, nodatasum: bool) -> Option<&[Extent]> {
-        let encoded = |e: &Extent| matches!(e.place, Place::Unidentified { encoded: true, .. });
-        match self.extents.first()?.place {
-            Place::Unidentified { .. } => {
-                (self.shared && !self.extents.iter().any(encoded)).then_some(&self.extents)
-            }
-            Place::Item { .. } => self.reuse_key(nodatasum),
-        }
-    }
-
     pub fn has_prealloc(&self) -> bool {
         self.extents.iter().any(|e| e.prealloc)
     }
@@ -275,29 +185,28 @@ impl Layout {
         spans
     }
 
-    /// Bytes of written data below `end`.
-    pub fn data_bytes(&self, end: u64) -> u64 {
-        self.data_spans(end).iter().map(|s| s.end - s.start).sum()
+    /// Unprivileged mode: the outline of a file of `size` bytes.
+    pub fn outline(&self, size: u64, block: u64) -> Result<Outline, Problem> {
+        let mut outliner = Outliner::new(size, block);
+        outliner.footprint.disk = self.physical_bytes(outliner.end);
+        for e in &self.extents {
+            outliner.extent(e, 0)?;
+        }
+        let outline = outliner.finish()?;
+        let shared = self.shared;
+        Ok(Outline { shared, ..outline })
     }
 
-    /// An upper bound on the disk bytes the data below `end` occupies: the
-    /// distinct allocations it references (root mode), or the union of its
-    /// physical ranges (unprivileged, counting compressed extents at their
-    /// logical length).
-    pub fn data_disk_bytes(&self, end: u64) -> u64 {
-        let data = || (self.extents.iter()).filter(move |e| !e.prealloc && e.offset < end);
-        let mut allocs: Vec<(u64, u64)> = Vec::new();
+    /// Unprivileged mode: an upper bound on the disk bytes the data below
+    /// `end` occupies, the union of its physical ranges (counting compressed
+    /// extents at their logical length).
+    fn physical_bytes(&self, end: u64) -> u64 {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for e in data() {
-            match e.place {
-                Place::Item { alloc, .. } => allocs.push((alloc.disk_bytenr, alloc.disk_num_bytes)),
-                Place::Unidentified { physical, .. } => {
-                    ranges.push((physical, physical.saturating_add(e.len)))
-                }
+        for e in (self.extents.iter()).filter(|e| !e.prealloc && e.offset < end) {
+            if let Place::Unidentified { physical, .. } = e.place {
+                ranges.push((physical, physical.saturating_add(e.len)));
             }
         }
-        allocs.sort();
-        allocs.dedup();
         ranges.sort();
         let mut covered = 0u64;
         let mut reach = 0;
@@ -308,14 +217,191 @@ impl Layout {
                 reach = stop;
             }
         }
-        allocs.iter().map(|a| a.1).sum::<u64>() + covered
+        covered
     }
 }
 
-/// What a file extent item maps; encodings this tool doesn't handle
-/// (encryption), and items that don't parse, are unsupported.
-fn kind(item: &FileItem) -> Result<FileExtentKind, Problem> {
-    item.plain().ok_or_else(|| super::Code::Unsupported.into())
+/// What a file extent item maps, and the item's generation; `None` for a
+/// hole. Encodings this tool doesn't handle (encryption), and items that don't
+/// parse, are unsupported.
+fn extent(item: &FileItem) -> Result<Option<(Extent, u64)>, Problem> {
+    let (Some(kind), Some(parsed)) = (item.plain(), &item.parsed) else {
+        return Err(super::Code::Unsupported.into());
+    };
+    let (ptr, prealloc) = match kind {
+        FileExtentKind::Inline { .. } => return Err(super::Code::Inline.into()),
+        FileExtentKind::Hole { .. } => return Ok(None),
+        FileExtentKind::Regular(ptr) => (ptr, false),
+        FileExtentKind::Prealloc(ptr) => (ptr, true),
+    };
+    let extent = Extent {
+        offset: item.offset,
+        len: ptr.num_bytes,
+        prealloc,
+        place: Place::Item {
+            alloc: AllocKey {
+                disk_bytenr: ptr.disk_bytenr,
+                disk_num_bytes: ptr.disk_num_bytes,
+                generation: None,
+            },
+            offset: ptr.offset,
+        },
+    };
+    Ok(Some((extent, parsed.generation)))
+}
+
+/// What the scan keeps of a layout for each file it might compare. (Whole
+/// layouts are read again for the files that end up in a class.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Outline {
+    /// A digest of the file's size and extents: where in the file, where on
+    /// disk, preallocated or not. In root mode, also the generation of each
+    /// file extent item: the transaction that wrote the data, which clones and
+    /// snapshots keep.
+    ///
+    /// Root mode files with data csums and equal keys have the same content,
+    /// as they reference the same bytes: btrfs never overwrites data that has
+    /// csums in place (`can_nocow_file_extent`, fs/btrfs/inode.c:1878-1897).
+    /// A preallocated range is written in place, but that turns its item into
+    /// a regular one, and shared prealloc is copied instead (the same
+    /// function's cross-reference check). Data written to a freed address
+    /// later comes with a later generation. (Only a balance can move data of
+    /// the same generation to where other data was a moment ago; the kernel's
+    /// compare refuses what would come of that.)
+    pub key: [u64; 2],
+    /// Bytes of written data within EOF.
+    pub data: u64,
+    pub extents: u32,
+    pub prealloc: bool,
+    /// Unprivileged mode: [`Layout::shared`].
+    pub shared: bool,
+    /// Unprivileged mode: some extent is compressed, so that its address
+    /// doesn't say which part of the allocation it references.
+    pub encoded: bool,
+}
+
+/// Builds an [`Outline`] extent by extent, checking them on the way.
+pub(super) struct Outliner {
+    block: u64,
+    /// EOF, rounded up to a block.
+    end: u64,
+    /// Where the last extent ended.
+    reach: u64,
+    hasher: blake3::Hasher,
+    footprint: Footprint,
+    outline: Outline,
+}
+
+impl Outliner {
+    pub fn new(size: u64, block: u64) -> Outliner {
+        static KEY: LazyLock<blake3::Hasher> =
+            LazyLock::new(|| blake3::Hasher::new_derive_key("clarified 2026-12-22 layout key"));
+        let mut hasher = KEY.clone();
+        hasher.update(&size.to_le_bytes());
+        let end = size.next_multiple_of(block);
+        Outliner {
+            block,
+            end,
+            reach: 0,
+            hasher,
+            footprint: Footprint::new(end),
+            outline: Outline::default(),
+        }
+    }
+
+    /// Root mode: the file's next item.
+    pub fn item(&mut self, item: &FileItem) -> Result<(), Problem> {
+        match extent(item)? {
+            Some((extent, generation)) => self.extent(&extent, generation),
+            None => Ok(()),
+        }
+    }
+
+    fn extent(&mut self, e: &Extent, item_generation: u64) -> Result<(), Problem> {
+        if !well_formed(e, self.reach, self.block) {
+            return Err(super::Code::Unsupported.into());
+        }
+        self.reach = e.end();
+        let (address, allocated, offset) = match e.place {
+            Place::Item { alloc, offset } => (alloc.disk_bytenr, alloc.disk_num_bytes, offset),
+            Place::Unidentified { physical, encoded } => {
+                self.outline.encoded |= encoded;
+                (physical, 0, 0)
+            }
+        };
+        let fields = [e.offset, e.len, address, allocated, offset, item_generation];
+        let mut record = [0; 49];
+        for (to, field) in record.as_chunks_mut().0.iter_mut().zip(fields) {
+            *to = field.to_le_bytes();
+        }
+        record[48] = u8::from(e.prealloc);
+        self.hasher.update(&record);
+        self.outline.extents = self.outline.extents.saturating_add(1);
+        self.outline.prealloc |= e.prealloc;
+        if !e.prealloc && e.offset < self.end {
+            self.outline.data += e.end().min(self.end) - e.offset;
+            self.footprint.add(address, allocated);
+        }
+        Ok(())
+    }
+
+    /// The outline, unless the data is [`super::Code::Amplified`].
+    pub fn finish(self) -> Result<Outline, Problem> {
+        if self.footprint.is_exceeded_by(self.outline.data) {
+            return Err(super::Code::Amplified.into());
+        }
+        let digest = self.hasher.finalize();
+        let key = [0, 8].map(|at| {
+            let half = digest.as_bytes()[at..at + 8].try_into();
+            u64::from_le_bytes(half.expect("8 bytes"))
+        });
+        Ok(Outline {
+            key,
+            ..self.outline
+        })
+    }
+}
+
+/// A file's data may cost this many times its disk bytes to read, plus
+/// [`AMPLIFICATION_SLACK`]. Compression alone stays under it (at most 128
+/// KiB of data per 4 KiB block), and so do bookends.
+const AMPLIFICATION_LIMIT: u64 = 64;
+const AMPLIFICATION_SLACK: u64 = 64 << 20;
+
+/// How much data a disk footprint of `disk` bytes may stand for.
+fn proportionate(disk: u64) -> u64 {
+    disk.saturating_mul(AMPLIFICATION_LIMIT)
+        .saturating_add(AMPLIFICATION_SLACK)
+}
+
+/// The distinct allocations of a file's data, as far as it takes to tell that
+/// they are in proportion to it.
+struct Footprint {
+    /// The most data there can be.
+    most: u64,
+    /// Bytes in `seen`.
+    disk: u64,
+    seen: HashSet<u64>,
+}
+
+impl Footprint {
+    fn new(most: u64) -> Footprint {
+        Footprint {
+            most,
+            disk: 0,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, address: u64, bytes: u64) {
+        if self.is_exceeded_by(self.most) && self.seen.insert(address) {
+            self.disk = self.disk.saturating_add(bytes);
+        }
+    }
+
+    fn is_exceeded_by(&self, data: u64) -> bool {
+        data > proportionate(self.disk)
+    }
 }
 
 /// The generation of the data allocation `alloc` in the extent tree, or
@@ -347,23 +433,30 @@ pub(super) fn regular_item_at(
     })
 }
 
-/// The layout, if its extents are sorted, disjoint, nonempty and block
-/// aligned, as both sources should deliver them.
+/// Whether `e` follows extents that end at `reach` as both sources should
+/// deliver them: sorted, disjoint, nonempty and block aligned.
+fn well_formed(e: &Extent, reach: u64, block: u64) -> bool {
+    e.offset >= reach
+        && e.len > 0
+        && (e.offset | e.len).is_multiple_of(block)
+        && e.offset.checked_add(e.len).is_some()
+}
+
+/// The layout, if its extents are all [`well_formed`].
 fn checked(extents: Vec<Extent>, shared: bool, block: u64) -> Result<Layout, Problem> {
-    let well_formed = |e: &Extent| {
-        e.len > 0
-            && (e.offset | e.len).is_multiple_of(block)
-            && e.offset.checked_add(e.len).is_some()
-    };
-    let ordered = extents.windows(2).all(|w| w[0].end() <= w[1].offset);
-    if !ordered || !extents.iter().all(well_formed) {
-        return Err(super::Code::Unsupported.into());
+    let mut reach = 0;
+    for e in &extents {
+        if !well_formed(e, reach, block) {
+            return Err(super::Code::Unsupported.into());
+        }
+        reach = e.end();
     }
     Ok(Layout { extents, shared })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Code;
     use super::*;
 
     fn extent(offset: u64, len: u64, prealloc: bool) -> Extent {
@@ -402,7 +495,7 @@ mod tests {
         let layout = checked(extents, false, 4).ok().unwrap();
         let span = |start, end, pieces| Span { start, end, pieces };
         assert_eq!(layout.data_spans(20), [span(0, 8, 1), span(12, 20, 2)]);
-        assert_eq!(layout.data_bytes(20), 16);
+        assert_eq!(layout.outline(17, 4).ok().unwrap().data, 16);
     }
 
     #[test]
@@ -413,44 +506,99 @@ mod tests {
             vec![extent(0, 6, false)],
             vec![extent(0, 0, false)],
         ] {
+            let mut outliner = Outliner::new(16, 4);
+            let outlined = extents.iter().try_for_each(|e| outliner.extent(e, 1));
+            assert_eq!(outlined.unwrap_err().code, Code::Unsupported);
             let problem = checked(extents, false, 4).err().unwrap();
-            assert_eq!(problem.code, super::super::Code::Unsupported);
+            assert_eq!(problem.code, Code::Unsupported);
         }
     }
 
+    fn outline(size: u64, extents: &[(Extent, u64)]) -> Result<Outline, Problem> {
+        let mut outliner = Outliner::new(size, 4);
+        for (e, generation) in extents {
+            outliner.extent(e, *generation)?;
+        }
+        outliner.finish()
+    }
+
+    /// Whatever bears on which bytes a file holds makes another key.
     #[test]
-    fn reuse_needs_identified_allocations_and_csums() {
-        let layout = checked(vec![item(0, 4, Some(7))], false, 4).ok().unwrap();
-        assert!(layout.reuse_key(false).is_some());
-        assert!(layout.reuse_key(true).is_none());
-        let layout = checked(vec![item(0, 4, None)], false, 4).ok().unwrap();
-        assert!(layout.reuse_key(false).is_none());
-        let layout = checked(vec![extent(0, 4, false)], false, 4).ok().unwrap();
-        assert!(layout.reuse_key(false).is_none());
+    fn keys_tell_layouts_apart() {
+        let base = item(4, 8, None);
+        let with = |change: fn(&mut Extent, &mut AllocKey, &mut u64)| {
+            let mut e = base;
+            let Place::Item {
+                mut alloc,
+                mut offset,
+            } = e.place
+            else {
+                unreachable!()
+            };
+            change(&mut e, &mut alloc, &mut offset);
+            e.place = Place::Item { alloc, offset };
+            outline(16, &[(e, 7)]).ok().unwrap().key
+        };
+        let same = with(|_, _, _| {});
+        assert_eq!(same, outline(16, &[(base, 7)]).ok().unwrap().key);
+        let keys = [
+            same,
+            with(|e, _, _| e.offset = 0),
+            with(|e, _, _| e.len = 4),
+            with(|e, _, _| e.prealloc = true),
+            with(|_, alloc, _| alloc.disk_bytenr += 4),
+            with(|_, alloc, _| alloc.disk_num_bytes += 4),
+            with(|_, _, offset| *offset += 4),
+            outline(16, &[(base, 8)]).ok().unwrap().key,
+            outline(15, &[(base, 7)]).ok().unwrap().key,
+            outline(16, &[]).ok().unwrap().key,
+        ];
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
     }
 
     #[test]
-    fn disk_bytes_count_each_allocation_or_physical_byte_once() {
-        // One allocation referenced three times: its size, once.
-        let items = vec![
-            item(0, 4, Some(1)),
-            item(4, 4, Some(1)),
-            item(8, 4, Some(1)),
-        ];
-        let layout = checked(items, false, 4).ok().unwrap();
-        assert_eq!(layout.data_disk_bytes(12), 64);
+    fn data_out_of_proportion_to_its_footprint_is_amplified() {
+        const MIB: u64 = 1 << 20;
+        // `n` references to `allocs` allocations of 1 MiB in turn.
+        let file = |n: u64, allocs: u64| {
+            let extents: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut e = item(i * MIB, MIB, None);
+                    e.place = Place::Item {
+                        alloc: AllocKey {
+                            disk_bytenr: (1 + i % allocs) * MIB,
+                            disk_num_bytes: MIB,
+                            generation: None,
+                        },
+                        offset: 0,
+                    };
+                    (e, 1)
+                })
+                .collect();
+            outline(n * MIB, &extents)
+                .map_err(|p| p.code)
+                .map(|o| o.data)
+        };
+        assert_eq!(file(128, 1), Ok(128 * MIB));
+        assert_eq!(file(129, 1), Err(Code::Amplified));
+        assert_eq!(file(192, 2), Ok(192 * MIB));
+        assert_eq!(file(193, 2), Err(Code::Amplified));
+        assert_eq!(file(1000, 1000), Ok(1000 * MIB));
+    }
+
+    #[test]
+    fn physical_bytes_count_once() {
         // Physical ranges [100, 108) and [104, 112) overlap.
-        let mut a = extent(0, 8, false);
-        a.place = Place::Unidentified {
-            physical: 100,
-            encoded: false,
+        let at = |offset, physical| Extent {
+            place: Place::Unidentified {
+                physical,
+                encoded: false,
+            },
+            ..extent(offset, 8, false)
         };
-        let mut b = extent(8, 8, false);
-        b.place = Place::Unidentified {
-            physical: 104,
-            encoded: false,
-        };
-        let layout = checked(vec![a, b], false, 4).ok().unwrap();
-        assert_eq!(layout.data_disk_bytes(16), 12);
+        let layout = checked(vec![at(0, 100), at(8, 104)], false, 4)
+            .ok()
+            .unwrap();
+        assert_eq!(layout.physical_bytes(16), 12);
     }
 }

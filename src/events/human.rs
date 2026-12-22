@@ -549,7 +549,12 @@ impl<O: Write, E: Write> Human<O, E> {
             }
         }
         self.unretired_summary()?;
+        // Only `pending` is needed from here on, which can take long.
         self.displayed_groups = Vec::new();
+        self.pairs = BTreeMap::new();
+        self.file_pairs = BTreeSet::new();
+        self.paths = BTreeSet::new();
+        self.unretired = BTreeMap::new();
         self.plan_shown = true;
         Ok(())
     }

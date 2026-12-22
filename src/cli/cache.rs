@@ -6,12 +6,12 @@
 use std::path::Path;
 
 use clarified::apply::Rejection;
-use clarified::cache::{self, Cache, FileFingerprint, Findings, Invalid, LoadStatus};
+use clarified::cache::{self, Cache, Findings, Invalid, LoadStatus};
 use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
 use clarified::lock::LockError;
-use clarified::scan::{self, Scan};
+use clarified::scan::{self, Learned};
 use clarified::sys::FsInfo;
-use clarified::walk::Identity;
+use clarified::walk::{Identity, Inventory};
 
 /// How the cache began, for `run_started`.
 pub struct Opened {
@@ -62,33 +62,31 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
 }
 
 impl Opened {
-    pub fn hints(&self) -> scan::Cached<'_> {
-        self.cache.as_ref().map(Cache::hints).unwrap_or_default()
+    pub fn hints(&self) -> Option<scan::Cached<'_>> {
+        self.cache.as_ref().map(Cache::hints)
     }
 
-    /// Folds in what `scan` established and the kernel's `rejections`, and
+    /// Folds in what the scan `learned` and the kernel's `rejections`, and
     /// saves: what became of the cache, for `run_finished`.
-    pub fn save(&mut self, scan: &Scan, rejections: &[Rejection]) -> CacheSave {
+    pub fn save(
+        &mut self,
+        inventory: &Inventory,
+        learned: Learned,
+        rejections: Vec<Rejection>,
+    ) -> CacheSave {
         let Some(cache) = &mut self.cache else {
             return CacheSave::Unused;
         };
-        let fingerprints = (scan.fingerprints.iter())
-            .filter(|(id, _)| !scan.hinted.contains(id))
-            .map(|&(id, fingerprint)| FileFingerprint {
-                identity: scan.inventory.file(id).identity,
-                fingerprint,
-            })
-            .collect();
         let findings = Findings {
-            fingerprints,
-            hashes: scan.block_hashes.clone(),
-            rejections: rejections.to_vec(),
+            learned,
+            rejections,
         };
-        let seen = |file: Identity| {
-            (scan.inventory.find(file.subvol, file.ino))
-                .is_some_and(|id| scan.inventory.file(id).identity == file)
+        let current = |file: Identity| {
+            let record = inventory.file(inventory.find(file.subvol, file.ino)?);
+            (record.identity == file).then(|| record.marker())
         };
-        if !cache.record(findings, seen) {
+        let replaced = matches!(cache.load_status(), LoadStatus::Ignored(_));
+        if !cache.record(findings, current) && !replaced {
             return CacheSave::Unchanged {
                 entries: entries(&cache.data),
             };

@@ -440,13 +440,11 @@ pub enum SamplingSummary {
         memory_dropped: u64,
         work_skipped: u64,
         /// Files left out because their extents didn't fit the memory
-        /// budget (`memory_limit`), and mirrors left out because their
-        /// extents were no longer exactly their file's when read again.
+        /// budget (`memory_limit`).
         layouts_dropped: u64,
         /// Classes left out because their members, with the mirrors, didn't
         /// fit the memory budget (`memory_limit`).
         classes_dropped: u64,
-        mirrors_dropped: u64,
         /// Bytes read to hash blocks without a usable stored checksum.
         bytes_read: u64,
     },

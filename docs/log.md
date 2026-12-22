@@ -225,3 +225,39 @@ file contents. What changed:
 
 Considered and not done: telling two mounts of one directory apart when both are
 given as PATHs, and a comparison of our own when the kernel says that data differs.
+
+## 2026-12-22 scan and cache rebuilt around contents
+
+Profiles of an 18.8M file filesystem (563 s as root, 342 s cold for
+`--whole-files`) showed the same files opened and described again by the walk,
+the survey, the fingerprints and the matcher, and a 695 MiB cache that saved 4%.
+
+- The scan keeps one table of files. As root it surveys them by bulk tree search,
+  without opening any; files with identical extents are one *content*, read once
+  for both whole-file and partial matching; layouts and their allocation
+  generations are read only for members of classes. All of it goes in inode
+  order. Before, it went by size, and read every layout up front.
+- The walk reads ahead on four threads. Order and output are unchanged.
+- The thread pool bounds how far results may get ahead of a slow one.
+- Sampling mixes the block hash with a cheap function in place of a keyed BLAKE3
+  per block, and the matcher compares by windows, not by single blocks.
+- The cache keeps only what took reading file data, and rejections. Format 5.
+  `--no-cache` no longer collects findings.
+- The index yields to the memory the run holds per file, and layouts are charged
+  to the budget before they are read.
+- Later rounds of the planner replan only what the last one changed. Its output
+  is the same as before on 12,000 generated models.
+- `mirrors_dropped` left schema 3: mirrors no longer cost budget on their own.
+
+In a VM, 60,000 files and a read-only snapshot of them, `--no-cache`:
+
+| | before | after |
+|---|---|---|
+| partial matching, cold | 3.5–3.6 s | 1.5–2.1 s |
+| partial matching, hot | 2.5–2.7 s | 1.4–1.6 s |
+| `--whole-files`, cold | 3.1–3.5 s | 1.3–1.8 s |
+| `--whole-files`, hot | 1.9–2.1 s | 1.1–1.4 s |
+
+Whole-file candidates are the same as before on four random trees. Those of
+partial matching differ by up to 0.5%, both ways, since files reach the matcher in
+another order. Not measured again on the large filesystem yet.

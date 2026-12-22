@@ -99,14 +99,13 @@ filesystems other than btrfs, converting zero-filled data to holes.
 - **Class.** A set of pair-compatible members (file, offset) whose content is
   equal over a given length: the unit nomination hands to the planner. A set of
   N identical files is one class.
-- **Mirror.** A file whose extents are identical to another's (same disk
-  addresses *and* extent item generations), for example a reflink or an
-  untouched snapshot copy. It holds exactly its representative's bytes, so the
-  set is read and matched once, through the representative (a mirror with a
-  cached fingerprint of its own uses that). Root mode
-  only: FIEMAP has no generations, and freed addresses are reused. Datasum
-  files only: NOCOW data can be overwritten in place
-  (`can_nocow_file_extent`).
+- **Content.** Files known to be equal without reading them, as the scan sees
+  them: one file per content is read and matched, and what is found holds for
+  all. Usually that is a single file. The others are its *mirrors*: files of the
+  same size whose extent items are identical (same disk addresses *and* item
+  generations), for example a reflink or an untouched snapshot copy. Root mode
+  only: FIEMAP has no generations, and freed addresses are reused. Datasum files
+  only: NOCOW data can be overwritten in place (`can_nocow_file_extent`).
 - **Action / group / round.** An *action* redirects one destination range to
   an equal source range. A *(retirement) group* is the set of actions that
   together redirect every reference to one allocation. The planner plans in
@@ -293,6 +292,18 @@ otherwise. There is no read-everything fallback mode.
   encode (root, inode, generation) and do not validate ancestry (`export.c:79`).
 - `BTRFS_IOC_GET_SUBVOL_INFO` is unprivileged and reports read-only
   subvolumes.
+- A file extent item's generation is the transaction that wrote the data.
+  Clones, dedupes and snapshots copy it with the item, and relocation keeps it.
+  So two items that agree on it and on the disk range reference the same data,
+  except that a balance can move data to an address that other data of the same
+  generation had a moment ago. Good enough to decide what to read; to identify
+  an allocation, the model uses the generation in the extent tree, which
+  relocation renews.
+- After a successful `syncfs`, the inode and file extent items on disk are
+  current for a file whose mtime and ctime haven't changed since before it. Both
+  are stamped when a write starts (`btrfs_write_check`, `file.c:1062`) or a clean
+  page is made writable (`btrfs_page_mkwrite`), and writeback write-protects
+  pages again. The exception is a write(2) still under way since then.
 - NOCOW (`FS_NOCOW_FL`, implies nodatasum): sharing forces later in-place
   writes to COW (`inode.c:1857`), defeating the reason the file is NOCOW.
 - btrfs uses multigrain timestamps (`FS_MGTIME`, `super.c:2238`). Once ctime
@@ -325,7 +336,7 @@ user namespace (`Mode::probe`, `src/mode.rs`). Root mode needs both
 ## Pipeline
 
 ```
-walk → survey → fingerprint → nominate → model + census → plan ⟲
+walk → survey → read → nominate → layouts → model + census → plan ⟲
      → [apply → verify] → report
 ```
 
@@ -334,11 +345,23 @@ synced (`syncfs`) after the walk, so that recent writes reach the extent tree
 and their census can be taken; if that fails, the run warns and goes on, waiting
 for each file's writes instead.
 
-**Threads.** Whole files are surveyed, fingerprinted and nominated on four
-threads (`src/scan/pool.rs`), each working on one candidate set at a time, since
-a set needs nothing of another's. The main thread takes what they find in set
-order, so results don't depend on timing, and it alone reports. Everything else
-runs on the main thread.
+Finding equal content and working out what frees space are separate. Everything
+up to nomination rests on a few words per file: its content marker, whether it is
+`NODATASUM`, and a digest of its extents. Whole layouts, with a lookup per
+allocation, are read only for files that ended up in a class.
+
+**Order.** The survey, the reading and the layouts each go through their files by
+(subvolume, inode), which is how btrfs stores the metadata they need: neighbours
+share leaves, and a disk seeks forward. Whole-file classes don't depend on it.
+Partial matching compares files in this order, so which blocks it links, and
+what its limits cut off, do.
+
+**Threads.** The survey, the reading and the layouts run on four threads
+(`src/scan/pool.rs`), each on a batch of files at a time. The main thread takes
+the results in order, so they don't depend on timing, and it alone reports. Few
+results wait for one before them: threads don't get far ahead of a slow file.
+The walk has four of its own (below). Comparing for partial matching, planning
+and applying run on the main thread.
 
 - The number is fixed. With metadata cached, the work is system calls bound by
   the CPU: four threads do 3.8 times the work of one, sixteen less than four,
@@ -382,6 +405,14 @@ runs on the main thread.
 - Walk the tree iteratively, keeping one directory fd per depth level.
   The budget is half the fd limit; directories deeper than that are skipped with
   a diagnostic (`too_deep`), never silently.
+- **Reading ahead.** Four threads (`src/walk/ahead.rs`) list directories and look
+  at their entries before the walk gets there; the walk takes what they found in
+  its own order, so admission (the first path of a hardlink, say) and skips are
+  those of a walk without them (`reading_ahead_changes_nothing`). Up to 256
+  directories read ahead hold fds from the same budget, at most half of it, which
+  leaves less for depth.
+- An entry that `readdir` gives as a symlink is skipped by that: it would not be
+  opened whatever it is by now. Everything else is pinned and checked.
 - Pin every entry first with `openat2(parent, name, O_PATH | O_NOFOLLOW)` and
   resolve flags `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`.
   `O_PATH` bypasses the driver's open handler (`fs/open.c:898`); any other open
@@ -412,7 +443,10 @@ runs on the main thread.
   and then apply's `ETXTBSY` skips it. That is why a listed path that doesn't
   resolve (a directory closed to an unprivileged user) is ignored.
 - `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
-  to `FS_IOC_GETFLAGS`. The survey detects it from `GET_CSUMS`.
+  to `FS_IOC_GETFLAGS`. The survey finds it, in the inode item or from
+  `GET_CSUMS`.
+- **Limits.** Files and directories are numbered in 32 bits. A walk that runs out
+  ends there with an error, and coverage is incomplete.
 - **Read-only mounts** restrict only what is reached through them, as in the
   kernel. The same files may be deduped through a writable mount, though a
   read-only bind mount shows them too (`/nix/store`, say).
@@ -444,28 +478,37 @@ that far.
 
 ### Survey
 
-The survey reopens files and reads their extent layout (file extent items in
-root mode, `GET_CSUMS` + FIEMAP otherwise), checking the content marker against
-the walk's.
+The survey takes, for each file worth comparing, its `NODATASUM` flag and an
+outline of its extents: a digest of them all, how much data they hold, how many
+there are. No data and no csum is read.
 
-- **Whole-file.** Nonempty files are grouped by size and owner. A file alone in
+- **Which files.** Nonempty files are grouped by size and owner. A file alone in
   its group is dropped; a group without a possible destination is reported
-  unread. The rest are surveyed and split by `NODATASUM`, and a set goes on if
-  it still has a possible destination and its members don't all reference the
-  same bytes already.
-- **Partial matching** surveys every file at least `--min-size` long, reusing
-  the whole-file survey where one exists. Generations, which take a lookup per
-  extent, are only read for files whose layouts look alike, to find mirrors.
+  unread. Partial matching wants every file at least `--min-size` long besides.
+- **Root mode** opens nothing: one tree search per few hundred inodes returns
+  their inode and extent items, and a file counts as unchanged if its inode item
+  has the walk's marker (see Kernel facts). Files for which it hasn't, and all of
+  them if the sync failed, are reopened, and their marker checked with statx.
+- **Unprivileged mode** reopens each file, for `GET_CSUMS` and FIEMAP, and checks
+  the marker before and after.
+- **What goes on.** A group is split by `NODATASUM`, and its files into contents
+  (see Concepts). It goes on if it still has a possible destination and more than
+  one content.
 - **Amplified files.** A file whose data spans more than 64 times its size on
   disk plus 64 MiB (many references to the same allocations) is left out with a
   warning: reading it could take a time out of proportion to what it holds.
-- **Write wait.** Before reading extent items, root mode waits for the file's
-  in-flight writes to reach them (a FIEMAP sync). Files in read-only subvolumes
-  skip that when the filesystem sync after the walk succeeded: any later write
-  changes the marker. Snapshots make most files such files.
-- **Mirrors** (see Concepts) are found from the layouts.
+- **Write wait.** The survey can miss a write that was under way before the walk
+  and still is. So when a file is reopened to be read, or for its layout, root
+  mode first waits for its writes (a FIEMAP sync). Files in read-only subvolumes
+  skip that when the filesystem sync after the walk succeeded. Snapshots make
+  most files such files. A file that shares its content with others is left out if
+  its extents are no longer those that the survey found equal.
 
 ### Fingerprint
+
+The block hashes of a content are read once, through the first of its files that
+can be read. They go into the digest that whole files are compared by, into
+partial matching's sample, or both.
 
 - **One block hash domain.** The native btrfs data csum of each logical block:
   - from `GET_CSUMS` for uncompressed checksummed extents;
@@ -491,7 +534,7 @@ the walk's.
     files is most of the scan. Equal csums still mean what they mean for any
     block.
 - **Change bracketing.** The result is kept only if the content marker is
-  unchanged since the survey. Multigrain timestamps make this sound for ordinary
+  unchanged since the walk. Multigrain timestamps make this sound for ordinary
   writes. The inode transid is deliberately not part of the marker: tree search
   sees it only after btrfs flushes delayed inode updates, and our own dedupes
   change it. Known limit: a **direct-I/O overwrite** of a `NODATASUM` file
@@ -510,7 +553,8 @@ then by the sequence of block hashes.
 
 **Extent-level (root mode, unless `--whole-files`).** The matcher is
 `src/extent`, a pure module whose header states its rules, what it misses and
-its bounds; `src/scan/partial.rs` feeds it. In outline: a sample of every
+its bounds; `src/scan/read.rs` and `windows.rs` feed it, and `partial.rs` makes
+classes of files of what it finds. In outline: a sample of every
 file's block hashes is indexed; each indexed block is linked to the first and
 the previous one with the same hash; from a link, the two files are compared
 block by block in both directions, across blocks that differ; if what is equal
@@ -528,11 +572,14 @@ rewritten ones matters as much as a long run.
   1-in-M sample (all-zero blocks excluded), so runs are reproducible and P5
   holds.
 - **Memory budget.** A quarter of the smaller of RAM and the lowest `memory.max`
-  of the process's cgroup and its ancestors, at most 16 GiB. It bounds the index
-  and the layouts kept for matching, not the whole process. The index costs 80 B
-  per entry (`extent::BYTES_PER_ENTRY`); member layouts count
-  against the budget at 256 B per extent, and files that don't fit are left out
-  with a `memory_limit` warning. A budget that can't hold any index leaves
+  of the process's cgroup and its ancestors, at most 16 GiB. The index costs 80 B
+  per entry (`extent::BYTES_PER_ENTRY`). It gets the whole budget, unless what
+  the run already holds per file takes more than that again: then it gets what is
+  left of twice the budget, but at least a quarter. Layouts are read once the
+  index is gone, and count against the budget at 256 B per extent, as the survey
+  counted them, before they are read. Whole-file classes come first and take
+  what they need; other files that don't fit are left out with a `memory_limit`
+  warning. A budget that can't hold any index leaves
   partial matching off for the run: whole files only, announced in
   `run_started.warnings`, and coverage incomplete (`memory_limit`).
 - **Choosing M.** Once the files to match are surveyed, the run takes the
@@ -551,7 +598,7 @@ rewritten ones matters as much as a long run.
 
 - **Gap.** A comparison goes on across blocks that differ until more than 128
   KiB of them in a row, and more than were equal so far.
-- **Work.** A file is compared with those before it in walk order, and with
+- **Work.** A file is compared with those before it in inode order, and with
   itself, for at most 32 times its *written* blocks (`work_limit` beyond), so
   holes and sparse files can't inflate the allowance.
 - **Memory.** The blocks indexed, the ranges found (two entries each) and the
@@ -560,19 +607,26 @@ rewritten ones matters as much as a long run.
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
   all; more are reported as `bucket_capped`.
 - **Changes during a run.** A file that changes or vanishes during lookups
-  loses its matches; others keep theirs.
+  loses its matches; others keep theirs, also if it was read for them.
 
 #### Integration
 
-1. Survey every file at least `--min-size` long (see Survey).
-2. Match only one file of each mirror set; the rest follow it.
-3. Stream only data spans; holes are recorded as block counts, never hashed.
-   Lookups use cached 256-block windows (one `GET_CSUMS` call, or reads for
-   compressed, nodatasum and zero-csum blocks). Each stream and window
-   fill is bracketed by the content marker.
-4. Post-process classes: drop those with no possible destination, drop those
-   that restate a whole-file class, and cut sub-ranges where every member
-   already shares bytes.
+1. Sample every content at least `--min-size` long whose compatibility has a
+   possible destination among them, as its block hashes are read: only data
+   spans; holes are recorded as block counts, never hashed.
+2. Contents whose digests turn out equal are one to the matcher: all but one of
+   them are taken out of the index.
+3. Compare. Lookups go a window of 256 blocks at a time (one `GET_CSUMS` call, or
+   reads for compressed, nodatasum and zero-csum blocks), bracketed by the
+   content marker. Up to 32 MiB of windows are kept, packed; keeping every csum
+   would take 32 B per block with sha256, which small hosts don't have. If a file
+   changes, another of the same content or digest stands in for it.
+4. A class then stands for all files of its members' contents. Those with no
+   possible destination are dropped, and once the layouts are read, ranges
+   where every member already references the same bytes are cut out.
+
+A file whose layout can't be read, or whose marker is no longer the walk's then,
+leaves every class, whole-file ones too.
 
 Whole-file classes stay in the same model as an exact special case (no
 sampling, no minimum size). Retirement is counted per allocation, so a
@@ -590,6 +644,12 @@ which costs a failed group, never data (P1).
   pairs, so it can expect 0.2 false matches at the very most. Partial matching
   also compares the blocks that differ between near-copies: 16 TiB of them make
   about one false match.
+- **By structure.** That chance assumes unrelated bytes. A format that ends in its
+  own CRC32C defeats it: data followed by its CRC has the same CRC whatever the
+  data, so files that differ only within such a block can have equal csums every
+  time. Firefox's `.vlpset` files (URL classifier prefix sets) are an example
+  found in practice. This gets no special case. Which formats do it can't be
+  listed, and a rejected pairing is remembered like any other.
 - **On purpose**, a crafted file can join a class and be chosen as its source.
   Every group that uses it fails and the run exits 3. The kernel's verdicts are
   remembered (see Cache, Rejection evidence), so the next run plans around it
@@ -680,7 +740,9 @@ rule 8, and root-only deferral (rule 3).
 6. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
    content markers) are not planned.
 7. **Fixed point.** The planner applies its plan to an in-memory model and
-   replans until no new action appears, so a single run converges (P5).
+   replans until no new action appears, so a single run converges (P5). Later
+   rounds replan only the parts of the model that the last one changed: files
+   connected by classes or allocations.
 8. **Predicted retired bytes** are the sum of planned destination allocation
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
@@ -833,33 +895,40 @@ skipped retry.
   don't exclude each other, which costs wasted work, not safety.
 - **Replacement.** A save writes `<uuid>.cache.tmp`, fsyncs it and renames it, so
   a crash leaves the old file or the new one.
-- **Contents** (`src/cache/format.rs` is the byte-level contract). Each record
-  is keyed by identity and content marker, and used only while both match:
-  - **Fingerprints**: the digest of a file's block hash sequence.
+- **Contents** (`src/cache/format.rs` is the byte-level contract). The cache keeps
+  what took reading file data to find out. What stored checksums tell is not
+  worth keeping: asking for it again costs about what a record does. Each
+  record is keyed by identity and content marker, and used only while both
+  match. There is one per content, under the file it was read through, and of one
+  kind:
   - **Block hashes**: the native csums of blocks that can only be hashed by
-    reading them (compressed, nodatasum, missing stored csum). They
-    replace reads only: each run still asks for the file's structure and
-    brackets with the marker, so the matcher sees the same stream. The
-    same hashes pass from fingerprinting to partial matching within a run, so a
-    compressed file is read once. Files past 256 MiB of them in memory are read
-    again.
+    reading them (compressed, nodatasum, missing stored csum), of files that
+    partial matching samples. They replace reads only: each run still asks for the
+    file's structure and brackets with the marker, so the matcher sees the same
+    sequence. A run keeps up to 256 MiB of them in memory, and of one file at
+    most a quarter of what is left. Files past that are read again when needed,
+    and only have a fingerprint cached, if they were compared whole.
+  - **Fingerprints**: the digest of a file's block hash sequence, where block
+    hashes weren't kept (short files, `--whole-files`, unprivileged mode).
   - **Rejections**, described next.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every
   block pairing inside that window at that alignment, including equal
   sub-ranges (needed for convergence), and only while both markers are
-  unchanged. A rejection also drops both files' cached hints, so a poisoned or
-  stale hint is corrected on the next run.
+  unchanged. A rejection also drops what is cached under either file, so a
+  poisoned or stale hint is corrected on the next run. (One filed under a mirror
+  of theirs stays, and the rejection alone keeps the pair apart.)
 - **Unusable files.** A BLAKE3 trailer catches corruption. A file that is
   corrupt, of another format version (older or newer), or made for another
   checksum algorithm or sector size (`btrfstune --csum` changes it under the same
   fsid without touching inode times) is reported and started over.
-- **Size.** Capped at 1 GiB. When over it, block hashes are evicted first, then
-  fingerprints oldest first, and rejections last, so P5's
-  remembered rejections outlive bulk hints.
-- **Expiry.** An entry goes once no run has seen its file for 30 days. A run
-  renews the entries of the files it sees, rejections included, but only
+- **Size.** Capped at 1 GiB. When over it, fingerprints are evicted first, then
+  block hashes, which say more and took as much reading; each oldest first.
+  Rejections go last, so P5's remembered rejections outlive the other hints.
+- **Expiry.** An entry goes once no run has seen its file unchanged for 30 days.
+  A run renews the entries that still hold, rejections included, but only
   past half that time: one that learns nothing new then has nothing to save.
+  A save also drops the entries of files that the run saw changed.
 - **Save timing.** The cache is saved before any reporting, planning or apply
   error propagates. A broken output pipe therefore doesn't discard a scan's
   fingerprints or an apply's rejections.
@@ -884,8 +953,7 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
   exactly, and strings would make every consumer convert.
 - Routine info-level skips (inline files, symlinks, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
-  `-v` they are streamed per file as they happen (from the whole-file scan,
-  once the file's candidate set is done).
+  `-v` they are streamed per file as they happen.
 - A missing `run_finished` means the outcome is unknown. Apply
   mode emits one `operation` per `candidate`, whatever happens.
 
@@ -936,6 +1004,11 @@ was planned from. `cache` and `lock` keep state across runs.
 - *`--filesystem`, for every subvolume, mounted or not*: it needed a private copy
   of a mount, a second way to name files, and a listing of subvolumes to say what
   was missed. Mounting the top level does the same in the open.
+- *Caching every fingerprint*: on a filesystem with 18.8M files, 695 MiB of
+  cache saved 4% of a run, cost 1.6 GiB of memory, and was rewritten whole for 62
+  new files. Nearly all of it was derived from stored checksums.
+- *A walk by tree search alone*: it would be faster, but can't see what is mounted
+  over a file or directory (P2).
 - *`--reference PATH` for source-only material*: read-only snapshots cover
   the common case. It can be added if a real use appears.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the

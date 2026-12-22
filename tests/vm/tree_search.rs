@@ -2,7 +2,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use clarified::sys::uapi::BTRFS_EXTENT_DATA_KEY;
 use clarified::sys::{
-    Errno, FileExtentItem, FileExtentKind, Key, Tree, fiemap, statx, tree_search,
+    Errno, FileExtentItem, FileExtentKind, InodeItem, Key, Tree, fiemap, statx, tree_search,
 };
 
 use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, random_bytes};
@@ -168,6 +168,80 @@ fn whole_tree_by_id() {
         keys.iter()
             .any(|k| k.objectid == 257 && k.item_type == BTRFS_EXTENT_DATA_KEY)
     );
+}
+
+/// Skipping ahead leaves out exactly the items below the key, wherever the
+/// calls' buffers end.
+#[test]
+fn skips_to_a_key() {
+    let fs = Btrfs::new();
+    for i in 0..400 {
+        fs.write(&format!("f{i}"), &random_bytes(i, BLOCK_USIZE));
+    }
+    fs.sync();
+    let root = fs.root_fd();
+    let mut keys = Vec::new();
+    let mut search = tree_search(root, Tree::OfFd, Key::MIN, Key::MAX);
+    while let Some(item) = search.next().unwrap() {
+        keys.push(item.key);
+    }
+    assert!(keys.len() > 1200);
+    for step in [1, 2, 7, 300, keys.len() - 1] {
+        let mut search = tree_search(root, Tree::OfFd, Key::MIN, Key::MAX);
+        let mut found = Vec::new();
+        while let Some(item) = search.next().unwrap() {
+            let next = found.len() * step + step;
+            found.push(item.key);
+            // To an item, or to where there is none; then back, which is no
+            // skip at all.
+            let to = keys.get(next).copied().unwrap_or(Key::MAX);
+            let before = Key {
+                offset: to.offset.saturating_sub(1),
+                ..to
+            };
+            search.skip_to(if keys.contains(&before) { to } else { before });
+            search.skip_to(Key::MIN);
+        }
+        let expected: Vec<Key> = keys.iter().copied().step_by(step).collect();
+        assert_eq!(found, expected, "every {step}");
+    }
+    // Past the end of the range.
+    let max = keys[10];
+    let mut search = tree_search(root, Tree::OfFd, Key::MIN, max);
+    search.next().unwrap();
+    search.skip_to(keys[11]);
+    assert!(search.next().unwrap().is_none());
+}
+
+/// After a sync, a file's inode item says what statx does.
+#[test]
+fn inode_items_match_statx() {
+    let fs = Btrfs::new();
+    fs.write("plain", &random_bytes(1, 3 * BLOCK_USIZE + 5));
+    fs.chown("plain", USER, USER + 1);
+    fs.write("nocow", b"");
+    fs.chattr("nocow", "+C");
+    fs.write_at("nocow", 0, &random_bytes(2, BLOCK_USIZE));
+    fs.write("empty", b"");
+    fs.sync();
+    for name in ["plain", "nocow", "empty"] {
+        let file = fs.open(name);
+        let stat = statx(file.as_fd()).unwrap();
+        let key = Key {
+            objectid: stat.ino,
+            item_type: 1, // INODE_ITEM
+            offset: 0,
+        };
+        let mut search = tree_search(file.as_fd(), Tree::OfFd, key, key);
+        let item = search.next().unwrap().expect("the inode item");
+        let inode = InodeItem::parse(item.data).unwrap();
+        assert_eq!(
+            (inode.size, inode.uid, inode.mtime, inode.ctime),
+            (stat.size, stat.uid, stat.mtime, stat.ctime)
+        );
+        assert_eq!(inode.is_nodatasum(), name == "nocow");
+        assert!(InodeItem::parse(&item.data[..159]).is_none());
+    }
 }
 
 /// The design's mode probe: a trivial search succeeds only for root.

@@ -11,9 +11,12 @@
 
 use std::os::fd::BorrowedFd;
 
-use crate::sys::uapi::{BTRFS_EXTENT_DATA_KEY, BTRFS_EXTENT_ITEM_KEY, BTRFS_EXTENT_TREE_OBJECTID};
+use crate::sys::uapi::{
+    BTRFS_EXTENT_DATA_KEY, BTRFS_EXTENT_ITEM_KEY, BTRFS_EXTENT_TREE_OBJECTID, BTRFS_INODE_ITEM_KEY,
+};
 use crate::sys::{
-    self, ExtentItem, ExtentRef, FileExtentItem, FileExtentKind, Key, LogicalIno, Tree, TreeSearch,
+    self, ExtentItem, ExtentRef, FileExtentItem, FileExtentKind, InodeItem, Key, LogicalIno, Tree,
+    TreeSearch,
 };
 
 /// An allocation's key in the extent tree: `(disk_bytenr, EXTENT_ITEM,
@@ -68,6 +71,73 @@ impl FileItems<'_> {
             parsed: FileExtentItem::parse(item.data),
         }))
     }
+}
+
+/// What [`inodes`] finds of an inode.
+#[derive(Clone, Copy, Debug)]
+pub enum InodePart {
+    /// Its inode item: first, if the tree has one that parses.
+    Inode(InodeItem),
+    /// One of its `EXTENT_DATA` items, in file order.
+    Extent(FileItem),
+}
+
+/// Reads the inode and `EXTENT_DATA` items of the inodes `inos` (ascending)
+/// of subvolume `subvol` in one pass over its tree, whose leaves hold
+/// neighbouring inodes together: `each` gets the index of the inode in `inos`
+/// with each item. Nothing is opened, so nothing is waited for either: the
+/// items are those in the tree now, which writes reach when they are written
+/// back and inode changes at the latest with a commit.
+pub fn inodes(
+    fd: BorrowedFd<'_>,
+    subvol: u64,
+    inos: &[u64],
+    mut each: impl FnMut(usize, InodePart),
+) -> sys::Result<()> {
+    assert!(inos.windows(2).all(|w| w[0] < w[1]), "ascending inodes");
+    let (Some(&first), Some(&last)) = (inos.first(), inos.last()) else {
+        return Ok(());
+    };
+    let key = |objectid, item_type, offset| Key {
+        objectid,
+        item_type,
+        offset,
+    };
+    let (min, max) = (
+        key(first, BTRFS_INODE_ITEM_KEY, 0),
+        key(last, BTRFS_EXTENT_DATA_KEY, u64::MAX),
+    );
+    let mut search = sys::tree_search(fd, Tree::Id(subvol), min, max);
+    let mut at = 0;
+    while let Some(item) = search.next()? {
+        let found = item.key;
+        while inos[at] < found.objectid {
+            // In range, since the last of `inos` is the end of the search.
+            at += 1;
+        }
+        if inos[at] > found.objectid {
+            search.skip_to(key(inos[at], BTRFS_INODE_ITEM_KEY, 0));
+            continue;
+        }
+        match found.item_type {
+            BTRFS_INODE_ITEM_KEY => {
+                if let Some(inode) = InodeItem::parse(item.data) {
+                    each(at, InodePart::Inode(inode));
+                }
+                // Over its names, xattrs and verity's hashes.
+                search.skip_to(key(found.objectid, BTRFS_EXTENT_DATA_KEY, 0));
+            }
+            BTRFS_EXTENT_DATA_KEY => each(
+                at,
+                InodePart::Extent(FileItem {
+                    offset: found.offset,
+                    parsed: FileExtentItem::parse(item.data),
+                }),
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// What the extent tree has at an allocation's key.

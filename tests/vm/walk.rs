@@ -102,28 +102,24 @@ fn walk_with(
         Some(levels) => scope.held_fds() + TRANSIENT_FDS + levels,
         None => default_fd_budget(),
     };
-    let mut walk = Walk::new(scope, policy, budget);
+    collect(fs, Walk::new(scope, policy, budget))
+}
+
+fn collect(fs: &Btrfs, mut walk: Walk) -> Walked {
     let mut files = BTreeMap::new();
     let mut diagnostics = Vec::new();
     while let Some(event) = walk.next() {
         match event {
             Event::File(file) => {
                 let record = file.record;
-                // An fd is handed out exactly for files that take part: the
-                // admitted inode, read-only.
-                match file.fd {
-                    Some(fd) => {
-                        assert_ne!(record.role, Neither);
-                        assert_eq!(statx(fd).unwrap().ino, record.identity.ino);
-                        let flags = rustix::fs::fcntl_getfl(fd).unwrap();
-                        assert_eq!(flags & OFlags::RWMODE, OFlags::RDONLY);
-                    }
-                    None => assert_eq!(record.role, Neither),
-                }
-                assert_eq!(file.stat.ino, record.identity.ino);
                 let path = file.path();
                 let previous = files.insert(path, (record.role, record.reasons));
                 assert!(previous.is_none(), "admitted twice");
+            }
+            Event::Skipped(skipped) => {
+                let d = skipped.diagnostic();
+                assert_eq!((d.code, d.errno), (skipped.code, None));
+                diagnostics.push((d.code, d.path, d.errno));
             }
             Event::Diagnostic(d) => diagnostics.push((d.code, d.path, d.errno)),
         }
@@ -818,6 +814,7 @@ fn cloned_filesystems_stay_apart() {
                 assert!(file.record.reasons.is_empty());
                 files += 1;
             }
+            Event::Skipped(skipped) => panic!("skipped: {:?}", skipped.code),
             Event::Diagnostic(d) => diagnostics.push((d.code, d.path)),
         }
     }
@@ -949,6 +946,7 @@ fn directories_are_walked_once() {
                 // Inside t/a: move it under t/z, which is still ahead.
                 fs::rename(fs.path("t/a"), fs.path("t/z/a")).unwrap();
             }
+            Event::Skipped(skipped) => panic!("skipped: {:?}", skipped.code),
             Event::Diagnostic(d) => {
                 diagnostics.push((d.code, rel(fs.root().as_os_str().as_bytes(), &d.path)))
             }
@@ -1117,10 +1115,147 @@ fn poll_yields_between_directories() {
             clarified::walk::Poll::Pending => pending += 1,
             clarified::walk::Poll::Ready(Event::File(_)) => files += 1,
             clarified::walk::Poll::Ready(Event::Diagnostic(d)) => panic!("{d:?}"),
+            clarified::walk::Poll::Ready(Event::Skipped(s)) => panic!("{:?}", s.code),
             clarified::walk::Poll::Done => break,
         }
     }
     assert_eq!(files, 1);
     // At least one empty step per directory entered and left.
     assert!(pending >= 100, "{pending}");
+}
+
+/// Only files that may take part are opened, once; the others are told apart
+/// without.
+#[test]
+fn files_that_take_no_part_are_not_opened() {
+    let fs = Btrfs::new();
+    fs.mkdir("t");
+    for name in ["t/plain", "t/out", "t/readonly"] {
+        fs.write(name, b"data");
+    }
+    run("chattr", &["+i", fs.path("t/readonly").to_str().unwrap()]);
+    let opens = |name| Opens::watch(&[fs.path(name)]);
+    let [plain, out, readonly] = ["t/plain", "t/out", "t/readonly"].map(opens);
+    let walked = walk_with(&fs, &["t"], &["t/out"], Policy::default(), None);
+    assert_eq!(walked.role("t/plain").0, Both);
+    assert_eq!(walked.role("t/out").0, Neither);
+    assert_eq!(walked.role("t/readonly").0, SourceOnly);
+    let counts = [plain.count(), out.count(), readonly.count()];
+    run("chattr", &["-i", fs.path("t/readonly").to_str().unwrap()]);
+    assert_eq!(counts, [1, 0, 1]);
+}
+
+/// Everything the walk tells of a tree, in its order.
+fn told(fs: &Btrfs, mut walk: Walk) -> (Vec<String>, Inventory) {
+    let mut told = Vec::new();
+    while let Some(event) = walk.next() {
+        told.push(match event {
+            Event::File(file) => {
+                let path = rel(fs.root().as_os_str().as_bytes(), &file.path());
+                let path = path.escape_ascii().to_string();
+                format!("{path} {:?} {:?}", file.record.role, file.record.identity)
+            }
+            Event::Skipped(skipped) => format!("{:?}", skipped.diagnostic()),
+            Event::Diagnostic(d) => format!("{d:?}"),
+        });
+    }
+    (told, walk.into_inventory())
+}
+
+/// With threads looking ahead, the walk tells the same in the same order:
+/// more entries than one listing holds, more directories than are entered
+/// ahead, hardlinks, subvolumes, excludes, and special files.
+#[test]
+fn reading_ahead_changes_nothing() {
+    let fs = Btrfs::new();
+    for i in 0..60 {
+        fs.mkdir(&format!("d{i}"));
+        for j in 0..5 {
+            fs.mkdir(&format!("d{i}/e{j}"));
+            fs.write(&format!("d{i}/e{j}/f"), b"x");
+        }
+        fs::hard_link(fs.path("d0/e0/f"), fs.path(&format!("d{i}/link"))).unwrap();
+        symlink("f", fs.path(&format!("d{i}/symlink"))).unwrap();
+    }
+    fs.mkdir("many");
+    for i in 0..5000 {
+        fs.write(&format!("many/a-file-with-a-longish-name-{i}"), b"");
+    }
+    fs.write("many/last", b"x");
+    mkfifo(&fs.path("many/fifo"));
+    let deep: String = (0..200).map(|i| format!("deep{i}/")).collect();
+    fs::create_dir_all(fs.path(&deep)).unwrap();
+    fs.write(&format!("{deep}f"), b"x");
+    fs.subvolume("sv");
+    fs.write("sv/f", b"x");
+    fs.snapshot("sv", "snap", true);
+
+    let new = || {
+        let scope = resolve(&fs, &[".", "d7"], &["d3", "d4/e1/f", "many/last"]).unwrap();
+        Walk::new(scope, Policy::default(), default_fd_budget())
+    };
+    let (told_plainly, plain) = told(&fs, new());
+    assert!(told_plainly.len() > 5300);
+    for _ in 0..5 {
+        let (told, inventory) = told(&fs, new().reading_ahead());
+        assert_eq!(told, told_plainly);
+        assert_eq!(inventory.subvolumes(), plain.subvolumes());
+        for ((_, a), (_, b)) in inventory.files().zip(plain.files()) {
+            assert_eq!((a.marker(), a.uid), (b.marker(), b.uid));
+        }
+    }
+    // Abandoned halfway, the threads end with the walk.
+    let mut walk = new().reading_ahead();
+    for _ in 0..50 {
+        walk.next().unwrap();
+    }
+}
+
+/// Reading ahead takes its fds from the budget, or does without.
+#[test]
+fn reading_ahead_stays_within_the_fd_budget() {
+    let fs = Btrfs::new();
+    let deep: String = (0..100).map(|_| "d/").collect();
+    fs::create_dir_all(fs.path(&deep)).unwrap();
+    fs.write(&format!("{deep}f"), b"x");
+    for (levels, found) in [(101, false), (150, false), (250, true)] {
+        let scope = resolve(&fs, &["."], &[]).unwrap();
+        let budget = scope.held_fds() + TRANSIENT_FDS + levels;
+        let walk = Walk::new(scope, Policy::default(), budget).reading_ahead();
+        let walked = collect(&fs, walk);
+        assert_eq!(!walked.paths().is_empty(), found, "{levels}");
+        assert_eq!(walked.diagnostics().is_empty(), found, "{levels}");
+    }
+    let scope = resolve(&fs, &["."], &[]).unwrap();
+    let budget = scope.held_fds() + TRANSIENT_FDS + 30;
+    let walk = Walk::new(scope, Policy::default(), budget).reading_ahead();
+    // Too few to look ahead: all 30 bound the depth.
+    let walked = collect(&fs, walk);
+    let path: String = (0..30).map(|_| "/d").collect();
+    assert_eq!(
+        walked.diagnostics(),
+        [(Code::TooDeep, &path.as_bytes()[1..])]
+    );
+}
+
+/// Out of ids, the walk says so, and what it has stands.
+#[test]
+fn a_full_inventory_ends_the_walk() {
+    let fs = Btrfs::new();
+    fs.mkdir("t");
+    for i in 0..10 {
+        fs.write(&format!("t/f{i}"), b"x");
+    }
+    let limited = |files| {
+        let scope = resolve(&fs, &["t"], &[]).unwrap();
+        let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+        collect(&fs, walk.limited(files))
+    };
+    let walked = limited(4);
+    assert_eq!(walked.paths(), [b"t/f0", b"t/f1", b"t/f2", b"t/f3"]);
+    assert_eq!(
+        walked.diagnostics,
+        [(Code::Error, b"t".to_vec(), Some(Errno::OVERFLOW))]
+    );
+    assert_eq!(limited(11).paths().len(), 10);
 }

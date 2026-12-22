@@ -1,6 +1,6 @@
 //! Walking diagonals: from each seed, compare block by block in both
 //! directions, across gaps.
-use super::index::{Index, Seed};
+use super::index::Seed;
 use super::*;
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -20,17 +20,18 @@ pub(super) struct Match {
 
 pub(super) fn walk_all<S: BlockSource>(
     files: &[FileInfo],
-    index: Index,
+    written: &[u64],
+    seeds: Vec<Seed>,
     options: Options,
     source: &mut S,
     coverage: &mut Coverage,
 ) -> Result<Vec<Match>, Error<S::Error>> {
-    let failed = index.written.iter().map(Result::is_err).collect();
     let mut walker = Walker {
         files,
         options,
         source,
-        failed,
+        failed: vec![false; files.len()],
+        sides: Default::default(),
         steps: 0,
         allowance: 0,
         cut_short: false,
@@ -38,14 +39,14 @@ pub(super) fn walk_all<S: BlockSource>(
         out_of_room: false,
     };
     let mut matches: Vec<Match> = Vec::new();
-    for seeds in index.seeds.chunk_by(|x, y| x.b == y.b) {
+    for seeds in seeds.chunk_by(|x, y| x.b == y.b) {
         let mut diagonals: Vec<&[Seed]> = seeds
             .chunk_by(|x, y| (x.a, x.delta) == (y.a, y.delta))
             .collect();
         // The likeliest matches first, in case the allowance runs out.
         diagonals.sort_by_key(|d| (Reverse(d.len()), d[0].a, d[0].delta));
         let b = seeds[0].b as usize;
-        walker.allowance = STEPS_PER_BLOCK * index.written[b].unwrap_or(0);
+        walker.allowance = STEPS_PER_BLOCK * written[b];
         walker.steps = 0;
         for seeds in diagonals {
             (walker.cut_short, walker.out_of_room) = (false, false);
@@ -69,6 +70,9 @@ struct Walker<'a, S> {
     source: &'a mut S,
     /// Files that couldn't supply their blocks: nothing about them counts.
     failed: Vec<bool>,
+    /// The windows last looked at on either side of a diagonal: a walk goes
+    /// along both.
+    sides: [Side; 2],
     /// Comparisons made for the current later file, and how many it may take.
     steps: u64,
     allowance: u64,
@@ -78,6 +82,14 @@ struct Walker<'a, S> {
     room: usize,
     /// A walk ended for lack of room.
     out_of_room: bool,
+}
+
+/// A window of a file's hashes.
+#[derive(Default)]
+struct Side {
+    /// The file and the window.
+    of: Option<(usize, u64)>,
+    hashes: Vec<BlockHash>,
 }
 
 impl<S: BlockSource> Walker<'_, S> {
@@ -176,24 +188,37 @@ impl<S: BlockSource> Walker<'_, S> {
         if visible(self.files[m.a].size, i, bs) != visible(self.files[m.b].size, j, bs) {
             return Ok(false);
         }
-        let (Some(x), Some(y)) = (self.block(m.a, i)?, self.block(m.b, j)?) else {
+        let (Some(x), Some(y)) = (self.block(0, m.a, i)?, self.block(1, m.b, j)?) else {
             return Ok(false);
         };
         Ok(x == y && x != BlockHash::Unwritten)
     }
 
-    /// `None` if the file failed.
-    fn block(&mut self, file: usize, i: u64) -> Result<Option<BlockHash>, Error<S::Error>> {
+    /// Block `i` of a file, by way of the window on `side`; `None` if the
+    /// file failed.
+    fn block(
+        &mut self,
+        side: usize,
+        file: usize,
+        i: u64,
+    ) -> Result<Option<BlockHash>, Error<S::Error>> {
         if self.failed[file] {
             return Ok(None);
         }
-        match self.source.block(self.files[file].id, i) {
-            Ok(hash) => Ok(Some(hash)),
-            Err(ReadError::Fatal(e)) => Err(Error::Source(e)),
-            Err(ReadError::File(_)) => {
-                self.failed[file] = true;
-                Ok(None)
+        let of = (file, i / WINDOW);
+        let side = &mut self.sides[side];
+        if side.of != Some(of) {
+            side.of = None;
+            side.hashes.clear();
+            match (self.source).window(self.files[file].id, of.1, &mut side.hashes) {
+                Ok(()) => side.of = Some(of),
+                Err(ReadError::Fatal(e)) => return Err(Error::Source(e)),
+                Err(ReadError::File(_)) => {
+                    self.failed[file] = true;
+                    return Ok(None);
+                }
             }
         }
+        Ok(Some(side.hashes[(i % WINDOW) as usize]))
     }
 }

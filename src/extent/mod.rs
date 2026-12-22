@@ -3,15 +3,16 @@
 //! settles which ranges are equal. (As far as the hashes go: the kernel
 //! compares content.)
 //!
-//! 1. **Index** (`index`). Of the blocks holding data, a fixed 1-in-M sample
-//!    of the *hashes* is indexed, so two copies of a block are both in the
-//!    sample or both not. Blocks of equal hash and length in files that may
-//!    be paired form a bucket. At most [`PER_FILE_CAP`] blocks of a file and
+//! 1. **Index** ([`Sampler`], [`Matcher`]). Of the blocks holding data, a
+//!    fixed 1-in-M sample of the *hashes* is indexed, so two copies of a block
+//!    are both in the sample or both not. Files are sampled on their own, in
+//!    any order or thread, and indexed in the order of their ids. Blocks of
+//!    equal hash and length in files that may be paired form a bucket. At most [`PER_FILE_CAP`] blocks of a file and
 //!    [`BUCKET_CAP`] in all are kept per bucket. Each is linked to the
 //!    bucket's first block and to the one before it. A link nominates a
 //!    *diagonal*: two files at one offset from each other.
-//! 2. **Walk** (`walk`). Each diagonal is compared block by block in both
-//!    directions from its links. A walk goes on across blocks that differ
+//! 2. **Walk** ([`Matcher::find`]). Each diagonal is compared block by block in
+//!    both directions from its links. A walk goes on across blocks that differ
 //!    (rewritten, or holes) until more of them in a row than fill
 //!    [`MAX_GAP`], and than the diagonal has equal blocks so far. The equal
 //!    ranges are kept, however short, if they add up to `min_size`.
@@ -45,6 +46,7 @@ mod index;
 mod policy;
 mod walk;
 
+pub use index::{Matcher, Sample, Sampler};
 pub use policy::{BYTES_PER_ENTRY, SamplingPolicy};
 
 use crate::csum::Checksum;
@@ -102,17 +104,22 @@ pub enum ReadError<E> {
     Fatal(E),
 }
 
-/// Streams and lookups describe one stable sequence per file, in one native
-/// checksum domain. Report a File error when that file cannot supply it.
+/// Blocks per window: hashes are looked up a window at a time.
+pub const WINDOW: u64 = 256;
+
+/// Looks up the hashes that the files were sampled from: one stable sequence
+/// per file, in one native checksum domain. Report a File error when that file
+/// cannot supply it.
 pub trait BlockSource {
     type Error;
-    fn visit(
+    /// Puts the hashes of the file's blocks from `window * WINDOW`, below EOF,
+    /// into `into` (which is empty): [`WINDOW`] of them, or up to EOF.
+    fn window(
         &mut self,
-        file: FileInfo,
-        each: &mut dyn FnMut(HashSpan),
+        file: FileId,
+        window: u64,
+        into: &mut Vec<BlockHash>,
     ) -> Result<(), ReadError<Self::Error>>;
-    /// Block index, always below EOF. A bounded GET_CSUMS/read cache can serve it.
-    fn block(&mut self, file: FileId, index: u64) -> Result<BlockHash, ReadError<Self::Error>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,40 +149,9 @@ impl Candidate {
     pub fn len_bytes(&self) -> u64 {
         self.len
     }
-
-    /// The same class without the members `keep` rejects; `None` if fewer
-    /// than two remain.
-    pub fn retain(&self, mut keep: impl FnMut(FilePos) -> bool) -> Option<Candidate> {
-        let members: Vec<FilePos> = self.members().filter(|&m| keep(m)).collect();
-        (members.len() >= 2).then_some(Candidate {
-            members,
-            len: self.len,
-        })
-    }
-
-    /// The class over bytes `[start, start + len)` of every member's range.
-    /// The shape stays one the planner accepts (`EqualRun`): `start` must be
-    /// a multiple of `block_size`, and `len` too unless the slice ends where
-    /// the class does. `None` if the slice is empty, out of range or
-    /// misaligned.
-    pub fn slice(&self, start: u64, len: u64, block_size: u64) -> Option<Candidate> {
-        let end = start.checked_add(len)?;
-        let aligned = |n: u64| block_size.is_power_of_two() && n.is_multiple_of(block_size);
-        if len == 0 || end > self.len || !aligned(start) || !(aligned(len) || end == self.len) {
-            return None;
-        }
-        let shift = |p: &FilePos| FilePos {
-            offset: p.offset + start,
-            ..*p
-        };
-        Some(Candidate {
-            members: self.members.iter().map(shift).collect(),
-            len,
-        })
-    }
 }
 
-/// What a [`find`] did, and what its bounds made it leave out.
+/// What [`Matcher::find`] did, and what its bounds made it leave out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
     pub written_blocks: u64,
@@ -190,7 +166,8 @@ pub struct Coverage {
     /// Diagonals not walked, or not to their end, because their file's
     /// allowance was spent.
     pub diagonals_cut_short: u64,
-    /// Diagonals or classes that didn't fit in memory, or not whole.
+    /// Diagonals or classes that didn't fit in memory, or not whole; at least
+    /// this many, as classes are no longer looked for once none fits.
     pub matches_dropped: u64,
     pub classes: u64,
 }
@@ -229,41 +206,6 @@ impl<E> From<InvalidInput> for Error<E> {
     fn from(value: InvalidInput) -> Self {
         Self::Input(value)
     }
-}
-
-/// Candidates come in a deterministic order, after all lookups; none do on
-/// an error.
-pub fn find<S: BlockSource>(
-    files: &[FileInfo],
-    options: Options,
-    source: &mut S,
-    mut emit: impl FnMut(Candidate),
-) -> Result<Coverage, Error<S::Error>> {
-    if !options.block_size.is_power_of_two() || options.min_size == 0 {
-        return Err(InvalidInput("block_size must be a power of two and min_size nonzero").into());
-    }
-    let mut files = files.to_vec();
-    files.sort_unstable_by_key(|file| file.id);
-    if files.windows(2).any(|p| p[0].id == p[1].id) {
-        return Err(InvalidInput("duplicate file id").into());
-    }
-    if files.iter().any(|f| i64::try_from(f.size).is_err()) {
-        return Err(InvalidInput("file too large").into());
-    }
-    let mut coverage = Coverage::default();
-    let index = index::build(&files, options, source, &mut coverage)?;
-    let matches = walk::walk_all(&files, index, options, source, &mut coverage)?;
-    let mut room = options.max_entries;
-    classes::emit(&files, matches, options.block_size, |candidate| {
-        if candidate.members.len() > room {
-            coverage.matches_dropped += 1;
-            return;
-        }
-        room -= candidate.members.len();
-        coverage.classes += 1;
-        emit(candidate);
-    });
-    Ok(coverage)
 }
 
 #[cfg(test)]

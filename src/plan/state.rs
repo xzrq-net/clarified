@@ -1,6 +1,7 @@
 //! The planner's working state, in block units, and the remap simulation
 //! used between rounds.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use super::edges::EdgeIndex;
@@ -102,8 +103,9 @@ pub(super) struct State {
     pub dropped: Vec<bool>,
     /// Per file.
     pub edges: Vec<EdgeIndex>,
-    /// [`Plan::sparse_runs`](super::Plan::sparse_runs), for this state.
-    pub sparse_runs: usize,
+    /// [`Plan::sparse_runs`](super::Plan::sparse_runs) for this state, by the
+    /// index of the run in the model.
+    pub sparse_runs: BTreeMap<usize, usize>,
 }
 
 impl State {

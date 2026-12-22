@@ -65,25 +65,82 @@ struct Edge {
 /// The largest matches decide how files line up. Those consistent with that
 /// are closed into classes; the rest (a file matching itself, or another
 /// file at a second offset) are classes of two.
+///
+/// Classes may have `room` members in all; returns how many didn't fit, up to
+/// where none can.
 pub(super) fn emit(
     files: &[FileInfo],
-    mut matches: Vec<Match>,
+    matches: Vec<Match>,
     block_size: u64,
-    mut emit: impl FnMut(Candidate),
-) {
+    room: usize,
+    emit: impl FnMut(Candidate),
+) -> u64 {
+    let mut out = Emitter {
+        files,
+        block_size,
+        room,
+        dropped: 0,
+        emit,
+    };
+    // Every class takes room, or ends this.
+    let _ = close(files, matches, &mut out);
+    out.dropped
+}
+
+/// Hands out classes while they fit.
+struct Emitter<'a, F> {
+    files: &'a [FileInfo],
+    block_size: u64,
+    room: usize,
+    dropped: u64,
+    emit: F,
+}
+
+/// No further class can fit.
+struct Full;
+
+impl<F: FnMut(Candidate)> Emitter<'_, F> {
+    /// The class of `blocks` blocks from each (file, block) of `members`.
+    fn class(
+        &mut self,
+        members: impl ExactSizeIterator<Item = (usize, u64)>,
+        blocks: u64,
+    ) -> Result<(), Full> {
+        let Some(room) = self.room.checked_sub(members.len()) else {
+            self.dropped += 1;
+            return if self.room < 2 { Err(Full) } else { Ok(()) };
+        };
+        self.room = room;
+        let mut len = blocks * self.block_size;
+        let members = members
+            .map(|(f, block)| {
+                let offset = block * self.block_size;
+                len = len.min(self.files[f].size - offset);
+                FilePos {
+                    file: self.files[f].id,
+                    offset,
+                }
+            })
+            .collect();
+        (self.emit)(Candidate { members, len });
+        Ok(())
+    }
+}
+
+fn close(
+    files: &[FileInfo],
+    mut matches: Vec<Match>,
+    out: &mut Emitter<'_, impl FnMut(Candidate)>,
+) -> Result<(), Full> {
+    let block_size = out.block_size;
     matches.sort_by_key(|m| (Reverse(m.equal), m.a, m.b, m.delta));
     let mut origins = Origins::new(files.len());
     let (aligned, separate): (Vec<Match>, Vec<Match>) = (matches.into_iter())
         .partition(|m| m.a != m.b && origins.join(m.a, m.b, -i128::from(m.delta)));
-    for m in &separate {
+    for m in separate {
         for s in &m.segments {
             let (at_a, at_b) = (s.start, s.start.wrapping_add_signed(m.delta));
-            emit(candidate(
-                files,
-                block_size,
-                [(m.a, at_a), (m.b, at_b)],
-                s.end - s.start,
-            ));
+            out.class([(m.a, at_a), (m.b, at_b)].into_iter(), s.end - s.start)?;
         }
     }
     // Blocks and partial blocks at EOF apart: only the latter's ranges may
@@ -117,41 +174,31 @@ pub(super) fn emit(
             }
         }
     }
-    let at = |file: usize, at: i128| (file, (at - origins.find(file).1) as u64);
+    let mut groups = Groups::new(files.len());
     for edges in full.into_values().chain(tails.into_values()) {
-        sweep(&edges, |members, start, end| {
-            let members = members.iter().map(|&f| at(f, start));
-            emit(candidate(files, block_size, members, (end - start) as u64));
-        });
+        sweep(&edges, &mut groups, |members, start, end| {
+            let at = |&(_, f): &(usize, usize)| (f, (start - origins.find(f).1) as u64);
+            out.class(members.iter().map(at), (end - start) as u64)
+        })?;
     }
-}
-
-/// The class of `blocks` blocks from each (file, block) of `members`.
-fn candidate(
-    files: &[FileInfo],
-    block_size: u64,
-    members: impl IntoIterator<Item = (usize, u64)>,
-    blocks: u64,
-) -> Candidate {
-    let mut len = blocks * block_size;
-    let members = (members.into_iter())
-        .map(|(f, block)| {
-            let offset = block * block_size;
-            len = len.min(files[f].size - offset);
-            FilePos {
-                file: files[f].id,
-                offset,
-            }
-        })
-        .collect();
-    Candidate { members, len }
+    Ok(())
 }
 
 /// Between each two consecutive ends of `edges`, the groups of files that
-/// the edges there connect. Ends are whole blocks, so the edges visited in all
-/// are at most the blocks the walk found equal: [`STEPS_PER_BLOCK`] bounds this
-/// too.
-fn sweep(edges: &[Edge], mut emit: impl FnMut(&[usize], i128, i128)) {
+/// the edges there connect, as [`Groups`] has them. Ends are whole blocks, so
+/// the edges visited in all are at most the blocks the walk found equal:
+/// [`STEPS_PER_BLOCK`] bounds this too.
+///
+/// Neighbouring ranges can have the same groups, when an edge that ends or
+/// starts between them connects files that others connect anyway. They stay
+/// apart: the planner groups the members of a run by where their extents are
+/// cut, up to a limit of different ways, so what it finds in one long run isn't
+/// always what it finds in its parts.
+fn sweep(
+    edges: &[Edge],
+    groups: &mut Groups,
+    mut emit: impl FnMut(&[(usize, usize)], i128, i128) -> Result<(), Full>,
+) -> Result<(), Full> {
     let mut events: Vec<(i128, bool, usize)> = (edges.iter().enumerate())
         .flat_map(|(i, e)| [(e.start, true, i), (e.end, false, i)])
         .collect();
@@ -167,24 +214,61 @@ fn sweep(edges: &[Edge], mut emit: impl FnMut(&[usize], i128, i128)) {
             }
         }
         if let Some(next) = events.peek() {
-            for members in connected(active.iter().map(|&i| &edges[i])) {
-                emit(&members, here[0].0, next[0].0);
+            let connected = groups.connected(active.iter().map(|&i| (edges[i].a, edges[i].b)));
+            for members in connected {
+                emit(members, here[0].0, next[0].0)?;
             }
         }
     }
+    Ok(())
 }
 
-fn connected<'a>(edges: impl Iterator<Item = &'a Edge> + Clone) -> Vec<Vec<usize>> {
-    let files: BTreeSet<usize> = edges.clone().flat_map(|e| [e.a, e.b]).collect();
-    let files: Vec<usize> = files.into_iter().collect();
-    let position = |f| files.binary_search(&f).expect("an edge's file");
-    let mut joined = Origins::new(files.len());
-    for e in edges {
-        joined.join(position(e.a), position(e.b), 0);
+/// Finds connected files, over and over: kept, so as not to allocate for each
+/// range of a sweep.
+struct Groups {
+    /// Each file's own index, but while files are being connected, that of a
+    /// lower or equal file of its group.
+    parent: Vec<usize>,
+    /// (lowest file of its group, file), sorted.
+    members: Vec<(usize, usize)>,
+}
+
+impl Groups {
+    fn new(files: usize) -> Groups {
+        Groups {
+            parent: (0..files).collect(),
+            members: Vec::new(),
+        }
     }
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, &f) in files.iter().enumerate() {
-        groups.entry(joined.find(i).0).or_default().push(f);
+
+    /// The groups that `pairs` connect, by their lowest files.
+    fn connected(
+        &mut self,
+        pairs: impl Iterator<Item = (usize, usize)>,
+    ) -> impl Iterator<Item = &[(usize, usize)]> {
+        self.members.clear();
+        for (a, b) in pairs {
+            self.members.extend([(0, a), (0, b)]);
+            let (a, b) = (self.lowest(a), self.lowest(b));
+            self.parent[a.max(b)] = a.min(b);
+        }
+        for i in 0..self.members.len() {
+            self.members[i].0 = self.lowest(self.members[i].1);
+        }
+        for &(_, file) in &self.members {
+            self.parent[file] = file;
+        }
+        self.members.sort_unstable();
+        self.members.dedup();
+        self.members.chunk_by(|x, y| x.0 == y.0)
     }
-    groups.into_values().collect()
+
+    /// The lowest file connected to `x` so far; halves the way there.
+    fn lowest(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
 }

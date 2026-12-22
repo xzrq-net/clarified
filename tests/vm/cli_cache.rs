@@ -8,15 +8,17 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use clarified::cache::{LoadStatus, MAX_AGE};
+use clarified::cache::{Data, LoadStatus, MAX_AGE};
 use clarified::sys;
 use serde_json::Value;
 
 use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, USER, random_bytes};
+use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, random_bytes};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
+/// The most data btrfs compresses into one extent.
+const COMPRESSED: usize = 128 << 10;
 
 /// A root run with `args` and the filesystem's root as PATH; exits `code`.
 fn json(fs: &Btrfs, args: &[&str], code: i32) -> Stream {
@@ -45,10 +47,30 @@ fn ino(fs: &Btrfs, rel: &str) -> u64 {
     fs::metadata(fs.path(rel)).unwrap().ino()
 }
 
-/// The cache entry of `rel` (of the top-level subvolume), if any.
-fn entry(cache: &Cache, fs: &Btrfs, rel: &str) -> Option<usize> {
+/// A filesystem whose files are compressed, if their data can be. Compressed
+/// data has to be read to be hashed, which is what the cache is for.
+fn compressed() -> Btrfs {
+    Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    })
+}
+
+/// Different for every seed, and a quarter of `len` compressed.
+fn compressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut data = random_bytes(seed, len);
+    data.iter_mut().for_each(|byte| *byte &= 3);
+    data
+}
+
+/// What the cache has on `rel` (of the top-level subvolume): the indexes of its
+/// fingerprint and of its block hashes, if any.
+fn entry(data: &Data, fs: &Btrfs, rel: &str) -> (Option<usize>, Option<usize>) {
     let ino = ino(fs, rel);
-    (cache.data.fingerprints.iter()).position(|f| f.value.identity.ino == ino)
+    (
+        (data.fingerprints.iter()).position(|f| f.value.identity.ino == ino),
+        (data.hashes.iter()).position(|h| h.value.identity.ino == ino),
+    )
 }
 
 /// Rewrites one byte of `rel` with its own value: content unchanged, new
@@ -64,39 +86,52 @@ fn touch(fs: &Btrfs, rel: &str) {
     file.write_all_at(&byte, 0).unwrap();
 }
 
-/// Report-only twice, then apply, then once more: the second run takes the
-/// fingerprints from the cache and plans the same; after apply, a run plans
-/// nothing.
+/// Report-only twice, then apply, then once more: the second run takes what
+/// the first one read from the cache and plans the same; after apply, a run
+/// plans nothing.
 #[test]
 fn a_second_run_uses_the_cache_and_converges_after_apply() {
-    let fs = Btrfs::new();
-    let data = random_bytes(200, 8 * MIB);
+    second_run(&[]);
+}
+
+/// The same with fingerprints instead of block hashes.
+#[test]
+fn a_second_run_of_whole_files_uses_the_cache_and_converges_after_apply() {
+    second_run(&["--whole-files"]);
+}
+
+fn second_run(args: &[&str]) {
+    let fs = compressed();
+    let data = compressible(200, 8 * MIB);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
+    let json = |apply: &[&str]| json(&fs, &[args, apply].concat(), 0);
 
-    let first = json(&fs, &[], 0);
+    let first = json(&[]);
     assert_eq!(first.started()["cache"]["status"], "ready");
     assert_eq!(first.started()["cache"]["entries"], 0);
     let location = first.started()["cache"]["location"]["path"].clone();
-    assert_eq!(reads(&first), (0, 0), "stored checksums only");
-    assert_eq!(first.candidates().len(), 1);
+    assert_eq!(reads(&first), (2 * data.len() as u64, 0));
+    assert_eq!(first.candidates().len(), data.len() / COMPRESSED);
     let saved = &first.finished()["cache"];
     assert_eq!(saved["status"], "saved", "{saved}");
     assert_eq!(saved["entries"], 2);
 
-    let second = json(&fs, &[], 0);
+    let second = json(&[]);
     assert_eq!(second.started()["cache"]["entries"], 2);
     assert_eq!(second.started()["cache"]["location"]["path"], location);
     assert_eq!(reads(&second), (0, 2));
     assert_eq!(second.pairs(), first.pairs());
 
-    let applied = json(&fs, &["--apply"], 0);
+    let applied = json(&["--apply"]);
     assert_eq!(reads(&applied), (0, 2));
-    assert_eq!(applied.operations()[0]["actions"][0]["outcome"], "ok");
+    for operation in applied.operations() {
+        assert_eq!(operation["actions"][0]["outcome"], "ok");
+    }
     assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
 
-    let after = json(&fs, &["--apply"], 0);
+    let after = json(&["--apply"]);
     assert!(after.candidates().is_empty());
     assert_eq!(reads(&after).0, 0);
     let unretired = after.of_type("unretired");
@@ -107,26 +142,47 @@ fn a_second_run_uses_the_cache_and_converges_after_apply() {
     assert_eq!(fs::read(fs.path("b")).unwrap(), data);
 }
 
+/// What stored checksums tell is as cheap to get again: the cache has none of
+/// it, and saves nothing for it.
+#[test]
+fn files_with_stored_checksums_need_no_cache() {
+    let fs = Btrfs::new();
+    let data = random_bytes(213, MIB);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    fs.sync();
+    for args in [&[][..], &["--whole-files"]] {
+        let stream = json(&fs, args, 0);
+        assert_eq!(reads(&stream), (0, 0));
+        assert_eq!(stream.candidates().len(), 1);
+        assert_eq!(
+            stream.finished()["cache"],
+            serde_json::json!({"status": "unchanged", "entries": 0})
+        );
+    }
+}
+
 /// Copies pinned by a read-only snapshot can't be retired. A second run
-/// reuses the three files' cached fingerprints, and the snapshot's copies
-/// (laid out exactly like them) derive theirs from those, with no cache
-/// records of their own.
+/// reuses what the first one read of the three files; the snapshot's copies
+/// (laid out exactly like them) are never read, and have no cache records of
+/// their own.
 #[test]
 fn snapshot_copies_need_no_cache_records() {
-    let fs = Btrfs::new();
+    let fs = compressed();
     fs.subvolume("vol");
-    let data = random_bytes(201, 64 * MIB);
+    let data = compressible(201, 8 * MIB);
     for name in ["vol/one", "vol/two", "vol/three"] {
         fs.write(name, &data);
     }
     fs.snapshot("vol", "snap", true);
     fs.sync();
-    for (run, hits) in [(1, 0), (2, 3)] {
+    for (run, expected) in [(1, (3 * data.len() as u64, 0)), (2, (0, 3))] {
         let stream = json(&fs, &[], 0);
-        assert_eq!(reads(&stream), (0, hits), "run {run}");
+        assert_eq!(reads(&stream), expected, "run {run}");
+        assert_eq!(stream.finished()["cache"]["entries"], 3);
         assert!(stream.candidates().is_empty());
         let unretired = stream.of_type("unretired");
-        assert_eq!(unretired.len(), 3, "{unretired:?}");
+        assert_eq!(unretired.len(), 3 * data.len() / COMPRESSED);
         for u in unretired {
             assert_eq!(u["reason"], "source_only");
             assert_eq!(u["equality"], "csum");
@@ -137,8 +193,8 @@ fn snapshot_copies_need_no_cache_records() {
 /// `--no-cache` neither reads nor writes the cache.
 #[test]
 fn no_cache_leaves_the_cache_alone() {
-    let fs = Btrfs::new();
-    let data = random_bytes(202, 64 * BLOCK_USIZE);
+    let fs = compressed();
+    let data = compressible(202, 64 * BLOCK_USIZE);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
@@ -154,7 +210,7 @@ fn no_cache_leaves_the_cache_alone() {
     let disabled = json(&fs, &["--no-cache"], 0);
     assert_eq!(disabled.started()["cache"]["status"], "disabled");
     assert_eq!(disabled.finished()["cache"]["status"], "unused");
-    assert_eq!(reads(&disabled).1, 0);
+    assert_eq!(reads(&disabled), (2 * data.len() as u64, 0));
     assert_eq!(disabled.pairs(), first.pairs());
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
@@ -167,55 +223,65 @@ fn no_cache_leaves_the_cache_alone() {
     );
 }
 
-/// A wrong cached fingerprint pairs two different files; the kernel's compare refuses, nothing changes, the
-/// wrong hints are dropped, and the next run, fingerprinting afresh, plans
-/// nothing.
+/// A wrong cached fingerprint, or wrong block hashes, pair two different
+/// files; the kernel's compare refuses, nothing changes, the wrong hints are
+/// dropped, and the next run, reading afresh, plans nothing.
 #[test]
-fn a_poisoned_fingerprint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
-    let fs = Btrfs::new();
-    let x = random_bytes(203, 256 * BLOCK_USIZE);
-    let y = random_bytes(204, 256 * BLOCK_USIZE);
-    fs.write("x", &x);
-    fs.write("y", &y);
-    fs.sync();
-    let first = json(&fs, &[], 0);
-    assert!(first.candidates().is_empty());
+fn a_poisoned_hint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
+    for args in [&["--whole-files"][..], &[]] {
+        let fs = compressed();
+        let x = compressible(203, 256 * BLOCK_USIZE);
+        let y = compressible(204, 256 * BLOCK_USIZE);
+        fs.write("x", &x);
+        fs.write("y", &y);
+        fs.sync();
+        let first = json(&fs, args, 0);
+        assert!(first.candidates().is_empty());
 
-    let mut poisoned = cache(&fs);
-    let (ix, iy) = (entry(&poisoned, &fs, "x"), entry(&poisoned, &fs, "y"));
-    let digest = poisoned.data.fingerprints[ix.unwrap()]
-        .value
-        .fingerprint
-        .digest;
-    poisoned.data.fingerprints[iy.unwrap()]
-        .value
-        .fingerprint
-        .digest = digest;
-    let _ = poisoned.save().unwrap();
-    drop(poisoned);
-    let layouts = (physical(&fs, "x"), physical(&fs, "y"));
+        let mut poisoned = cache(&fs);
+        let data = &mut poisoned.data;
+        match (entry(data, &fs, "x"), entry(data, &fs, "y")) {
+            ((Some(x), None), (Some(y), None)) if !args.is_empty() => {
+                let digest = data.fingerprints[x].value.fingerprint.digest;
+                data.fingerprints[y].value.fingerprint.digest = digest;
+            }
+            ((None, Some(x)), (None, Some(y))) if args.is_empty() => {
+                data.hashes[y].value.hashes = data.hashes[x].value.hashes.clone();
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = poisoned.save().unwrap();
+        drop(poisoned);
+        let layouts = (physical(&fs, "x"), physical(&fs, "y"));
 
-    let refused = json(&fs, &["--apply"], 3);
-    assert_eq!(refused.candidates().len(), 1);
-    let action = &refused.operations()[0]["actions"][0];
-    assert_eq!(action["outcome"], "different", "{action}");
-    assert_eq!(fs::read(fs.path("x")).unwrap(), x);
-    assert_eq!(fs::read(fs.path("y")).unwrap(), y);
-    assert_eq!((physical(&fs, "x"), physical(&fs, "y")), layouts);
-    let corrected = cache(&fs);
-    assert_eq!(entry(&corrected, &fs, "x"), None);
-    assert_eq!(entry(&corrected, &fs, "y"), None);
-    assert_eq!(corrected.data.rejections.len(), 1);
-    drop(corrected);
+        let apply = [args, &["--apply"]].concat();
+        let refused = json(&fs, &apply, 3);
+        assert_eq!(refused.candidates().len(), x.len() / COMPRESSED);
+        for operation in refused.operations() {
+            let action = &operation["actions"][0];
+            assert_eq!(action["outcome"], "different", "{action}");
+        }
+        assert_eq!(fs::read(fs.path("x")).unwrap(), x);
+        assert_eq!(fs::read(fs.path("y")).unwrap(), y);
+        assert_eq!((physical(&fs, "x"), physical(&fs, "y")), layouts);
+        let corrected = cache(&fs);
+        assert_eq!(entry(&corrected.data, &fs, "x"), (None, None));
+        assert_eq!(entry(&corrected.data, &fs, "y"), (None, None));
+        assert!(!corrected.data.rejections.is_empty());
+        drop(corrected);
 
-    let again = json(&fs, &["--apply"], 0);
-    assert!(again.candidates().is_empty());
-    let honest = cache(&fs);
-    let digest = |rel| {
-        let i = entry(&honest, &fs, rel).unwrap();
-        honest.data.fingerprints[i].value.fingerprint.digest
-    };
-    assert_ne!(digest("x"), digest("y"));
+        let again = json(&fs, &apply, 0);
+        assert!(again.candidates().is_empty());
+        let honest = cache(&fs);
+        let honest = &honest.data;
+        let digest = |i: usize| honest.fingerprints[i].value.fingerprint.digest;
+        let hashes = |i: usize| &honest.hashes[i].value.hashes;
+        match (entry(honest, &fs, "x"), entry(honest, &fs, "y")) {
+            ((Some(x), None), (Some(y), None)) => assert_ne!(digest(x), digest(y)),
+            ((None, Some(x)), (None, Some(y))) => assert_ne!(hashes(x), hashes(y)),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// `data` with every block replaced by another of the same crc32c.
@@ -301,8 +367,8 @@ fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
 /// Moves everything in the cache of `fs` into the past.
 fn age(fs: &Btrfs, seconds: u64) {
     let mut cache = cache(fs);
-    for f in &mut cache.data.fingerprints {
-        f.last_seen -= seconds;
+    for h in &mut cache.data.hashes {
+        h.last_seen -= seconds;
     }
     let _ = cache.save().unwrap();
 }
@@ -311,8 +377,8 @@ fn age(fs: &Btrfs, seconds: u64) {
 /// are past half their life; then it renews them.
 #[test]
 fn the_cache_is_saved_only_with_something_new() {
-    let fs = Btrfs::new();
-    let data = random_bytes(207, 256 * BLOCK_USIZE);
+    let fs = compressed();
+    let data = compressible(207, 256 * BLOCK_USIZE);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
@@ -340,8 +406,8 @@ fn the_cache_is_saved_only_with_something_new() {
 
     // Not seen for 30 days.
     let mut old = cache(&fs);
-    for f in &mut old.data.fingerprints {
-        f.last_seen -= MAX_AGE;
+    for h in &mut old.data.hashes {
+        h.last_seen -= MAX_AGE;
     }
     assert_eq!(old.save().unwrap().expired, 2);
 }
@@ -350,9 +416,9 @@ fn the_cache_is_saved_only_with_something_new() {
 /// in it, and what a killed run left next to it doesn't matter.
 #[test]
 fn an_unusable_cache_is_started_over() {
-    let fs = Btrfs::new();
-    fs.write("a", &random_bytes(208, 64 * BLOCK_USIZE));
-    fs.write("b", &random_bytes(209, 64 * BLOCK_USIZE));
+    let fs = compressed();
+    fs.write("a", &compressible(208, 64 * BLOCK_USIZE));
+    fs.write("b", &compressible(209, 64 * BLOCK_USIZE));
     fs.sync();
     let path = cache_after_a_run(&fs);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
@@ -384,6 +450,21 @@ fn an_unusable_cache_is_started_over() {
         assert!(!temp.exists());
         assert_eq!(fs::read(&link).unwrap(), &good[..100]);
     }
+
+    // Also when a run learns nothing new (uncompressed data): the dead file is
+    // replaced so later runs don't keep reading and warning about it.
+    let plain = Btrfs::new();
+    plain.write("a", &random_bytes(211, 8 * BLOCK_USIZE));
+    plain.sync();
+    let plain_path = cache_after_a_run(&plain);
+    fs::write(&plain_path, &older).unwrap();
+    let first = json(&plain, &[], 0);
+    assert_eq!(first.started()["warnings"][0]["reason"], "cache_version");
+    assert_eq!(first.finished()["cache"]["status"], "saved");
+    assert_eq!(first.finished()["cache"]["entries"], 0);
+    let second = json(&plain, &[], 0);
+    assert_eq!(second.started()["warnings"], serde_json::json!([]));
+    assert_eq!(second.finished()["cache"]["status"], "unchanged");
 }
 
 /// The cache file of `fs`, after a run that made it.
@@ -396,9 +477,9 @@ fn cache_after_a_run(fs: &Btrfs) -> PathBuf {
 /// While one run holds the cache, another goes without.
 #[test]
 fn a_cache_in_use_is_done_without() {
-    let fs = Btrfs::new();
-    fs.write("a", &random_bytes(210, 64 * BLOCK_USIZE));
-    fs.write("b", &random_bytes(212, 64 * BLOCK_USIZE));
+    let fs = compressed();
+    fs.write("a", &compressible(210, 64 * BLOCK_USIZE));
+    fs.write("b", &compressible(212, 64 * BLOCK_USIZE));
     fs.sync();
     cache_after_a_run(&fs);
     let held = cache(&fs);
@@ -510,11 +591,11 @@ fn unprivileged_copies_held_by_a_snapshot_are_reported_as_not_compared() {
 /// so; the apply before it stands and is reported.
 #[test]
 fn a_file_size_limit_only_costs_the_cache() {
-    let fs = Btrfs::new();
+    let fs = compressed();
     let limit = 2 * BLOCK_USIZE;
     // Enough fingerprints to outgrow the limit.
     for i in 0..60 {
-        let data = random_bytes(1200 + i, limit);
+        let data = compressible(1200 + i, limit);
         fs.write(&format!("a{i}"), &data);
         fs.write(&format!("b{i}"), &data);
     }

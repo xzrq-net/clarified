@@ -1,7 +1,7 @@
-//! What earlier runs learned about a filesystem's files, kept to save reading
-//! them again (docs/design.md "Cache"). Hints only, never evidence for
-//! correctness or authorization, so a file that can't be used is just started
-//! over.
+//! What earlier runs learned about a filesystem's files by reading their data,
+//! kept to save doing so again (docs/design.md "Cache"). Hints only, never
+//! evidence for correctness or authorization, so a file that can't be used is
+//! just started over.
 //!
 //! [`Cache::open`] locks and loads one filesystem's cache, [`Cache::hints`]
 //! gives a scan its hints, [`Data::record`] folds a run's findings back in
@@ -22,18 +22,19 @@ pub use storage::Cache;
 
 /// The largest file written or read (1 GiB).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
-/// Entries whose file no run has seen for this many seconds expire.
+/// Entries whose file no run has seen unchanged for this many seconds expire.
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
+    /// Digests of files whose data had to be read for it, unless their block
+    /// hashes are here.
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
-    /// Block hashes partial matching could only get by reading.
     pub hashes: Vec<Seen<FileHashes>>,
 }
 
-/// Records a save dropped: too old, or (the oldest) to fit the size limit.
+/// Records a save dropped: too old, or to fit the size limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "report what was dropped"]
 pub struct SaveReport {

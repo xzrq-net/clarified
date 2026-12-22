@@ -31,12 +31,11 @@ pub(super) struct Built {
 }
 
 /// What a model needs of one of its files.
-#[derive(Clone, Copy)]
-pub(super) struct ModelFile<'a> {
+pub(super) struct ModelFile {
     pub role: Role,
     pub compat: Compat,
     pub marker: ContentMarker,
-    pub layout: &'a Layout,
+    pub layout: Layout,
 }
 
 /// `len` bytes of equal content at each member's `(file, offset)`: a
@@ -48,35 +47,25 @@ pub(super) struct Run {
     pub len: u64,
 }
 
-/// The model of `runs`, whose members' files are among `files` (the
-/// model files are exactly those), with the `rejections` whose files
-/// are both modelled under the content markers they were recorded with.
-/// Root mode takes the census of every allocation that a run touches
-/// and that could be retired; unprivileged mode models each file's data
-/// as one allocation (see [`crate::plan`], "Unprivileged mode").
+/// The model of `runs`, over `files`: their members exactly, by id. With the
+/// `rejections` whose files are both modelled under the content markers they
+/// were recorded with. Root mode takes the census of every allocation that a
+/// run touches and that could be retired; unprivileged mode models each
+/// file's data as one allocation (see [`crate::plan`], "Unprivileged mode").
 pub(super) fn build(
     inventory: &Inventory,
     block: u64,
-    files: &BTreeMap<walk::FileId, ModelFile<'_>>,
+    files: &[(walk::FileId, ModelFile)],
     runs: &[Run],
     rejections: &[Rejection],
 ) -> Built {
-    // Model files in walk order, so planner tie-breaks follow it.
-    let members: BTreeSet<walk::FileId> = (runs.iter())
-        .flat_map(|r| r.members.iter().map(|m| m.0))
-        .collect();
-    let members: Vec<(walk::FileId, ModelFile<'_>)> = (members.into_iter())
-        .map(|id| (id, *files.get(&id).expect("run members are model files")))
-        .collect();
-    let index: HashMap<walk::FileId, plan::FileId> = (members.iter())
-        .enumerate()
-        .map(|(i, m)| (m.0, plan::FileId(i)))
-        .collect();
+    // Model files are in walk order, so planner tie-breaks follow it.
+    debug_assert!(files.is_sorted_by(|a, b| a.0 < b.0));
     let equal = (runs.iter())
         .map(|run| {
             let mut members: Vec<FilePos> = (run.members.iter())
                 .map(|&(id, offset)| FilePos {
-                    file: index[&id],
+                    file: model_id(files, id).expect("run members are model files"),
                     offset,
                 })
                 .collect();
@@ -90,37 +79,42 @@ pub(super) fn build(
     let mut built = Built {
         model: Model {
             block_size: block,
-            files: Vec::with_capacity(members.len()),
+            files: Vec::with_capacity(files.len()),
             allocations: Vec::new(),
             equal,
-            rejected: pairings(inventory, &members, rejections),
+            rejected: pairings(inventory, files, rejections),
         },
-        files: members.iter().map(|m| m.0).collect(),
+        files: files.iter().map(|f| f.0).collect(),
         allocations: Vec::new(),
-        markers: members.iter().map(|m| m.1.marker).collect(),
+        markers: files.iter().map(|f| f.1.marker).collect(),
         census_not_taken: 0,
         census_gaps: Vec::new(),
     };
     if inventory.scope().mode().is_root() {
-        let touched = touched(&members, &index, runs);
-        add_extent_items(&mut built, inventory, &members, &index, &touched);
+        let touched = touched(files, &built.model.equal);
+        add_extent_items(&mut built, inventory, files, &touched);
     } else {
-        add_file_data(&mut built, &members, block);
+        add_file_data(&mut built, files, block);
     }
     built
+}
+
+/// The model file that inventory file `id` is, if any.
+fn model_id(files: &[(walk::FileId, ModelFile)], id: walk::FileId) -> Option<plan::FileId> {
+    (files.binary_search_by_key(&id, |f| f.0).ok()).map(plan::FileId)
 }
 
 /// The rejections between model files whose markers are still those
 /// the kernel compared under.
 fn pairings(
     inventory: &Inventory,
-    members: &[(walk::FileId, ModelFile<'_>)],
+    files: &[(walk::FileId, ModelFile)],
     rejections: &[Rejection],
 ) -> Vec<Pairing> {
-    let by_identity: HashMap<Identity, (plan::FileId, ContentMarker)> = (members.iter())
+    let by_identity: HashMap<Identity, (plan::FileId, ContentMarker)> = (files.iter())
         .enumerate()
-        .map(|(i, &(id, file))| {
-            let identity = inventory.file(id).identity;
+        .map(|(i, (id, file))| {
+            let identity = inventory.file(*id).identity;
             (identity, (plan::FileId(i), file.marker))
         })
         .collect();
@@ -147,28 +141,23 @@ fn pairings(
 fn add_extent_items(
     built: &mut Built,
     inventory: &Inventory,
-    members: &[(walk::FileId, ModelFile<'_>)],
-    index: &HashMap<walk::FileId, plan::FileId>,
+    files: &[(walk::FileId, ModelFile)],
     touched: &BTreeSet<AllocKey>,
 ) {
-    // Every extent by (file, file offset): which allocation it references,
-    // from where, and how much.
-    let mut by_offset: ByOffset = HashMap::new();
     // Per allocation, the model files' extents referencing it.
     let mut refs: BTreeMap<AllocKey, Vec<(plan::FileId, &layout::Extent)>> = BTreeMap::new();
-    for (i, (_, file)) in members.iter().enumerate() {
+    for (i, (_, file)) in files.iter().enumerate() {
         for e in &file.layout.extents {
-            let (alloc, alloc_offset) = item(e);
-            let file = plan::FileId(i);
-            by_offset.insert((file, e.offset), (alloc, alloc_offset, e.len));
-            refs.entry(alloc).or_default().push((file, e));
+            refs.entry(item(e).0)
+                .or_default()
+                .push((plan::FileId(i), e));
         }
     }
     let ids: HashMap<AllocKey, AllocId> = (refs.keys())
         .enumerate()
         .map(|(i, &key)| (key, AllocId(i)))
         .collect();
-    for (_, file) in members {
+    for (_, file) in files {
         let extents = (file.layout.extents.iter())
             .map(|e| {
                 let (alloc, alloc_offset) = item(e);
@@ -191,9 +180,9 @@ fn add_extent_items(
         // worth taking. (One no run touches has no equal copy to explain
         // either, so the plan never mentions it.)
         let retirable = touched.contains(&key)
-            && (refs.iter()).all(|&(f, e)| !e.prealloc && members[f.0].1.role == Role::Both);
+            && (refs.iter()).all(|&(f, e)| !e.prealloc && files[f.0].1.role == Role::Both);
         let census = if retirable {
-            match census(inventory, key, index, &by_offset) {
+            match census(inventory, key, files) {
                 Ok(refs) => Census::Listed(refs),
                 Err(gap) => {
                     built.census_gaps.push((extent_identity(key), gap));
@@ -212,9 +201,6 @@ fn add_extent_items(
     }
 }
 
-/// Model extents by (file, file offset): allocation, offset into it, length.
-type ByOffset = HashMap<(plan::FileId, u64), (AllocKey, u64, u64)>;
-
 /// Who references allocation `key`; files that the model lacks are
 /// [`CensusRef::Outside`]. A reference matching a model extent by file and
 /// offset is read again, so that a listed file means that extent is still
@@ -223,20 +209,22 @@ type ByOffset = HashMap<(plan::FileId, u64), (AllocKey, u64, u64)>;
 fn census(
     inventory: &Inventory,
     key: AllocKey,
-    index: &HashMap<walk::FileId, plan::FileId>,
-    by_offset: &ByOffset,
+    files: &[(walk::FileId, ModelFile)],
 ) -> Result<Vec<CensusRef>, CensusGap> {
     let fd = inventory.scope().fs_fd();
     let mut listed = Vec::new();
     for r in census::references(fd, key)? {
         let found = inventory.find(r.root, r.inode);
-        let Some(&file) = found.and_then(|file| index.get(&file)) else {
+        let Some(file) = found.and_then(|id| model_id(files, id)) else {
             listed.push(CensusRef::Outside);
             continue;
         };
-        if let Some(&(alloc, alloc_offset, len)) = by_offset.get(&(file, r.offset))
+        let extents = &files[file.0].1.layout.extents;
+        if let Ok(at) = extents.binary_search_by_key(&r.offset, |e| e.offset)
+            && let (alloc, alloc_offset) = item(&extents[at])
             && alloc == key
         {
+            let len = extents[at].len;
             let found = layout::regular_item_at(fd, r.root, r.inode, r.offset);
             let current = found.map_err(CensusGap::Error)?.is_some_and(|ptr| {
                 (
@@ -266,7 +254,7 @@ fn extent_identity(key: AllocKey) -> AllocIdentity {
     }
 }
 
-fn model_file(file: &ModelFile<'_>, extents: Vec<Extent>) -> plan::File {
+fn model_file(file: &ModelFile, extents: Vec<Extent>) -> plan::File {
     plan::File {
         size: file.marker.size,
         role: file.role,
@@ -277,19 +265,15 @@ fn model_file(file: &ModelFile<'_>, extents: Vec<Extent>) -> plan::File {
 
 /// Root mode: the allocations some run touches, through an extent of a
 /// member file that overlaps the member's range.
-fn touched(
-    members: &[(walk::FileId, ModelFile<'_>)],
-    index: &HashMap<walk::FileId, plan::FileId>,
-    runs: &[Run],
-) -> BTreeSet<AllocKey> {
-    let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); members.len()];
+fn touched(files: &[(walk::FileId, ModelFile)], runs: &[EqualRun]) -> BTreeSet<AllocKey> {
+    let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); files.len()];
     for run in runs {
-        for &(id, offset) in &run.members {
-            ranges[index[&id].0].push((offset, offset.saturating_add(run.len)));
+        for m in &run.members {
+            ranges[m.file.0].push((m.offset, m.offset.saturating_add(run.len)));
         }
     }
     let mut touched = BTreeSet::new();
-    for ((_, file), mut ranges) in members.iter().zip(ranges) {
+    for ((_, file), mut ranges) in files.iter().zip(ranges) {
         // Merged, so that their ends are sorted too.
         ranges.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -331,9 +315,9 @@ fn item(e: &layout::Extent) -> (AllocKey, u64) {
 /// so that each FIEMAP extent stays a piece of its own. (Packed rather than
 /// at their file offsets, which near the maximum file size would overflow
 /// the planner's offset limit.)
-fn add_file_data(built: &mut Built, members: &[(walk::FileId, ModelFile<'_>)], block: u64) {
-    for (i, (_, file)) in members.iter().enumerate() {
-        let layout = file.layout;
+fn add_file_data(built: &mut Built, files: &[(walk::FileId, ModelFile)], block: u64) {
+    for (i, (_, file)) in files.iter().enumerate() {
+        let layout = &file.layout;
         let alloc = AllocId(built.model.allocations.len());
         let mut alloc_offset = 0;
         let extents: Vec<Extent> = (layout.extents.iter())

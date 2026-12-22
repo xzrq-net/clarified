@@ -1,9 +1,129 @@
 //! The sampled index: which blocks share a hash, and the diagonals to walk.
+use super::policy::first_bytes;
 use super::*;
 use std::collections::HashMap;
 
-/// A sampled block. Blocks with equal keys are in the same bucket: equal
-/// hash and visible length, in files that may be paired.
+/// Which blocks may be linked: equal hash and visible length, in files that
+/// may be paired. (Of a hash longer than 8 bytes, the first 8: walks compare
+/// all of it.)
+fn key(compat: Compat, len: u64, hash: Checksum) -> u128 {
+    let files = u64::from(compat.owner.unwrap_or(0))
+        | u64::from(compat.owner.is_some()) << 32
+        | u64::from(compat.nodatasum) << 33;
+    u128::from(first_bytes(hash)) << 64 | u128::from(files | len << 34)
+}
+
+/// Block sizes that a [`key`] has room for, well above btrfs's.
+const MAX_BLOCK_SIZE: u64 = 1 << 20;
+
+/// One file's blocks, being sampled from its hash sequence.
+pub struct Sampler {
+    file: FileInfo,
+    options: Options,
+    at: u64,
+    /// Blocks sampled per key, up to [`PER_FILE_CAP`].
+    seen: HashMap<u128, u64>,
+    /// How many more may be sampled.
+    room: u64,
+    problem: Option<InvalidInput>,
+    sample: Sample,
+}
+
+/// What a [`Matcher`] indexes of a file.
+pub struct Sample {
+    file: FileInfo,
+    options: Options,
+    written: u64,
+    /// Key and block, by block.
+    blocks: Vec<(u128, u64)>,
+    common_dropped: u64,
+    memory_dropped: u64,
+}
+
+impl Sampler {
+    pub fn new(file: FileInfo, options: Options) -> Sampler {
+        let blocks = file.size.div_ceil(options.block_size);
+        Sampler {
+            file,
+            options,
+            at: 0,
+            seen: HashMap::new(),
+            room: (options.policy.most_of(blocks)).min(options.max_entries as u64),
+            problem: None,
+            sample: Sample {
+                file,
+                options,
+                written: 0,
+                blocks: Vec::new(),
+                common_dropped: 0,
+                memory_dropped: 0,
+            },
+        }
+    }
+
+    /// Takes the hashes that follow in the file.
+    pub fn push(&mut self, span: HashSpan) {
+        let blocks = self.file.size.div_ceil(self.options.block_size);
+        if span.blocks > blocks - self.at {
+            self.problem = Some(InvalidInput("block stream exceeds EOF"));
+        }
+        if self.problem.is_some() || span.blocks == 0 {
+            return;
+        }
+        let first = self.at;
+        self.at += span.blocks;
+        if span.hash != BlockHash::Unwritten {
+            self.sample.written += span.blocks;
+        }
+        let BlockHash::Data(hash) = span.hash else {
+            return;
+        };
+        if !self.options.policy.samples(hash) {
+            return;
+        }
+        let partial = visible(self.file.size, self.at - 1, self.options.block_size)
+            != self.options.block_size;
+        let full = span.blocks - u64::from(partial);
+        self.insert(hash, first, full);
+        if partial {
+            self.insert(hash, self.at - 1, 1);
+        }
+    }
+
+    /// Samples `count` blocks from `first`, all of one hash and visible
+    /// length.
+    fn insert(&mut self, hash: Checksum, first: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let len = visible(self.file.size, first, self.options.block_size);
+        let key = key(self.file.compat, len, hash);
+        let seen = self.seen.get(&key).copied().unwrap_or(0);
+        let wanted = count.min(PER_FILE_CAP as u64 - seen);
+        let taken = wanted.min(self.room);
+        if taken > 0 {
+            self.seen.insert(key, seen + taken);
+            self.room -= taken;
+        }
+        let sample = &mut self.sample;
+        sample.common_dropped += count - wanted;
+        sample.memory_dropped += wanted - taken;
+        (sample.blocks).extend((first..first + taken).map(|block| (key, block)));
+    }
+
+    /// The sample, once the hashes have reached EOF.
+    pub fn finish(self) -> Result<Sample, InvalidInput> {
+        match self.problem {
+            Some(problem) => Err(problem),
+            None if self.at != self.file.size.div_ceil(self.options.block_size) => {
+                Err(InvalidInput("block stream ends before EOF"))
+            }
+            None => Ok(self.sample),
+        }
+    }
+}
+
+/// A sampled block. Blocks with equal keys are in the same bucket.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Occurrence {
     key: u128,
@@ -23,68 +143,108 @@ pub(super) struct Seed {
     pub block: u64,
 }
 
-pub(super) struct Index {
-    /// Sorted.
-    pub seeds: Vec<Seed>,
-    /// Per file: its written blocks, or why its stream failed.
-    pub written: Vec<Result<u64, FileIssue>>,
+/// The index of all files' samples, and what finds equal ranges by it.
+pub struct Matcher {
+    options: Options,
+    /// Sorted by id.
+    files: Vec<FileInfo>,
+    /// Per file, its written blocks: 0 for one forgotten.
+    written: Vec<u64>,
+    occurrences: Vec<Occurrence>,
+    coverage: Coverage,
 }
 
-pub(super) fn build<S: BlockSource>(
-    files: &[FileInfo],
-    options: Options,
-    source: &mut S,
-    coverage: &mut Coverage,
-) -> Result<Index, Error<S::Error>> {
-    let mut occurrences = Vec::new();
-    let mut written = Vec::with_capacity(files.len());
-    for (i, &file) in files.iter().enumerate() {
-        let i = u32::try_from(i).map_err(|_| InvalidInput("too many files"))?;
-        let first = occurrences.len();
-        let before = *coverage;
-        let mut stream = Stream {
-            file,
-            index: i,
+impl Matcher {
+    pub fn new(options: Options) -> Result<Matcher, InvalidInput> {
+        if !options.block_size.is_power_of_two() || options.block_size > MAX_BLOCK_SIZE {
+            return Err(InvalidInput("unsupported block size"));
+        }
+        if options.min_size == 0 {
+            return Err(InvalidInput("min_size must be nonzero"));
+        }
+        Ok(Matcher {
             options,
-            at: 0,
-            written: 0,
-            seen: HashMap::new(),
-            problem: None,
-            occurrences: &mut occurrences,
-            coverage: &mut *coverage,
-        };
-        let visited = source.visit(file, &mut |span| stream.push(span));
-        let Stream {
-            at,
-            written: blocks,
-            problem,
-            ..
-        } = stream;
-        match visited {
-            Err(ReadError::Fatal(e)) => return Err(Error::Source(e)),
-            Err(ReadError::File(issue)) => {
-                occurrences.truncate(first);
-                *coverage = before;
-                written.push(Err(issue));
-                continue;
-            }
-            Ok(()) => {}
-        }
-        if let Some(problem) = problem {
-            return Err(problem.into());
-        }
-        if at != file.size.div_ceil(options.block_size) {
-            return Err(InvalidInput("block stream ends before EOF").into());
-        }
-        coverage.written_blocks += blocks;
-        written.push(Ok(blocks));
+            files: Vec::new(),
+            written: Vec::new(),
+            occurrences: Vec::new(),
+            coverage: Coverage::default(),
+        })
     }
-    coverage.indexed_blocks = occurrences.len() as u64;
-    occurrences.sort_unstable();
-    Ok(Index {
-        seeds: seeds(&occurrences, options, coverage),
-        written,
-    })
+
+    /// Indexes a file, as far as there is room. Files come in the order of
+    /// their ids: it decides which ones get the room.
+    pub fn add(&mut self, sample: Sample) -> Result<(), InvalidInput> {
+        if sample.options != self.options {
+            return Err(InvalidInput("sampled with other options"));
+        }
+        if (self.files.last()).is_some_and(|last| last.id >= sample.file.id) {
+            return Err(InvalidInput(
+                "files must be added in the order of their ids",
+            ));
+        }
+        if i64::try_from(sample.file.size).is_err() {
+            return Err(InvalidInput("file too large"));
+        }
+        let file = u32::try_from(self.files.len()).map_err(|_| InvalidInput("too many files"))?;
+        let room = self.options.max_entries - self.occurrences.len();
+        let taken = room.min(sample.blocks.len());
+        let blocks = &sample.blocks[..taken];
+        (self.occurrences).extend(blocks.iter().map(|&(key, block)| Occurrence {
+            key,
+            file,
+            block,
+        }));
+        self.files.push(sample.file);
+        self.written.push(sample.written);
+        self.coverage.common_blocks_dropped += sample.common_dropped;
+        self.coverage.memory_blocks_dropped +=
+            sample.memory_dropped + (sample.blocks.len() - taken) as u64;
+        Ok(())
+    }
+
+    /// Takes files out again: matches of the others don't involve them.
+    pub fn forget(&mut self, ids: impl IntoIterator<Item = FileId>) {
+        let mut gone = vec![false; self.files.len()];
+        for id in ids {
+            if let Ok(i) = self.files.binary_search_by_key(&id, |f| f.id) {
+                gone[i] = true;
+                self.written[i] = 0;
+            }
+        }
+        self.occurrences.retain(|o| !gone[o.file as usize]);
+    }
+
+    /// Finds the classes of equal ranges, looking up blocks in `source`.
+    /// They come in a deterministic order, after all lookups; none do on an
+    /// error.
+    pub fn find<S: BlockSource>(
+        self,
+        source: &mut S,
+        mut emit: impl FnMut(Candidate),
+    ) -> Result<Coverage, Error<S::Error>> {
+        let Matcher {
+            options,
+            files,
+            written,
+            mut occurrences,
+            mut coverage,
+        } = self;
+        coverage.written_blocks = written.iter().sum();
+        coverage.indexed_blocks = occurrences.len() as u64;
+        occurrences.sort_unstable();
+        let seeds = seeds(&occurrences, options, &mut coverage);
+        drop(occurrences);
+        let matches = walk::walk_all(&files, &written, seeds, options, source, &mut coverage)?;
+        let room = options.max_entries;
+        let mut classes = 0;
+        let dropped = classes::emit(&files, matches, options.block_size, room, |candidate| {
+            classes += 1;
+            emit(candidate);
+        });
+        coverage.classes = classes;
+        coverage.matches_dropped += dropped;
+        Ok(coverage)
+    }
 }
 
 /// Links each block of a bucket to the bucket's first and to the one before
@@ -122,81 +282,4 @@ fn seeds(occurrences: &[Occurrence], options: Options, coverage: &mut Coverage) 
     }
     seeds.sort_unstable();
     seeds
-}
-
-/// One file's stream, being sampled.
-struct Stream<'a> {
-    file: FileInfo,
-    index: u32,
-    options: Options,
-    at: u64,
-    written: u64,
-    /// Occurrences indexed per key, up to [`PER_FILE_CAP`].
-    seen: HashMap<u128, u64>,
-    problem: Option<InvalidInput>,
-    occurrences: &'a mut Vec<Occurrence>,
-    coverage: &'a mut Coverage,
-}
-
-impl Stream<'_> {
-    fn push(&mut self, span: HashSpan) {
-        let blocks = self.file.size.div_ceil(self.options.block_size);
-        if span.blocks > blocks - self.at {
-            self.problem = Some(InvalidInput("block stream exceeds EOF"));
-        }
-        if self.problem.is_some() || span.blocks == 0 {
-            return;
-        }
-        let first = self.at;
-        self.at += span.blocks;
-        if span.hash != BlockHash::Unwritten {
-            self.written += span.blocks;
-        }
-        let BlockHash::Data(hash) = span.hash else {
-            return;
-        };
-        if !self.options.policy.samples(hash) {
-            return;
-        }
-        let partial = visible(self.file.size, self.at - 1, self.options.block_size)
-            != self.options.block_size;
-        let full = span.blocks - u64::from(partial);
-        self.insert(hash, first, full);
-        if partial {
-            self.insert(hash, self.at - 1, 1);
-        }
-    }
-
-    /// Indexes `count` blocks from `first`, all of one hash and visible
-    /// length.
-    fn insert(&mut self, hash: Checksum, first: u64, count: u64) {
-        let room = (self.options.max_entries - self.occurrences.len()) as u64;
-        if count == 0 {
-            return;
-        }
-        let len = visible(self.file.size, first, self.options.block_size);
-        let key = key(self.file.compat, len, hash);
-        let seen = self.seen.get(&key).copied().unwrap_or(0);
-        let wanted = count.min(PER_FILE_CAP as u64 - seen);
-        let taken = wanted.min(room);
-        if taken > 0 {
-            self.seen.insert(key, seen + taken);
-        }
-        self.coverage.common_blocks_dropped += count - wanted;
-        self.coverage.memory_blocks_dropped += wanted - taken;
-        self.occurrences.extend((0..taken).map(|i| Occurrence {
-            key,
-            file: self.index,
-            block: first + i,
-        }));
-    }
-}
-
-fn key(compat: Compat, len: u64, hash: Checksum) -> u128 {
-    let mut hasher = blake3::Hasher::new_derive_key("clarified extent bucket v1");
-    hasher.update(&[u8::from(compat.nodatasum), u8::from(compat.owner.is_some())]);
-    hasher.update(&compat.owner.unwrap_or(0).to_le_bytes());
-    hasher.update(&len.to_le_bytes());
-    hasher.update(hash.as_bytes());
-    u128::from_le_bytes(hasher.finalize().as_bytes()[..16].try_into().unwrap())
 }

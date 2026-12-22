@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::fragmentation;
 use super::model::{Compat, Diagnostic, ExtentKind, FilePos, Model};
-use super::state::{FileState, Seg};
+use super::state::{FileState, Seg, State};
 
 /// The members of a run are linked to one member of every layout (what they
 /// reference, [`Layout`]) if it has at most this many: as good as linking
@@ -28,6 +28,7 @@ pub(super) struct Edge {
 
 /// One file's edges, indexed for "which edges cover block `pos`" in
 /// O(log n + answers): edges sorted by start, plus a max-end tree over them.
+#[derive(Default)]
 pub(super) struct EdgeIndex {
     edges: Vec<Edge>,
     /// Implicit binary tree over `leaves` slots: node `n` has children `2n`
@@ -97,17 +98,19 @@ impl EdgeIndex {
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
-/// Every file's edges, and how many runs were too varied to give each member
-/// a source in every layout ([`LAYOUTS_MAX`]). `dropped` files take part in
-/// nothing; malformed runs and rejections are reported in `diags`. `held`
-/// allocations can't be retired by any round.
+/// Replaces the edges of the `wanted` files, and which of their runs are too
+/// varied to give each member a source in every layout ([`LAYOUTS_MAX`]). A
+/// run's members are all wanted, or none. Dropped files take part in nothing;
+/// malformed runs and rejections are reported in `diags`. `held` allocations
+/// can't be retired by any round.
 pub(super) fn build(
     model: &Model,
-    files: &[FileState],
-    dropped: &[bool],
+    st: &mut State,
+    wanted: &[bool],
     held: &[bool],
     diags: &mut Vec<Diagnostic>,
-) -> (Vec<EdgeIndex>, usize) {
+) {
+    let files = &st.files;
     let bs = model.block_size;
     // Rejections first: linking by layout consults them (`link_to_twins`).
     let mut rejected = EdgeSets::new();
@@ -135,8 +138,10 @@ pub(super) fn build(
     }
 
     let mut equal = EdgeSets::new();
-    let mut sparse_runs = 0;
     for (index, run) in model.equal.iter().enumerate() {
+        if (run.members.iter()).any(|m| wanted.get(m.file.0) == Some(&false)) {
+            continue;
+        }
         if let Err(problem) = check_shape(model, &run.members, run.len) {
             diags.push(Diagnostic::EqualDropped { index, problem });
             continue;
@@ -145,7 +150,7 @@ pub(super) fn build(
         let mut members: Vec<(usize, u64)> = run
             .members
             .iter()
-            .filter(|m| !dropped[m.file.0])
+            .filter(|m| !st.dropped[m.file.0])
             .map(|m| (m.file.0, m.offset / bs))
             .collect();
         members.sort();
@@ -154,10 +159,16 @@ pub(super) fn build(
         for &m in &members {
             by_compat.entry(files[m.0].compat).or_default().push(m);
         }
+        let mut sparse = 0;
         for part in by_compat.values() {
             let hubs = Hubs::choose(model.block_size, files, held, part, n);
-            sparse_runs += usize::from(hubs.sparse);
+            sparse += usize::from(hubs.sparse);
             hubs.link(&mut equal, &rejected, &widened, n);
+        }
+        if sparse > 0 {
+            st.sparse_runs.insert(index, sparse);
+        } else {
+            st.sparse_runs.remove(&index);
         }
     }
 
@@ -175,7 +186,9 @@ pub(super) fn build(
             });
         }
     }
-    (edges.into_iter().map(EdgeIndex::new).collect(), sparse_runs)
+    for (f, edges) in edges.into_iter().enumerate().filter(|&(f, _)| wanted[f]) {
+        st.edges[f] = EdgeIndex::new(edges);
+    }
 }
 
 /// The shape rules of [`super::model::EqualRun`], for runs and rejections.

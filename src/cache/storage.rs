@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,17 +62,27 @@ impl Cache {
     /// don't fit. If that fails, the file is as it was.
     pub fn save(&mut self) -> Result<SaveReport, LockError> {
         let report = format::prepare(&mut self.data, now(), MAX_FILE_BYTES);
-        let bytes = format::encode(&self.data, self.owner);
         // One name is enough under the lock. A run that was killed may have
         // left the file: removed, as writing to it would reach any other link.
         let temp = self.path.with_extension("cache.tmp");
         let _ = fs::remove_file(&temp);
-        let replaced = write(&temp, &bytes).and_then(|()| fs::rename(&temp, &self.path));
+        let replaced = self
+            .write(&temp)
+            .and_then(|()| fs::rename(&temp, &self.path));
         replaced.map_err(|e| {
             let _ = fs::remove_file(&temp);
             lock::io_error(&self.path, &e)
         })?;
         Ok(report)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(path)?;
+        format::encode(&self.data, self.owner, &mut file)?;
+        // So that a crash leaves the old file or the new one.
+        file.sync_all()
     }
 }
 
@@ -92,13 +102,4 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(Some(bytes))
-}
-
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    // So that a crash leaves the old file or the new one.
-    file.sync_all()
 }

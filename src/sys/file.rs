@@ -160,26 +160,61 @@ pub fn openat2(
 /// `O_NOFOLLOW`, which would refuse the magic link itself. If the opened
 /// file is not the pinned one (the fd table changed under us).
 pub fn reopen(pin: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd> {
+    let pinned = statx(pin)?;
+    let fd = open_link(pin, &pinned, flags)?;
+    let opened = statx(fd.as_fd())?;
+    let same = |st: &Stat| (st.mnt_id, st.dev, st.ino);
+    assert_eq!(same(&opened), same(&pinned), "reopen reached another file");
+    Ok(fd)
+}
+
+/// Opens what `fd` refers to through its magic link; `stat` is `fd`'s.
+fn open_link(fd: BorrowedFd<'_>, stat: &Stat, flags: OFlags) -> Result<OwnedFd> {
     assert!(
         !flags.contains(OFlags::NOFOLLOW),
         "reopen follows a magic link; O_NOFOLLOW would refuse it"
     );
     let flags = read_only_open(flags);
-    let pinned = statx(pin)?;
     assert!(
-        matches!(
-            pinned.file_type,
-            FileType::RegularFile | FileType::Directory
-        ),
+        matches!(stat.file_type, FileType::RegularFile | FileType::Directory),
         "reopen of a {:?}: only regular files and directories are opened",
-        pinned.file_type
+        stat.file_type
     );
-    let link = thread_fd_link(pin)?;
-    let fd = rustix::fs::openat2(CWD, &link, flags, Mode::empty(), ResolveFlags::empty())?;
-    let opened = statx(fd.as_fd())?;
-    let same = |st: &Stat| (st.mnt_id, st.dev, st.ino);
-    assert_eq!(same(&opened), same(&pinned), "reopen reached another file");
-    Ok(fd)
+    let link = thread_fd_link(fd)?;
+    rustix::fs::openat2(CWD, &link, flags, Mode::empty(), ResolveFlags::empty())
+}
+
+/// A file held by an `O_PATH` fd, with its statx: which file an fd refers to,
+/// and so its type, never changes, so one look allows opening it.
+#[derive(Debug)]
+pub struct Pin {
+    fd: OwnedFd,
+    stat: Stat,
+}
+
+impl Pin {
+    /// Takes `fd` and looks at its file.
+    pub fn new(fd: OwnedFd) -> Result<Pin> {
+        let stat = statx(fd.as_fd())?;
+        Ok(Pin { fd, stat })
+    }
+
+    /// statx as of [`Pin::new`].
+    pub fn stat(&self) -> &Stat {
+        &self.stat
+    }
+
+    /// [`reopen`] in one system call: the type is known, and while the fd is
+    /// ours its link leads to no other file.
+    pub fn open(&self, flags: OFlags) -> Result<OwnedFd> {
+        open_link(self.fd.as_fd(), &self.stat, flags)
+    }
+}
+
+impl AsFd for Pin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 /// The path of `fd`'s file as the kernel prints it (`/proc/thread-self/fd/N`):
@@ -395,21 +430,47 @@ pub fn open_by_handle(
     handle: &FileHandle,
     flags: OFlags,
 ) -> Result<OwnedFd> {
-    let mount_fd_mnt_id = statx(mount_fd)?.mnt_id;
-    assert_eq!(
-        mount_fd_mnt_id, handle.mnt_id,
-        "open_by_handle: mount_fd is not on the handle's mount"
-    );
-    let flags = read_only_open(flags).bits() as libc::c_int;
-    let mut raw = handle.raw;
-    // SAFETY: raw is a complete struct file_handle with handle_bytes valid
-    // bytes; the kernel only reads it.
-    let fd = unsafe { libc::open_by_handle_at(mount_fd.as_raw_fd(), (&raw mut raw).cast(), flags) };
-    if fd < 0 {
-        return Err(last_errno());
+    Mount::of(mount_fd)?.open_by_handle(handle, flags)
+}
+
+/// An fd and the mount it is on, which never changes: looked up once, however
+/// many handles are opened through it.
+#[derive(Clone, Copy, Debug)]
+pub struct Mount<'fd> {
+    fd: BorrowedFd<'fd>,
+    mnt_id: u64,
+}
+
+impl<'fd> Mount<'fd> {
+    pub fn of(fd: BorrowedFd<'fd>) -> Result<Mount<'fd>> {
+        let mnt_id = statx(fd)?.mnt_id;
+        Ok(Mount { fd, mnt_id })
     }
-    // SAFETY: the kernel returned a new fd that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+
+    /// [`Mount::of`] an fd whose statx is known.
+    pub fn known(fd: BorrowedFd<'fd>, stat: &Stat) -> Mount<'fd> {
+        let mnt_id = stat.mnt_id;
+        Mount { fd, mnt_id }
+    }
+
+    /// [`open_by_handle`] through this mount.
+    pub fn open_by_handle(&self, handle: &FileHandle, flags: OFlags) -> Result<OwnedFd> {
+        assert_eq!(
+            self.mnt_id, handle.mnt_id,
+            "open_by_handle: mount_fd is not on the handle's mount"
+        );
+        let flags = read_only_open(flags).bits() as libc::c_int;
+        let mut raw = handle.raw;
+        // SAFETY: raw is a complete struct file_handle with handle_bytes valid
+        // bytes; the kernel only reads it.
+        let fd =
+            unsafe { libc::open_by_handle_at(self.fd.as_raw_fd(), (&raw mut raw).cast(), flags) };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: the kernel returned a new fd that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 #[cfg(test)]

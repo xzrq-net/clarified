@@ -42,6 +42,11 @@ pub struct FiemapExtent {
     pub flags: FiemapFlags,
 }
 
+/// The most extents [`fiemap`] returns: 16 GiB of single 4 KiB blocks, and a
+/// buffer of 224 MiB. (The kernel would take buffers for 76 million.)
+const MAX_EXTENTS: u32 = 1 << 22;
+const _: () = assert!(MAX_EXTENTS <= uapi::FIEMAP_MAX_EXTENTS);
+
 /// The extents overlapping `[start, start + len)`, in file order; holes are
 /// absent. Use `len = u64::MAX` for "to the end".
 ///
@@ -53,8 +58,9 @@ pub struct FiemapExtent {
 /// fs/btrfs/fiemap.c:908-925), which keeps out buffered writes, reflinks and
 /// dedupes into this file for the whole walk. Direct-IO overwrites inside EOF
 /// take the lock shared too and mmap writeback takes none, so neither is kept
-/// out; callers bracket to know whether the file changed. To get there without a
-/// fixed cap, a call that fills its buffer is made again with a larger one.
+/// out; callers bracket to know whether the file changed. A call that fills its
+/// buffer is made again with a larger one, up to `MAX_EXTENTS`:
+/// `Errno::OVERFLOW` for a range of more.
 ///
 /// btrfs reports extents with properties that are easy to misread:
 /// - entries contiguous both logically and physically and with the same
@@ -75,11 +81,10 @@ pub fn fiemap(fd: BorrowedFd<'_>, start: u64, len: u64) -> Result<Vec<FiemapExte
         if mapped < capacity || ends_at_last {
             return Ok(extents);
         }
-        if capacity == uapi::FIEMAP_MAX_EXTENTS {
-            // ~76M extents: more than one call can return.
+        if capacity == MAX_EXTENTS {
             return Err(Errno::OVERFLOW);
         }
-        capacity = capacity.saturating_mul(8).min(uapi::FIEMAP_MAX_EXTENTS);
+        capacity = (capacity * 8).min(MAX_EXTENTS);
     }
 }
 

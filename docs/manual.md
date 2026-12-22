@@ -25,7 +25,7 @@ stderr. The default output shows the largest items of each kind and counts the
 rest; `-v` lists every pair of files or group, skipped file and subvolume.
 
 `--apply` scans and plans again, as plans are not saved, so what it applies can
-differ from a report you read before. The cache makes that scan cheap. Each
+differ from a report you read before. Each
 group is checked again just before it runs, and skipped if anything changed.
 
 ## What may be modified
@@ -111,7 +111,9 @@ long-diverged copy still match.
 
 It indexes the block checksums of the files it matches, or a sample of them if
 they don't fit its memory budget (a quarter of RAM, or of the cgroup's
-`memory.max` if lower; the rest of the program needs memory besides). When it
+`memory.max` if lower; the rest of the program needs memory besides, about 100
+bytes per file, and on trees of many millions of files that leaves less for the
+index). When it
 samples, the output ends with a `sampled` line that gives the chance that a
 `--min-size` match is found; longer matches are likelier.
 
@@ -150,12 +152,15 @@ verifies, saves the cache and exits 1; a second signal exits at once.
 ## Cache and locks
 
 Root's cache is `/var/cache/clarified/<fs-uuid>.cache`; other users'
-is in `$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It lets later runs
-reread only changed files.
+is in `$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It keeps what
+took reading file data: checksums of compressed data and of files without
+checksums (`nodatasum`), so that later runs reread only changed ones, and pairs
+that the kernel found to differ. Other files' checksums come from the filesystem
+on every run, so on an uncompressed filesystem the cache stays nearly empty.
 
 The cache holds only hints: a wrong entry can cost savings, never data. One that
 is damaged or from another version is started over. Entries go 30 days after a
-run last saw their file. To reset it, delete the file, which the output names at
+run last saw their file unchanged. To reset it, delete the file, which the output names at
 the top.
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1 at

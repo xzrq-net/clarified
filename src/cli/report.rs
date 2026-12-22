@@ -96,8 +96,19 @@ impl Routine {
     }
 
     pub fn count(&mut self, d: &Diagnostic) {
-        let entry = (self.counts.entry(d.reason)).or_insert_with(|| (0, d.clone()));
-        entry.0 = entry.0.saturating_add(d.count);
+        if !self.count_again(d.reason, d.count) {
+            self.counts.insert(d.reason, (d.count, d.clone()));
+        }
+    }
+
+    /// Counts more of `reason`, if one was counted already; else it takes a
+    /// diagnostic. Making that involves a path.
+    pub fn count_again(&mut self, reason: ReasonCode, count: u64) -> bool {
+        let Some(counted) = self.counts.get_mut(&reason) else {
+            return false;
+        };
+        counted.0 = counted.0.saturating_add(count);
+        true
     }
 
     /// Per reason counted: the one event, or an aggregate with no file and
@@ -171,7 +182,32 @@ pub fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
             message: "another user's directory, closed to you (expected without root)".into(),
         };
     }
-    let (reason, text) = match d.code {
+    let (reason, text) = walk_reason(d.code, d.errno);
+    let kind = match d.code {
+        Code::Error | Code::ExcludeUnreached => DiagnosticKind::Notice,
+        _ => DiagnosticKind::Skip,
+    };
+    Diagnostic {
+        reason,
+        severity: severity(d.severity()),
+        kind,
+        count: 1,
+        file: Some(File {
+            identity: None,
+            location: EventPath(d.path.clone()),
+        }),
+        errno: errno_value(d.errno),
+        message: match d.code {
+            Code::Error | Code::PermissionDenied => with_errno(text, d.errno),
+            _ => text.to_owned(),
+        },
+    }
+}
+
+/// The stream code of a walk [`walk::Code`], and what it says.
+pub fn walk_reason(code: walk::Code, errno: Option<Errno>) -> (ReasonCode, &'static str) {
+    use walk::Code;
+    match code {
         Code::Symlink => (ReasonCode::Symlink, "symlink not followed"),
         Code::Fifo => (ReasonCode::Fifo, "FIFO not opened"),
         Code::CharDevice => (ReasonCode::CharDevice, "character device not opened"),
@@ -192,26 +228,7 @@ pub fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
             ReasonCode::ExcludeUnreached,
             "--exclude path not reached by the walk; it excluded nothing",
         ),
-        Code::Error => (error_reason(d.errno), "walk error"),
-    };
-    let kind = match d.code {
-        Code::Error | Code::ExcludeUnreached => DiagnosticKind::Notice,
-        _ => DiagnosticKind::Skip,
-    };
-    Diagnostic {
-        reason,
-        severity: severity(d.severity()),
-        kind,
-        count: 1,
-        file: Some(File {
-            identity: None,
-            location: EventPath(d.path.clone()),
-        }),
-        errno: errno_value(d.errno),
-        message: match d.code {
-            Code::Error | Code::PermissionDenied => with_errno(text, d.errno),
-            _ => text.to_owned(),
-        },
+        Code::Error => (error_reason(errno), "walk error"),
     }
 }
 
@@ -379,7 +396,26 @@ pub fn left_out(
     errno: Option<Errno>,
 ) -> Diagnostic {
     use scan::Code;
-    let (reason, text) = match code {
+    let (reason, text) = left_out_reason(code, errno);
+    Diagnostic {
+        reason,
+        severity: severity(code.severity()),
+        kind: if code == Code::Error {
+            DiagnosticKind::Notice
+        } else {
+            DiagnosticKind::Skip
+        },
+        count: 1,
+        file: Some(inventory_file(inventory, file)),
+        errno: errno_value(errno),
+        message: with_errno(text, errno),
+    }
+}
+
+/// The stream code of a scan [`scan::Code`], and what it says.
+pub fn left_out_reason(code: scan::Code, errno: Option<Errno>) -> (ReasonCode, &'static str) {
+    use scan::Code;
+    match code {
         Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
         Code::Changed => (
             ReasonCode::Changed,
@@ -395,19 +431,6 @@ pub fn left_out(
             "data spans far more than its disk footprint; not read",
         ),
         Code::Error => (error_reason(errno), "scan error"),
-    };
-    Diagnostic {
-        reason,
-        severity: severity(code.severity()),
-        kind: if code == Code::Error {
-            DiagnosticKind::Notice
-        } else {
-            DiagnosticKind::Skip
-        },
-        count: 1,
-        file: Some(inventory_file(inventory, file)),
-        errno: errno_value(errno),
-        message: with_errno(text, errno),
     }
 }
 
@@ -583,7 +606,6 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         work_skipped: c.diagonals_cut_short,
         layouts_dropped: report.layouts_over_budget,
         classes_dropped: report.classes_over_budget,
-        mirrors_dropped: report.mirrors_dropped,
         bytes_read: scan.stats.extent_bytes_read,
     }
 }
@@ -1639,7 +1661,6 @@ mod tests {
             failed: None,
             layouts_over_budget: 0,
             classes_over_budget: 0,
-            mirrors_dropped: 0,
             classes: 0,
         };
         let found: Vec<(ReasonCode, Severity, u64)> = sampling_diagnostics(&report)

@@ -41,7 +41,9 @@ pub(super) struct Piece {
 /// Allocations as (file, segment index) references, per allocation.
 pub(super) type Refs = [Vec<(usize, usize)>];
 
-pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
+/// Looks only at allocations that `unsettled` files reference: whole
+/// components.
+pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
     let refs = st.references();
     let mut retired = vec![false; st.allocs.len()];
     // Allocations that stay this round: they can't be retired even with
@@ -54,7 +56,9 @@ pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
     let none_retired = retired.clone();
     let mut kept: Vec<bool> = (0..st.allocs.len())
         .map(|x| {
-            !redirectable(st, x, &refs)
+            // (By its first reference: a component has all or none.)
+            refs[x].first().is_none_or(|&(f, _)| !unsettled[f])
+                || !redirectable(st, x, &refs)
                 || retire_with_fewest_pieces(st, x, &refs[x], &none_retired).is_none()
         })
         .collect();

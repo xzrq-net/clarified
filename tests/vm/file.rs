@@ -4,7 +4,7 @@ use std::os::fd::AsFd;
 use clarified::sys::{Errno, inode_flags, name_to_handle, open_by_handle, openat2, statx};
 use rustix::fs::{FileType, IFlags, OFlags, ResolveFlags, StatxAttributes};
 
-use crate::fixture::{BLOCK_USIZE, Btrfs, USER, as_user, random_bytes, run};
+use crate::fixture::{BLOCK_USIZE, Btrfs, USER, as_user, random_bytes, run, without_spawning};
 
 #[test]
 fn statx_identity_and_mount_ids() {
@@ -191,8 +191,11 @@ fn handle_round_trip() {
 #[test]
 fn handle_of_deleted_file_is_stale() {
     let fs = Btrfs::new();
-    fs.write("f", b"data");
-    let handle = name_to_handle(fs.open("f").as_fd()).unwrap();
+    // A child that inherits an fd of the file would keep it alive.
+    let handle = without_spawning(|| {
+        fs.write("f", b"data");
+        name_to_handle(fs.open("f").as_fd()).unwrap()
+    });
     std::fs::remove_file(fs.path("f")).unwrap();
     fs.sync();
     assert_eq!(

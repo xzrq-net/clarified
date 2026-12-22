@@ -2,43 +2,42 @@
 //! extent-level dedupe (docs/design.md "Fingerprint", "Nominate",
 //! "Cache", and "Plan": census input).
 //!
-//! [`scan`] runs in passes. The whole-file ones (2 to 4) work on several
-//! candidate sets at a time (`pool.rs`), the others on one file at a time:
+//! [`scan`] runs in stages. What it knows of a file grows only as far as it
+//! may lead to a retirement, and files are always visited in the order of their
+//! inodes, which is how btrfs stores their metadata; several at a time
+//! (`pool.rs`).
 //!
-//! 1. **Walk.** Each admitted file that may take part is noted with its size
-//!    and owner. Nothing is read: a whole-file class needs two files of one
-//!    size (and one owner, unless `--cross-owner`), so most files go no
-//!    further. In root mode, the filesystem is then synced once, so that the
-//!    extent tree has every allocation written so far (the census and
+//! 1. **Walk.** Each admitted file's size, owner and content marker
+//!    ([`ContentMarker`]). In root mode, the filesystem is then synced once, so
+//!    that the extent tree has every allocation written so far (the census and
 //!    allocation identities need it).
-//! 2. **Survey** each file of such a *candidate set*: reopened through the
-//!    inventory, its content marker ([`ContentMarker`]), extent layout and
-//!    `NODATASUM` flag, with the marker unchanged after them. (In a
-//!    read-only subvolume, the layout is read without waiting for writes:
-//!    `Files::waits_for_writes`.) A group of one compatibility
+//! 2. **Survey** (`table.rs`, `survey.rs`). A whole-file class needs two files
+//!    of one size (and one owner, unless `--cross-owner`), so most files go no
+//!    further. Of those *candidate sets*, and (root mode, unless
+//!    [`Options::extent`] is `None`) of any file at least `min_size` long, the
+//!    survey takes the `NODATASUM` flag and a digest of where the data is. Files
+//!    of a set that reference the same data are one *content*: never told apart
+//!    until their layouts are read. A group of one compatibility
 //!    ([`Compat`](plan::Compat)) goes on only if it has two members, one a
-//!    possible destination, and they don't all reference the same bytes
-//!    already. Sets and groups that stop here unread are reported
-//!    ([`Unmodelled`], compared by size only).
-//! 3. **Fingerprint** the survivors' block hashes, ending with the content
-//!    marker again: a file whose marker changed since the survey (or since
-//!    the walk) is left out of this run, with a diagnostic. A cached
-//!    fingerprint ([`Cached`]) of the same identity, marker and `NODATASUM`
-//!    flag is used instead of reading; so is the digest of a file laid out
-//!    exactly like one already fingerprinted, where `Layout::reuse_key`
-//!    allows. Neither opens the file again: the survey's layout is the
-//!    file's as of that marker. A file of the latter kind gets no cache
-//!    record of its own ([`Scan::fingerprints`]).
-//! 4. **Nominate** classes: equal compatibility and block hash digest.
-//!    In root mode, unless [`Options::extent`] is `None`, also extent-level
-//!    classes: equal ranges of any files at least `min_size` long, whatever
-//!    their sizes (`partial.rs`). Whole-file classes stay: they are exact
-//!    (no sampling) and have no minimum size; an extent-level class that
-//!    only restates one is dropped, and the planner counts retirement per
+//!    possible destination, and more than one content. Sets and groups that stop
+//!    here unread are reported ([`Unmodelled`]).
+//! 3. **Read** (`read.rs`) the block hashes of one file per content, once: for
+//!    the digest that whole files are compared by, for partial matching's
+//!    sample, or both. A digest or block hashes of the same identity, marker and
+//!    `NODATASUM` flag that an earlier run left in the cache ([`Cached`]) are
+//!    used instead of reading data.
+//! 4. **Nominate** classes: contents of equal digest, and in root mode, equal
+//!    ranges of any contents sampled, whatever their sizes (`partial.rs`, with
+//!    lookups in `windows.rs`). Whole-file classes stay: they are exact (no
+//!    sampling) and have no minimum size. The planner counts retirement per
 //!    allocation, so equality stated twice is never counted twice.
-//! 5. **Model**: the classes' members, their extents and allocations, in
-//!    root mode the census of each allocation that a class touches and that
-//!    could be retired, and the cached rejections that still hold.
+//! 5. **Model** (`members.rs`, `model.rs`): the layouts of the classes' members,
+//!    with the identity of each allocation; in root mode the census of each
+//!    allocation that a class touches and that could be retired; and the cached
+//!    rejections that still hold.
+//!
+//! A file whose marker is no longer the walk's when it is looked at, before or
+//! after, is left out of the run with a diagnostic.
 //!
 //! Equal checksums are taken for equal content, also weak ones (crc32c,
 //! xxhash64), and so are cached hints: the kernel compares every byte before
@@ -48,15 +47,17 @@ mod census;
 mod files;
 mod fingerprint;
 mod layout;
+mod members;
 mod memo;
 mod model;
 mod partial;
 mod pool;
-mod sets;
+mod read;
+mod survey;
+mod table;
+mod windows;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
 
 pub use census::CensusGap;
 pub use fingerprint::Digest;
@@ -66,11 +67,14 @@ use crate::apply::Rejection;
 use crate::cache::{FileFingerprint, FileHashes};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
-use crate::plan::{self, Role};
-use crate::sys::{CsumType, Errno, Stat, Timestamp};
+use crate::plan;
+use crate::sys::{CsumType, Errno};
+pub use crate::walk::ContentMarker;
 use crate::walk::{self, Event, Identity, Inventory, Scope, Walk};
 use files::Files;
-use sets::Scanned;
+use model::{ModelFile, Run};
+use read::Known;
+use table::Table;
 
 /// The user's opt-ins.
 #[derive(Clone, Copy, Debug, Default)]
@@ -102,6 +106,7 @@ pub struct ExtentOptions {
 /// What extent-level matching did ([`Scan::sampling`]).
 #[derive(Clone, Debug)]
 pub struct SamplingReport {
+    /// With the entries that the run could spare the memory for.
     pub options: ExtentOptions,
     /// What was indexed: chosen once the files to match are known.
     pub policy: SamplingPolicy,
@@ -115,28 +120,47 @@ pub struct SamplingReport {
     /// The matcher refused its input, which is a bug: no extent-level
     /// classes this run.
     pub failed: Option<String>,
-    /// Members' layouts not read because their extents would exceed the
-    /// memory budget: their files take no part, and coverage is incomplete.
+    /// Members whose layouts weren't read because their extents would exceed
+    /// the memory budget: their files take no part, and coverage is incomplete.
     pub layouts_over_budget: u64,
-    /// Classes left out because, with their members' mirrors, all classes
-    /// would exceed the memory budget: coverage is incomplete.
+    /// Classes left out because, with all files that their members stand for,
+    /// they would exceed the memory budget: coverage is incomplete.
     pub classes_over_budget: u64,
-    /// Mirrors dropped because their extents were no longer exactly their
-    /// file's when read again (relocation, say): they take no part.
-    pub mirrors_dropped: u64,
     /// Classes of equal ranges the matcher found.
     pub classes: u64,
+}
+
+impl SamplingReport {
+    fn new(options: &extent::Options) -> SamplingReport {
+        SamplingReport {
+            options: ExtentOptions {
+                min_size: options.min_size,
+                max_entries: options.max_entries,
+            },
+            policy: options.policy,
+            files: 0,
+            mirrors: 0,
+            coverage: None,
+            failed: None,
+            layouts_over_budget: 0,
+            classes_over_budget: 0,
+            classes: 0,
+        }
+    }
 }
 
 /// Where the test hook is called.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// Before the file is reopened to survey it.
+    /// Before the file is surveyed.
     Survey,
-    /// After its hashes are read (not for a fingerprint taken from the
-    /// cache or a file laid out the same way), before the closing marker.
+    /// After its hashes are read (not for one whose digest is cached, or that
+    /// another file with the same content was read for), before the closing
+    /// marker.
     Fingerprint,
+    /// Before its layout is read, for a file in some class.
+    Layout,
 }
 
 /// What a cache supplies to a scan. Hints only: each is used where this
@@ -170,18 +194,9 @@ pub struct Scan {
     pub markers: Vec<ContentMarker>,
     /// What extent-level matching did, if it ran.
     pub sampling: Option<SamplingReport>,
-    /// Every file fingerprinted by reading, or whose cached fingerprint was
-    /// used, whether or not it ended up in a class: the records a cache
-    /// keeps. Files laid out exactly like one of these (snapshot copies,
-    /// reflinks) are left out: their fingerprint is derived from its.
-    pub fingerprints: Vec<(walk::FileId, Fingerprint)>,
-    /// The files of `fingerprints` whose fingerprint came from a cached
-    /// hint rather than from what this run read.
-    pub hinted: HashSet<walk::FileId>,
-    /// Block hashes this run read, for the cache: the files partial
-    /// matching streamed by reading some blocks (not those it had all from
-    /// the cache).
-    pub block_hashes: Vec<FileHashes>,
+    /// What took reading file data to find out: for the cache. Empty without
+    /// one.
+    pub learned: Learned,
     /// The walk's diagnostics, in order: those the observer returned
     /// ([`Observer::walk_diagnostic`]).
     pub walk_diagnostics: Vec<walk::Diagnostic>,
@@ -192,6 +207,15 @@ pub struct Scan {
     /// [`Observer::cancelled`] ended the scan early: the inventory and
     /// diagnostics cover what was reached, and the model is empty.
     pub cancelled: bool,
+}
+
+/// What a scan had to read file data for, each file's content once: as block
+/// hashes, if partial matching wanted those and they fit in memory, else as a
+/// digest. (What stored csums tell is as cheap to get again as from a cache.)
+#[derive(Debug, Default)]
+pub struct Learned {
+    pub fingerprints: Vec<FileFingerprint>,
+    pub hashes: Vec<FileHashes>,
 }
 
 /// A set of same-size files that the model leaves out, since no retirement
@@ -244,10 +268,14 @@ pub trait Observer {
     fn cancelled(&mut self) -> bool {
         false
     }
+    /// An entry the walk skipped for its type: `true` to keep it in
+    /// [`Scan::walk_diagnostics`], `false` if the observer dealt with it
+    /// (counted it, say: a tree can have millions of symlinks).
+    fn skipped(&mut self, _entry: &walk::Skipped<'_>) -> bool {
+        true
+    }
     /// A walk diagnostic, as it happens. Return it for the scan to keep in
-    /// [`Scan::walk_diagnostics`], or `None` if the observer dealt with it
-    /// (counted or reported it: a tree with millions of symlinks needn't
-    /// keep a path for each).
+    /// [`Scan::walk_diagnostics`], or `None` if the observer dealt with it.
     fn walk_diagnostic(&mut self, diagnostic: walk::Diagnostic) -> Option<walk::Diagnostic> {
         Some(diagnostic)
     }
@@ -264,15 +292,17 @@ pub trait Observer {
     }
 }
 
-/// The scan's passes, for [`Observer::progress`].
+/// The scan's stages, for [`Observer::progress`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Walking: [`Stats::considered`] grows.
     Walk,
-    /// Surveying and fingerprinting candidate files.
+    /// Surveying the files worth comparing.
+    Survey,
+    /// Reading their block hashes.
     Fingerprint,
-    /// Extent-level: streaming files through the matcher, then (with no
-    /// [`Stats::pass`]) comparing the pairs it nominates.
+    /// Extent-level: comparing the pairs that the sample nominates (with no
+    /// [`Stats::pass`]).
     Match,
 }
 
@@ -295,36 +325,6 @@ pub enum AllocIdentity {
     /// Unprivileged mode: all data of model file `file`, whose allocations
     /// can't be told apart (see [`crate::plan`]).
     FileData { file: plan::FileId },
-}
-
-/// A file's content as of a moment: equal markers taken before and after
-/// reading mean nothing changed in between. Multigrain timestamps give a
-/// write after an observed ctime a new ctime (docs/design.md "Kernel
-/// facts").
-///
-/// Not sound against direct-IO overwrites: they stamp mtime and ctime when
-/// they start (`btrfs_direct_write`, fs/btrfs/direct-io.c:874, via
-/// `file_modified`), before the data lands, and hold the inode lock only
-/// shared, as reads do. A marker taken after the stamp and a hash taken
-/// before the data landed agree with a later marker. Only someone who can
-/// write the file can do that, so at worst a file they control joins a
-/// class it doesn't belong to, and the kernel's compare refuses the dedupe
-/// (`EBADE`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ContentMarker {
-    pub size: u64,
-    pub mtime: Timestamp,
-    pub ctime: Timestamp,
-}
-
-impl ContentMarker {
-    pub(crate) fn of(stat: &Stat) -> ContentMarker {
-        ContentMarker {
-            size: stat.size,
-            mtime: stat.mtime,
-            ctime: stat.ctime,
-        }
-    }
 }
 
 /// One file's fingerprint: what a cache keeps per identity.
@@ -366,15 +366,13 @@ pub struct Stats {
     /// their total size: what the scan considered.
     pub considered: u64,
     pub considered_bytes: u64,
-    /// Files fingerprinted.
+    /// Files whose digest is known, to compare them whole.
     pub fingerprinted: u64,
-    /// Of those, files whose digest was reused from an identically laid out
-    /// file.
+    /// Of those, files whose digest is that of another with the same extents.
     pub layout_shortcuts: u64,
-    /// Bytes read to hash blocks without a usable stored csum.
+    /// Bytes read, for a digest, to hash blocks without a usable stored csum.
     pub fingerprint_bytes_read: u64,
-    /// Files whose cached fingerprint, or block hashes, were used instead of
-    /// reading.
+    /// Contents whose digest was cached, or came from cached block hashes.
     pub fingerprint_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
     /// (referenced by a source-only file or as prealloc, or touched by no
@@ -388,11 +386,10 @@ pub struct Stats {
     /// Extent-level: lookup windows fetched (one `GET_CSUMS` call or read
     /// each).
     pub extent_windows: u64,
-    /// Extent-level: bytes read to hash blocks without a usable stored csum,
-    /// streaming and looking up.
+    /// Extent-level: bytes read to hash blocks without a usable stored csum:
+    /// for files only sampled, and looking up.
     pub extent_bytes_read: u64,
-    /// Extent-level: files streamed with block hashes from the cache
-    /// instead of reading.
+    /// Extent-level: files only sampled, with block hashes from the cache.
     pub extent_cache_hits: u64,
 }
 
@@ -501,16 +498,16 @@ pub const TRANSIENT_FDS: usize = pool::THREADS * walk::TRANSIENT_FDS;
 /// every file the walk admits. Reads credentials from the calling thread,
 /// like the walk.
 pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, ScanError> {
-    scan_with(scope, fd_budget, options, &Cached::default(), &mut Quiet)
+    scan_with(scope, fd_budget, options, None, &mut Quiet)
 }
 
-/// [`scan`], using `cached` hints, reporting to and cancellable by
-/// `observer`.
+/// [`scan`], using `cached` hints, reporting to and cancellable by `observer`.
+/// Without a cache (`None`), nothing is kept for one ([`Scan::learned`]).
 pub fn scan_with(
     scope: Scope,
     fd_budget: usize,
     options: Options,
-    cached: &Cached<'_>,
+    cached: Option<&Cached<'_>>,
     observer: &mut dyn Observer,
 ) -> Result<Scan, ScanError> {
     // Extent-level matching needs root mode's extent items and census.
@@ -524,34 +521,31 @@ pub fn scan_with(
             });
         }
     }
-    let mut walk = Walk::new(scope, options.policy, fd_budget);
+    let mut walk = Walk::new(scope, options.policy, fd_budget).reading_ahead();
     let mut walk_diagnostics = Vec::new();
     let mut stats = Stats::default();
     let mut cancelled = false;
     let mut subvolumes = 0;
-    // Pass 1: candidate sets by (size, owner unless cross-owner); for
-    // extent-level matching, every file at least min_size long.
-    let mut sets: BTreeMap<(u64, Option<u32>), Vec<Seen>> = BTreeMap::new();
-    let mut long_files: Vec<Seen> = Vec::new();
     loop {
         if observer.cancelled() {
             cancelled = true;
             break;
         }
-        let file = match walk.poll() {
+        let considered = match walk.poll() {
             walk::Poll::Done => break,
             walk::Poll::Pending => None,
             walk::Poll::Ready(Event::Diagnostic(d)) => {
                 walk_diagnostics.extend(observer.walk_diagnostic(d));
                 None
             }
+            walk::Poll::Ready(Event::Skipped(skipped)) => {
+                if observer.skipped(&skipped) {
+                    walk_diagnostics.push(skipped.diagnostic());
+                }
+                None
+            }
             walk::Poll::Ready(Event::File(file)) => {
-                let role = match file.record.role {
-                    walk::Role::Neither => None,
-                    walk::Role::SourceOnly => Some(Role::SourceOnly),
-                    walk::Role::SourceAndDestination => Some(Role::Both),
-                };
-                role.map(|role| (file.id, role, *file.stat))
+                (file.record.role != walk::Role::Neither).then(|| file.record.marker().size)
             }
         };
         // Entered while finding this file, so reported before it.
@@ -559,24 +553,11 @@ pub fn scan_with(
             observer.subvolume(subvolume);
         }
         subvolumes = walk.subvolumes().len();
-        let Some((id, role, stat)) = file else {
+        let Some(size) = considered else {
             continue;
         };
         stats.considered += 1;
-        stats.considered_bytes = stats.considered_bytes.saturating_add(stat.size);
-        if stat.size != 0 {
-            let owner = (!options.cross_owner).then_some(stat.uid);
-            let seen = Seen {
-                id,
-                role,
-                uid: stat.uid,
-                marker: ContentMarker::of(&stat),
-            };
-            if extent_options.is_some_and(|x| stat.size >= x.min_size) {
-                long_files.push(seen);
-            }
-            sets.entry((stat.size, owner)).or_default().push(seen);
-        }
+        stats.considered_bytes = stats.considered_bytes.saturating_add(size);
         observer.progress(Phase::Walk, &stats);
     }
     // Entered by the last steps (empty subvolumes at the end of the walk).
@@ -615,74 +596,29 @@ pub fn scan_with(
         files: &files,
         observer,
         cancelled,
-        fingerprints: Vec::new(),
-        hinted: HashSet::new(),
-        block_hashes: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
         left: HashSet::new(),
-        long_surveys: HashMap::new(),
-        read_hashes: HashMap::new(),
+        matcher_problem: None,
         stats,
     };
-    // Passes 2 to 4, a candidate set at a time.
-    let scanned = (sets.values())
-        .filter(|set| {
-            // Of the other sets, partial matching surveys the long files.
-            sets::compared(set) || extent_options.is_some_and(|x| set[0].marker.size >= x.min_size)
-        })
-        .flat_map(|set| set.iter().map(|s| s.marker.size));
-    scanner.stats.pass = Some(Pass::over(scanned));
-    let mut nominated = scanner.whole_files(sets.into_values())?;
-    // Extent-level nomination, given what whole files already cover.
-    let mut partial = None;
-    let mut sampling = None;
-    if let Some(x) = extent_options
-        && !scanner.cancelled
-    {
-        let mut covered: HashMap<walk::FileId, usize> = HashMap::new();
-        for (i, class) in nominated.iter().enumerate() {
-            covered.extend(class.iter().map(|s| (s.id, i)));
-        }
-        for (j, set) in scanner.unmodelled.iter().enumerate() {
-            covered.extend(set.files.iter().map(|&f| (f, nominated.len() + j)));
-        }
-        let (found, report) = scanner.partial(&long_files, x, &covered);
-        partial = Some(found);
-        sampling = Some(report);
-    }
-    drop(long_files);
-
-    // Pass 5.
-    let block = files.block();
+    let found = scanner.found(extent_options)?;
     let Scanner {
-        fingerprints,
-        hinted,
-        block_hashes,
         mut diagnostics,
         unmodelled,
-        left,
         stats,
         cancelled,
         ..
     } = scanner;
 
-    // A cancelled scan models nothing: its classes are a partial view.
-    if cancelled {
-        nominated.clear();
-        partial = None;
-    }
-    // A file left out at any point (changed, say, while partial matching
-    // read it after its whole-file class was nominated) takes no part in
-    // any class: its diagnostic says so, and the plan agrees.
-    for class in &mut nominated {
-        class.retain(|s| !left.contains(&s.id));
-    }
-    nominated.retain(|class| class.len() >= 2);
-    let mut runs = whole_runs(&nominated);
-    runs.extend(partial.iter().flat_map(|p| p.runs(&left)));
-    let members = model_files(&nominated, partial.as_ref());
-    let built = model::build(&inventory, block, &members, &runs, &cached.rejections);
+    let Found {
+        runs,
+        members,
+        sampling,
+        learned,
+    } = found;
+    let rejections = cached.map_or(&[][..], |cached| &cached.rejections);
+    let built = model::build(&inventory, files.block(), &members, &runs, rejections);
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
@@ -698,9 +634,7 @@ pub fn scan_with(
         markers: built.markers,
         sampling,
         inventory,
-        fingerprints,
-        hinted,
-        block_hashes,
+        learned,
         walk_diagnostics,
         diagnostics,
         unmodelled,
@@ -709,77 +643,144 @@ pub fn scan_with(
     })
 }
 
-/// Every file a model of `whole` classes and `partial`'s classes may
-/// include. A file in both has the same marker in each (both equal the
-/// walk's); its extent-level layout is the later read.
-fn model_files<'a>(
-    whole: &'a [Vec<Scanned>],
-    partial: Option<&'a partial::Partial>,
-) -> BTreeMap<walk::FileId, model::ModelFile<'a>> {
-    let mut files = BTreeMap::new();
-    for s in whole.iter().flatten() {
-        let file = model::ModelFile {
-            role: s.role,
-            compat: s.compat,
-            marker: s.fingerprint.marker,
-            layout: &s.layout,
-        };
-        files.insert(s.id, file);
-    }
-    for (&id, f) in partial.iter().flat_map(|p| &p.files) {
-        let file = model::ModelFile {
-            role: f.role,
-            compat: f.compat,
-            marker: f.marker,
-            layout: &f.layout,
-        };
-        files.insert(id, file);
-    }
-    files
-}
-
-/// Whole-file classes as runs: every member from 0, the file size long.
-fn whole_runs(classes: &[Vec<Scanned>]) -> Vec<model::Run> {
-    (classes.iter())
-        .map(|class| model::Run {
-            members: class.iter().map(|s| (s.id, 0)).collect(),
-            len: class[0].fingerprint.marker.size,
-        })
-        .collect()
-}
-
-/// An admitted file that may take part, as the walk saw it.
-#[derive(Clone, Copy)]
-struct Seen {
-    id: walk::FileId,
-    role: Role,
-    uid: u32,
-    marker: ContentMarker,
+/// What the model is built from.
+#[derive(Default)]
+struct Found {
+    /// Classes of equal content; none if the scan was cancelled, as they would
+    /// be a partial view.
+    runs: Vec<Run>,
+    /// Their members, by id.
+    members: Vec<(walk::FileId, ModelFile)>,
+    /// `None` if not enabled, or not reached.
+    sampling: Option<SamplingReport>,
+    learned: Learned,
 }
 
 struct Scanner<'a> {
     files: &'a Files<'a>,
     observer: &'a mut dyn Observer,
-    /// Set once the observer cancels; every pass then stops.
+    /// Set once the observer cancels; every stage then stops.
     cancelled: bool,
     unmodelled: Vec<Unmodelled>,
-    fingerprints: Vec<(walk::FileId, Fingerprint)>,
-    hinted: HashSet<walk::FileId>,
-    block_hashes: Vec<FileHashes>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.
     left: HashSet<walk::FileId>,
-    /// Files at least `--min-size` long that a whole-file survey has looked
-    /// at already: extent-level matching takes them from here.
-    long_surveys: HashMap<walk::FileId, partial::LongSurvey>,
-    /// Block hashes of such files that fingerprinting them took reads for.
-    read_hashes: HashMap<walk::FileId, BlockHashes>,
+    /// The first sample that the matcher refused, which is a bug.
+    matcher_problem: Option<extent::InvalidInput>,
     stats: Stats,
 }
 
 impl Scanner<'_> {
-    /// Polls the observer before a file; once cancelled, stays cancelled.
+    /// Stages 2 to 4, and the members' layouts.
+    fn found(&mut self, extent_options: Option<ExtentOptions>) -> Result<Found, ScanError> {
+        let mut found = Found::default();
+        if self.cancel_now() {
+            return Ok(found);
+        }
+        let files = self.files;
+        let mut table = Table::new(files, &mut self.unmodelled);
+        self.survey(&mut table)?;
+        if self.cancelled {
+            return Ok(found);
+        }
+        let contents = table.into_contents(files, &mut self.unmodelled);
+
+        let budget = |x: ExtentOptions| x.max_entries.saturating_mul(extent::BYTES_PER_ENTRY);
+        let mut sampling = extent_options.map(|x| {
+            let held = files.inventory.bytes() + contents.bytes();
+            let max_entries = index_entries(x.max_entries, held);
+            self.sampling(&contents, ExtentOptions { max_entries, ..x })
+        });
+        let hashed = self.read(&contents, sampling.as_mut())?;
+        let mut whole = Vec::new();
+        let mut partial = Vec::new();
+        if !self.cancelled {
+            let equal = contents.equal(&hashed.digests);
+            whole = contents.whole_files(files, &equal, &mut self.unmodelled);
+            if let Some(sampling) = sampling {
+                let (runs, report) = self.partial(&contents, &equal, sampling, &hashed.known);
+                partial = runs;
+                found.sampling = Some(report);
+            }
+        }
+        // Kept if the scan is cancelled, too.
+        found.learned = self.learned(hashed);
+        if self.cancelled {
+            return Ok(found);
+        }
+
+        let members = members::members(files, &contents, &whole, &partial);
+        drop(contents);
+        let budget = extent_options.map_or(0, budget);
+        let (members, over_budget) = self.layouts(members, budget)?;
+        if self.cancelled {
+            return Ok(found);
+        }
+        let member = |id| {
+            let at = members.binary_search_by_key(&id, |m| m.0).ok()?;
+            Some(&members[at].1)
+        };
+        let present = |run: &mut Run| {
+            run.members.retain(|&(id, _)| member(id).is_some());
+            run.members.len() >= 2
+        };
+        whole.retain_mut(present);
+        found.runs = whole;
+        if let Some(report) = &mut found.sampling {
+            report.layouts_over_budget = over_budget;
+            let mut room = report.options.max_entries;
+            for mut run in partial {
+                let useful = present(&mut run)
+                    && (run.members.iter()).any(|&(id, _)| files.role(id) == plan::Role::Both);
+                if !useful {
+                    continue;
+                }
+                for run in partial::unshared(run, |id| &member(id).expect("present").layout) {
+                    match room.checked_sub(run.members.len()) {
+                        Some(left) => {
+                            room = left;
+                            found.runs.push(run);
+                        }
+                        None => report.classes_over_budget += 1,
+                    }
+                }
+            }
+        }
+        // Files that only had a part in what was cut.
+        let mut used: Vec<_> = (found.runs.iter())
+            .flat_map(|run| run.members.iter().map(|m| m.0))
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        found.members = members;
+        (found.members).retain(|(id, _)| used.binary_search(id).is_ok());
+        Ok(found)
+    }
+
+    /// What reading took data for, for the cache.
+    fn learned(&self, hashed: read::Hashed<'_>) -> Learned {
+        if self.files.cached.is_none() {
+            return Learned::default();
+        }
+        let hashes = (hashed.known.into_iter())
+            .filter_map(|known| match known? {
+                Known::Cached(_) => None,
+                Known::Read(file, nodatasum, hashes) => Some(FileHashes {
+                    identity: self.files.inventory.file(file).identity,
+                    marker: self.files.marker(file),
+                    nodatasum,
+                    hashes,
+                }),
+            })
+            .collect();
+        Learned {
+            fingerprints: hashed.costly,
+            hashes,
+        }
+    }
+
+    /// Polls the observer; once cancelled, stays cancelled.
     fn cancel_now(&mut self) -> bool {
         self.cancelled = self.cancelled || self.observer.cancelled();
         self.cancelled
@@ -793,43 +794,29 @@ impl Scanner<'_> {
                 .push(Diagnostic::File { file, code, errno });
         }
     }
+}
 
-    /// Passes 2 to 4 for the whole files of each set of the same size and
-    /// owner: classes of equal files. Several threads work on a set each; what
-    /// they find is taken in the order of `sets`, so it doesn't depend on
-    /// their timing.
-    fn whole_files(
-        &mut self,
-        sets: impl Iterator<Item = Vec<Seen>> + Send,
-    ) -> Result<Vec<Vec<Scanned>>, ScanError> {
-        if self.cancel_now() {
-            return Ok(Vec::new());
-        }
-        let files = self.files;
-        let stats = Mutex::new(self.stats);
-        let cancelled = AtomicBool::new(false);
-        let sets = sets
-            .filter(|set| set.len() >= 2)
-            .take_while(|_| !cancelled.load(Ordering::Relaxed));
-        let work = |set| sets::scan_set(set, files, &stats, &cancelled);
-        let mut nominated = Vec::new();
-        pool::in_order(sets, work, |found| {
-            if let Some(found) = found {
-                nominated.extend(found.nominated);
-                self.unmodelled.extend(found.unmodelled);
-                self.fingerprints.extend(found.fingerprints);
-                self.hinted.extend(found.hinted);
-                self.long_surveys.extend(found.long_surveys);
-                self.read_hashes.extend(found.read_hashes);
-                for (file, problem) in found.left_out {
-                    self.leave_out(file, problem);
-                }
-            }
-            self.stats = *stats.lock().unwrap();
-            self.observer.progress(Phase::Fingerprint, &self.stats);
-            cancelled.store(self.cancel_now(), Ordering::Relaxed);
-        })
-        .map_err(ScanError::Thread)?;
-        Ok(nominated)
+/// The entries that partial matching's index may have, of the `most` that the
+/// memory budget allows: fewer if the run already holds more than that budget
+/// again, but at least a quarter, as it can't do with none.
+fn index_entries(most: usize, held: usize) -> usize {
+    let budget = most.saturating_mul(extent::BYTES_PER_ENTRY);
+    let left = budget.saturating_mul(2).saturating_sub(held);
+    (left / extent::BYTES_PER_ENTRY).clamp(most.div_ceil(4), most)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_gives_way_to_what_the_run_holds() {
+        let budget = 1000 * extent::BYTES_PER_ENTRY;
+        assert_eq!(index_entries(1000, 0), 1000);
+        assert_eq!(index_entries(1000, budget), 1000);
+        assert_eq!(index_entries(1000, budget + budget / 2), 500);
+        assert_eq!(index_entries(1000, 2 * budget), 250);
+        assert_eq!(index_entries(1000, usize::MAX), 250);
+        assert_eq!(index_entries(1, usize::MAX), 1);
     }
 }

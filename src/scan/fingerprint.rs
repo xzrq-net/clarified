@@ -2,8 +2,11 @@
 //! block hash sequence, which whole-file nomination groups by.
 
 use std::os::fd::BorrowedFd;
+use std::sync::LazyLock;
 
-use super::layout::{Layout, Span};
+use rustix::fs::Advice;
+
+use super::layout::Span;
 use super::{BlockHashes, Code, Problem};
 use crate::csum::{self, Checksum};
 use crate::sys::uapi::BtrfsIoctlGetCsumsEntry;
@@ -39,16 +42,24 @@ pub struct Digest(pub [u8; 32]);
 /// encoding, so a cache can tell digests of another encoding apart.
 pub(super) struct SequenceHasher {
     hasher: blake3::Hasher,
+    /// What to hash next: the hasher takes a few KiB much faster than a
+    /// block's few bytes at a time.
+    buffer: Vec<u8>,
     /// Unwritten blocks not yet hashed: runs are merged first, so the digest
     /// doesn't depend on how they were split.
     unwritten: u64,
 }
 
 impl SequenceHasher {
+    const BUFFER: usize = 8 << 10;
+
     pub fn new() -> Self {
-        let context = "clarified 2026-12-21 block hash sequence v1";
+        static KEY: LazyLock<blake3::Hasher> = LazyLock::new(|| {
+            blake3::Hasher::new_derive_key("clarified 2026-12-21 block hash sequence v1")
+        });
         SequenceHasher {
-            hasher: blake3::Hasher::new_derive_key(context),
+            hasher: KEY.clone(),
+            buffer: Vec::new(),
             unwritten: 0,
         }
     }
@@ -61,21 +72,26 @@ impl SequenceHasher {
             BlockHash::Unwritten(blocks) => self.unwritten += blocks,
             BlockHash::Data(sum) => {
                 self.flush_unwritten();
-                self.hasher.update(&[1]).update(sum.as_bytes());
+                self.buffer.push(1);
+                self.buffer.extend(sum.as_bytes());
+                if self.buffer.len() >= Self::BUFFER {
+                    self.hasher.update(&self.buffer);
+                    self.buffer.clear();
+                }
             }
         }
     }
 
     pub fn finish(mut self) -> Digest {
         self.flush_unwritten();
+        self.hasher.update(&self.buffer);
         Digest(*self.hasher.finalize().as_bytes())
     }
 
     fn flush_unwritten(&mut self) {
         if self.unwritten > 0 {
-            self.hasher
-                .update(&[0])
-                .update(&self.unwritten.to_le_bytes());
+            self.buffer.push(0);
+            self.buffer.extend(self.unwritten.to_le_bytes());
             self.unwritten = 0;
         }
     }
@@ -162,19 +178,19 @@ impl<'a> Blocks<'a> {
         self.learned.filter(|_| self.used_read)
     }
 
-    /// Calls `each` with the hashes of all blocks, in order. `layout` says
-    /// which are data, so a huge sparse file costs its data and extents, not
-    /// its size.
+    /// Calls `each` with the hashes of all blocks, in order. `data` are the
+    /// spans of written data within EOF, so a huge sparse file costs its data
+    /// and extents, not its size.
     pub fn sequence(
         &mut self,
-        layout: &Layout,
+        data: &[Span],
         mut cancelled: impl FnMut() -> bool,
         mut each: impl FnMut(BlockHash),
     ) -> Result<(), Stop> {
         let block = u64::from(self.fs.sectorsize);
         let end = self.size.next_multiple_of(block);
         let mut at = 0;
-        for span in layout.data_spans(end) {
+        for span in data {
             each(BlockHash::Unwritten((span.start - at) / block));
             at = span.start;
             while at < span.end {
@@ -328,6 +344,10 @@ impl<'fd> Reader<'fd> {
                 .min(self.size)
                 .min(offset + READ_CHUNK as u64)
                 .max(end);
+            if self.bytes_read == 0 {
+                // Discovery reads shouldn't push useful pages out of the cache.
+                rustix::fs::fadvise(self.fd, 0, None, Advice::NoReuse)?;
+            }
             self.buf.resize((read_end - offset) as usize, 0);
             read_exact_at(self.fd, &mut self.buf, offset)?;
             self.bytes_read += self.buf.len() as u64;
@@ -365,6 +385,23 @@ mod tests {
             sequence.push(hash);
         }
         sequence.finish()
+    }
+
+    /// Cached digests rest on it.
+    #[test]
+    fn the_encoding_is_fixed() {
+        let mut plain =
+            blake3::Hasher::new_derive_key("clarified 2026-12-21 block hash sequence v1");
+        let mut hashes = Vec::new();
+        for i in 0..5000u32 {
+            hashes.push(BlockHash::Data(Checksum::from_stored(&i.to_le_bytes())));
+            plain.update(&[1]).update(&i.to_le_bytes());
+            if i % 7 == 0 {
+                hashes.push(BlockHash::Unwritten(3));
+                plain.update(&[0]).update(&3u64.to_le_bytes());
+            }
+        }
+        assert_eq!(digest(&hashes), Digest(*plain.finalize().as_bytes()));
     }
 
     #[test]

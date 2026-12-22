@@ -7,10 +7,11 @@ use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
-use super::{InodeKey, PIN, STRICT, open_dir, open_file};
+use super::look::{open_dir, open_file};
+use super::{InodeKey, PIN, STRICT};
 use crate::mode::Mode;
 use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_SUPER_MAGIC};
-use crate::sys::{self, Errno, FsInfo, Stat, Superblock};
+use crate::sys::{self, Errno, FsInfo, Mount, Pin, Stat, Superblock};
 
 /// Where the walk starts: a PATH argument.
 #[derive(Debug)]
@@ -40,6 +41,11 @@ impl Root {
     /// The mount the walk stays on (unique mount id).
     pub fn mnt_id(&self) -> u64 {
         self.stat.mnt_id
+    }
+
+    /// Its mount, for opening files by handle.
+    pub(super) fn mount(&self) -> Mount<'_> {
+        Mount::known(self.fd.as_fd(), &self.stat)
     }
 
     pub fn readonly_mount(&self) -> bool {
@@ -197,8 +203,11 @@ impl Scope {
         self.roots.len() + self.excludes.len()
     }
 
-    pub(super) fn exclude_mut(&mut self, key: InodeKey) -> Option<&mut Exclude> {
-        self.excludes.iter_mut().find(|e| e.key == Some(key))
+    /// Notes that the walk came by the exclude of inode `key`.
+    pub(super) fn reached(&mut self, key: InodeKey) {
+        for exclude in self.excludes.iter_mut().filter(|e| e.key == Some(key)) {
+            exclude.reached = true;
+        }
     }
 }
 
@@ -242,10 +251,11 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     if magic as u64 != BTRFS_SUPER_MAGIC {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
-    let stat = sys::statx(pin.as_fd()).map_err(|errno| match errno {
+    let pin = Pin::new(pin).map_err(|errno| match errno {
         Errno::OPNOTSUPP => ScopeError::KernelTooOld,
         errno => err(errno),
     })?;
+    let stat = *pin.stat();
     if stat.subvol.is_none() {
         // The stand-in for a subvolume that a snapshot left out has none.
         return Err(if stat.ino == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID {
@@ -261,7 +271,7 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let (fd, parent) = match stat.file_type {
         FileType::Directory => (open_dir(pin.as_fd()), None),
         FileType::RegularFile => match directory_of(path, &stat).map_err(&err)? {
-            Some(parent) => (open_file(pin.as_fd()), Some(parent)),
+            Some(parent) => (open_file(&pin), Some(parent)),
             None => return Err(ScopeError::DirectoryUnknown { path: path.into() }),
         },
         _ => return Err(ScopeError::NotDirectoryOrFile { path: path.into() }),

@@ -1,9 +1,10 @@
 //! `BTRFS_IOC_TREE_SEARCH_V2`: raw reads of btrfs metadata items (root only).
 
+use std::cell::Cell;
 use std::os::fd::BorrowedFd;
 
 use super::uapi::{self, BtrfsIoctlSearchArgsV2, BtrfsIoctlSearchHeader, BtrfsIoctlSearchKey};
-use super::{Errno, HeaderBuf, Result, Tree, ioctl};
+use super::{Errno, HeaderBuf, Result, Timestamp, Tree, ioctl};
 
 /// A btrfs key. Keys order by `(objectid, item_type, offset)`, which is the
 /// derived `Ord`.
@@ -60,10 +61,19 @@ pub struct SearchItem<'a> {
 /// (BTRFS_MAX_METADATA_BLOCKSIZE), so the kernel's per-item `EOVERFLOW`
 /// (ioctl.c:1450-1462) can't happen with this buffer.
 const BUFFER_LEN: usize = 256 << 10;
-/// What a search starts with: most searches are a file's few items, and a
-/// buffer is allocated (and zeroed) per search. A first item larger than
-/// this (`EOVERFLOW`, with nothing copied) grows it to [`BUFFER_LEN`].
+/// What a search starts with: about forty small files' items, or two hundred
+/// extents of one. A first item larger than this (`EOVERFLOW`, with nothing
+/// copied) grows it to [`BUFFER_LEN`].
 const INITIAL_LEN: usize = 16 << 10;
+
+type Buffer = HeaderBuf<BtrfsIoctlSearchArgsV2>;
+
+thread_local! {
+    /// The buffer of this thread's last finished search, for its next one: a
+    /// scan makes millions of short searches. Reused as it is, since only what
+    /// the kernel says it wrote is ever parsed.
+    static SPARE: Cell<Option<Buffer>> = const { Cell::new(None) };
+}
 
 /// Iterates over every item of `tree` whose key lies in `[min, max]`, in key
 /// order.
@@ -85,7 +95,11 @@ pub fn tree_search(fd: BorrowedFd<'_>, tree: Tree, min: Key, max: Key) -> TreeSe
         tree_id: tree.raw(),
         next_min: Some(min),
         max,
-        buf: HeaderBuf::new(BtrfsIoctlSearchArgsV2::default(), INITIAL_LEN),
+        buf: Some(
+            SPARE
+                .take()
+                .unwrap_or_else(|| Buffer::new(BtrfsIoctlSearchArgsV2::default(), INITIAL_LEN)),
+        ),
         batch_pos: 0,
         batch_left: 0,
     }
@@ -99,13 +113,25 @@ pub struct TreeSearch<'fd> {
     /// Start of the next call's key range; `None` once the range is done.
     next_min: Option<Key>,
     max: Key,
-    buf: HeaderBuf<BtrfsIoctlSearchArgsV2>,
+    /// `None` only while being dropped.
+    buf: Option<Buffer>,
     /// Parse position and items left in the current call's output.
     batch_pos: usize,
     batch_left: u32,
 }
 
+impl Drop for TreeSearch<'_> {
+    fn drop(&mut self) {
+        // Unless the thread is ending.
+        let _ = SPARE.try_with(|spare| spare.set(self.buf.take()));
+    }
+}
+
 impl TreeSearch<'_> {
+    fn buf(&self) -> &Buffer {
+        self.buf.as_ref().expect("held until dropped")
+    }
+
     #[allow(clippy::should_implement_trait)] // lending: items borrow the buffer
     pub fn next(&mut self) -> Result<Option<SearchItem<'_>>> {
         while self.batch_left == 0 {
@@ -117,10 +143,30 @@ impl TreeSearch<'_> {
         Ok(Some(self.parse_item()))
     }
 
+    /// Leaves out the items below `key` that haven't been returned yet. Those
+    /// not read yet never are, so a caller interested in a few objects of a
+    /// long range pays for no more than a buffer around each.
+    pub fn skip_to(&mut self, key: Key) {
+        while self.batch_left > 0 {
+            let (next, end) = self.item_at(self.batch_pos);
+            if next >= key {
+                return;
+            }
+            self.batch_pos = end;
+            self.batch_left -= 1;
+            self.next_min = (next < self.max).then(|| next.successor()).flatten();
+        }
+        self.next_min = self.next_min.map(|min| min.max(key));
+        if self.next_min.is_some_and(|min| min > self.max) {
+            self.next_min = None;
+        }
+    }
+
     fn call(&mut self, min: Key) -> Result<()> {
         let max = self.max;
-        let payload_len = self.buf.payload().len() as u64;
-        *self.buf.header_mut() = BtrfsIoctlSearchArgsV2 {
+        let buf = self.buf.as_mut().expect("held until dropped");
+        let payload_len = buf.payload().len() as u64;
+        *buf.header_mut() = BtrfsIoctlSearchArgsV2 {
             key: BtrfsIoctlSearchKey {
                 tree_id: self.tree_id,
                 min_objectid: min.objectid,
@@ -138,18 +184,12 @@ impl TreeSearch<'_> {
             buf_size: payload_len,
         };
         // SAFETY: buf holds the v2 args followed by buf_size bytes.
-        let called = unsafe {
-            ioctl(
-                self.fd,
-                uapi::BTRFS_IOC_TREE_SEARCH_V2,
-                self.buf.as_mut_ptr(),
-            )
-        };
+        let called = unsafe { ioctl(self.fd, uapi::BTRFS_IOC_TREE_SEARCH_V2, buf.as_mut_ptr()) };
         match called {
             // The first item didn't fit, and nothing was copied: again with
             // room for any item.
-            Err(Errno::OVERFLOW) if self.buf.payload().len() < BUFFER_LEN => {
-                self.buf = HeaderBuf::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN);
+            Err(Errno::OVERFLOW) if buf.payload().len() < BUFFER_LEN => {
+                *buf = Buffer::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN);
                 return self.call(min);
             }
             called => called?,
@@ -160,7 +200,7 @@ impl TreeSearch<'_> {
         // buffer filled (ioctl.c:1464-1465), so the next call resumes after
         // the last item: next_min stays at this call's start, and parse_item
         // raises it past each item it returns.
-        let found = self.buf.header().key.nr_items;
+        let found = buf.header().key.nr_items;
         self.batch_pos = 0;
         self.batch_left = found;
         if found == 0 {
@@ -169,19 +209,27 @@ impl TreeSearch<'_> {
         Ok(())
     }
 
-    fn parse_item(&mut self) -> SearchItem<'_> {
-        let payload = self.buf.payload();
-        let header = BtrfsIoctlSearchHeader::parse(&payload[self.batch_pos..])
+    /// The key of the item at `pos` of the output, and where the item ends.
+    fn item_at(&self, pos: usize) -> (Key, usize) {
+        let payload = self.buf().payload();
+        let header = BtrfsIoctlSearchHeader::parse(&payload[pos..])
             .expect("TREE_SEARCH: truncated item header");
-        let data_start = self.batch_pos + BtrfsIoctlSearchHeader::SIZE;
-        let data = payload
-            .get(data_start..data_start + header.len as usize)
-            .expect("TREE_SEARCH: item data past the end of the buffer");
+        let end = pos + BtrfsIoctlSearchHeader::SIZE + header.len as usize;
+        assert!(
+            end <= payload.len(),
+            "TREE_SEARCH: item data past the end of the buffer"
+        );
         let key = Key {
             objectid: header.objectid,
             item_type: u8::try_from(header.type_).expect("TREE_SEARCH: item type above 255"),
             offset: header.offset,
         };
+        (key, end)
+    }
+
+    fn parse_item(&mut self) -> SearchItem<'_> {
+        let pos = self.batch_pos;
+        let (key, end) = self.item_at(pos);
         let floor = self.next_min.expect("parsing items of a finished search");
         assert!(
             floor <= key && key <= self.max,
@@ -189,7 +237,7 @@ impl TreeSearch<'_> {
             self.max
         );
 
-        self.batch_pos = data_start + data.len();
+        self.batch_pos = end;
         self.batch_left -= 1;
         // Keys arrive in increasing order, so the floor rises past each one;
         // after the last item of the batch it is where the next call starts.
@@ -201,10 +249,12 @@ impl TreeSearch<'_> {
         if self.next_min.is_none() && self.batch_left > 0 {
             panic!("TREE_SEARCH: items after the end of the range");
         }
+        let item = &self.buf().payload()[pos..end];
+        let header = BtrfsIoctlSearchHeader::parse(item).expect("parsed above");
         SearchItem {
             key,
             leaf_transid: header.transid,
-            data,
+            data: &item[BtrfsIoctlSearchHeader::SIZE..],
         }
     }
 }
@@ -295,6 +345,47 @@ impl FileExtentItem {
             other_encoding: u16::from_le_bytes([header[18], header[19]]),
             kind,
         })
+    }
+}
+
+/// An `INODE_ITEM` (`struct btrfs_inode_item`, btrfs_tree.h), keyed `(inode,
+/// INODE_ITEM, 0)`: the inode as of its last update in the tree, which a
+/// change can precede by up to a commit (`btrfs_delayed_update_inode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InodeItem {
+    /// The inode generation; its low 32 bits are in file handles.
+    pub generation: u64,
+    /// The size on disk: behind the file's while appended data is unwritten.
+    pub size: u64,
+    pub uid: u32,
+    /// `BTRFS_INODE_*`, including `BTRFS_INODE_NODATASUM`.
+    pub flags: u64,
+    pub ctime: Timestamp,
+    pub mtime: Timestamp,
+}
+
+impl InodeItem {
+    /// Parses the data of an `INODE_ITEM` item; `None` if it is too short.
+    pub fn parse(data: &[u8]) -> Option<InodeItem> {
+        let data = data.get(..uapi::BTRFS_INODE_ITEM_SIZE)?;
+        let u64_at = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("4 bytes"));
+        let time_at = |at: usize| Timestamp {
+            sec: u64_at(at) as i64,
+            nsec: u32_at(at + 8),
+        };
+        Some(InodeItem {
+            generation: u64_at(0),
+            size: u64_at(16),
+            uid: u32_at(44),
+            flags: u64_at(64),
+            ctime: time_at(124),
+            mtime: time_at(136),
+        })
+    }
+
+    pub fn is_nodatasum(&self) -> bool {
+        self.flags & uapi::BTRFS_INODE_NODATASUM != 0
     }
 }
 

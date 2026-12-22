@@ -540,6 +540,39 @@ fn permute_files(world: &World, ch: &mut Choices) -> World {
     w
 }
 
+/// A model of all that `a` and `b` have, `a`'s ids unchanged.
+fn beside(a: &Model, b: &Model) -> Model {
+    use clarified::plan::FileId;
+    let (files, allocs) = (a.files.len(), a.allocations.len());
+    let file = |f: &mut FileId| f.0 += files;
+    let mut both = a.clone();
+    let mut b = b.clone();
+    for e in b.files.iter_mut().flat_map(|f| &mut f.extents) {
+        e.alloc.0 += allocs;
+    }
+    for alloc in &mut b.allocations {
+        if let Census::Listed(refs) = &mut alloc.census {
+            for r in refs {
+                if let CensusRef::File { file: f, .. } = r {
+                    file(f);
+                }
+            }
+        }
+    }
+    for m in b.equal.iter_mut().flat_map(|run| &mut run.members) {
+        file(&mut m.file);
+    }
+    for p in &mut b.rejected {
+        file(&mut p.a);
+        file(&mut p.b);
+    }
+    both.files.append(&mut b.files);
+    both.allocations.append(&mut b.allocations);
+    both.equal.append(&mut b.equal);
+    both.rejected.append(&mut b.rejected);
+    both
+}
+
 proptest! {
     #![proptest_config(Config::with_cases(CASES))]
 
@@ -570,6 +603,22 @@ proptest! {
         let renumbered = renumber(&after, p.sparse_runs > 0, &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan(&renumbered.model()).unwrap();
         prop_assert!(replan.groups.is_empty(), "{replan:#?}");
+    }
+
+    /// Each of two models that have nothing in common is planned as it is
+    /// alone, round by round, whatever the other still has to do.
+    #[test]
+    fn unrelated_parts_are_planned_as_if_alone(a in spec(), mut b in spec()) {
+        b.block_size = a.block_size;
+        let (a, b) = (build(&a).model(), build(&b).model());
+        let (alone, both) = (plan(&a).unwrap(), plan(&beside(&a, &b)).unwrap());
+        let is_mine = |alloc: AllocId| alloc.0 < a.allocations.len();
+        let groups: Vec<_> = (both.groups.into_iter()).filter(|g| is_mine(g.retires)).collect();
+        prop_assert_eq!(groups, alone.groups);
+        let unretired: Vec<_> =
+            (both.unretired.into_iter()).filter(|u| is_mine(u.alloc)).collect();
+        prop_assert_eq!(unretired, alone.unretired);
+        prop_assert_eq!(both.sparse_runs, alone.sparse_runs + plan(&b).unwrap().sparse_runs);
     }
 
     /// Splitting and reordering the input changes nothing.

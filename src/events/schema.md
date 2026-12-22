@@ -146,8 +146,9 @@ Fields in serialization order:
 
 `phase` is `walk`, `scan`, `match` (root) or `apply`. `pass` says how far the phase is: `files` of
 `files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
-their data had to be read. It is null where the total
-isn't known: walking, comparing the pairs that matching found, applying. The
+their data had to be read. The `scan` phase makes two passes: over the files
+worth comparing, then over those that have to be compared, one for all with the
+same extents. `pass` is null where the total isn't known: walking, comparing the pairs that matching found, applying. The
 other counters are cumulative for the run. `cache_hits` counts
 cached hints used instead of reading data; `groups_done` counts the groups
 apply is through with, whatever came of them.
@@ -287,8 +288,8 @@ predicted allocation bytes.
 * `cache`: `status: unused` exactly when `run_started.cache` is not `ready`;
   `status: unchanged` with `entries` when the run learned nothing worth saving;
   `status: saved` with `entries` (records now in the file) and those dropped:
-  `expired` (their files not seen for 30 days) and `evicted` (the oldest, to
-  fit 1 GiB); or `status: failed` with `reason` and `message` (the cache file is
+  `expired` (their files not seen unchanged for 30 days) and `evicted` (to fit
+  1 GiB); or `status: failed` with `reason` and `message` (the cache file is
   unchanged). The cache only holds hints, so none of this affects coverage or the
   exit code.
 * `sampling`: what partial matching did. `status: disabled` exactly when
@@ -305,7 +306,6 @@ predicted allocation bytes.
   | `classes_dropped` | sets of equal ranges that, with every file sharing their extents, didn't fit the memory budget | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
   | `work_skipped` | comparisons of two files at one relative offset cut short: work limit | `work_limit` (limit) |
-  | `mirrors_dropped` | files with another's extents that no longer matched when read again, left out | |
 
   The rest describe the work done: `files` (files streamed through the
   matcher), `mirrors` (files with exactly another's extents, matched through

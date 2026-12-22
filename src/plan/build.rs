@@ -6,6 +6,8 @@
 //! equal runs per (file, file, alignment). Malformed parts are dropped with a
 //! [`Diagnostic`], always toward planning less.
 
+use std::collections::BTreeMap;
+
 use super::edges;
 use super::model::{
     AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model, Shortfall,
@@ -49,22 +51,30 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         allocs,
         dropped,
         edges: Vec::new(),
-        sparse_runs: 0,
+        sparse_runs: BTreeMap::new(),
     };
-    build_edges(model, &mut state, &mut diags);
+    state.edges.resize_with(state.files.len(), Default::default);
+    let all = vec![true; state.files.len()];
+    build_edges(model, &mut state, &all, &mut diags);
     Ok((state, diags))
 }
 
-/// (Re)builds `st`'s edges from the model's runs for its current layouts,
-/// which decide how the members of large runs are linked.
-pub(super) fn build_edges(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
+/// (Re)builds the edges of `files`, whole components, from the model's runs
+/// for `st`'s current layouts, which decide how the members of large runs are
+/// linked.
+pub(super) fn build_edges(
+    model: &Model,
+    st: &mut State,
+    files: &[bool],
+    diags: &mut Vec<Diagnostic>,
+) {
     let mut held: Vec<bool> = st.allocs.iter().map(|a| !a.complete()).collect();
     for file in &st.files {
         for seg in &file.segs {
             held[seg.alloc] |= !file.redirectable(seg);
         }
     }
-    (st.edges, st.sparse_runs) = edges::build(model, &st.files, &st.dropped, &held, diags);
+    edges::build(model, st, files, &held, diags);
 }
 
 /// The file's extents as normalized segments, or the first problem (with the

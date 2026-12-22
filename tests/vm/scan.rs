@@ -4,10 +4,12 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
@@ -647,15 +649,77 @@ fn file_changed_while_fingerprinted_is_left_out() {
         s.file_diagnostics(),
         [("victim".to_string(), Code::Changed)]
     );
-    let fingerprinted: Vec<_> = s
-        .scan
-        .fingerprints
-        .iter()
-        .map(|(id, _)| s.rel_of(*id))
-        .collect();
-    assert_eq!(fingerprinted, ["twin"]);
+    assert_eq!(s.scan.stats.fingerprinted, 1, "only twin");
     assert_eq!(s.classes(), [] as [Vec<String>; 0]);
     assert_eq!(s.plan().groups, []);
+}
+
+/// The survey reads many files' metadata at a time: each gets its own, among
+/// inodes that take no part, in every subvolume.
+#[test]
+fn a_survey_of_many_files_finds_each_ones_own() {
+    let fs = Btrfs::new();
+    let dir = |i: u64| if i.is_multiple_of(3) { "nocow/" } else { "" };
+    let mut expected = Vec::new();
+    for vol in ["v1", "v2"] {
+        fs.subvolume(vol);
+        fs.mkdir(&format!("{vol}/nocow"));
+        fs.chattr(&format!("{vol}/nocow"), "+C");
+        for i in 0..300u64 {
+            // Few sizes are shared by more than a pair; every third pair is one of
+            // `NODATASUM` files, every seventh isn't equal.
+            let len = (4 + i as usize % 5) * BLOCK_USIZE + i as usize % 250;
+            let mut names = Vec::new();
+            for copy in ["a", "b"] {
+                let name = format!("{vol}/{}{i}{copy}", dir(i));
+                let seed = i + u64::from(i % 7 == 0 && copy == "b") * 1000;
+                let file = fs.write(&name, &random_bytes(seed, len));
+                let flags = rustix::fs::XattrFlags::empty();
+                rustix::fs::setxattr(&file, "user.x", &[7; 100], flags).unwrap();
+                std::os::unix::fs::symlink("x", fs.path(&format!("{name}-link"))).unwrap();
+                fs.write(&format!("{name}-inline"), b"x");
+                names.push(name);
+            }
+            if i % 7 != 0 {
+                expected.push(names);
+            }
+        }
+    }
+    fs.sync();
+    let options = Options {
+        policy: walk::Policy {
+            include_nocow: true,
+            ..walk::Policy::default()
+        },
+        ..Options::default()
+    };
+    let paths: Vec<PathBuf> = ["v1", "v2"].iter().map(|v| fs.path(v)).collect();
+    let scope = Scope::resolve(&paths, &[] as &[PathBuf]).unwrap();
+    let scan = scan::scan(scope, default_fd_budget(), options).unwrap();
+    let s = Scanned {
+        scan,
+        mnt: fs.root().to_owned(),
+    };
+    expected.retain(|names| names[0].starts_with("v1/"));
+    // The same sizes and data in both subvolumes: classes of four.
+    for names in &mut expected {
+        let others: Vec<_> = names.iter().map(|n| n.replace("v1/", "v2/")).collect();
+        names.extend(others);
+    }
+    // Where the copies differ, each equals its counterpart.
+    for i in (0..300).step_by(7) {
+        for copy in ["a", "b"] {
+            expected.push(
+                ["v1", "v2"]
+                    .map(|v| format!("{v}/{}{i}{copy}", dir(i)))
+                    .to_vec(),
+            );
+        }
+    }
+    expected.sort();
+    assert_eq!(s.classes(), expected);
+    let nodatasum = |rel: &str| s.scan.model.files[s.file(rel).0].compat.nodatasum;
+    assert!(nodatasum("v2/nocow/3a") && !nodatasum("v2/4a"));
 }
 
 #[test]
@@ -861,18 +925,30 @@ fn census_sees_writes_the_scan_found_uncommitted() {
 
 #[test]
 fn file_changed_since_the_walk_is_left_out() {
-    let fs = Btrfs::new();
-    let data = random_bytes(26, 4 * BLOCK_USIZE);
-    fs.write("victim", &data);
-    fs.write("twin", &data);
-    fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
-    let s = scan_with(&fs, &["."], with_hook(hook));
-    assert_eq!(
-        s.file_diagnostics(),
-        [("victim".to_string(), Code::Changed)]
-    );
-    assert_eq!(s.scan.stats.fingerprinted, 0);
+    // Whether its metadata has the change yet, when it is surveyed, or not:
+    // then it is found out when the file is read.
+    for synced in [true, false] {
+        let fs = Btrfs::new();
+        let data = random_bytes(26, 4 * BLOCK_USIZE);
+        fs.write("victim", &data);
+        fs.write("twin", &data);
+        fs.sync();
+        let touched = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
+        let touched_and_synced = |stage, inventory: &Inventory, id| {
+            hook_at(stage, Stage::Survey, inventory, id);
+            if stage == Stage::Survey {
+                rustix::fs::syncfs(inventory.scope().fs_fd()).unwrap();
+            }
+        };
+        let hook = if synced { touched_and_synced } else { touched };
+        let s = scan_with(&fs, &["."], with_hook(hook));
+        assert_eq!(
+            s.file_diagnostics(),
+            [("victim".to_string(), Code::Changed)]
+        );
+        assert!(s.scan.stats.fingerprinted <= u64::from(!synced));
+        assert_eq!(s.scan.model.files.len(), 0);
+    }
 }
 
 #[test]
@@ -943,8 +1019,12 @@ fn zero_stored_csums_are_read_again() {
 
 #[test]
 fn relocation_gives_allocations_new_identities() {
-    let fs = Btrfs::new();
-    let data = random_bytes(29, 4 * BLOCK_USIZE);
+    // Compressed, so that the digests take reading, and are learned.
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    });
+    let data = compressible_bytes(4 * BLOCK_USIZE);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
@@ -953,20 +1033,28 @@ fn relocation_gives_allocations_new_identities() {
         ids.sort_by_key(|a| format!("{a:?}"));
         ids
     };
-    let before = scan(&fs, &["."]);
+    let scan = || {
+        let scope = Scope::resolve(&[fs.root()], &[] as &[PathBuf]).unwrap();
+        let (options, cached) = (Options::default(), scan::Cached::default());
+        let fds = default_fd_budget();
+        let scan = scan::scan_with(scope, fds, options, Some(&cached), &mut Passes::default());
+        Scanned {
+            scan: scan.unwrap(),
+            mnt: fs.root().to_owned(),
+        }
+    };
+    let before = scan();
     crate::fixture::run(
         "btrfs",
         &["balance", "start", "-d", fs.root().to_str().unwrap()],
     );
     fs.sync();
-    let after = scan(&fs, &["."]);
-    let digests = |s: &Scanned| {
-        s.scan
-            .fingerprints
-            .iter()
-            .map(|(_, f)| f.digest)
-            .collect::<Vec<_>>()
+    let after = scan();
+    let digests = |s: &Scanned| -> Vec<_> {
+        let learned = s.scan.learned.fingerprints.iter();
+        learned.map(|f| f.fingerprint.digest).collect()
     };
+    assert_eq!(digests(&before).len(), 2);
     assert_eq!(digests(&before), digests(&after));
     let (old, new) = (identities(&before), identities(&after));
     assert_eq!(new.len(), 2);
@@ -1139,40 +1227,41 @@ fn inventory_path_ends(inventory: &Inventory, id: walk::FileId, suffix: &[u8]) -
     inventory.path(id).ends_with(suffix)
 }
 
-/// A file left out by partial matching (changed while it was streamed)
-/// takes no part in its whole-file class either, though that class was
-/// established first: the plan never rests on equality known to be stale.
+/// A file that changes once its classes are established, whole-file and
+/// partial ones, takes no part in any: the plan never rests on equality known
+/// to be stale.
 #[test]
-fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static HASHED: AtomicUsize = AtomicUsize::new(0);
+fn a_file_changed_after_matching_leaves_its_classes() {
     let fs = Btrfs::with(Config {
         csum: "sha256",
         ..Config::default()
     });
     let data = random_bytes(960, 1 << 20);
+    let longer = [&data[..], &random_bytes(961, 1 << 20)].concat();
     fs.write("victim", &data);
     fs.write("twin", &data);
+    fs.write("longer", &longer);
     fs.sync();
-    // Each file's block hashes are read twice: for whole files, then
-    // streamed for partial matching (whose survey is the whole-file one's).
-    // The victim changes as it is streamed.
-    let hook = |stage, inventory: &Inventory, id| {
-        if stage == Stage::Fingerprint
-            && inventory_path_ends(inventory, id, b"/victim")
-            && HASHED.fetch_add(1, Ordering::SeqCst) == 1
-        {
-            touch(&inventory.path(id));
+    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Layout, inventory, id);
+    for change in [false, true] {
+        let s = scan_with(&fs, &["."], with_extents(change.then_some(hook)));
+        let runs = s.scan.model.equal.iter();
+        let members = runs.map(|run| {
+            let mut names: Vec<_> = run.members.iter().map(|m| s.rel(m.file)).collect();
+            names.sort();
+            names
+        });
+        let members: Vec<_> = members.collect();
+        if change {
+            let left_out = [("victim".to_string(), Code::Changed)];
+            assert_eq!(s.file_diagnostics(), left_out);
+            assert_eq!(members, strings(&[&["longer", "twin"]]));
+        } else {
+            let all = [&["twin", "victim"][..], &["longer", "twin", "victim"]];
+            assert_eq!(members, strings(&all));
         }
-    };
-    let s = scan_with(&fs, &["."], with_extents(Some(hook)));
-    assert_eq!(HASHED.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        s.file_diagnostics(),
-        [("victim".to_string(), Code::Changed)]
-    );
-    assert!(s.scan.model.equal.is_empty(), "{:?}", s.scan.model.equal);
-    assert_eq!(s.plan().groups, []);
+        assert!(!s.plan().groups.is_empty());
+    }
 }
 
 /// One copy with many reflinks (one group of identical copies) and many
@@ -1209,26 +1298,29 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     assert!(planned.iter().any(retires_reflinks), "{planned:?}");
 }
 
-/// Progress ends at its total in every pass, whatever comes of the files:
-/// unique, equal, shared already, left out, too short or too long to match
-/// partially, or only partly equal.
-#[test]
-fn every_pass_ends_at_its_total() {
-    #[derive(Default)]
-    struct Passes(Vec<(scan::Phase, scan::Pass)>);
-    impl scan::Observer for Passes {
-        fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
-            let Some(pass) = stats.pass else { return };
-            match self.0.last_mut() {
-                Some(last) if last.0 == phase => {
-                    assert!(pass.files >= last.1.files && pass.bytes >= last.1.bytes);
-                    assert_eq!(pass.files_total, last.1.files_total);
-                    last.1 = pass;
-                }
-                _ => self.0.push((phase, pass)),
+/// The passes made, each as far as it got.
+#[derive(Default)]
+struct Passes(Vec<(scan::Phase, scan::Pass)>);
+impl scan::Observer for Passes {
+    fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
+        let Some(pass) = stats.pass else { return };
+        match self.0.last_mut() {
+            Some(last) if last.0 == phase => {
+                assert!(pass.files >= last.1.files && pass.bytes >= last.1.bytes);
+                assert_eq!(pass.files_total, last.1.files_total);
+                last.1 = pass;
             }
+            _ => self.0.push((phase, pass)),
         }
     }
+}
+
+/// Progress ends at its total in every pass, whatever comes of the files:
+/// unique, equal, shared already, left out, too short or too long to match
+/// partially, or only partly equal. (Comparing has none: how much there will
+/// be isn't known.)
+#[test]
+fn every_pass_ends_at_its_total() {
     let fs = Btrfs::new();
     let long = random_bytes(1300, 64 * BLOCK_USIZE);
     let mut longer = random_bytes(1301, BLOCK_USIZE);
@@ -1260,9 +1352,16 @@ fn every_pass_ends_at_its_total() {
     let scope = Scope::resolve(&[fs.root()], &[] as &[PathBuf]).unwrap();
     let mut passes = Passes::default();
     let cached = scan::Cached::default();
-    scan::scan_with(scope, default_fd_budget(), options, &cached, &mut passes).unwrap();
+    scan::scan_with(
+        scope,
+        default_fd_budget(),
+        options,
+        Some(&cached),
+        &mut passes,
+    )
+    .unwrap();
     let phases: Vec<scan::Phase> = passes.0.iter().map(|p| p.0).collect();
-    assert_eq!(phases, [scan::Phase::Fingerprint, scan::Phase::Match]);
+    assert_eq!(phases, [scan::Phase::Survey, scan::Phase::Fingerprint]);
     for (phase, pass) in passes.0 {
         assert_eq!(
             (pass.files, pass.bytes),
@@ -1270,5 +1369,171 @@ fn every_pass_ends_at_its_total() {
             "{phase:?}"
         );
         assert!(pass.files >= 3, "{phase:?}: {pass:?}");
+    }
+}
+
+/// The file that partial matching sampled for several equal ones changes before
+/// the lookups: another stands in for it, whether it was found equal by its
+/// extents or by its digest.
+#[test]
+fn equal_files_stand_in_for_one_that_changes() {
+    for reflink in [true, false] {
+        let fs = Btrfs::new();
+        let data = random_bytes(960, 1 << 20);
+        fs.write("victim", &data);
+        if reflink {
+            fs.reflink("victim", "twin");
+        } else {
+            fs.write("twin", &data);
+        }
+        let longer = [&data[..], &random_bytes(961, 1 << 20)].concat();
+        fs.write("zlonger", &longer);
+        fs.sync();
+        // Read last, as the newest inode.
+        let hook = |stage, inventory: &Inventory, id| {
+            if stage == Stage::Fingerprint && inventory_path_ends(inventory, id, b"/zlonger") {
+                let path = PathBuf::from(OsStr::from_bytes(&inventory.path(id)));
+                touch(path.with_file_name("victim").as_os_str().as_bytes());
+            }
+        };
+        let s = scan_with(&fs, &["."], with_extents(Some(hook)));
+        assert_eq!(
+            s.file_diagnostics(),
+            [("victim".to_string(), Code::Changed)]
+        );
+        let members = |run: &plan::EqualRun| {
+            let mut names: Vec<_> = run.members.iter().map(|m| s.rel(m.file)).collect();
+            names.sort();
+            names
+        };
+        let runs: Vec<_> = s.scan.model.equal.iter().map(members).collect();
+        assert_eq!(runs, strings(&[&["twin", "zlonger"]]), "{reflink}");
+    }
+}
+
+/// Memory whose second half can't be read until [`StalledBuffer::release`]
+/// makes it zeros: a write(2) from it stops there.
+#[derive(Clone, Copy)]
+struct StalledBuffer {
+    uffd: i32,
+    address: usize,
+    half: usize,
+}
+
+impl StalledBuffer {
+    fn new(first_half: &[u8]) -> StalledBuffer {
+        // linux/userfaultfd.h: UFFD_API, and the ioctls UFFDIO_API and
+        // UFFDIO_REGISTER (for missing pages).
+        const API: u64 = 0xAA;
+        const UFFDIO_API: libc::c_ulong = 0xc018_aa3f;
+        const UFFDIO_REGISTER: libc::c_ulong = 0xc020_aa00;
+        const MODE_MISSING: u64 = 1;
+        let half = first_half.len();
+        // SAFETY: a new private mapping, written within its bounds; the ioctls
+        // get the structs that they take.
+        unsafe {
+            let uffd = libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) as i32;
+            assert!(uffd >= 0, "{}", std::io::Error::last_os_error());
+            let mut api = [API, 0, 0];
+            assert_eq!(libc::ioctl(uffd, UFFDIO_API, api.as_mut_ptr()), 0);
+            let (rw, private) = (
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            );
+            let memory = libc::mmap(std::ptr::null_mut(), 2 * half, rw, private, -1, 0);
+            assert_ne!(memory, libc::MAP_FAILED);
+            std::ptr::copy_nonoverlapping(first_half.as_ptr(), memory.cast(), half);
+            let address = memory as usize;
+            let mut register = [(address + half) as u64, half as u64, MODE_MISSING, 0];
+            assert_eq!(libc::ioctl(uffd, UFFDIO_REGISTER, register.as_mut_ptr()), 0);
+            StalledBuffer {
+                uffd,
+                address,
+                half,
+            }
+        }
+    }
+
+    fn release(self) {
+        const UFFDIO_ZEROPAGE: libc::c_ulong = 0xc020_aa04;
+        let mut range = [(self.address + self.half) as u64, self.half as u64, 0, 0];
+        // SAFETY: the range registered in `new`, which is never unmapped.
+        let done = unsafe { libc::ioctl(self.uffd, UFFDIO_ZEROPAGE, range.as_mut_ptr()) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// Writes all of it to the start of `file`.
+    fn write_to(self, file: &fs::File) {
+        let len = 2 * self.half;
+        // SAFETY: as mapped in `new`.
+        let written = unsafe { libc::pwrite(file.as_raw_fd(), self.address as *const _, len, 0) };
+        assert_eq!(written, len as isize);
+    }
+}
+
+/// One write(2) goes on from before the walk until after the survey, its first
+/// half on disk: the survey finds the file equal to a snapshot taken meanwhile,
+/// and it no longer is once it is read, or its layout is.
+#[test]
+fn a_write_under_way_makes_no_file_equal_to_its_snapshot() {
+    static SURVEYED: AtomicBool = AtomicBool::new(false);
+    const HALF: usize = 4 << 20;
+    let old = random_bytes(4242, 2 * HALF);
+    let new = random_bytes(4243, HALF);
+    let snapshotted = [&new[..], &old[HALF..]].concat();
+    let written = [&new[..], &[0; HALF]].concat();
+    // The first PATH's file is the one read for both.
+    let cases = [
+        (["vol", "snap"], &written, strings(&[])),
+        (
+            ["snap", "vol"],
+            &snapshotted,
+            strings(&[&["other", "snap/f"]]),
+        ),
+    ];
+    for (order, other, classes) in cases {
+        let fs = Btrfs::new();
+        fs.write("other", other);
+        fs.subvolume("vol");
+        fs.write("vol/f", &old);
+        fs.sync();
+        let buffer = StalledBuffer::new(&new);
+        SURVEYED.store(false, Ordering::SeqCst);
+        // `other` is read first, by its inode, and that is after the survey.
+        let hook = |stage, inventory: &Inventory, id| {
+            if stage == Stage::Fingerprint && inventory_path_ends(inventory, id, b"/other") {
+                SURVEYED.store(true, Ordering::SeqCst);
+            }
+        };
+        let s = std::thread::scope(|scope| {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(fs.path("vol/f"))
+                .unwrap();
+            let writer = scope.spawn(move || buffer.write_to(&file));
+            let half_written = || {
+                fs.sync();
+                fs::read(fs.path("vol/f")).unwrap() == snapshotted
+            };
+            let started = Instant::now();
+            while !half_written() {
+                assert!(started.elapsed() < Duration::from_secs(20), "no write");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs.snapshot("vol", "snap", true);
+            assert!(!writer.is_finished());
+            // Also if the scan doesn't get there, so that the test ends.
+            scope.spawn(move || {
+                while !SURVEYED.load(Ordering::SeqCst) && started.elapsed().as_secs() < 40 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                buffer.release();
+            });
+            scan_with(&fs, &[order[0], order[1], "other"], with_hook(hook))
+        });
+        assert!(SURVEYED.load(Ordering::SeqCst));
+        assert_eq!(fs::read(fs.path("vol/f")).unwrap(), written);
+        assert_eq!(s.file_diagnostics(), [("vol/f".to_string(), Code::Changed)]);
+        assert_eq!(s.classes(), classes, "{order:?}");
     }
 }

@@ -441,6 +441,12 @@ pub const BTRFS_ORPHAN_ITEM_KEY: u8 = 48;
 /// The inode number of the empty directory btrfs shows in place of a nested
 /// subvolume it can't resolve (`new_simple_dir`, fs/btrfs/inode.c).
 pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
+/// An inode, keyed `(inode, INODE_ITEM, 0)`: the first of its items.
+pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
+/// `sizeof(struct btrfs_inode_item)` (packed).
+pub const BTRFS_INODE_ITEM_SIZE: usize = 160;
+/// `btrfs_inode_item.flags`: its data has no csums.
+pub const BTRFS_INODE_NODATASUM: u64 = 1 << 0;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 /// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
 pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;

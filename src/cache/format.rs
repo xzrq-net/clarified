@@ -1,4 +1,4 @@
-//! The cache file, format version 4. All integers are little endian, without
+//! The cache file, format version 5. All integers are little endian, without
 //! padding.
 //!
 //! - Header, 84 bytes: magic\[16\], version:u32, csum_type:u32,
@@ -17,8 +17,10 @@
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64, then
 //! mtime and ctime as sec:i64, nsec:u32.
 //!
-//! The version changes with this layout and with what a record means: the
+//! A file has a fingerprint or block hashes, not both. The version changes with this layout and with what a record means: the
 //! fingerprint's or block hashes' definition, or when one expires.
+
+use std::io::{self, Write};
 
 use super::{
     Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen,
@@ -29,7 +31,7 @@ use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER: usize = 84;
 const FINGERPRINT: usize = 93;
 const REJECTION: usize = 136;
@@ -160,15 +162,17 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
 }
 
 /// Drops the entries that expired by `now`, then the oldest until the file
-/// fits `limit` bytes: block hashes first, as they are the bulk; rejections
-/// last, since each saves a failed kernel compare.
+/// fits `limit` bytes. Fingerprints go first: block hashes also tell what a
+/// fingerprint does, and partial matching needs them. Rejections go last: they
+/// keep a run from planning again what the kernel refused, at two reads of the
+/// data each time.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     let expired = expire(&mut data.fingerprints, now)
         + expire(&mut data.rejections, now)
         + expire(&mut data.hashes, now);
     let mut excess = encoded_size(data).saturating_sub(limit);
-    let evicted = evict(&mut data.hashes, &mut excess, hashes_size)
-        + evict(&mut data.fingerprints, &mut excess, |_| FINGERPRINT)
+    let evicted = evict(&mut data.fingerprints, &mut excess, |_| FINGERPRINT)
+        + evict(&mut data.hashes, &mut excess, hashes_size)
         + evict(&mut data.rejections, &mut excess, |_| REJECTION);
     SaveReport { expired, evicted }
 }
@@ -211,14 +215,20 @@ fn encoded_size(data: &Data) -> usize {
         + TRAILER
 }
 
-pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
-    let size = encoded_size(data);
-    let mut w = Writer(Vec::with_capacity(size));
-    w.0.extend(MAGIC);
+/// Writes the file to `out`, a buffer at a time.
+pub(super) fn encode(data: &Data, owner: Owner, out: &mut impl Write) -> io::Result<()> {
+    let mut w = Writer {
+        out,
+        hasher: blake3::Hasher::new(),
+        buffer: Vec::with_capacity(BUFFER),
+        written: 0,
+        result: Ok(()),
+    };
+    w.bytes(MAGIC);
     w.u32(VERSION);
     w.u32(owner.csum_type);
     w.u32(owner.sector_size);
-    w.0.extend(owner.fsid);
+    w.bytes(&owner.fsid);
     let hashes = || data.hashes.iter().map(|h| &h.value.hashes);
     w.u64(data.fingerprints.len() as u64);
     w.u64(data.rejections.len() as u64);
@@ -229,8 +239,8 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         w.u64(*last_seen);
         w.identity(value.identity);
         w.marker(value.fingerprint.marker);
-        w.0.push(u8::from(value.fingerprint.nodatasum));
-        w.0.extend(value.fingerprint.digest.0);
+        w.bytes(&[u8::from(value.fingerprint.nodatasum)]);
+        w.bytes(&value.fingerprint.digest.0);
     }
     for Seen { last_seen, value } in &data.rejections {
         w.u64(*last_seen);
@@ -247,8 +257,7 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         w.u64(*last_seen);
         w.identity(value.identity);
         w.marker(value.marker);
-        w.0.push(u8::from(value.nodatasum));
-        w.0.push(width);
+        w.bytes(&[u8::from(value.nodatasum), width]);
         w.u64(value.hashes.spans().len() as u64);
         w.u64(value.hashes.csums().len() as u64 / u64::from(width).max(1));
     }
@@ -257,11 +266,11 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         w.u64(count);
     }
     for h in hashes() {
-        w.0.extend(h.csums());
+        w.bytes(h.csums());
     }
-    w.0.extend(*blake3::hash(&w.0).as_bytes());
-    debug_assert_eq!(w.0.len(), size);
-    w.0
+    let written = w.finish()?;
+    debug_assert_eq!(written, encoded_size(data));
+    Ok(())
 }
 
 const TRUNCATED: Invalid = Invalid::Corrupt("truncated");
@@ -323,15 +332,59 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct Writer(Vec<u8>);
+/// Bytes written and hashed at a time.
+const BUFFER: usize = 1 << 16;
 
-impl Writer {
+/// Writes `out`, hashing on the way. An error is kept for the end.
+struct Writer<'a, W> {
+    out: &'a mut W,
+    hasher: blake3::Hasher,
+    buffer: Vec<u8>,
+    written: usize,
+    result: io::Result<()>,
+}
+
+impl<W: Write> Writer<'_, W> {
+    fn bytes(&mut self, bytes: &[u8]) {
+        if self.buffer.len() + bytes.len() > BUFFER {
+            self.flush();
+        }
+        if bytes.len() > BUFFER {
+            self.write(bytes);
+        } else {
+            self.buffer.extend(bytes);
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.written += bytes.len();
+        if self.result.is_ok() {
+            self.result = self.out.write_all(bytes);
+        }
+    }
+
+    fn flush(&mut self) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        self.write(&buffer);
+        buffer.clear();
+        self.buffer = buffer;
+    }
+
+    /// Writes the trailer. Returns the bytes written in all.
+    fn finish(mut self) -> io::Result<usize> {
+        self.flush();
+        let trailer = *self.hasher.finalize().as_bytes();
+        self.write(&trailer);
+        self.result.map(|()| self.written)
+    }
+
     fn u32(&mut self, v: u32) {
-        self.0.extend(v.to_le_bytes());
+        self.bytes(&v.to_le_bytes());
     }
 
     fn u64(&mut self, v: u64) {
-        self.0.extend(v.to_le_bytes());
+        self.bytes(&v.to_le_bytes());
     }
 
     fn identity(&mut self, v: Identity) {
@@ -343,7 +396,7 @@ impl Writer {
     fn marker(&mut self, v: ContentMarker) {
         self.u64(v.size);
         for t in [v.mtime, v.ctime] {
-            self.0.extend(t.sec.to_le_bytes());
+            self.bytes(&t.sec.to_le_bytes());
             self.u32(t.nsec);
         }
     }

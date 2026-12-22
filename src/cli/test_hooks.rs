@@ -57,8 +57,8 @@ impl Pause {
 
 /// The scan's test hook, if the environment asks for one:
 ///
-/// - `CLARIFIED_TEST_SCAN_PAUSE_DIR`: before the scan surveys its first
-///   file, create `DIR/paused` and wait for a signal (the cancel flag);
+/// - `CLARIFIED_TEST_SCAN_PAUSE_DIR`: once the scan has read a first file,
+///   create `DIR/paused` and wait for a signal (the cancel flag);
 /// - `CLARIFIED_TEST_WRITE_DURING_SCAN=PATH`: append a block to the file at
 ///   PATH (as admitted) when the scan surveys it.
 ///
@@ -86,7 +86,7 @@ pub fn scan_hook()
         let Some(dir) = std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR") else {
             return;
         };
-        if stage != Stage::Survey {
+        if stage != Stage::Fingerprint {
             return;
         }
         let dir = PathBuf::from(dir);

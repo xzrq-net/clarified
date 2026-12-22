@@ -32,7 +32,8 @@
 //!    (`edges::build`)
 //! 7. [`plan`] repeats rounds on a simulated remap of the model until a round
 //!    plans nothing, so planning the simulated result of a plan plans
-//!    nothing.
+//!    nothing. Later rounds only look at the parts of the model that the last
+//!    one changed (`components`): any other would plan nothing again.
 //! 8. [`Group::retired_bytes`] is the allocation's disk size if known, else
 //!    `None`; [`Group::logical_bytes`] is always known.
 //!
@@ -70,6 +71,7 @@
 //! file covered) with no special case in the planner.
 
 mod build;
+mod components;
 mod edges;
 mod fragmentation;
 mod model;
@@ -83,25 +85,31 @@ pub use model::{
 };
 pub use state::ModelError;
 
+use components::Components;
+
 /// Plans every retirement reachable from `model`, in rounds (rule 7).
 pub fn plan(model: &Model) -> Result<Plan, ModelError> {
     let (mut state, diagnostics) = build::build(model)?;
+    let components = Components::new(model, &state.files, state.allocs.len());
+    let mut unsettled = vec![true; state.files.len()];
     let mut groups = Vec::new();
     // Terminates: a round retires at least one referenced allocation, and
     // remaps only add references to allocations that already have some, so
     // every round leaves fewer referenced allocations (`State::apply`
     // asserts the first half).
     for round in 0.. {
-        let retirements = round::plan_round(&state);
+        let retirements = round::plan_round(&state, &unsettled);
         if retirements.is_empty() {
             break;
         }
         groups.extend(retirements.iter().map(|r| state.to_group(round, r)));
         state.apply(&retirements);
+        let changed = (retirements.iter()).flat_map(|r| r.pieces.iter().map(|p| p.dst));
+        unsettled = components.with(changed);
         // Runs are linked by what their members reference, which has changed:
         // link them again, as a fresh plan of the remapped model would (P5).
         // The diagnostics repeat the first build's.
-        build::build_edges(model, &mut state, &mut Vec::new());
+        build::build_edges(model, &mut state, &unsettled, &mut Vec::new());
     }
     // At the fixed point: what still holds duplicated data, and why.
     let unretired = round::unretired(&state);
@@ -109,6 +117,6 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
         groups,
         unretired,
         diagnostics,
-        sparse_runs: state.sparse_runs,
+        sparse_runs: state.sparse_runs.values().sum(),
     })
 }

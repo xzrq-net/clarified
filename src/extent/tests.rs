@@ -78,31 +78,60 @@ impl World {
 
 impl BlockSource for World {
     type Error = &'static str;
-    fn visit(
+    fn window(
         &mut self,
-        file: FileInfo,
-        each: &mut dyn FnMut(HashSpan),
+        file: FileId,
+        window: u64,
+        into: &mut Vec<BlockHash>,
     ) -> Result<(), ReadError<Self::Error>> {
         if self.fatal {
-            return Err(ReadError::Fatal("visit"));
+            return Err(ReadError::Fatal("window"));
         }
-        for same in self.content[file.id.0].chunk_by(|x, y| x == y) {
-            each(HashSpan {
-                hash: same[0],
-                blocks: same.len() as u64,
-            });
-        }
-        if self.bad_stream.contains(&file.id.0) {
+        let content = &self.content[file.0];
+        let start = (window * WINDOW) as usize;
+        let end = content.len().min(start + WINDOW as usize);
+        into.extend(&content[start..end]);
+        if self.bad_lookup.contains(&file.0) {
             return Err(ReadError::File(FileIssue::Changed));
         }
         Ok(())
     }
-    fn block(&mut self, file: FileId, index: u64) -> Result<BlockHash, ReadError<Self::Error>> {
-        if self.bad_lookup.contains(&file.0) {
-            return Err(ReadError::File(FileIssue::Changed));
-        }
-        Ok(self.content[file.0][index as usize])
+}
+
+/// The whole of it, over files that can be streamed too: `None` from a file
+/// that can't.
+trait Streams: BlockSource {
+    fn stream(&self, file: FileInfo) -> Option<Vec<HashSpan>>;
+}
+
+impl Streams for World {
+    fn stream(&self, file: FileInfo) -> Option<Vec<HashSpan>> {
+        let same = |same: &[BlockHash]| HashSpan {
+            hash: same[0],
+            blocks: same.len() as u64,
+        };
+        let spans = self.content[file.id.0].chunk_by(|x, y| x == y).map(same);
+        (!self.bad_stream.contains(&file.id.0)).then(|| spans.collect())
     }
+}
+
+fn find<S: Streams>(
+    files: &[FileInfo],
+    options: Options,
+    source: &mut S,
+    emit: impl FnMut(Candidate),
+) -> Result<Coverage, Error<S::Error>> {
+    let mut files = files.to_vec();
+    files.sort_by_key(|f| f.id);
+    let mut matcher = Matcher::new(options)?;
+    for file in files {
+        if let Some(spans) = source.stream(file) {
+            let mut sampler = Sampler::new(file, options);
+            spans.into_iter().for_each(|span| sampler.push(span));
+            matcher.add(sampler.finish()?)?;
+        }
+    }
+    matcher.find(source, emit)
 }
 
 /// Every block indexed, matches of `min_blocks` blocks up.
@@ -331,22 +360,23 @@ fn holes_match_nothing_and_cost_nothing() {
     struct Sparse;
     impl BlockSource for Sparse {
         type Error = ();
-        fn visit(
+        fn window(
             &mut self,
-            file: FileInfo,
-            each: &mut dyn FnMut(HashSpan),
+            _: FileId,
+            window: u64,
+            into: &mut Vec<BlockHash>,
         ) -> Result<(), ReadError<()>> {
-            for (hash, blocks) in [(data(1), 1), (BlockHash::Unwritten, file.size / BLOCK - 1)] {
-                each(HashSpan { hash, blocks });
+            into.resize(WINDOW as usize, BlockHash::Unwritten);
+            if window == 0 {
+                into[0] = data(1);
             }
             Ok(())
         }
-        fn block(&mut self, _: FileId, index: u64) -> Result<BlockHash, ReadError<()>> {
-            Ok(if index == 0 {
-                data(1)
-            } else {
-                BlockHash::Unwritten
-            })
+    }
+    impl Streams for Sparse {
+        fn stream(&self, file: FileInfo) -> Option<Vec<HashSpan>> {
+            let spans = [(data(1), 1), (BlockHash::Unwritten, file.size / BLOCK - 1)];
+            Some(spans.map(|(hash, blocks)| HashSpan { hash, blocks }).into())
         }
     }
     let files = [0, 1].map(|id| FileInfo {
@@ -503,45 +533,7 @@ fn invalid_input_and_fatal_errors_deliver_no_candidates() {
     let mut fatal = w();
     fatal.fatal = true;
     let result = find(&infos, options(1), &mut fatal, |_| panic!());
-    assert!(matches!(result, Err(Error::Source("visit"))));
-}
-
-fn class() -> Candidate {
-    let pos = |file, offset| FilePos {
-        file: FileId(file),
-        offset,
-    };
-    Candidate {
-        members: vec![pos(0, 0), pos(1, 2 * BLOCK), pos(2, BLOCK)],
-        len: 2 * BLOCK + 10,
-    }
-}
-
-#[test]
-fn retain_and_slice_keep_the_equal_run_shape() {
-    let class = class();
-    // Subsets: two or more members, in order.
-    let kept = class.retain(|m| m.file != FileId(1)).unwrap();
-    assert_eq!(kept.members().map(|m| m.file.0).collect::<Vec<_>>(), [0, 2]);
-    assert!(class.retain(|m| m.file == FileId(1)).is_none());
-    assert_eq!(class.retain(|_| true).unwrap(), class);
-    // Slices: aligned starts; unaligned lengths only at the class's end.
-    let tail = class.slice(2 * BLOCK, 10, BLOCK).unwrap();
-    assert_eq!(tail.len_bytes(), 10);
-    let offsets: Vec<u64> = tail.members().map(|m| m.offset / BLOCK).collect();
-    assert_eq!(offsets, [2, 4, 3]);
-    assert_eq!(class.slice(0, BLOCK, BLOCK).unwrap().len_bytes(), BLOCK);
-    for (start, len) in [
-        (0, 0),
-        (1, BLOCK),
-        (0, 10),
-        (2 * BLOCK, 9),
-        (2 * BLOCK, BLOCK),
-        (3 * BLOCK, 1),
-        (u64::MAX, 2),
-    ] {
-        assert!(class.slice(start, len, BLOCK).is_none(), "{start}+{len}");
-    }
+    assert!(matches!(result, Err(Error::Source("window"))));
 }
 
 #[test]
@@ -563,7 +555,7 @@ fn the_sample_is_fixed() {
     let policy = SamplingPolicy::new(8).unwrap();
     let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
     let sampled: Vec<u32> = (0..64).filter(sampled).collect();
-    assert_eq!(sampled, [0, 14, 30]);
+    assert_eq!(sampled, [6, 29, 33, 38, 43, 49, 51]);
 }
 
 /// Peak resident memory per index entry, of two equal files, or with
@@ -582,29 +574,24 @@ fn bytes_per_entry_measurement() {
     struct Two {
         edits: bool,
     }
+    impl Two {
+        fn block(&self, file: FileId, i: u64) -> BlockHash {
+            let differs = self.edits && !i.is_multiple_of(2);
+            let tag = if differs { file.0 as u32 + 1 } else { 0 };
+            data(i as u32 + (tag << 28))
+        }
+    }
     impl BlockSource for Two {
         type Error = ();
-        fn visit(
+        fn window(
             &mut self,
-            file: FileInfo,
-            each: &mut dyn FnMut(HashSpan),
+            file: FileId,
+            window: u64,
+            into: &mut Vec<BlockHash>,
         ) -> Result<(), ReadError<()>> {
-            for i in 0..file.size / BLOCK {
-                let hash = self.block(file.id, i)?;
-                each(HashSpan { hash, blocks: 1 });
-            }
+            let start = window * WINDOW;
+            into.extend((start..start + WINDOW).map(|i| self.block(file, i)));
             Ok(())
-        }
-        fn block(&mut self, file: FileId, i: u64) -> Result<BlockHash, ReadError<()>> {
-            let differs = self.edits && !i.is_multiple_of(2);
-            Ok(data(
-                i as u32
-                    + if differs {
-                        (file.0 as u32 + 1) << 28
-                    } else {
-                        0
-                    },
-            ))
         }
     }
     let edits = std::env::var("SHAPE").is_ok_and(|s| s == "edits");
@@ -619,7 +606,17 @@ fn bytes_per_entry_measurement() {
         ..options(32)
     };
     let before = peak();
-    let coverage = find(&files, options, &mut Two { edits }, |_| ()).unwrap();
+    let mut source = Two { edits };
+    let mut matcher = Matcher::new(options).unwrap();
+    for file in files {
+        let mut sampler = Sampler::new(file, options);
+        for i in 0..file.size / BLOCK {
+            let hash = source.block(file.id, i);
+            sampler.push(HashSpan { hash, blocks: 1 });
+        }
+        matcher.add(sampler.finish().unwrap()).unwrap();
+    }
+    let coverage = matcher.find(&mut source, |_| ()).unwrap();
     let grown = peak() - before;
     println!(
         "{coverage:?}\n{grown} B, {} B/entry",
@@ -668,7 +665,8 @@ fn positions_in_a_long_chain_of_huge_files_add_up() {
         })
         .collect();
     let mut found = Vec::new();
-    classes::emit(&files, matches, BLOCK, |c| found.push(c));
+    let dropped = classes::emit(&files, matches, BLOCK, usize::MAX, |c| found.push(c));
+    assert_eq!(dropped, 0);
     assert_eq!(found.len(), files.len() - 1);
     for class in found {
         let members: Vec<FilePos> = class.members().collect();
@@ -699,4 +697,88 @@ fn drops_are_counted_by_their_cause() {
     w.bad_stream.insert(1);
     let (_, coverage) = w.find(full(8));
     assert_eq!(dropped(&coverage), (0, 0));
+}
+
+/// Files taken out again are matched with nothing, and change nothing for the
+/// others.
+#[test]
+fn forgotten_files_are_not_matched() {
+    let mut w = World::new([blocks(0..40), blocks(20..60), blocks(0..60)]);
+    let mut matcher = Matcher::new(options(1)).unwrap();
+    for &file in &w.infos {
+        let mut sampler = Sampler::new(file, options(1));
+        let spans = w.stream(file).unwrap();
+        spans.into_iter().for_each(|span| sampler.push(span));
+        matcher.add(sampler.finish().unwrap()).unwrap();
+    }
+    matcher.forget([FileId(1), FileId(7)]);
+    let mut found = Vec::new();
+    let coverage = matcher.find(&mut w, |c| found.push(c)).unwrap();
+    assert_eq!(
+        (coverage.written_blocks, coverage.indexed_blocks),
+        (100, 100)
+    );
+    assert_eq!(
+        pairs(&found),
+        (0..40).map(|i| (0, i, 2, i)).collect::<BTreeSet<_>>()
+    );
+}
+
+/// A file made of checksums that are all in the sample gets several times its
+/// share of the index, not all of it.
+#[test]
+fn no_file_fills_the_index() {
+    let policy = SamplingPolicy::new(1 << 10).unwrap();
+    let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
+    let crafted: Vec<u32> = (0..).filter(sampled).take(2048).collect();
+    let options = Options {
+        policy,
+        ..options(1)
+    };
+    let (_, coverage) = World::new([blocks(crafted)]).find(options);
+    assert_eq!(
+        (coverage.indexed_blocks, coverage.memory_blocks_dropped),
+        (4 * 2 + 64, 2048 - 72)
+    );
+}
+
+/// Every order-dependent choice has one answer: files come in the order of
+/// their ids, sampled under the options they are matched with.
+#[test]
+fn samples_are_added_in_order() {
+    let w = World::new([blocks([1]), blocks([1])]);
+    let sample = |i: usize, options| {
+        let mut sampler = Sampler::new(w.infos[i], options);
+        sampler.push(HashSpan {
+            hash: data(1),
+            blocks: 1,
+        });
+        sampler.finish().unwrap()
+    };
+    let mut matcher = Matcher::new(options(1)).unwrap();
+    assert!(matcher.add(sample(0, options(2))).is_err());
+    assert_eq!(matcher.add(sample(1, options(1))), Ok(()));
+    assert!(matcher.add(sample(0, options(1))).is_err());
+    assert!(matcher.add(sample(1, options(1))).is_err());
+}
+
+/// Once there is no room for any class, no more are looked for.
+#[test]
+fn classes_end_with_the_room() {
+    let copies = World::new(vec![blocks(0..4); 3]);
+    let matches = || {
+        let one = |b| walk::Match {
+            a: 0,
+            b,
+            delta: 0,
+            equal: 2,
+            segments: vec![0..1, 2..3],
+        };
+        vec![one(1), one(2)]
+    };
+    for (room, classes, dropped) in [(6, 2, 0), (5, 1, 1), (4, 1, 1), (2, 0, 2), (1, 0, 1)] {
+        let mut found = Vec::new();
+        let left_out = classes::emit(&copies.infos, matches(), BLOCK, room, |c| found.push(c));
+        assert_eq!((found.len(), left_out), (classes, dropped), "{room}");
+    }
 }

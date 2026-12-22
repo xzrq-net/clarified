@@ -71,10 +71,38 @@ fn example(age: u64) -> Data {
     data
 }
 
+fn encoded(data: &Data) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode(data, OWNER, &mut bytes).unwrap();
+    bytes
+}
+
+/// Also when it takes many buffers, and has more in one piece than fits one.
+#[test]
+fn a_large_cache_reads_back_as_written() {
+    let mut data = example(1);
+    let mut hashes = BlockHashes::default();
+    for block in 0..BUFFER as u64 {
+        hashes.push(block, Checksum::from_stored(&(block as u32).to_le_bytes()));
+    }
+    data.hashes[0].value.hashes = hashes;
+    data.fingerprints = vec![data.fingerprints[0]; 2000];
+    let bytes = encoded(&data);
+    assert_eq!(bytes.len(), encoded_size(&data));
+    assert_eq!(decode(&bytes, OWNER), Ok(data));
+}
+
+#[test]
+fn a_failed_write_is_an_error() {
+    let mut room = [0; HEADER];
+    let failed = encode(&example(1), OWNER, &mut &mut room[..]);
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::WriteZero);
+}
+
 #[test]
 fn a_cache_reads_back_as_written() {
     for data in [Data::default(), example(1)] {
-        let bytes = encode(&data, OWNER);
+        let bytes = encoded(&data);
         assert_eq!(bytes.len(), encoded_size(&data));
         assert_eq!(decode(&bytes, OWNER), Ok(data));
     }
@@ -82,7 +110,7 @@ fn a_cache_reads_back_as_written() {
 
 #[test]
 fn damage_is_noticed() {
-    let bytes = encode(&example(1), OWNER);
+    let bytes = encoded(&example(1));
     for len in 0..bytes.len() {
         assert!(decode(&bytes[..len], OWNER).is_err(), "cut to {len}");
     }
@@ -97,7 +125,7 @@ fn damage_is_noticed() {
 /// version; it must still not panic or ask for much memory.
 #[test]
 fn impossible_counts_are_refused() {
-    let bytes = encode(&example(1), OWNER);
+    let bytes = encoded(&example(1));
     for at in (HEADER - 40..HEADER).step_by(8) {
         for count in [0, 1, 3, u64::MAX / 93, u64::MAX] {
             let mut lying = bytes[..bytes.len() - TRAILER].to_vec();
@@ -110,7 +138,7 @@ fn impossible_counts_are_refused() {
 
 #[test]
 fn a_cache_for_something_else_is_not_used() {
-    let bytes = encode(&example(1), OWNER);
+    let bytes = encoded(&example(1));
     let fsid = [0; 16];
     let other = decode(&bytes, Owner { fsid, ..OWNER });
     assert!(matches!(other, Err(Invalid::Corrupt(_))), "{other:?}");
@@ -140,7 +168,7 @@ fn entries_expire_after_30_days() {
     assert_eq!(prepare(&mut data, NOW, MAX_FILE_BYTES).expired, 0);
 }
 
-/// Over the limit, block hashes go first and rejections last, oldest first.
+/// Over the limit, fingerprints go first and rejections last, oldest first.
 #[test]
 fn the_oldest_entries_make_room() {
     let whole = encoded_size(&example(1));
@@ -149,8 +177,8 @@ fn the_oldest_entries_make_room() {
         let report = prepare(&mut data, NOW, limit);
         assert!(encoded_size(&data) <= limit);
         let counts = [
-            data.hashes.len(),
             data.fingerprints.len(),
+            data.hashes.len(),
             data.rejections.len(),
         ];
         assert_eq!(report.evicted, 6 - counts.iter().sum::<usize>());
@@ -158,13 +186,14 @@ fn the_oldest_entries_make_room() {
     };
     assert_eq!(left(whole), [2, 2, 2]);
     assert_eq!(left(whole - 1), [1, 2, 2]);
-    let (fingerprints, rejections) = (2 * FINGERPRINT, 2 * REJECTION);
+    let rejections = 2 * REJECTION;
     let bare = HEADER + TRAILER;
-    assert_eq!(left(bare + fingerprints + rejections), [0, 2, 2]);
-    assert_eq!(left(bare + fingerprints + rejections - 1), [0, 1, 2]);
+    assert_eq!(left(whole - 2 * FINGERPRINT), [0, 2, 2]);
+    assert_eq!(left(whole - 2 * FINGERPRINT - 1), [0, 1, 2]);
+    assert_eq!(left(bare + rejections), [0, 0, 2]);
     assert_eq!(left(bare + rejections - 1), [0, 0, 1]);
     // The older of the two went.
     let mut data = example(1);
     let _ = prepare(&mut data, NOW, whole - 1);
-    assert_eq!(data.hashes[0].last_seen, NOW);
+    assert_eq!(data.fingerprints[0].last_seen, NOW);
 }
