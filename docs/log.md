@@ -101,3 +101,24 @@ both independently proposed cutting the same matcher machinery.
   classes is quadratic (the walk's step limit bounds it).
 - The VM no longer writes back before a sync: a test had failed under load
   because its file was split into two allocations.
+
+## 2026-12-21 presentation, bounded output, failures that don't stop a run
+
+Follow-up to the review, on the user's questions.
+
+- Kept, after asking: fragmented and database-like layouts (they fall out of
+  matching at any offset; only the bound's one rule concerns them). Not added: a
+  mode between the default and `--whole-files` that matches at equal offsets
+  only. It would be a second matcher next to the first and find a subset of what
+  the first finds.
+- An EIO during apply used to stop the whole run; now only EROFS and ENOSPC do.
+- The default output was already capped for groups, but not for subvolumes,
+  notices about files or ranges in a group. A filesystem of 30 subvolumes and
+  one of 400 now both take 25 lines.
+- Schema, cache format and sampling policy versions reset to one version each
+  (1, 1, none), without compatibility code: nothing was ever released.
+- README cut from 268 lines to about 110; the rest is in docs/manual.md.
+  AGENTS.md is about the repo only. design.md was checked against the code by
+  GPT (first half) and agy (second half), about 40 corrections.
+- GPT reviews framed as "adversarial" or as attack reproduction have hit a
+  server-side `cyberPolicy` stop; "correctness review" works.

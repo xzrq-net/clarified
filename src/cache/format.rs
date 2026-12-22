@@ -8,7 +8,7 @@
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
 //! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
 //! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
-//! rev 1: the pinned sampling policy, zero or one 24-byte record. Section 4
+//! rev 1: the pinned sampling policy, zero or one 8-byte record. Section 4
 //! rev 1: per-file block hash entries, 78 bytes/record. Section 5 rev 1:
 //! range confirmation digests, 108 bytes/record. Section 6 rev 1: block
 //! hash spans, 16 bytes/record. Section 7 rev 1: block hash csums, one byte
@@ -21,10 +21,8 @@
 //! Rejection: last_seen:u64, src identity, src marker, src_offset:u64, dst
 //! identity, dst marker, dst_offset:u64, len:u64. Digest is scan's v1
 //! sequence digest; confirm_digest is scan's keyed confirmation digest
-//! under confirm_key. Sampling policy: policy_version:u32, modulus:u64,
-//! bucket_cap:u32, per_file_cap:u32, lookups_per_block:u32 (the extent
-//! matcher's [`SamplingPolicy`] and the caps it was pinned with). It never
-//! expires and is never evicted: P5 rests on it. Range digest: last_seen:u64,
+//! under confirm_key. Sampling policy: modulus:u64 (the extent matcher's
+//! [`SamplingPolicy`]). It never expires and is never evicted: P5 rests on it. Range digest: last_seen:u64,
 //! identity, marker, offset:u64, len:u64, digest[32]: scan's confirmation
 //! digest of that range (keyed under confirm_key on a weak csum, of its
 //! native block hashes on a strong one; the header's csum_type fixes which).

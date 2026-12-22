@@ -39,7 +39,7 @@ Human output
 
 * By default the output doesn't grow with the filesystem: whatever there is
   one of per subvolume, file, range or group is capped, and what was left out
-  is counted in a line that names `-v`, which lists everything
+  is counted in a line that names `-v`, which lists it
   (`the_default_output_does_not_grow_with_the_filesystem`).
 * Status first, then, once the scan is done, the subvolumes (one line each if
   verbose or if at most five have the same access, else one summary line for
@@ -59,15 +59,18 @@ Human output
   apart; exact bytes if verbose. The ten pairs with the largest prediction
   come first; groups spanning several pairs follow as groups, one line each
   unless verbose.
-* Warnings that name a file: ten per reason, then a count of the rest.
+* Notices that name a file: ten per reason, then a count of the rest. Skips are
+  only counted, by reason.
 * Predictions use allocation bytes in root mode and logical bytes in
   unprivileged mode; unprivileged physical savings are shown as unknown.
 * Unretired data is summarized by reason, largest first, leading with the
   duplicated bytes where they differ from the size ("1 MiB duplicated, in 3
   allocations (172 MiB on disk)"); if verbose, each set of files and its
-  blocker follows on one line, however many allocations it holds.
+  blocker follows on one line, however many allocations it holds, naming the
+  first four files of the set.
 * Results keep failed groups ("failed: N groups (reasons)") apart from those
-  the run stopped ("unfinished: N groups, the run stopped first"), and name the first ten of them. A
+  the run stopped ("unfinished: N groups, the run stopped first"), and name the first ten of them by the first range
+  that failed, with the number of others that failed for the same reason. A
   retirement shortfall after successful requests is reported separately
   from action failures and does not cause exit 3. With no cause available,
   it says the allocations remain present and the cause is unknown; it does

@@ -2276,6 +2276,7 @@ fn the_default_output_does_not_grow_with_the_filesystem() {
          25 MiB, estimated retirement 64 KiB",
         "failed: 400 groups (io error)",
         "  /data/dst0-0 ← /data/.snapshots/base/disk.img: io error",
+        "  /data/dst1-0 ← /data/.snapshots/base/disk.img and 199 more ranges: io error",
         "  … and 390 more (-v for all)",
     ] {
         assert!(out.lines().any(|l| l == line), "{line}\n{out}");

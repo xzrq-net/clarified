@@ -535,6 +535,7 @@ impl<O: Write, E: Write> Human<O, E> {
             }
         }
         self.unretired_summary()?;
+        self.displayed_groups = Vec::new();
         self.plan_shown = true;
         Ok(())
     }
@@ -685,11 +686,20 @@ impl<O: Write, E: Write> Human<O, E> {
                 let cause = (failed.clone())
                     .find(|(code, _)| *code != ReasonCode::GroupStopped)
                     .or(failed.clone().next());
+                // A check of the whole group fails every range in it, so the
+                // first is not necessarily the one at fault.
+                let alike = failed
+                    .clone()
+                    .filter(|(c, _)| Some(*c) == cause.map(|c| c.0));
+                let more = match alike.count() as u64 {
+                    0 | 1 => String::new(),
+                    n => format!(" and {}", count(n - 1, "more range", "more ranges")),
+                };
                 self.failed_reasons.extend(failed.map(|(code, _)| code));
                 if let Some((code, (destination, source))) = cause
                     && (self.options.verbose || self.failures.len() < SHOWN)
                 {
-                    let failure = format!("{destination} ← {source}: {}", reason(code));
+                    let failure = format!("{destination} ← {source}{more}: {}", reason(code));
                     self.failures.push(failure);
                 }
             }

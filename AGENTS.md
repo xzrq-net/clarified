@@ -1,52 +1,55 @@
-# btrfs deduper
-
-<!-- deeds:begin -->
-If present, use the `deeds` tool and skill for task tracking.
-<!-- deeds:end -->
+# clarified: a btrfs deduper
 
 ## User rules (do not change, advice welcome)
 
 - This is a showcase of your ability to design and write strictly correct software.
   - There should be no way to misuse it, given reasonable platform invariants.
 
-## Key inter-session context, maintained by agents
+## Working on the code
 
-- Docs, each with one job: `README.md` (users; kept short), `docs/scripting.md`
-  (jq recipes, samples from real VM runs), `src/events/schema.md` (the JSONL
-  contract, including every reason code), `src/events/rendering.md`
-  (producer/renderer rules and the human output), `docs/design.md`
-  (properties P1–P6, concepts, kernel facts, pipeline; kept as-built; code
-  comments cite its section names and plan rule numbers). Session history
-  goes to `docs/log.md`, never into the others. The user's original objective
-  is deeds issue `rh6pnr` (closed).
-- Module map: `sys` (ioctls), `mode` (probe) → `walk` (admission) → `scan`
-  (survey, census, model, fingerprints, whole-file + `partial` nomination,
-  confirm) with `extent` (pure matcher), `layout` (shared tree readers) and
-  `csum` → `plan` (pure planner; `tests/plan` has an independent simulator)
-  → `apply` (preflight, dedupe, verify) → `events` (renderers) ← `cli`.
-  `cache` and `lock` hold state.
-- Planner/extent changes: keep the property tests' oracles independent and
-  re-run them at high case counts; the planner must stay walk-order
-  independent (`retirements_ignore_walk_order`).
-- GPT reviews framed as "adversarial"/attack reproduction have hit a
-  server-side `cyberPolicy` stop twice; neutral "correctness review" framing
-  works.
-- Kernel source is in `~/src/linux-7.2.5`; btrfs-progs in `~/src/btrfs-progs`.
-  Other dedupers' source may be read (checkouts in `~/src/`).
-- Host has no loop devices; real-btrfs tests run in a KVM guest via `vm CMD...`
-  (devshell; usage and limits in the header of `nix/vm/run.sh`). ~0.5 s per
-  boot; host-built binaries run unchanged. The project dir is 9p inside the
-  guest, so create scratch btrfs images under the guest's /tmp. Fixtures must
-  write data with write(), not `cp`/`cat` (they reflink on btrfs).
-- `scripts/check` is the full gate: fmt, clippy `-D warnings`, rustdoc
-  `-D warnings` (guards schema.md/rendering.md links), host tests,
-  then `tests/vm` (feature `vm-tests`) as root in the VM via the `vm` cargo
-  runner. Extra args filter VM tests. Fixture: `tests/vm/fixture.rs`.
-- The binary's code is `src/cli/` (bin-only; library values → events in
-  `src/cli/report.rs`, host-tested). `tests/vm/cli.rs` runs the real binary
-  (`CARGO_BIN_EXE_clarified`, built with `vm-tests`, which adds env-driven
-  hooks in `src/cli/test_hooks.rs`: pauses for deterministic signal tests,
-  writes at known scan stages for changed/busy tests).
-- Work mode: one orchestrator session delegates implementation to opus
-  subagents and review to opus subagents + GPT (`ception`), committing at issue
-  boundaries.
+- `scripts/check` is the full gate: fmt, clippy and rustdoc with `-D warnings`
+  (rustdoc guards the links in schema.md and rendering.md), host tests, then
+  `tests/vm` (feature `vm-tests`) as root on real btrfs filesystems in a KVM
+  guest. Extra arguments filter the VM tests.
+- `vm CMD...` (in the devshell) runs a binary from the project directory or the
+  Nix store as root in such a guest, in about half a second; usage and limits are
+  in the header of `nix/vm/run.sh`. The project directory is 9p there, so create
+  btrfs images under the guest's `/tmp`. Write test data with write(), not `cp`
+  or `cat`, which reflink on btrfs.
+- Binaries built with `vm-tests` have hooks that can shut a filesystem down. Run
+  them in the guest only.
+- VM tests run concurrently in one process: spawn commands and take locks through
+  the wrappers in `tests/vm/fixture.rs`, or a child inherits another test's lock.
+- When changing the planner (`src/plan`) or the matcher (`src/extent`), run their
+  property tests at a high case count (`PROPTEST_CASES`). Keep the oracles
+  independent of the code under test, and the planner independent of walk order
+  (`retirements_ignore_walk_order`).
+- Prefer rules that follow from how btrfs frees space to heuristics whose
+  constants need trials.
+- When the matcher's rules or caps change, or the meaning of anything cached,
+  bump the cache format version (`src/cache/format.rs`). When a reason code's
+  spelling or meaning changes, bump `SCHEMA_VERSION` (`src/events/mod.rs`).
+
+## Map
+
+`sys` (ioctls), `mode` (root or not) → `walk` (scope and roles) → `scan`
+(survey, fingerprints, nomination, confirmation, model), using `extent` (pure
+matcher), `layout` (extent tree readers) and `csum` → `plan` (pure planner;
+`tests/plan` has an independent simulator) → `apply` (preflight, dedupe,
+verify). `cache` and `lock` hold state across runs. `events` defines the output
+and its renderers.
+
+`src/cli/` is the binary; it turns library values into events in
+`src/cli/report.rs`. `tests/vm/cli.rs` runs the real binary, built with test
+hooks (`src/cli/test_hooks.rs`) that pause it or write files at known stages.
+
+## Docs, one job each
+
+- `README.md`: first contact, one page. `docs/manual.md`: the rest of what users
+  need.
+- `docs/scripting.md`: jq recipes, with samples from real runs.
+- `src/events/schema.md`: the JSONL contract, with every reason code.
+  `src/events/rendering.md`: rules for event producers and the human output.
+- `docs/design.md`: promises, kernel facts and pipeline, as built. Code comments
+  cite its section names and the planner's rule numbers.
+- `docs/log.md`: history. It goes nowhere else.
