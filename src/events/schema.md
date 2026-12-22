@@ -105,7 +105,7 @@ Fields in serialization order:
 | type | fields (in addition to `type`) |
 |---|---|
 | `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
-| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `cache_hits`, `groups_done` |
+| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `pass`, `cache_hits`, `groups_done` |
 | `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
@@ -164,8 +164,12 @@ Fields in serialization order:
 
 ### `progress`
 
-`phase` is `walk`, `scan`, `confirm` or `apply` (`plan`, `verify` and `cache`
-are reserved). Counters are cumulative for the run. `cache_hits` counts
+`phase` is `walk`, `scan`, `match` (root), `confirm` or `apply` (`plan`,
+`verify` and `cache` are reserved). `pass` says how far the phase is: `files` of
+`files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
+their data had to be read (ranges, for `confirm`). It is null where the total
+isn't known: walking, comparing the pairs that matching found, applying. The
+other counters are cumulative for the run. `cache_hits` counts
 cached hints used instead of reading data; `groups_done` counts the groups
 apply is through with, whatever came of them.
 

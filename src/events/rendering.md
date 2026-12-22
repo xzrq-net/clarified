@@ -87,7 +87,10 @@ Human output
   integer arithmetic; lower bounds round downward. Notices give sizes in IEC
   units too; JSON fields carry the exact counts.
 * `HumanOptions::stderr_is_tty` enables a single updating progress line using
-  CR and ANSI erase-line sequences. It defaults to false: redirected stderr
+  CR and ANSI erase-line sequences. Where the phase knows its extent, the line
+  says how many of its files and bytes are done ("scan: 41509 of 80452 files,
+  45.9 MiB of 411.4 MiB (16.8 MiB read)"): most data is covered by its checksums
+  and never read. It defaults to false: redirected stderr
   has no progress or terminal controls. Progress is cleared before
   diagnostics or plan/results output. Diagnostics go to stderr in both modes.
 

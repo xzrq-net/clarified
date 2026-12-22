@@ -1342,3 +1342,74 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     };
     assert!(planned.iter().any(retires_reflinks), "{planned:?}");
 }
+
+/// Progress ends at its total in every pass, whatever comes of the files:
+/// unique, equal, shared already, left out, too short or too long to match
+/// partially, or only partly equal.
+#[test]
+fn every_pass_ends_at_its_total() {
+    #[derive(Default)]
+    struct Passes(Vec<(scan::Phase, scan::Pass)>);
+    impl scan::Observer for Passes {
+        fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
+            let Some(pass) = stats.pass else { return };
+            match self.0.last_mut() {
+                Some(last) if last.0 == phase => {
+                    assert!(pass.files >= last.1.files && pass.bytes >= last.1.bytes);
+                    assert_eq!(pass.files_total, last.1.files_total);
+                    last.1 = pass;
+                }
+                _ => self.0.push((phase, pass)),
+            }
+        }
+    }
+    let fs = Btrfs::new();
+    let long = random_bytes(1300, 64 * BLOCK_USIZE);
+    let mut longer = random_bytes(1301, BLOCK_USIZE);
+    longer.extend(&long);
+    for (name, data) in [
+        ("long1", &long[..]),
+        ("long2", &long),
+        ("shifted", &longer),
+        ("alone", &long[..40 * BLOCK_USIZE]),
+        ("short1", &long[..4 * BLOCK_USIZE]),
+        ("short2", &long[..4 * BLOCK_USIZE]),
+        ("different", &longer[..4 * BLOCK_USIZE]),
+        ("changes", &long[..5 * BLOCK_USIZE]),
+        ("stays", &long[..5 * BLOCK_USIZE]),
+        ("inline1", b"x"),
+        ("inline2", b"y"),
+    ] {
+        fs.write(name, data);
+    }
+    fs.reflink("long1", "shared");
+    fs.sync();
+    let hook = |stage, inventory: &Inventory, id| {
+        if stage == Stage::Survey && inventory.path(id).ends_with(b"/changes") {
+            let path = PathBuf::from(OsStr::from_bytes(&inventory.path(id)));
+            fs::write(path, b"changed").unwrap();
+        }
+    };
+    let options = with_extents(Some(hook));
+    let scope = Scope::resolve(&[fs.root()], &[] as &[PathBuf]).unwrap();
+    let mut passes = Passes::default();
+    let cached = scan::Cached::default();
+    scan::scan_with(scope, default_fd_budget(), options, &cached, &mut passes).unwrap();
+    let phases: Vec<scan::Phase> = passes.0.iter().map(|p| p.0).collect();
+    assert_eq!(
+        phases,
+        [
+            scan::Phase::Fingerprint,
+            scan::Phase::Match,
+            scan::Phase::Confirm
+        ]
+    );
+    for (phase, pass) in passes.0 {
+        assert_eq!(
+            (pass.files, pass.bytes),
+            (pass.files_total, pass.bytes_total),
+            "{phase:?}"
+        );
+        assert!(pass.files >= 3, "{phase:?}: {pass:?}");
+    }
+}

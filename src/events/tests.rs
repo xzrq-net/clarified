@@ -190,6 +190,7 @@ fn example() -> Vec<Event> {
             files_scanned: 2,
             bytes_scanned: 262_144,
             bytes_read: 262_144,
+            pass: None,
             cache_hits: 0,
             groups_done: 0,
         }),
@@ -356,6 +357,12 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             files_scanned: 2,
             bytes_scanned: 262_144,
             bytes_read: 524_288,
+            pass: Some(Pass {
+                files: 1,
+                files_total: 2,
+                bytes: 131_072,
+                bytes_total: 262_144,
+            }),
             cache_hits: 0,
             groups_done: 0,
         }),
@@ -370,8 +377,8 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
     assert_eq!(
         tty,
         concat!(
-            "\r\x1b[2Kscan: 2 files, 256 KiB read",
-            "\r\x1b[2Kconfirm: 2 files, 512 KiB read",
+            "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)",
+            "\r\x1b[2Kconfirm: 1 of 2 ranges, 128 KiB of 256 KiB (512 KiB read)",
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )
     );
@@ -386,7 +393,10 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             ..HumanOptions::default()
         },
     );
-    assert_eq!(tty, "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K");
+    assert_eq!(
+        tty,
+        "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)\r\x1b[2K"
+    );
 }
 
 #[test]
@@ -848,6 +858,7 @@ fn exact_u64_numbers_are_never_floats_or_strings() {
             files_scanned: n,
             bytes_scanned: n,
             bytes_read: n,
+            pass: None,
             cache_hits: n,
             groups_done: 0,
         });
@@ -1116,6 +1127,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
         files_scanned: 2,
         bytes_scanned: 262_144,
         bytes_read: 262_144,
+        pass: None,
         cache_hits: 0,
         groups_done: 0,
     });
@@ -1140,7 +1152,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
     assert_eq!(out, include_str!("testdata/apply.stdout"));
     assert_eq!(
         err,
-        "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K\r\x1b[2Kapply: 0 of 1 groups\r\x1b[2K"
+        "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)\r\x1b[2K\r\x1b[2Kapply: 0 of 1 groups\r\x1b[2K"
     );
     // The plan is out once applying starts, before any operation.
     let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());

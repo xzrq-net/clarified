@@ -196,12 +196,31 @@ impl<O: Write, E: Write> Human<O, E> {
                         let done = progress.groups_done;
                         write!(self.stderr, ": {done} of {} groups", self.group_count)?;
                     } else {
-                        write!(
-                            self.stderr,
-                            ": {}, {} read",
-                            count(progress.files_scanned, "file", "files"),
-                            bytes(progress.bytes_read)
-                        )?;
+                        match progress.pass {
+                            Some(p) => {
+                                let what = match progress.phase {
+                                    Phase::Confirm => "ranges",
+                                    _ => "files",
+                                };
+                                write!(
+                                    self.stderr,
+                                    ": {} of {} {what}, {} of {}",
+                                    p.files,
+                                    p.files_total,
+                                    bytes(p.bytes),
+                                    bytes(p.bytes_total)
+                                )?;
+                            }
+                            None => write!(
+                                self.stderr,
+                                ": {}, {}",
+                                count(progress.files_scanned, "file", "files"),
+                                bytes(progress.bytes_scanned)
+                            )?,
+                        }
+                        if progress.bytes_read != 0 {
+                            write!(self.stderr, " ({} read)", bytes(progress.bytes_read))?;
+                        }
                     }
                     self.progress_active = true;
                 }
@@ -1291,6 +1310,7 @@ fn phase(value: Phase) -> &'static str {
     match value {
         Phase::Walk => "walk",
         Phase::Scan => "scan",
+        Phase::Match => "match",
         Phase::Confirm => "confirm",
         Phase::Plan => "plan",
         Phase::Apply => "apply",

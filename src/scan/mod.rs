@@ -324,6 +324,9 @@ pub enum Phase {
     Walk,
     /// Surveying and fingerprinting candidate files.
     Fingerprint,
+    /// Extent-level: streaming files through the matcher, then (with no
+    /// [`Stats::pass`]) comparing the pairs it nominates.
+    Match,
     /// Reading candidates to confirm them.
     Confirm,
 }
@@ -400,8 +403,31 @@ pub struct Fingerprint {
     pub digest: Digest,
 }
 
+/// How far a pass over a known set of files (or, confirming, of ranges) is.
+/// Whatever came of a file, its whole size counts as done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    pub files: u64,
+    pub files_total: u64,
+    pub bytes: u64,
+    pub bytes_total: u64,
+}
+
+impl Pass {
+    /// A pass over items of these sizes.
+    fn over(sizes: impl Iterator<Item = u64>) -> Pass {
+        sizes.fold(Pass::default(), |pass, size| Pass {
+            files_total: pass.files_total + 1,
+            bytes_total: pass.bytes_total.saturating_add(size),
+            ..pass
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// The pass being made, if its extent is known.
+    pub pass: Option<Pass>,
     /// Admitted files that may take part (a role other than neither), and
     /// their total size: what the scan considered.
     pub considered: u64,
@@ -699,6 +725,14 @@ pub fn scan_with(
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
+    let compared = |set: &[Seen]| set.len() >= 2 && set.iter().any(|s| s.role == Role::Both);
+    let scanned = (sets.values())
+        .filter(|set| {
+            // Of the other sets, partial matching surveys the long files.
+            compared(set) || extent_options.is_some_and(|x| set[0].marker.size >= x.min_size)
+        })
+        .flat_map(|set| set.iter().map(|s| s.marker.size));
+    scanner.stats.pass = Some(Pass::over(scanned));
     let mut nominated = Vec::new();
     for set in sets.into_values() {
         if scanner.cancelled {
@@ -707,7 +741,7 @@ pub fn scan_with(
         if set.len() < 2 {
             continue;
         }
-        if !set.iter().any(|s| s.role == Role::Both) {
+        if !compared(&set) {
             let (size, files) = (set[0].marker.size, set.iter().map(|s| s.id).collect());
             scanner.leave_set(files, size, NotModelled::NoDestination, Compared::Size);
             continue;
@@ -749,7 +783,10 @@ pub fn scan_with(
         // A strong csum: whole files are equal by their block hashes;
         // extent-level classes still go through confirmation.
         let runs = match (&partial, &mut sampling) {
-            (Some(partial), Some(report)) => scanner.confirm_partial(partial, None, report),
+            (Some(partial), Some(report)) => {
+                scanner.stats.pass = Some(Pass::over(partial.member_lengths()));
+                scanner.confirm_partial(partial, None, report)
+            }
             _ => Vec::new(),
         };
         (nominated, runs)
@@ -766,6 +803,9 @@ pub fn scan_with(
         let (viable, skipped, explained) = triage(provisional, nominated, partial.as_mut());
         scanner.stats.unconfirmed_classes = skipped as u64;
         unconfirmed = explained;
+        let whole = (viable.iter().flatten()).map(|s| s.fingerprint.marker.size);
+        let ranges = (partial.iter()).flat_map(|p| p.member_lengths());
+        scanner.stats.pass = Some(Pass::over(whole.chain(ranges)));
         let mut confirmed = Vec::new();
         for class in viable {
             confirmed.extend(scanner.confirm(class));
@@ -821,6 +861,7 @@ pub fn scan_with(
     }
     let stats = Stats {
         census_not_taken: built.census_not_taken,
+        pass: None,
         ..stats
     };
     Ok(Scan {
@@ -1142,6 +1183,15 @@ impl Scanner<'_> {
         !(self.synced && readonly)
     }
 
+    /// Counts a file (or range) of `size` as done in the current pass.
+    fn done(&mut self, size: u64) {
+        if let Some(pass) = &mut self.stats.pass {
+            pass.files += 1;
+            pass.bytes = pass.bytes.saturating_add(size);
+            debug_assert!(pass.files <= pass.files_total && pass.bytes <= pass.bytes_total);
+        }
+    }
+
     /// Polls the observer before a file; once cancelled, stays cancelled.
     fn cancel_now(&mut self) -> bool {
         self.cancelled = self.cancelled || self.observer.cancelled();
@@ -1303,14 +1353,22 @@ impl Scanner<'_> {
                     }
                     groups.entry(s.compat).or_default().push(s)
                 }
-                Err(problem) => self.leave_out(seen.id, problem),
+                Err(problem) => {
+                    self.leave_out(seen.id, problem);
+                    self.done(seen.marker.size);
+                }
             }
             self.observer.progress(Phase::Fingerprint, &self.stats);
         }
         (groups.into_values())
             .filter_map(|g| {
                 let (size, nodatasum) = (g[0].marker.size, g[0].compat.nodatasum);
-                self.keep(g, Compared::Size, Surveyed::member, size, nodatasum)
+                let files = g.len();
+                let kept = self.keep(g, Compared::Size, Surveyed::member, size, nodatasum);
+                if kept.is_none() {
+                    (0..files).for_each(|_| self.done(size));
+                }
+                kept
             })
             .collect()
     }
@@ -1363,6 +1421,7 @@ impl Scanner<'_> {
                 return Vec::new();
             }
             let fingerprinted = self.fingerprint_one(&s, &mut by_layout);
+            self.done(s.marker.size);
             self.observer.progress(Phase::Fingerprint, &self.stats);
             match fingerprinted {
                 Ok((fingerprint, from)) => {
@@ -1456,6 +1515,7 @@ impl Scanner<'_> {
                 break;
             }
             let confirmed = self.confirm_one(&s, &key, &mut by_layout);
+            self.done(s.fingerprint.marker.size);
             self.observer.progress(Phase::Confirm, &self.stats);
             match confirmed {
                 Ok((digest, hinted)) => {

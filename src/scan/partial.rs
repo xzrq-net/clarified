@@ -52,7 +52,7 @@ use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
     BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes,
-    ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
+    ObservedHashes, Pass, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage, Stats,
 };
 use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
@@ -135,6 +135,11 @@ pub(super) struct Partial {
 }
 
 impl Partial {
+    /// The length of every class member: what confirming goes over.
+    pub fn member_lengths(&self) -> impl Iterator<Item = u64> {
+        (self.classes.iter()).flat_map(|c| c.members().map(|_| c.len_bytes()))
+    }
+
     fn empty() -> Partial {
         Partial {
             ids: Vec::new(),
@@ -222,6 +227,7 @@ impl Scanner<'_> {
             policy: options.policy,
             max_entries: options.max_entries,
         };
+        self.stats.pass = Some(Pass::over(entries.iter().map(|e| e.marker.size)));
         let mut found = Vec::new();
         let mut source = Source {
             zero: self.zero_csum(),
@@ -331,6 +337,7 @@ impl Scanner<'_> {
                 Ok(entry) => surveyed.push(entry),
                 Err(problem) => self.leave_out(s.id, problem),
             }
+            self.done(s.marker.size);
             self.observer.progress(Phase::Fingerprint, &self.stats);
         }
         drop(long_surveys);
@@ -616,6 +623,7 @@ impl Scanner<'_> {
         let mut digests: HashMap<FilePos, [u8; 32]> = HashMap::new();
         for (&member, &pairable) in members.iter().zip(&pairable) {
             let id = partial.walk_id(member);
+            self.done(len);
             if !pairable || self.left.contains(&id) || self.cancel_now() {
                 continue;
             }
@@ -1545,9 +1553,10 @@ impl BlockSource for Source<'_, '_> {
         }
         let streamed = self.stream(i, each);
         self.scanner.stats.extent_files += 1;
+        self.scanner.done(self.entries[i].marker.size);
         self.scanner
             .observer
-            .progress(Phase::Fingerprint, &self.scanner.stats);
+            .progress(Phase::Match, &self.scanner.stats);
         match streamed {
             Ok(()) => Ok(()),
             Err(Stop::Cancelled) => Err(ReadError::Fatal(Cancelled)),
@@ -1574,9 +1583,12 @@ impl BlockSource for Source<'_, '_> {
         self.windows.insert(key, hashes);
         self.scanner.stats.extent_windows += 1;
         if self.scanner.stats.extent_windows.is_multiple_of(256) {
-            self.scanner
-                .observer
-                .progress(Phase::Fingerprint, &self.scanner.stats);
+            // How many lookups there will be isn't known.
+            let stats = Stats {
+                pass: None,
+                ..self.scanner.stats
+            };
+            self.scanner.observer.progress(Phase::Match, &stats);
         }
         Ok(hash)
     }

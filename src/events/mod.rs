@@ -211,6 +211,9 @@ pub struct Progress {
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub bytes_read: u64,
+    /// How far the phase is, where its extent is known: not while walking,
+    /// comparing the pairs matching nominated, or applying.
+    pub pass: Option<Pass>,
     /// Cached hints used instead of reading data: a file's fingerprint, a
     /// confirmation digest (of a file, or of a range with partial matching)
     /// and a file's block hashes for partial matching count once each.
@@ -219,11 +222,22 @@ pub struct Progress {
     pub groups_done: u64,
 }
 
+/// The files (ranges, when confirming) a phase is done with, and all it goes
+/// over. Each phase starts again from 0.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Pass {
+    pub files: u64,
+    pub files_total: u64,
+    pub bytes: u64,
+    pub bytes_total: u64,
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Walk,
     Scan,
+    Match,
     Confirm,
     Plan,
     Apply,

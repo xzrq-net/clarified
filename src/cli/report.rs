@@ -626,6 +626,12 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
             .fingerprint_bytes_read
             .saturating_add(stats.confirm_bytes_read)
             .saturating_add(stats.extent_bytes_read),
+        pass: stats.pass.map(|p| events::Pass {
+            files: p.files,
+            files_total: p.files_total,
+            bytes: p.bytes,
+            bytes_total: p.bytes_total,
+        }),
         cache_hits: stats
             .fingerprint_cache_hits
             .saturating_add(stats.confirm_cache_hits)
