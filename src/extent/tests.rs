@@ -645,3 +645,22 @@ fn bytes_per_entry_measurement() {
         grown / coverage.indexed_blocks as usize
     );
 }
+
+/// Memory for ranges is limited while a match is being walked, too: what fits
+/// is kept.
+#[test]
+fn a_match_of_many_ranges_is_cut_to_the_room_left() {
+    // Zeros aren't indexed: one entry per file leads to 51 ranges.
+    let mut holey = blocks([7]);
+    for _ in 0..50 {
+        holey.extend([BlockHash::Unwritten, BlockHash::Zero]);
+    }
+    let bounded = Options {
+        max_entries: 2,
+        ..options(1)
+    };
+    let (found, coverage) = World::new([holey.clone(), holey]).find(bounded);
+    // Two ranges fit; of their classes, of two members each, one does.
+    assert_eq!((matched(&found), coverage.matches_dropped), (1, 2));
+    assert!(coverage.steps < 10, "{coverage:?}");
+}

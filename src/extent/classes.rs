@@ -1,6 +1,6 @@
 //! Closing pairwise matches into classes. The planner pairs files only within
-//! a class, so if A = B and B = C over a range, all three must be members of
-//! one class there.
+//! a class, so if A = B and B = C over a range, all three should be members of
+//! one class there. ([`emit`] says when they aren't.)
 use super::walk::Match;
 use super::*;
 use std::cmp::Reverse;

@@ -16,7 +16,9 @@
 //!    [`MAX_GAP`], and than the diagonal has equal blocks so far. The equal
 //!    ranges are kept, however short, if they add up to `min_size`.
 //! 3. **Close** (`classes`). Equality is transitive, but the planner pairs
-//!    ranges only within a class: ranges connected by matches become one.
+//!    ranges only within a class: ranges connected by matches become one, as
+//!    long as each file has one position in it. Its largest matches decide
+//!    which; a match at any other offset is a class of two.
 //!
 //! What is missed, beyond ranges none of whose blocks are in the sample:
 //!
@@ -27,6 +29,7 @@
 //! - Content repeating within a file at a shorter distance than `min_size`.
 //!   At a longer one, each repeat is matched with the next only, which
 //!   retires no allocation that holds several.
+//! - Pairs connected only through a match that is a class of two.
 //! - What the caps and the bounds on work and memory drop ([`Coverage`]).
 //!
 //! The first depends on which copies share a bucket, which deduping changes,
@@ -196,7 +199,7 @@ pub struct Coverage {
     /// Diagonals not walked, or not to their end, because their file's
     /// allowance was spent.
     pub diagonals_cut_short: u64,
-    /// Diagonals or classes that didn't fit in memory.
+    /// Diagonals or classes that didn't fit in memory, or not whole.
     pub matches_dropped: u64,
     pub classes: u64,
 }

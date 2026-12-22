@@ -547,8 +547,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             Severity::Warning,
             c.matches_dropped,
             format!(
-                "partial matching: {} matches or sets of equal ranges left out: they didn't fit \
-                 this run's memory budget",
+                "partial matching: {} matches or sets of equal ranges left out or cut \
+                 short: they didn't fit this run's memory budget",
                 c.matches_dropped,
             ),
         ));
