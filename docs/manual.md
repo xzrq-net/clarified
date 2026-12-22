@@ -46,10 +46,15 @@ data elsewhere. A *source* is only read.
 
 - If PATH itself is on a read-only mount, every file is source only.
 - The walk crosses subvolumes but not mounts, and doesn't follow symlinks below
-  your PATHs. All PATHs must be on one btrfs filesystem.
+  your PATHs. What is mounted below a PATH takes a PATH of its own; all must be
+  on one btrfs filesystem. `clarified / /home` covers both, for example.
+- A subvolume that isn't mounted anywhere, `@snapshots` say, is out of reach until
+  you mount it, or the top level that holds them all:
+  `mount -o subvolid=5 DEVICE /mnt && clarified /mnt`. Even unmounted, what it
+  shares with your files is known as root, and left alone if deduping it would
+  free nothing.
 - Owners are compared as the mount shows them, so PATHs on several mounts are
   refused if one of those mounts is ID-mapped, even with `--cross-owner`.
-  `--filesystem` ignores the mapping and sees the real owners.
 - An interrupted run or a crash leaves each range pointing at either its old
   copy or an identical one.
 
@@ -88,7 +93,6 @@ Even a report writes its cache and a lock file, and:
 | matching | whole files, and ranges at any block-aligned offset | whole files only |
 | destinations | as [above](#what-may-be-modified) | also no shared or preallocated data |
 | freed space | predicted, then observed | unknown |
-| `--filesystem` | yes | no |
 
 Root mode needs `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH` (root in a user
 namespace usually gets unprivileged mode). Without them, clarified can't see
@@ -177,6 +181,5 @@ one in a container with a `/var/cache` of its own. Such runs waste work at worst
   that mount as PATH, its files can be destinations.
 - **A read-only mount protects only files reached through it**, as in the kernel.
   `/nix/store` is often a read-only bind mount over a writable directory:
-  `--filesystem`, which walks the filesystem itself, can dedupe files in it.
-  `--exclude` it to prevent that.
+  files in it can still be deduped through another mount, such as the top level's.
 - One filesystem per run; no daemon or scheduler.

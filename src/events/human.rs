@@ -981,24 +981,9 @@ impl<O: Write, E: Write> Human<O, E> {
                 )?;
             }
         }
-        match start.scope.kind {
-            ScopeKind::Filesystem => {
-                writeln!(
-                    self.stdout,
-                    "scope       entire filesystem of {}, including unmounted subvolumes",
-                    start.scope.paths[0]
-                )?;
-                writeln!(
-                    self.stdout,
-                    "            (paths start at its top-level subvolume, fs:/)"
-                )?;
-            }
-            ScopeKind::Paths => {
-                for (index, path) in start.scope.paths.iter().enumerate() {
-                    let label = if index == 0 { "scope" } else { "" };
-                    writeln!(self.stdout, "{label:<12}{path}")?;
-                }
-            }
+        for (index, path) in start.scope.paths.iter().enumerate() {
+            let label = if index == 0 { "scope" } else { "" };
+            writeln!(self.stdout, "{label:<12}{path}")?;
         }
         for exclusion in &start.scope.exclusions {
             writeln!(self.stdout, "            excluded {exclusion}")?;

@@ -27,7 +27,6 @@ fn started() -> RunStarted {
             open_by_handle: true,
         },
         scope: Scope {
-            kind: ScopeKind::Paths,
             paths: vec![path(b"/data")],
             exclusions: vec![path(b"/data/tmp")],
         },
@@ -1722,37 +1721,6 @@ fn unretired_data_is_checked() {
     let mut late = example();
     late.insert(7, Event::Unretired(unretired_example()));
     rejected(&late[..8]);
-}
-
-#[test]
-fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
-    let mut start = started();
-    start.scope = Scope {
-        kind: ScopeKind::Filesystem,
-        paths: vec![path(b"/")],
-        exclusions: vec![],
-    };
-    let subvolume = Event::Subvolume(Subvolume {
-        id: 256,
-        location: path(b"fs:/@home"),
-        access: Access::SourceAndDestination,
-    });
-    let (out, _) = human_output(&[Event::RunStarted(start.clone()), subvolume], true);
-    assert!(
-        out.contains(
-            "scope       entire filesystem of /, including unmounted subvolumes\n\
-             \x20           (paths start at its top-level subvolume, fs:/)\n"
-        ),
-        "{out}"
-    );
-    // The prefix is safe to print bare.
-    assert!(out.contains("subvolume   256    fs:/@home\n"), "{out}");
-
-    let mut two = start.clone();
-    two.scope.paths.push(path(b"/home"));
-    rejected(&[Event::RunStarted(two)]);
-    start.mode = Mode::Unprivileged;
-    rejected(&[Event::RunStarted(start)]);
 }
 
 /// The sampling line says how likely a --min-size match is found, rounded

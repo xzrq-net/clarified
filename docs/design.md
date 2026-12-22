@@ -199,7 +199,6 @@ In priority order. Each is a promise the tests check.
   - statx reports owners as the mount maps them, so two owners can read as
     the same uid through differently ID-mapped mounts. PATHs on more than one
     mount are a usage error if any of those mounts is ID-mapped.
-    `--filesystem` walks a copy of the mount without the mapping.
   - Allocations that are *already* shared across owners, for example by a
     reflink followed by a chown, are outside our control: we promise no new
     disclosure, not the absence of existing sharing.
@@ -352,45 +351,22 @@ runs on the main thread.
 **Scope.**
 
 - **Default.** The trees under the PATH arguments, crossing subvolumes but not
-  mounts. Each PATH is resolved once, normally (symlinks in user-typed paths
-  are the user's choice), and printed. All must be on one mounted btrfs
-  filesystem.
+  mounts: what is mounted below a PATH takes a PATH of its own, even on the same
+  filesystem, where one PATH would otherwise mix read-only, ID-mapped and
+  duplicate views. Each PATH is resolved once, normally (symlinks in user-typed
+  paths are the user's choice), and printed. All must be on one mounted btrfs
+  filesystem. Unmounted subvolumes are reached by mounting the top level
+  (`subvolid=5`).
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles. A
   nonexistent exclude is a usage error (exit 2): an exclude is protective, so a
   typo must not silently dedupe the tree it was meant to protect. A PATH at or
-  under an exclude is an error, and so is excluding the top level under
-  `--filesystem`. Excludes match pinned inodes (the `O_PATH` handles, see below)
+  under an exclude is an error. Excludes match pinned inodes (the `O_PATH`
+  handles, see below)
   by `(subvol, ino)` on the scope's filesystem, not by path prefix. Excluding a
   file thus excludes all of its hardlinks; excluding a directory keeps the walk
   out of it, but a file in it that is also linked from elsewhere is admitted
   there. Excludes on another filesystem never match. An exclude the walk never
   reaches produces an `exclude_unreached` warning.
-- **`--filesystem` (root only).** Every subvolume of the filesystem containing
-  the single PATH, including subvolumes that aren't mounted. This is an
-  explicit grant of filesystem-wide destination authority, which is why a plain
-  path never expands to it. Unprivileged runs and anything other than exactly
-  one PATH are usage errors (exit 2).
-  - **Private mount copy.** The walk goes through a detached copy of PATH's
-    mount without its submounts and idmapping (`src/sys/mount.rs`): directories
-    hidden by other mounts are walked, and real owners are visible. Its flags
-    are set at creation, so a later `remount,bind,ro` of PATH's mount isn't
-    seen.
-  - **Walk by path.** The top-level subvolume's root (5, 256) is opened by
-    handle through the copy, and everything is walked *by path* from there with
-    the usual pin/classify/reopen rules. Nested subvolumes are reached as
-    directories, and excludes are checked when an entry is reached, exactly as
-    in path scope.
-  - **Reporting.** The root-tree listing (ROOT_ITEM, ROOT_BACKREF, orphan
-    items) is used only for reporting:
-    - deleted subvolumes (orphan item or refs == 0) are `pending_deletion`
-      at start;
-    - after the walk, every subvolume whose root wasn't reached is reported
-      as `vanished` (deleted since) or `unreached_subvolume` (a warning: coverage
-      incomplete), unless its links place it under an exclude.
-
-    INODE_REF chains supply the `fs:/…` display paths, and tell the last two
-    apart. A torn read can therefore only change how a subvolume is reported,
-    never what is admitted.
 - **Scope is evaluated when an entry is reached.** A directory renamed out of
   scope mid-walk is still walked through its held fd, and its entries are
   admitted; a directory read through a held fd can have entries moved into
@@ -824,8 +800,8 @@ coverage, some or all of it.
     (`other_owner_denied`).
 - **incomplete** (exit 3 if nothing worse happened): transient or actionable
   causes, where a rerun or a fix can help. Examples: an interruption, the user's
-  own unreadable entries, root-mode permission errors, `too_deep`, an unreached
-  subvolume, a census too long to list, or `memory_limit` (including no index fitting at all).
+  own unreadable entries, root-mode permission errors, `too_deep`, a census
+  too long to list, or `memory_limit` (including no index fitting at all).
 
 Files in use don't affect it. Policing other programs is out of scope: a file
 that changes or vanishes during the scan is left out and counted (`changed`,
@@ -955,6 +931,9 @@ was planned from. `cache` and `lock` keep state across runs.
 
 ## Rejected alternatives
 
+- *`--filesystem`, for every subvolume, mounted or not*: it needed a private copy
+  of a mount, a second way to name files, and a listing of subvolumes to say what
+  was missed. Mounting the top level does the same in the open.
 - *`--reference PATH` for source-only material*: read-only snapshots cover
   the common case. It can be added if a real use appears.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the

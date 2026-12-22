@@ -188,8 +188,6 @@ is out of scope:
   the kernel didn't leave it out.
 - Classes of equal ranges count against the memory budget with every snapshot
   and reflink that shares their extents, not only the files matched.
-- With `--filesystem`, subvolumes under an exclude are no longer listed one by
-  one.
 - An allocation written or freed during the scan is an ordinary skip too
   (`allocation_changed`). As `census_unknown` it had made every root run on the
   home directory exit 3.
@@ -199,3 +197,12 @@ for the version before this round on the same day. All of the difference is
 matching, as 1 block in 4 is now sampled instead of 1 in 8. It finds no more
 there (139.09 and 139.07 GB to dedupe) but a 128 KiB match is practically
 certain to be found (99.99%, from 98.6%). Unprivileged: 77 s, from 97 s.
+
+## 2026-12-22 `--filesystem` removed
+
+The tool works on the PATHs it is given. `--filesystem` went behind the mounts to
+reach every subvolume, for which it needed `open_tree_attr`, the `fs:/` names and
+a listing of the root tree. Whoever wants unmounted subvolumes mounts the top
+level. Mounts below a PATH are still skipped and counted. A hint naming those on the
+same filesystem was considered and dropped as excessive. `scope.kind`,
+`pending_deletion` and `unreached_subvolume` left schema 3 with it.

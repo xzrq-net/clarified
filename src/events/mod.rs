@@ -89,17 +89,9 @@ pub struct Capabilities {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Scope {
-    pub kind: ScopeKind,
-    /// Resolved user arguments, never silently expanded to filesystem scope.
+    /// The PATH arguments, resolved.
     pub paths: Vec<EventPath>,
     pub exclusions: Vec<EventPath>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScopeKind {
-    Paths,
-    Filesystem,
 }
 
 /// A subvolume the walk entered, reported as it is entered.
@@ -644,7 +636,7 @@ reason_codes! {
     Different => "different", SendInProgress => "send_in_progress",
     Quota => "quota", GroupStopped => "group_stopped", Interrupted => "interrupted",
     VerificationIncomplete => "verification_incomplete",
-    PendingDeletion => "pending_deletion", Unprivileged => "unprivileged",
+    Unprivileged => "unprivileged",
     ReportOnly => "report_only",
     IoError => "io_error",
     Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
@@ -658,7 +650,7 @@ reason_codes! {
     NoDestination => "no_destination", Shared => "shared",
     CacheLocked => "cache_locked",
 
-    CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
+    CacheLocation => "cache_location",
     UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
     ClassSizeLimit => "class_size_limit",
     OtherOwnerDenied => "other_owner_denied",

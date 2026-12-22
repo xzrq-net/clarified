@@ -39,7 +39,6 @@
 
 mod classify;
 mod diag;
-mod filesystem;
 mod inventory;
 mod scope;
 mod swaps;
@@ -53,9 +52,9 @@ use rustix::fs::{Dir, FileType, IFlags, OFlags, ResolveFlags, StatxAttributes};
 pub use classify::{Policy, Reason, Reasons, Role};
 pub use diag::{Code, Diagnostic, Severity};
 pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
-pub use scope::{Filesystem, Root, Scope, ScopeError};
+pub use scope::{Root, Scope, ScopeError};
 
-use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_FIRST_FREE_OBJECTID};
+use crate::sys::uapi::BTRFS_EMPTY_SUBVOL_DIR_OBJECTID;
 use crate::sys::{self, Errno, Stat};
 use inventory::{DirId, btrfs_fid};
 
@@ -185,15 +184,11 @@ pub struct Walk {
     /// What statx reports for an owner it can't map ([`Reason::UnknownOwner`]).
     overflow_uid: u32,
     swapfiles: HashSet<InodeKey>,
-    /// The run's own cache and lock files on this filesystem.
     /// Directory roots, which are walked once, as roots.
     root_dirs: HashSet<InodeKey>,
     /// Directories entered so far.
     visited: HashSet<InodeKey>,
     readonly_subvols: HashMap<u64, bool>,
-    /// Subvolumes whose root directory the walk reached, entered or not
-    /// (excluded, too deep, ...): each is accounted for by then.
-    reached_subvols: HashSet<u64>,
     /// The root being walked, and the next one to start.
     root: usize,
     next_root: usize,
@@ -217,13 +212,13 @@ impl Walk {
     /// # Panics
     ///
     /// If the budget leaves no fd for the root directory.
-    pub fn new(mut scope: Scope, policy: Policy, fd_budget: usize) -> Walk {
+    pub fn new(scope: Scope, policy: Policy, fd_budget: usize) -> Walk {
         let reserved = scope.held_fds() + TRANSIENT_FDS;
         assert!(
             fd_budget > reserved,
             "fd budget {fd_budget} leaves no directory fd ({reserved} reserved)"
         );
-        let mut pending: VecDeque<Diagnostic> = std::mem::take(&mut scope.skipped).into();
+        let mut pending = VecDeque::new();
         let swapfiles = match swaps::active_swapfiles(scope.superblock) {
             Ok(swapfiles) => swapfiles,
             Err(errno) => {
@@ -261,7 +256,6 @@ impl Walk {
             root_dirs,
             visited: HashSet::new(),
             readonly_subvols: HashMap::new(),
-            reached_subvols: HashSet::new(),
             root: 0,
             next_root: 0,
             stack: Vec::new(),
@@ -366,7 +360,6 @@ impl Walk {
         }
         if !self.finished {
             self.finished = true;
-            self.report_unreached_subvolumes();
             for exclude in &self.inventory.scope().excludes {
                 if !exclude.reached {
                     self.pending.push_back(Diagnostic {
@@ -380,64 +373,6 @@ impl Walk {
             return Step::Continue;
         }
         Step::Done
-    }
-
-    /// `--filesystem`: once the walk is over, reports each subvolume that
-    /// was live when the scope was resolved but whose root directory the
-    /// walk didn't reach. The root tree is read again: one deleted since is
-    /// `vanished`; one whose links put it at or under an `--exclude`d
-    /// directory needs no report, like anything else in there; any other is
-    /// `unreached_subvolume`, a coverage warning (not linked from the top
-    /// level, or under a directory the walk skipped). The links may be torn by concurrent
-    /// renames (see [`filesystem`]), which only changes the report.
-    fn report_unreached_subvolumes(&mut self) {
-        let scope = self.inventory.scope();
-        let Some(fs) = scope.filesystem() else {
-            return;
-        };
-        let unreached: Vec<u64> = (fs.live.iter())
-            .filter(|id| !self.reached_subvols.contains(id))
-            .copied()
-            .collect();
-        if unreached.is_empty() {
-            return;
-        }
-        let mut found = Vec::new();
-        match filesystem::Listing::read(scope.fs_fd()) {
-            Err(errno) => {
-                for id in unreached {
-                    found.push((Code::Error, filesystem::unlocated_path(id), Some(errno)));
-                }
-            }
-            Ok(mut listing) => {
-                for id in unreached {
-                    let unlocated = filesystem::unlocated_path(id);
-                    if !listing.live.contains(&id) {
-                        found.push((Code::Vanished, unlocated, None));
-                        continue;
-                    }
-                    found.push(match listing.locate(id) {
-                        Ok(located) => {
-                            let excluded = (scope.excludes.iter())
-                                .any(|e| e.key.is_some_and(|key| located.ancestors.contains(&key)));
-                            if excluded {
-                                continue;
-                            }
-                            (Code::UnreachedSubvolume, located.path, None)
-                        }
-                        Err(filesystem::Unlocated::Unlinked) => {
-                            (Code::UnreachedSubvolume, unlocated, None)
-                        }
-                        Err(filesystem::Unlocated::Error(errno)) => {
-                            (Code::Error, unlocated, Some(errno))
-                        }
-                    });
-                }
-            }
-        }
-        for (code, path, errno) in found {
-            self.diagnose(code, path, errno);
-        }
     }
 
     fn pop(&mut self) {
@@ -550,9 +485,6 @@ impl Walk {
             return;
         };
         let key = (subvol, stat.ino);
-        if stat.ino == BTRFS_FIRST_FREE_OBJECTID {
-            self.reached_subvols.insert(subvol);
-        }
         if let Some(exclude) = self.inventory.scope_mut().exclude_mut(key) {
             exclude.reached = true;
             self.diagnose(Code::Excluded, path, None);
@@ -620,7 +552,6 @@ impl Walk {
     /// known. Every file's subvolume is noted before the file is visited:
     /// it is its directory's (or, for a file root, noted by `start_root`).
     fn note_subvol(&mut self, subvol: u64, fd: BorrowedFd<'_>) {
-        self.reached_subvols.insert(subvol);
         if self.readonly_subvols.contains_key(&subvol) {
             return;
         }

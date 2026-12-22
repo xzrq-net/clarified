@@ -48,7 +48,6 @@ pub(super) fn reason(code: ReasonCode) -> String {
         ReadonlyMount => "read-only mount",
         Unprivileged => "unprivileged mode",
         VerificationIncomplete => "verification incomplete",
-        PendingDeletion => "subvolumes awaiting deletion",
         BucketCapped => "partial matching skipped very common content",
         MemoryLimit => "partial matching was short of memory",
         WorkLimit => "partial matching reached its work limit",
@@ -85,7 +84,6 @@ pub(super) fn reason(code: ReasonCode) -> String {
         }
         NoDestination => "no copy may be a destination (source-only, shared or preallocated)",
         Inline => "inline data",
-        UnreachedSubvolume => "subvolume not reached by the walk",
         UnknownOwner => "owner unknown (not mapped by an idmapped mount or user namespace)",
         _ => return code.as_str().replace('_', " "),
     };
@@ -118,8 +116,6 @@ pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
             "entry closed to you (another user's)",
             "entries closed to you (other users')",
         ),
-        PendingDeletion => count(n, "deleted subvolume", "deleted subvolumes"),
-        UnreachedSubvolume => count(n, "unreached subvolume", "unreached subvolumes"),
         _ => format!("{} ({})", count(n, "entry", "entries"), reason(code)),
     }
 }

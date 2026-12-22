@@ -115,16 +115,7 @@ Fields in serialization order:
   size, a power of two: the block of checksums, sampling and alignment).
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
-* `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`, as
-  resolved at startup.
-  - `paths` runs use absolute paths throughout.
-  - `filesystem` (root mode only) has exactly one path, the one naming the
-    filesystem. Every other path of such a run (subvolume locations, files,
-    diagnostics) is relative to the filesystem's top-level subvolume and
-    written `fs:/a/b` (`fs:/` is the top level's root directory), since the
-    subvolumes needn't be mounted anywhere. `fs:subvolid=N` names subvolume
-    `N` when its location is unknown (diagnostics only). Neither form can be
-    mistaken for an absolute path.
+* `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
 * `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
   `cross_owner`, `include_nocow`. `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`, unless a
@@ -396,8 +387,6 @@ its file.
 | `other_owner_denied` | skip | info | **limited** | Unprivileged mode: another user's directory is closed to you, or their file isn't readable by you. Expected for the mode; run as root to cover it. |
 | `exclude_unreached` | notice | warning | none | An `--exclude` path was never reached by the walk, so it excluded nothing. Check the argument. |
 | `error` | notice | warning | incomplete | A walk error (`errno` set when known; the message says what failed). It accompanies `unclassified`, and `unreadable` when the errno isn't EACCES/EPERM. |
-| `pending_deletion` | skip | info | none | A deleted subvolume waiting for the btrfs cleaner; not walked. |
-| `unreached_subvolume` | skip | warning | incomplete | A subvolume the walk didn't reach (not linked from the top level, or under a directory that wasn't walked), so its files weren't examined. |
 | `swapfile` | skip | info | none | An active swapfile; left out. |
 | `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. |
 | `unreadable` | skip | warning | incomplete | A file you own (or, as root, any file) couldn't be opened for reading. Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
@@ -566,7 +555,7 @@ coverage.
 
 | code | meaning |
 |---|---|
-| `readonly_mount` | A PATH (or the `--filesystem` path) is on a read-only mount, so files under it are source-only. |
+| `readonly_mount` | A PATH is on a read-only mount, so files under it are source-only. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |

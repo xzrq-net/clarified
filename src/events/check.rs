@@ -69,20 +69,10 @@ impl Checker {
                 start.schema_version == SCHEMA_VERSION,
                 "unsupported schema version",
             )?;
-            if start.scope.kind == ScopeKind::Filesystem {
-                require(
-                    start.scope.paths.len() == 1,
-                    "filesystem scope is named by one path",
-                )?;
-            }
             if start.mode == Mode::Unprivileged {
                 require(
                     start.policies.whole_files,
                     "unprivileged mode requires whole-file policy",
-                )?;
-                require(
-                    start.scope.kind == ScopeKind::Paths,
-                    "filesystem scope requires root mode",
                 )?;
             }
             require(

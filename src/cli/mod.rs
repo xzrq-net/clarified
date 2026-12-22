@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use clarified::apply;
 use clarified::events::{
     self, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions, Intent,
-    Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
+    Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling,
 };
 use clarified::extent;
 use clarified::lock::{LockError, RunLock};
@@ -71,17 +71,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     raise_soft_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE");
     raise_soft_limit(libc::RLIMIT_FSIZE, "RLIMIT_FSIZE");
 
-    let scope = if args.filesystem {
-        let [path] = args.paths.as_slice() else {
-            return Err(Fatal::usage(
-                "--filesystem takes exactly one PATH, naming the filesystem",
-            ));
-        };
-        Scope::resolve_filesystem(path, &args.exclude)
-    } else {
-        Scope::resolve(&args.paths, &args.exclude)
-    };
-    let scope = scope.map_err(|error| scope_error(error, args))?;
+    let scope =
+        Scope::resolve(&args.paths, &args.exclude).map_err(|error| scope_error(error, args))?;
     #[cfg(feature = "vm-tests")]
     test_hooks::resolved_pause();
     let fs = *scope.fs_info();
@@ -107,35 +98,18 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mode = scope.mode();
     let probed = mode.capabilities();
     let mut warnings = Vec::new();
-    let readonly_mount = |path: &[u8], files: &str| Notice {
-        reason: ReasonCode::ReadonlyMount,
-        message: format!(
-            "{} is on a read-only mount: {files} source only",
-            events::escape(path)
-        ),
-    };
-    let (kind, paths) = match scope.filesystem() {
-        Some(filesystem) => {
-            if filesystem.readonly_mount() {
-                warnings.push(readonly_mount(filesystem.path(), "every file is"));
-            }
-            (
-                ScopeKind::Filesystem,
-                vec![EventPath(filesystem.path().to_vec())],
-            )
-        }
-        None => {
-            for root in scope.roots() {
-                if root.readonly_mount() {
-                    warnings.push(readonly_mount(root.path(), "files under it are"));
-                }
-            }
-            let paths = (scope.roots().iter())
-                .map(|r| EventPath(r.path().to_vec()))
-                .collect();
-            (ScopeKind::Paths, paths)
-        }
-    };
+    for root in scope.roots().iter().filter(|r| r.readonly_mount()) {
+        warnings.push(Notice {
+            reason: ReasonCode::ReadonlyMount,
+            message: format!(
+                "{} is on a read-only mount: files under it are source only",
+                events::escape(root.path())
+            ),
+        });
+    }
+    let paths = (scope.roots().iter())
+        .map(|r| EventPath(r.path().to_vec()))
+        .collect();
     if qgroups_enabled(&fs) {
         warnings.push(Notice {
             reason: ReasonCode::QgroupsEnabled,
@@ -185,9 +159,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         partial_unavailable.is_none()
     };
 
-    // The walk needs a directory fd beyond what the scope holds (one per
-    // PATH, or two for --filesystem, and one per --exclude) and its own
-    // transient ones; the scan after it needs more of those.
+    // The walk needs a directory fd beyond what the scope holds (one per PATH
+    // and --exclude) and its own transient ones; the scan after it needs more
+    // of those.
     let fd_budget = walk::default_fd_budget();
     if fd_budget <= scope.held_fds() + scan::TRANSIENT_FDS {
         return Err(Fatal::new(format!(
@@ -224,11 +198,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             logical_ino: probed.logical_ino,
             open_by_handle: probed.open_by_handle,
         },
-        scope: events::Scope {
-            kind,
-            paths,
-            exclusions,
-        },
+        scope: events::Scope { paths, exclusions },
         policies: Policies {
             // Whole files have no minimum size.
             whole_files: !partial,
@@ -621,22 +591,12 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
         ScopeError::Probe(errno) => {
             Fatal::new(format!("probing privileges failed: {}", strerror(errno)))
         }
-        ScopeError::MountCopy { path: p, errno } => Fatal::new(format!(
-            "{}: cannot make the private copy of its mount that --filesystem walks \
-             (open_tree): {}",
-            path(&p),
-            strerror(errno)
-        )),
         ScopeError::Unsupported { syscall, errno } => Fatal::new(format!(
             "{syscall}(2) is unavailable here ({}): clarified needs it \
              (Linux 6.8 and later) to tell filesystems apart; a seccomp filter (as some \
              container runtimes install) may be refusing it",
             strerror(errno)
         )),
-        ScopeError::FilesystemNeedsRoot => Fatal::usage(
-            "--filesystem needs root mode (CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH), \
-             which this process lacks; without it, give the trees to deduplicate as PATHs",
-        ),
     }
 }
 

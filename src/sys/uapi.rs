@@ -98,7 +98,6 @@ layout!(Fiemap, size 32,
     fm_start @ 0, fm_length @ 8, fm_flags @ 16, fm_mapped_extents @ 20,
     fm_extent_count @ 24);
 
-pub const FIEMAP_MAX_OFFSET: u64 = u64::MAX;
 pub const FIEMAP_FLAG_SYNC: u32 = 0x1;
 /// `fs/ioctl.c:31`: larger `fm_extent_count` is refused with `EINVAL`.
 pub const FIEMAP_MAX_EXTENTS: u32 = u32::MAX / size_of::<FiemapExtent>() as u32;
@@ -388,27 +387,8 @@ pub const STATMOUNT_SB_BASIC: u64 = 0x1;
 pub const STATMOUNT_MNT_BASIC: u64 = 0x2;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
-/// `open_tree(2)` flag (include/uapi/linux/mount.h:64): a detached copy of
-/// the mount, without its submounts unless `AT_RECURSIVE` is also given.
-pub const OPEN_TREE_CLONE: libc::c_uint = 1;
-
-/// `__NR_open_tree_attr` (arch/x86/entry/syscalls/syscall_64.tbl:467; the
-/// same on every architecture but alpha).
-pub const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
 /// `mount_attr` flag (include/uapi/linux/mount.h:127): an idmapped mount.
 pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
-
-/// `struct mount_attr` (include/uapi/linux/mount.h:133-138), first
-/// published version.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MountAttr {
-    pub attr_set: u64,
-    pub attr_clr: u64,
-    pub propagation: u64,
-    pub userns_fd: u64,
-}
-layout!(MountAttr, size 32, attr_set @ 0, attr_clr @ 8, propagation @ 16, userns_fd @ 24);
 
 /// `struct mnt_id_req`, first published version (24 bytes).
 #[repr(C)]
@@ -470,10 +450,6 @@ pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
 pub const BTRFS_ROOT_TREE_OBJECTID: u64 = 1;
 pub const BTRFS_EXTENT_TREE_OBJECTID: u64 = 2;
-pub const BTRFS_FS_TREE_OBJECTID: u64 = 5;
-/// The highest id a subvolume (or inode) can have; the special trees above
-/// it (reloc trees, the data reloc tree, orphans) are not subvolumes.
-pub const BTRFS_LAST_FREE_OBJECTID: u64 = -256i64 as u64;
 /// Objectid of orphan items. In the root tree, `(ORPHAN, ORPHAN_ITEM, id)`
 /// marks subvolume `id` as deleted and waiting for the cleaner
 /// (`btrfs_delete_subvolume`, fs/btrfs/inode.c).
@@ -482,17 +458,6 @@ pub const BTRFS_ORPHAN_ITEM_KEY: u8 = 48;
 /// The inode number of the empty directory btrfs shows in place of a nested
 /// subvolume it can't resolve (`new_simple_dir`, fs/btrfs/inode.c).
 pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
-pub const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
-pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
-/// `(inode, INODE_REF, parent directory)`: the inode's names in that
-/// directory (`struct btrfs_inode_ref` + name, repeated).
-pub const BTRFS_INODE_REF_KEY: u8 = 12;
-/// In the root tree, `(subvolume, ROOT_ITEM, 0 or creating transid)`:
-/// `struct btrfs_root_item`.
-pub const BTRFS_ROOT_ITEM_KEY: u8 = 132;
-/// In the root tree, `(subvolume, ROOT_BACKREF, parent subvolume)`: where it
-/// is linked (`struct btrfs_root_ref` + name).
-pub const BTRFS_ROOT_BACKREF_KEY: u8 = 144;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 /// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
 pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;
@@ -507,8 +472,6 @@ pub const BTRFS_FILE_EXTENT_PREALLOC: u8 = 2;
 pub const BTRFS_FILE_EXTENT_INLINE_DATA_START: usize = 21;
 /// `sizeof(struct btrfs_file_extent_item)` (`btrfs_tree.h:1078-1128`, packed).
 pub const BTRFS_FILE_EXTENT_ITEM_SIZE: usize = 53;
-/// `sizeof(struct btrfs_inode_item)` (`btrfs_tree.h:881-908`, packed).
-pub const BTRFS_INODE_ITEM_SIZE: usize = 160;
 
 #[cfg(test)]
 mod tests {

@@ -191,15 +191,6 @@ pub fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
             ReasonCode::ExcludeUnreached,
             "--exclude path not reached by the walk; it excluded nothing",
         ),
-        Code::DeletedSubvolume => (
-            ReasonCode::PendingDeletion,
-            "deleted subvolume waiting for the cleaner; not walked",
-        ),
-        Code::UnreachedSubvolume => (
-            ReasonCode::UnreachedSubvolume,
-            "subvolume not reached by the walk (not linked from the top level, or under \
-             a directory not walked); its files were not examined",
-        ),
         Code::Error => (error_reason(d.errno), "walk error"),
     };
     let kind = match d.code {
@@ -1196,7 +1187,7 @@ mod tests {
     use clarified::apply::Failure;
     use clarified::events::{
         Cache, Capabilities, Checker, Filesystem, Human, HumanOptions, Intent, Mode, Notice,
-        Policies, RunStarted, Sampling, ScopeKind,
+        Policies, RunStarted, Sampling,
     };
 
     use super::*;
@@ -1222,7 +1213,6 @@ mod tests {
                 open_by_handle: root,
             },
             scope: clarified::events::Scope {
-                kind: ScopeKind::Paths,
                 paths: vec![EventPath(b"/x".to_vec())],
                 exclusions: Vec::new(),
             },

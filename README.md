@@ -82,7 +82,6 @@ effects.
 |---|---|
 | `--apply` | perform the dedupe (default: report only) |
 | `--exclude PATH` | leave a file or subtree out; repeatable; must exist |
-| `--filesystem` | the whole filesystem of the one PATH, including unmounted subvolumes (root only) |
 | `--whole-files` | identical files only, no ranges: for files where fragmentation matters |
 | `--min-size SIZE` | the least two files must share to match partially (default `128K`) |
 | `--modify-readonly`, `--cross-owner`, `--include-nocow` | lift [a default restriction](docs/manual.md#options-that-lift-a-restriction) |
