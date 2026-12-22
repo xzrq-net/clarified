@@ -440,6 +440,22 @@ fn excludes_cover_nested_subvolumes() {
     let stream = json(&[alt.0.as_os_str()], 0);
     let destinations: BTreeSet<String> = pairs(&stream).into_iter().map(|(d, _)| d).collect();
     assert_eq!(destinations.len(), 2, "{destinations:?}");
+
+    // Excluding the top level leaves nothing: a usage error, whichever
+    // mount names the filesystem.
+    let everything = clarified(&[
+        OsStr::new("--filesystem"),
+        OsStr::new("--apply"),
+        OsStr::new("--exclude"),
+        fs.root().as_os_str(),
+        alt.0.as_os_str(),
+    ]);
+    assert_eq!(everything.code(), 2, "{}", everything.stderr);
+    assert!(
+        (everything.stderr).contains("fs:/ is excluded by --exclude"),
+        "{}",
+        everything.stderr
+    );
 }
 
 /// `--filesystem` is root mode's, and names one filesystem.

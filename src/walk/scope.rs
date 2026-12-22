@@ -126,7 +126,8 @@ pub enum ScopeError {
     OtherFilesystem {
         path: Vec<u8>,
     },
-    /// A PATH argument is, or lies under, an excluded path.
+    /// A PATH argument (or the top level, in `--filesystem` scope) is, or
+    /// lies under, an excluded path.
     RootExcluded {
         root: Vec<u8>,
         exclude: Vec<u8>,
@@ -204,13 +205,7 @@ impl Scope {
         let readonly_mounts = find_readonly_mounts(superblock)?;
         for (root, parent) in roots.iter_mut().zip(&parents) {
             let ancestors = ancestors(root, parent.as_ref())?;
-            let excluded = |key| excludes.iter().find(|e| e.key == Some(key));
-            if let Some(exclude) = ancestors.iter().find_map(|&key| excluded(key)) {
-                return Err(ScopeError::RootExcluded {
-                    root: root.path.clone(),
-                    exclude: exclude.path.clone(),
-                });
-            }
+            check_not_excluded(&root.path, &ancestors, &excludes)?;
             let via = root.mnt_id();
             root.readonly_elsewhere =
                 (ancestors.iter()).any(|&key| readonly_mounts.root_elsewhere(key, via));
@@ -271,8 +266,13 @@ impl Scope {
         drop(listing);
         let readonly_mounts = find_readonly_mounts(superblock)?;
         let stat = sys::statx(top.as_fd()).map_err(&err)?;
+        // The walk sees everything below; nothing is above.
+        check_not_excluded(
+            &filesystem::top_level_path(),
+            &[inode_key(&stat)],
+            &excludes,
+        )?;
         let root = Root {
-            // The walk sees everything below; nothing is above.
             readonly_elsewhere: readonly_mounts.root_elsewhere(inode_key(&stat), stat.mnt_id),
             stat,
             fd: top,
@@ -505,6 +505,24 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
         key: same_fs.then(|| inode_key(&stat)),
         reached: false,
     })
+}
+
+/// Refuses a root that is, or lies under, an exclude: `ancestors` are the
+/// root's own key and those above it. The walk checks only the entries it
+/// finds, never its root, so it would ignore such an exclude.
+fn check_not_excluded(
+    root: &[u8],
+    ancestors: &[InodeKey],
+    excludes: &[Exclude],
+) -> Result<(), ScopeError> {
+    let excluded = |key| excludes.iter().find(|e| e.key == Some(key));
+    match ancestors.iter().find_map(|&key| excluded(key)) {
+        None => Ok(()),
+        Some(exclude) => Err(ScopeError::RootExcluded {
+            root: root.into(),
+            exclude: exclude.path.clone(),
+        }),
+    }
 }
 
 /// `root` and the directories above it, nearest first, looking up through

@@ -311,7 +311,8 @@ stream.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles. A
   nonexistent exclude is a usage error (exit 2): an exclude is protective, so
   a typo must not silently dedupe the tree it was meant to protect. A PATH at
-  or under an exclude is an error. Excludes match pinned inodes (the `O_PATH`
+  or under an exclude is an error, and so is excluding the top level under
+  `--filesystem`. Excludes match pinned inodes (the `O_PATH`
   handles, see below) by `(subvol, ino)` on the scope's filesystem, not by
   path prefix, so excluding a file excludes all of its hardlinks; excludes on
   another filesystem never match. An exclude the walk never reaches produces
