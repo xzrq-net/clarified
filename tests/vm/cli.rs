@@ -1497,6 +1497,47 @@ fn a_file_being_written_is_busy_not_incomplete() {
     );
 }
 
+/// Copies left unconfirmed, since a snapshot holds them all, are explained as
+/// they are. A file that would have been deduped onto one of them, had it not
+/// changed before it was confirmed, isn't listed as if it had been.
+#[test]
+fn unconfirmed_copies_do_not_list_a_file_that_only_might_have_joined() {
+    let fs = Btrfs::new();
+    let half = 128 * BLOCK_USIZE;
+    let both = random_bytes(123, 2 * half);
+    fs.subvolume("vol");
+    fs.write("vol/whole", &both);
+    fs.write("vol/start", &both[..half]);
+    fs.snapshot("vol", "snap", true);
+    let live = fs.write("live", &both[half..]);
+    fs.sync();
+
+    let mut command = command(&[OsStr::new("--json"), fs.root().as_os_str()]);
+    command.env("CLARIFIED_TEST_WRITE_DURING_SCAN", &live);
+    command.env("CLARIFIED_TEST_WRITE_ONCE", "confirm");
+    let out = output(command);
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    assert!(stream.candidates().is_empty());
+    let names = |u: &Value| -> BTreeSet<String> {
+        let root = fs.root().join("");
+        (u["files"].as_array().unwrap().iter())
+            .map(|f| String::from_utf8(path_bytes(f)).unwrap())
+            .map(|f| f.strip_prefix(root.to_str().unwrap()).unwrap().into())
+            .collect()
+    };
+    // Not the records of what the snapshot shares already.
+    let mut unretired = stream.of_type("unretired");
+    unretired.retain(|u| u["reason"] != "already_shared");
+    for u in &unretired {
+        assert_eq!(u["equality"], "unconfirmed", "{u}");
+        assert_eq!(u64_of(&u["duplicated_bytes"]), half as u64, "{u}");
+    }
+    let files: BTreeSet<_> = unretired.iter().map(|u| names(u)).collect();
+    let copies = |name| BTreeSet::from(["vol", "snap"].map(|v| format!("{v}/{name}")));
+    assert_eq!(files, BTreeSet::from([copies("start"), copies("whole")]));
+}
+
 /// Routine per-file skips (symlinks here) come as one count per reason in
 /// JSONL, per file with `-v`; the authoritative count is the same.
 #[test]

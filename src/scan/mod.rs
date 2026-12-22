@@ -271,7 +271,7 @@ pub enum Compared {
     Size,
 }
 
-/// The provisional plan's explanation of the allocations of classes whose
+/// Why the allocations of some classes stay, by a plan of those alone: classes whose
 /// every allocation is pinned, which were therefore not confirmed. Their
 /// equality rests on weak block hashes only. Indices are into `files` and
 /// `allocations`, not [`Scan::model`]'s.
@@ -891,7 +891,7 @@ fn whole_runs(classes: &[Vec<Scanned>]) -> Vec<model::Run> {
 /// place) into those worth confirming and those that can retire nothing
 /// even if equal, by the provisional plan of `provisional` (their model).
 /// Returns the whole-file classes worth confirming, the number left
-/// unconfirmed, and the plan's account of their allocations.
+/// unconfirmed, and why their allocations stay.
 ///
 /// A class is left unconfirmed only if every allocation its members
 /// reference within its ranges is pinned for reasons no choice of sources
@@ -932,35 +932,35 @@ fn triage(
         };
         members.iter().flat_map(of_member).collect()
     };
-    let mut skipped_allocs: HashSet<plan::AllocId> = HashSet::new();
+    // Whether each class is skipped, in the order of the model's runs.
+    let mut skipped: Vec<bool> = Vec::new();
     let mut skip = |members: &[(walk::FileId, u64)], len: u64| {
-        let allocs = referenced(members, len);
-        let skip = allocs.is_subset(&pinned);
-        if skip {
-            skipped_allocs.extend(allocs);
-        }
+        let skip = referenced(members, len).is_subset(&pinned);
+        skipped.push(skip);
         skip
     };
-    let (skipped, viable): (Vec<_>, Vec<_>) = nominated.into_iter().partition(|class| {
+    let mut viable = nominated;
+    viable.retain(|class| {
         let len = class[0].fingerprint.marker.size;
         let members: Vec<(walk::FileId, u64)> = class.iter().map(|s| (s.id, 0)).collect();
-        skip(&members, len)
+        !skip(&members, len)
     });
-    let mut count = skipped.len();
     if let Some(partial) = partial {
-        let classes = std::mem::take(&mut partial.classes);
-        for class in classes {
-            let run = partial.provisional_run(&class);
-            if skip(&run.members, run.len) {
-                count += 1;
-            } else {
-                partial.classes.push(class);
-            }
-        }
+        let mut classes = std::mem::take(&mut partial.classes);
+        classes.retain(|class| {
+            let run = partial.provisional_run(class);
+            !skip(&run.members, run.len)
+        });
+        partial.classes = classes;
     }
-    let unretired = (plan.unretired.into_iter())
-        .filter(|u| skipped_allocs.contains(&u.alloc))
-        .collect();
+    // What explains them: a plan of these alone, since the provisional one also
+    // counts what the other classes' groups would remap.
+    let mut model = provisional.model;
+    assert_eq!(skipped.len(), model.equal.len(), "a run per class");
+    let mut skips = skipped.iter();
+    model.equal.retain(|_| *skips.next().expect("as many"));
+    let count = model.equal.len();
+    let unretired = plan::plan(&model).map_or(Vec::new(), |plan| plan.unretired);
     let unconfirmed = Unconfirmed {
         files: provisional.files,
         allocations: provisional.allocations,

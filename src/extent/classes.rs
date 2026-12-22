@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Files joined by matches, each with its position relative to the others:
 /// a union-find where `origin(x) = origin(parent(x)) + weight(x)`. Union by
-/// size bounds `find`.
+/// size bounds `find`. In `i128`: a chain of files adds up offsets that each
+/// take most of an `i64`.
 struct Origins {
     parent: Vec<usize>,
     size: Vec<usize>,
-    weight: Vec<i64>,
+    weight: Vec<i128>,
 }
 
 impl Origins {
@@ -24,7 +25,7 @@ impl Origins {
         }
     }
 
-    fn find(&self, mut x: usize) -> (usize, i64) {
+    fn find(&self, mut x: usize) -> (usize, i128) {
         let mut origin = 0;
         while self.parent[x] != x {
             origin += self.weight[x];
@@ -35,7 +36,7 @@ impl Origins {
 
     /// Makes `origin(b) - origin(a) = delta`, or returns whether it is
     /// already so if the two are joined.
-    fn join(&mut self, a: usize, b: usize, delta: i64) -> bool {
+    fn join(&mut self, a: usize, b: usize, delta: i128) -> bool {
         let ((a, ao), (b, bo)) = (self.find(a), self.find(b));
         if a == b {
             return bo - ao == delta;
@@ -57,8 +58,8 @@ impl Origins {
 struct Edge {
     a: usize,
     b: usize,
-    start: i64,
-    end: i64,
+    start: i128,
+    end: i128,
 }
 
 /// The largest matches decide how files line up. Those consistent with that
@@ -72,8 +73,8 @@ pub(super) fn emit(
 ) {
     matches.sort_by_key(|m| (Reverse(m.equal), m.a, m.b, m.delta));
     let mut origins = Origins::new(files.len());
-    let (aligned, separate): (Vec<Match>, Vec<Match>) =
-        (matches.into_iter()).partition(|m| m.a != m.b && origins.join(m.a, m.b, -m.delta));
+    let (aligned, separate): (Vec<Match>, Vec<Match>) = (matches.into_iter())
+        .partition(|m| m.a != m.b && origins.join(m.a, m.b, -i128::from(m.delta)));
     for m in &separate {
         for s in &m.segments {
             let (at_a, at_b) = (s.start, s.start.wrapping_add_signed(m.delta));
@@ -88,12 +89,12 @@ pub(super) fn emit(
     // Blocks and partial blocks at EOF apart: only the latter's ranges may
     // have a partial length, and only equal ones are equal content.
     let mut full: BTreeMap<usize, Vec<Edge>> = BTreeMap::new();
-    let mut tails: BTreeMap<(usize, i64, u64), Vec<Edge>> = BTreeMap::new();
+    let mut tails: BTreeMap<(usize, i128, u64), Vec<Edge>> = BTreeMap::new();
     for m in aligned {
         let (root, origin) = origins.find(m.a);
         let (a, b) = (m.a, m.b);
         for s in m.segments {
-            let (start, end) = (s.start as i64 + origin, s.end as i64 + origin);
+            let (start, end) = (i128::from(s.start) + origin, i128::from(s.end) + origin);
             let last = visible(files[a].size, s.end - 1, block_size);
             let whole = if last == block_size { end } else { end - 1 };
             if start < whole {
@@ -116,7 +117,7 @@ pub(super) fn emit(
             }
         }
     }
-    let at = |file: usize, at: i64| (file, (at - origins.find(file).1) as u64);
+    let at = |file: usize, at: i128| (file, (at - origins.find(file).1) as u64);
     for edges in full.into_values().chain(tails.into_values()) {
         sweep(&edges, |members, start, end| {
             let members = members.iter().map(|&f| at(f, start));
@@ -147,9 +148,11 @@ fn candidate(
 }
 
 /// Between each two consecutive ends of `edges`, the groups of files that
-/// the edges there connect.
-fn sweep(edges: &[Edge], mut emit: impl FnMut(&[usize], i64, i64)) {
-    let mut events: Vec<(i64, bool, usize)> = (edges.iter().enumerate())
+/// the edges there connect. Ends are whole blocks, so the edges visited in all
+/// are at most the blocks the walk found equal: [`STEPS_PER_BLOCK`] bounds this
+/// too.
+fn sweep(edges: &[Edge], mut emit: impl FnMut(&[usize], i128, i128)) {
+    let mut events: Vec<(i128, bool, usize)> = (edges.iter().enumerate())
         .flat_map(|(i, e)| [(e.start, true, i), (e.end, false, i)])
         .collect();
     events.sort_unstable();

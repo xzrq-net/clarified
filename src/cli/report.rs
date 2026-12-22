@@ -634,8 +634,7 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
 }
 
 /// Equal data the plan leaves duplicated: the planner's unretired
-/// allocations, those only classes left unconfirmed duplicate as the
-/// provisional plan explained them, then the sets the scan left out of the
+/// allocations, those only classes left unconfirmed duplicate, then the sets the scan left out of the
 /// model.
 pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
     let planned = match scan.evidence {

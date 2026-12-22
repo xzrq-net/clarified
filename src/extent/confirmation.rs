@@ -16,7 +16,7 @@ pub struct Confirmed {
     candidate: Candidate,
 }
 impl Confirmed {
-    /// Expands compact periodic members into the planner's owned output.
+    /// The class as the planner takes it.
     pub fn into_equal_run(self) -> EqualRun {
         EqualRun {
             len: self.candidate.len_bytes(),

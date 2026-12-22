@@ -751,17 +751,19 @@ impl<'a> Rejected<'a> {
             return false;
         };
         windows.iter().any(|r| {
-            let (src, dst) = if (r.src, r.src_marker) == (a, a_marker) {
-                ((r.src_offset, a_offset), (r.dst_offset, b_offset))
-            } else {
-                ((r.dst_offset, a_offset), (r.src_offset, b_offset))
-            };
-            let markers = [(r.src, r.src_marker), (r.dst, r.dst_marker)];
-            markers.contains(&(a, a_marker))
-                && markers.contains(&(b, b_marker))
-                && i128::from(dst.0) - i128::from(src.0) == i128::from(dst.1) - i128::from(src.1)
-                && src.0 <= src.1
-                && src.1.saturating_add(len) <= src.0.saturating_add(r.len)
+            let src = (r.src, r.src_marker, r.src_offset);
+            let dst = (r.dst, r.dst_marker, r.dst_offset);
+            [(src, dst), (dst, src)].iter().any(|&(x, y)| {
+                let within = |offset: u64, start: u64| {
+                    offset
+                        .checked_sub(start)
+                        .filter(|at| at.saturating_add(len) <= r.len)
+                };
+                let at = within(a_offset, x.2);
+                (x.0, x.1, y.0, y.1) == (a, a_marker, b, b_marker)
+                    && at.is_some()
+                    && at == within(b_offset, y.2)
+            })
         })
     }
 

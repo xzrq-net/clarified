@@ -111,6 +111,8 @@ pub(super) fn build(
     let bs = model.block_size;
     // Rejections first: linking by layout consults them (`link_to_twins`).
     let mut rejected = EdgeSets::new();
+    // Files whose rejection is malformed, in both orders: nothing of the one is
+    // paired with the other, or with a twin of it.
     let mut widened = BTreeSet::new();
     for (index, p) in model.rejected.iter().enumerate() {
         let members = [
@@ -125,7 +127,7 @@ pub(super) fn build(
         ];
         if let Err(problem) = check_shape(model, &members, p.len) {
             diags.push(Diagnostic::RejectionWidened { index, problem });
-            widened.insert((p.a.0.min(p.b.0), p.a.0.max(p.b.0)));
+            widened.extend([(p.a.0, p.b.0), (p.b.0, p.a.0)]);
             continue;
         }
         let (a, b) = ((p.a.0, p.a_offset / bs), (p.b.0, p.b_offset / bs));
@@ -155,15 +157,12 @@ pub(super) fn build(
         for part in by_compat.values() {
             let hubs = Hubs::choose(model.block_size, files, held, part, n);
             sparse_runs += usize::from(hubs.sparse);
-            hubs.link(&mut equal, &rejected, n);
+            hubs.link(&mut equal, &rejected, &widened, n);
         }
     }
 
     let mut edges = vec![Vec::new(); files.len()];
     for ((dst, src, delta), intervals) in equal {
-        if widened.contains(&(dst.min(src), dst.max(src))) {
-            continue;
-        }
         let holes = rejected.remove(&(dst, src, delta)).unwrap_or_default();
         for (start, end) in subtract(&union(intervals), &union(holes)) {
             let src_start =
@@ -275,11 +274,21 @@ impl Hubs {
         }
     }
 
-    fn link(&self, equal: &mut EdgeSets, rejected: &EdgeSets, n: u64) {
+    fn link(
+        &self,
+        equal: &mut EdgeSets,
+        rejected: &EdgeSets,
+        widened: &BTreeSet<(usize, usize)>,
+        n: u64,
+    ) {
         for hub in &self.layouts {
             let sources = &self.twins[hub];
             for &m in (self.twins.iter().filter(|(l, _)| *l != hub)).flat_map(|(_, ms)| ms) {
-                link_to_twins(equal, rejected, m, sources, n);
+                let apart = (widened.range((m.0, 0)..=(m.0, usize::MAX)))
+                    .any(|&(_, f)| sources.binary_search_by_key(&f, |t| t.0).is_ok());
+                if !apart {
+                    link_to_twins(equal, rejected, m, sources, n);
+                }
             }
         }
     }
@@ -329,12 +338,12 @@ fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
 }
 
 /// How good a hub a layout of an `n`-block run is, larger is better: first
-/// few enough pieces that the fragmentation bound accepts it as a source for
-/// a contiguous destination, then the most written blocks in `held`
+/// some data in few enough pieces that the fragmentation bound accepts it as a
+/// source for a contiguous destination, then the most written blocks in `held`
 /// allocations, then the most written blocks (a hole or prealloc block can't
 /// be a source), then the lowest layout. Distinct layouts never tie.
 fn score(bs: u64, held: &[bool], l: &Layout, n: u64) -> (bool, u64, u64, Reverse<Layout>) {
-    let usable = fragmentation::acceptable(bs, n, 1, l.len());
+    let usable = !l.is_empty() && fragmentation::acceptable(bs, n, 1, l.len());
     let in_held = l.iter().filter(|p| held[p.2]).map(|p| p.1).sum();
     let data = l.iter().map(|p| p.1).sum();
     (usable, in_held, data, Reverse(l.clone()))

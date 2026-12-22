@@ -664,3 +664,58 @@ fn a_match_of_many_ranges_is_cut_to_the_room_left() {
     assert_eq!((matched(&found), coverage.matches_dropped), (1, 2));
     assert!(coverage.steps < 10, "{coverage:?}");
 }
+
+/// Each file's last block equals the next one's first, and all are as large as
+/// files get.
+#[test]
+fn positions_in_a_long_chain_of_huge_files_add_up() {
+    let far = (i64::MAX as u64 / BLOCK - 1) as i64;
+    let files: Vec<FileInfo> = (0..5000)
+        .map(|i| FileInfo {
+            id: FileId(i),
+            size: (far as u64 + 1) * BLOCK,
+            compat: COMPAT,
+        })
+        .collect();
+    let matches = (1..files.len())
+        .map(|b| walk::Match {
+            a: b - 1,
+            b,
+            delta: -far,
+            equal: 1,
+            segments: std::iter::once(far as u64..far as u64 + 1).collect(),
+        })
+        .collect();
+    let mut found = Vec::new();
+    classes::emit(&files, matches, BLOCK, |c| found.push(c));
+    assert_eq!(found.len(), files.len() - 1);
+    for class in found {
+        let members: Vec<FilePos> = class.members().collect();
+        let [end, start] = members[..] else {
+            panic!("{members:?}")
+        };
+        assert_eq!((end.offset, start.offset), (far as u64 * BLOCK, 0));
+        assert_eq!(end.file.0 + 1, start.file.0);
+    }
+}
+
+/// What a full index drops isn't blamed on memory if a cap drops it anyway,
+/// and a file that fails while it is read leaves no counts.
+#[test]
+fn drops_are_counted_by_their_cause() {
+    let full = |n| Options {
+        max_entries: n,
+        ..options(1)
+    };
+    let mut repeats = blocks([7; 8]);
+    repeats.push(BlockHash::Unwritten);
+    repeats.extend(blocks([7; 50]));
+    let (_, coverage) = World::new([repeats]).find(full(8));
+    let dropped = |c: &Coverage| (c.common_blocks_dropped, c.memory_blocks_dropped);
+    assert_eq!(dropped(&coverage), (50, 0));
+
+    let mut w = World::new([blocks(0..8), blocks(0..8)]);
+    w.bad_stream.insert(1);
+    let (_, coverage) = w.find(full(8));
+    assert_eq!(dropped(&coverage), (0, 0));
+}

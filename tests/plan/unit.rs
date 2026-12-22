@@ -756,6 +756,23 @@ fn malformed_rejection_suppresses_all_pairings_of_its_files() {
     }
 }
 
+/// Nor does it matter which of two reflinks a malformed rejection names.
+#[test]
+fn malformed_rejection_suppresses_pairings_with_twins() {
+    for named in [0, 1] {
+        let mut w = World::default();
+        let (x, y) = (w.plain(&[1, 2]), w.plain(&[1, 2]));
+        let twins = [x, x].map(|x| w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, x, 0)]));
+        let f = w.rw(2, &[data(0, 2, y, 0)]);
+        w.class(&[twins[0], twins[1], f]);
+        assert_eq!(retired(&plan(&w.model()).unwrap()), [(0, y.0)]);
+        let mut r = w.pairing(twins[named], 0, f, 0, 1);
+        r.a_offset = 1;
+        w.model.rejected.push(r);
+        assert_eq!(retired(&plan(&w.model()).unwrap()), [], "twin {named}");
+    }
+}
+
 #[test]
 fn zero_disk_bytes_pins_the_allocation() {
     let mut w = World::default();

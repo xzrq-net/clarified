@@ -41,6 +41,7 @@ pub(super) fn build<S: BlockSource>(
     for (i, &file) in files.iter().enumerate() {
         let i = u32::try_from(i).map_err(|_| InvalidInput("too many files"))?;
         let first = occurrences.len();
+        let before = *coverage;
         let mut stream = Stream {
             file,
             index: i,
@@ -63,6 +64,7 @@ pub(super) fn build<S: BlockSource>(
             Err(ReadError::Fatal(e)) => return Err(Error::Source(e)),
             Err(ReadError::File(issue)) => {
                 occurrences.truncate(first);
+                *coverage = before;
                 written.push(Err(issue));
                 continue;
             }
@@ -163,16 +165,17 @@ impl Stream<'_> {
     /// length.
     fn insert(&mut self, hash: Checksum, first: u64, count: u64) {
         let room = (self.options.max_entries - self.occurrences.len()) as u64;
-        if count == 0 || room == 0 {
-            self.coverage.memory_blocks_dropped += count;
+        if count == 0 {
             return;
         }
         let len = visible(self.file.size, first, self.options.block_size);
         let key = key(self.file.compat, len, hash);
-        let seen = self.seen.entry(key).or_default();
-        let wanted = count.min(PER_FILE_CAP as u64 - *seen);
+        let seen = self.seen.get(&key).copied().unwrap_or(0);
+        let wanted = count.min(PER_FILE_CAP as u64 - seen);
         let taken = wanted.min(room);
-        *seen += taken;
+        if taken > 0 {
+            self.seen.insert(key, seen + taken);
+        }
         self.coverage.common_blocks_dropped += count - wanted;
         self.coverage.memory_blocks_dropped += wanted - taken;
         self.occurrences.extend((0..taken).map(|i| Occurrence {

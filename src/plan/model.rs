@@ -173,7 +173,7 @@ pub struct Plan {
     pub groups: Vec<Group>,
     pub unretired: Vec<Unretired>,
     pub diagnostics: Vec<Diagnostic>,
-    /// Runs whose copies, once the plan is done, still reference their data in
+    /// Runs (counted per [`Compat`]) whose copies, once the plan is done, still reference their data in
     /// more than 32 different ways. To keep the work linear, their members
     /// take only two of those as sources, so more might be retired. If this is
     /// 0, every pairing was considered.

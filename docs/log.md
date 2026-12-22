@@ -95,3 +95,9 @@ both independently proposed cutting the same matcher machinery.
 - Given up: deduping a file filled with a short repeating pattern within
   itself.
 - About twenty correctness and reporting fixes from the reviews.
+- The final reviews of the result found, among smaller things, matches that
+  went past the matcher's work and memory limits, and an overflow with
+  thousands of maximal sparse files. Checked and rejected: that closing
+  classes is quadratic (the walk's step limit bounds it).
+- The VM no longer writes back before a sync: a test had failed under load
+  because its file was split into two allocations.

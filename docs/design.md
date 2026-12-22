@@ -139,6 +139,8 @@ In priority order. Each is a promise the tests check.
   - partial matching's losses: `memory_limit` (including partial matching
     not running at all) and `work_limit`;
   - sets of copies stored in too many different ways (`class_size_limit`);
+  - blocks more than 4096 copies share (`bucket_capped`): once the first 4096
+    are deduped to one, a later run indexes others;
   - without a usable cache (`--no-cache`, or the cache reported unavailable
     in `run_started`), a rejected pairing is re-tried once per run;
   - a remembered rejection expires after 30 days, and the pairing is re-tried
@@ -559,9 +561,9 @@ retires completely.
 
 #### Bounds
 
-- **Work.** A file is compared with others for at most 32 times its *written*
-  blocks (`work_limit` beyond), so holes and sparse files can't inflate the
-  allowance.
+- **Work.** A file is compared with those before it in walk order for at most
+  32 times its *written* blocks (`work_limit` beyond), so holes and sparse files
+  can't inflate the allowance.
 - **Memory.** The blocks indexed, the ranges found and the members of all
   classes are each limited to the entries the budget holds (`memory_limit`
   beyond).
@@ -799,8 +801,8 @@ means the memory budget cost partial-matching coverage, some or all of it.
 
 - **limited** (exit 0): known and not actionable; the limits are listed.
   - `bucket_capped` and `work_limit` (partial matching) and
-    `class_size_limit`. A later run may still find more after the last two
-    (see P5, which also excepts `memory_limit`);
+    `class_size_limit`. A later run may still find more after these (see P5,
+    which also excepts `memory_limit`);
   - files being written during the run (`busy`): a file dropped as changed
     that changed again within 1 s of the scan's end;
   - in unprivileged mode, other users' entries closed to the user
@@ -862,8 +864,7 @@ skipped retry.
   - identity;
   - content marker, taken from the change bracketing;
   - whole-file block hash sequence digest;
-  - sampled block hashes, with the sampling policy that produced them (entries
-    sampled more coarsely than the current run needs are refreshed).
+  - the native csums of blocks that could only be hashed by reading them.
 - **Hints.** A fingerprint (and its confirm digest) is used only when
   identity, content marker and nodatasum all match; the survey has re-checked
   the marker after reading the layout.
