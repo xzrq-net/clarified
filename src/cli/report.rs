@@ -529,15 +529,15 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             ),
         ));
     }
-    if c.diagonals_skipped != 0 {
+    if c.diagonals_cut_short != 0 {
         out.push(notice(
             ReasonCode::WorkLimit,
             Severity::Info,
-            c.diagonals_skipped,
+            c.diagonals_cut_short,
             format!(
                 "partial matching: {} pairs of files that share a block not compared further: \
                  the work limit was reached",
-                c.diagonals_skipped,
+                c.diagonals_cut_short,
             ),
         ));
     }
@@ -547,8 +547,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             Severity::Warning,
             c.matches_dropped,
             format!(
-                "partial matching: {} matches between two files left out: they didn't fit this \
-                 run's memory budget",
+                "partial matching: {} matches or sets of equal ranges left out: they didn't fit \
+                 this run's memory budget",
                 c.matches_dropped,
             ),
         ));
@@ -577,7 +577,7 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         confirmed: report.runs,
         bucket_dropped: c.common_blocks_dropped,
         memory_dropped: c.memory_blocks_dropped,
-        work_skipped: c.diagonals_skipped,
+        work_skipped: c.diagonals_cut_short,
         layouts_dropped: report.layouts_over_budget,
         mirrors_dropped: report.mirrors_dropped,
         bytes_read: scan.stats.extent_bytes_read,
@@ -1701,7 +1701,7 @@ mod tests {
             files: 2,
             mirrors: 0,
             coverage: Some(clarified::extent::Coverage {
-                diagonals_skipped: 3,
+                diagonals_cut_short: 3,
                 matches_dropped: 2,
                 ..Default::default()
             }),

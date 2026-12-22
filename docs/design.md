@@ -561,8 +561,10 @@ retires completely.
 
 - **Work.** A file is compared with others for at most 32 times its *written*
   blocks (`work_limit` beyond), so holes and sparse files can't inflate the
-  allowance. Within one pair, blocks compared in vain are in proportion to
-  equal ones found, because that decides how long a gap is crossed.
+  allowance.
+- **Memory.** The blocks indexed, the ranges found and the members of all
+  classes are each limited to the entries the budget holds (`memory_limit`
+  beyond).
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
   all; more are reported as `bucket_capped`.
 - **Changes during a run.** A file that changes or vanishes during lookups

@@ -145,7 +145,9 @@ fn shifted_vm_images_share_their_common_range() {
     let text = report.text();
     assert!(text.contains("whole-file and partial matching"), "{text}");
     assert!(
-        text.contains("matching    ranges where two files share 128 KiB or more, at any block-aligned offset"),
+        text.contains(
+            "matching    ranges where two files share 128 KiB or more, at any block-aligned offset"
+        ),
         "{text}"
     );
     let vm1_path = fs.path("vm1.img");

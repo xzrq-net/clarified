@@ -201,9 +201,9 @@ proptest! {
                 prop_assert!(!w.bad_stream.contains(&m.file.0));
             }
         }
-        let longest = files.iter().map(|f| f.0.len() as u64).max().unwrap();
-        let bound = STEPS_PER_BLOCK * coverage.written_blocks + longest * files.len() as u64;
-        prop_assert!(coverage.steps <= bound + files.len() as u64);
+        prop_assert!(coverage.steps <= STEPS_PER_BLOCK * coverage.written_blocks);
+        let members: usize = found.iter().map(|c| c.members().count()).sum();
+        prop_assert!(members <= max_entries);
         w.infos.reverse();
         prop_assert_eq!(w.find(options), (found, coverage));
     }
@@ -442,8 +442,8 @@ fn a_full_index_is_counted() {
     assert_eq!(coverage.matches_dropped, 0);
 }
 
-/// A file sharing one block with each of many others can't cost more than
-/// its allowance, plus the walk that exceeds it.
+/// A file sharing one block with each of many others can't cost more than its
+/// allowance.
 #[test]
 fn work_is_bounded_per_file_and_counted() {
     let len = 64;
@@ -451,12 +451,22 @@ fn work_is_bounded_per_file_and_counted() {
     let mut files: Vec<_> = (0..len).map(shared).collect();
     files.push(blocks(0..len));
     let (_, coverage) = World::new(files).find(options(1));
-    assert!(coverage.diagonals_skipped > 0, "{coverage:?}");
-    let len = u64::from(len);
-    assert!(
-        coverage.steps <= STEPS_PER_BLOCK * len + len,
-        "{coverage:?}"
-    );
+    assert!(coverage.diagonals_cut_short > 0, "{coverage:?}");
+    assert!(coverage.steps <= STEPS_PER_BLOCK * u64::from(len));
+}
+
+/// Nor can one long match that goes on across ever more holes.
+#[test]
+fn work_within_a_match_is_bounded_by_written_blocks() {
+    let mut sparse = blocks(0..300);
+    for i in 0..200 {
+        sparse.extend([BlockHash::Unwritten; 290]);
+        sparse.push(data(1000 + i));
+    }
+    let (found, coverage) = World::new([sparse.clone(), sparse]).find(options(1));
+    let spent = (coverage.steps, coverage.diagonals_cut_short);
+    assert_eq!(spent, (500 * STEPS_PER_BLOCK, 1));
+    assert!(matched(&found) >= 300);
 }
 
 #[test]

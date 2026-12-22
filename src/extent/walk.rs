@@ -32,6 +32,8 @@ pub(super) fn walk_all<S: BlockSource>(
         source,
         failed,
         steps: 0,
+        allowance: 0,
+        cut_short: false,
     };
     let mut matches: Vec<Match> = Vec::new();
     let mut room = options.max_entries;
@@ -42,14 +44,13 @@ pub(super) fn walk_all<S: BlockSource>(
         // The likeliest matches first, in case the allowance runs out.
         diagonals.sort_by_key(|d| (Reverse(d.len()), d[0].a, d[0].delta));
         let b = seeds[0].b as usize;
-        let allowance = STEPS_PER_BLOCK * index.written[b].unwrap_or(0);
+        walker.allowance = STEPS_PER_BLOCK * index.written[b].unwrap_or(0);
         walker.steps = 0;
-        for (i, seeds) in diagonals.iter().enumerate() {
-            if walker.steps > allowance {
-                coverage.diagonals_skipped += (diagonals.len() - i) as u64;
-                break;
-            }
-            let Some(found) = walker.diagonal(seeds)? else {
+        for seeds in diagonals {
+            walker.cut_short = false;
+            let found = walker.diagonal(seeds)?;
+            coverage.diagonals_cut_short += u64::from(walker.cut_short);
+            let Some(found) = found else {
                 continue;
             };
             if found.segments.len() > room {
@@ -71,8 +72,11 @@ struct Walker<'a, S> {
     source: &'a mut S,
     /// Files that couldn't supply their blocks: nothing about them counts.
     failed: Vec<bool>,
-    /// Comparisons made for the current later file.
+    /// Comparisons made for the current later file, and how many it may take.
     steps: u64,
+    allowance: u64,
+    /// A walk ended for lack of allowance.
+    cut_short: bool,
 }
 
 impl<S: BlockSource> Walker<'_, S> {
@@ -108,7 +112,8 @@ impl<S: BlockSource> Walker<'_, S> {
     /// Adds the equal segments around block `seed` of `m.a`, no further left
     /// than `floor`, to `m`; returns where the walk to the right ended. Each
     /// direction goes on until a file ends, or more blocks in a row aren't
-    /// equal than [`MAX_GAP`] and than `m` has equal ones so far.
+    /// equal than [`MAX_GAP`] and than `m` has equal ones so far, or the
+    /// allowance is spent.
     fn walk(&mut self, m: &mut Match, seed: u64, floor: u64) -> Result<u64, Error<S::Error>> {
         let bs = self.options.block_size;
         let max_gap = MAX_GAP.div_ceil(bs);
@@ -116,7 +121,7 @@ impl<S: BlockSource> Walker<'_, S> {
         let end = blocks(m.a).min((blocks(m.b) as i64 - m.delta) as u64);
         let mut right: Vec<Range<u64>> = Vec::new();
         let (mut at, mut gap) = (seed, 0);
-        while at < end && gap <= max_gap.max(m.equal) {
+        while at < end && gap <= max_gap.max(m.equal) && self.may_step() {
             if self.equal(m, at)? {
                 match right.last_mut() {
                     Some(s) if s.end == at => s.end = at + 1,
@@ -132,7 +137,7 @@ impl<S: BlockSource> Walker<'_, S> {
         let floor = floor.max(u64::try_from(-m.delta).unwrap_or(0));
         let mut left: Vec<Range<u64>> = Vec::new();
         let (mut from, mut gap) = (seed, 0);
-        while from > floor && gap <= max_gap.max(m.equal) {
+        while from > floor && gap <= max_gap.max(m.equal) && self.may_step() {
             from -= 1;
             if self.equal(m, from)? {
                 match left.last_mut().or(right.first_mut()) {
@@ -147,6 +152,11 @@ impl<S: BlockSource> Walker<'_, S> {
         }
         m.segments.extend(left.into_iter().rev().chain(right));
         Ok(at)
+    }
+
+    fn may_step(&mut self) -> bool {
+        self.cut_short |= self.steps >= self.allowance;
+        self.steps < self.allowance
     }
 
     /// Whether block `i` of `m.a` holds the same data as its counterpart.

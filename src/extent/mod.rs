@@ -13,9 +13,8 @@
 //! 2. **Walk** (`walk`). Each diagonal is compared block by block in both
 //!    directions from its links. A walk goes on across blocks that differ
 //!    (rewritten, or holes) until more of them in a row than fill
-//!    [`MAX_GAP`], and than the diagonal has equal blocks so far: what it
-//!    compares in vain is in proportion to what it finds. The equal ranges
-//!    are kept, however short, if they add up to `min_size`.
+//!    [`MAX_GAP`], and than the diagonal has equal blocks so far. The equal
+//!    ranges are kept, however short, if they add up to `min_size`.
 //! 3. **Close** (`classes`). Equality is transitive, but the planner pairs
 //!    ranges only within a class: ranges connected by matches become one.
 //!
@@ -34,9 +33,9 @@
 //! so a later run may find more in such a set.
 //!
 //! Work: at most [`STEPS_PER_BLOCK`] comparisons per written block of a file,
-//! plus one diagonal, charged to the later file of a pair, whose other pairs
-//! may go without. Memory: `max_entries` bounds the indexed blocks and,
-//! separately, the ranges kept.
+//! charged to the later file of a pair, whose other pairs may go without.
+//! Memory: `max_entries` bounds the indexed blocks, the ranges kept and the
+//! members of all classes, each.
 
 mod classes;
 mod confirmation;
@@ -123,7 +122,8 @@ pub struct Options {
     /// aligned.
     pub min_size: u64,
     pub policy: SamplingPolicy,
-    /// Bounds the indexed blocks and the ranges kept, separately.
+    /// Bounds the indexed blocks, the ranges kept and the members of all
+    /// classes, each.
     pub max_entries: usize,
 }
 
@@ -193,9 +193,10 @@ pub struct Coverage {
     pub memory_blocks_dropped: u64,
     /// Block comparisons made.
     pub steps: u64,
-    /// Diagonals not walked because their file's allowance was spent.
-    pub diagonals_skipped: u64,
-    /// Diagonals whose matches didn't fit in memory.
+    /// Diagonals not walked, or not to their end, because their file's
+    /// allowance was spent.
+    pub diagonals_cut_short: u64,
+    /// Diagonals or classes that didn't fit in memory.
     pub matches_dropped: u64,
     pub classes: u64,
 }
@@ -258,7 +259,13 @@ pub fn find<S: BlockSource>(
     let mut coverage = Coverage::default();
     let index = index::build(&files, options, source, &mut coverage)?;
     let matches = walk::walk_all(&files, index, options, source, &mut coverage)?;
+    let mut room = options.max_entries;
     classes::emit(&files, matches, options.block_size, |candidate| {
+        if candidate.members.len() > room {
+            coverage.matches_dropped += 1;
+            return;
+        }
+        room -= candidate.members.len();
         coverage.classes += 1;
         emit(candidate);
     });
