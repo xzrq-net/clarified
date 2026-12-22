@@ -190,7 +190,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.last_progress = Some(progress.clone());
                 // The plan is complete once applying starts: show it before
                 // the work rather than after.
-                let applying = matches!(progress.phase, Phase::Apply | Phase::Verify);
+                let applying = matches!(progress.phase, Phase::Apply);
                 if applying {
                     self.plan()?;
                 }
@@ -891,21 +891,13 @@ impl<O: Write, E: Write> Human<O, E> {
                 hit_probability(modulus, blocks)
             )?;
         }
-        for (label, completeness) in [
-            ("coverage", &finish.coverage),
-            ("knowledge", &finish.knowledge),
-        ] {
-            match completeness {
-                Completeness::Complete => {}
-                // The line above said so.
-                Completeness::Incomplete { reasons: codes }
-                    if codes[..] == [ReasonCode::CoverageIncomplete] => {}
-                Completeness::Limited { reasons: codes } => {
-                    writeln!(self.stdout, "{label} limited: {}", reasons(codes))?
-                }
-                Completeness::Incomplete { reasons: codes } => {
-                    writeln!(self.stdout, "{label} incomplete: {}", reasons(codes))?
-                }
+        match &finish.coverage {
+            Completeness::Complete => {}
+            Completeness::Limited { reasons: codes } => {
+                writeln!(self.stdout, "coverage limited: {}", reasons(codes))?
+            }
+            Completeness::Incomplete { reasons: codes } => {
+                writeln!(self.stdout, "coverage incomplete: {}", reasons(codes))?
             }
         }
         match finish.completion {
@@ -1271,9 +1263,6 @@ fn phase(value: Phase) -> &'static str {
         Phase::Walk => "walk",
         Phase::Scan => "scan",
         Phase::Match => "match",
-        Phase::Plan => "plan",
         Phase::Apply => "apply",
-        Phase::Verify => "verify",
-        Phase::Cache => "cache",
     }
 }

@@ -199,7 +199,7 @@ fn assert_completed(applied: &Applied) {
 
 /// Three copies (and a different file) with a partial EOF block: two
 /// copies are retired onto the third, contents and timestamps stay, the
-/// tails are observed shared, the freed space shows up, and a second run
+/// last blocks included, the freed space shows up, and a second run
 /// plans nothing.
 #[test]
 fn root_retires_copies_and_converges() {
@@ -224,9 +224,7 @@ fn root_retires_copies_and_converges() {
     let allocation = 65 * BLOCK;
     for g in &applied.groups {
         let action = &g.actions[0];
-        assert_eq!(action.deduped, 64 * BLOCK);
-        let tail = action.tail.unwrap();
-        assert_eq!((tail.len, tail.observed_shared), (100, true));
+        assert_eq!((action.deduped, action.uncertain), (len as u64, 0));
         assert_eq!(g.retirement, Retirement::Retired { bytes: allocation });
     }
     for g in 0..2 {
@@ -253,7 +251,7 @@ fn root_retires_copies_and_converges() {
 }
 
 /// The same as an unprivileged user: retirement is unobservable, but the
-/// tails, the sharing and the freed space are.
+/// sharing and the freed space are.
 #[test]
 fn unprivileged_retires_copies_and_converges() {
     let fs = Btrfs::new();
@@ -276,8 +274,7 @@ fn unprivileged_retires_copies_and_converges() {
     });
     assert_completed(&applied);
     for g in &applied.groups {
-        assert_eq!(g.actions[0].deduped, 32 * BLOCK);
-        assert!(g.actions[0].tail.unwrap().observed_shared);
+        assert_eq!(g.actions[0].deduped, 32 * BLOCK + 7);
         assert_eq!(g.retirement, Retirement::Unobservable);
     }
     for name in ["u/a", "u/b", "u/c"] {
@@ -314,7 +311,7 @@ fn modified_after_preflight_is_different() {
     let g = &applied.groups[0];
     assert_eq!(g.state, GroupState::Stopped(Cause::Different));
     assert_eq!(g.actions[0].outcome, ActionOutcome::Different);
-    assert_eq!((g.actions[0].deduped, g.actions[0].tail), (0, None));
+    assert_eq!((g.actions[0].deduped, g.actions[0].uncertain), (0, 0));
     assert_eq!(g.retirement, Retirement::NotAttempted);
 
     let [rejection] = &applied.rejections[..] else {
@@ -450,9 +447,8 @@ fn source_remapped_before_preflight_is_a_mapping_mismatch() {
     assert_cancelled(&p, remap, |_, src, _| Mismatch::Mapping(src));
 }
 
-/// A destination grown after preflight: the kernel drops the tail
-/// silently and still reports `Same`. Only the aligned part counts; the
-/// tail stays uncertain.
+/// A destination grown after preflight: the kernel silently leaves out the
+/// partial last block and still reports `Same`. Only the aligned part counts.
 #[test]
 fn destination_grown_after_preflight_leaves_the_tail_uncertain() {
     let fs = Btrfs::new();
@@ -473,9 +469,7 @@ fn destination_grown_after_preflight_leaves_the_tail_uncertain() {
     let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
     assert_completed(&applied);
     let action = applied.groups[0].actions[0];
-    assert_eq!(action.deduped, 4 * BLOCK);
-    let tail = action.tail.unwrap();
-    assert_eq!((tail.len, tail.observed_shared), (100, false));
+    assert_eq!((action.deduped, action.uncertain), (4 * BLOCK, 100));
 
     let mut grown = data.clone();
     grown.extend(&more);
@@ -1065,7 +1059,6 @@ fn cancel_during_preflight_or_verify() {
     let g = &applied.groups[0];
     assert_eq!(g.state, GroupState::Completed);
     assert_eq!(g.retirement, Retirement::Unknown(Errno::INTR));
-    assert!(!g.actions[0].tail.unwrap().observed_shared);
 }
 
 /// Whole-file dedupe of a file made of thousands of allocations: one group

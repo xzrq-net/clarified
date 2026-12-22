@@ -51,27 +51,25 @@ The sample outputs are real, from three runs on `/data`, in this order:
 - a report on a single 256 MiB file of 0xFF bytes, which runs into partial
   matching's fixed limits.
 
-**Did the run complete, and is its report complete?**
+**Did the run complete, and did it examine everything?**
 
 ```sh
 jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
   | if length == 0 then {completion: "unknown (no run_finished)"}
-    else .[0] | {completion, coverage: .coverage.status, knowledge: .knowledge.status,
-                 why: ((.coverage.reasons // []) + (.knowledge.reasons // []) | unique)}
+    else .[0] | {completion, coverage: .coverage.status, why: (.coverage.reasons // []),
+                 failed: .totals.groups_failed}
     end' run.jsonl
 ```
 ```json
-{"completion":"completed","coverage":"complete","knowledge":"complete","why":[]}
-{"completion":"completed","coverage":"complete","knowledge":"incomplete","why":["quota"]}
-{"completion":"completed","coverage":"limited","knowledge":"complete","why":["bucket_capped"]}
+{"completion":"completed","coverage":"complete","why":[],"failed":0}
+{"completion":"completed","coverage":"complete","why":[],"failed":1}
+{"completion":"completed","coverage":"limited","why":["bucket_capped"],"failed":0}
 ```
 
 - `completion` is `completed`, `interrupted` or `fatal_error`. An interrupted
   scan plans nothing, so check it before trusting any total.
 - `coverage` is `complete`, `limited` or `incomplete` (see
-  [Outcome at a glance](../src/events/schema.md#outcome-at-a-glance)). `knowledge` is never `limited`.
-- `knowledge: incomplete` with `why: ["unprivileged"]` is the normal result of
-  an unprivileged apply, which can't observe freed space.
+  [Outcome at a glance](../src/events/schema.md#outcome-at-a-glance)).
 
 **How much would be freed?** (report-only)
 

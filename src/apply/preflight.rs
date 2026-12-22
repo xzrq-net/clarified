@@ -8,7 +8,7 @@ use rustix::fs::{IFlags, StatVfsMountFlags, StatxAttributes};
 use super::layout::{self, AllocKey};
 use super::{Context, Files, Mismatch, Options};
 use crate::plan::{AllocId, FileId, Group};
-use crate::scan::AllocIdentity;
+use crate::scan::{AllocIdentity, ContentMarker};
 use crate::sys::{self, Errno, FiemapFlags, Stat};
 use crate::walk::{self, Reason, Reasons, Reopen, Role};
 
@@ -70,7 +70,7 @@ fn open(ctx: &Context<'_>, file: FileId, needs: Role) -> Result<OwnedFd, Mismatc
         Reopen::Replaced => return Err(Mismatch::Replaced(file)),
     };
     let marker = ctx.marker(file);
-    if (stat.size, stat.mtime, stat.ctime) != (marker.size, marker.mtime, marker.ctime) {
+    if ContentMarker::of(&stat) != marker {
         return Err(Mismatch::Changed(file));
     }
     let record = ctx.record(file);

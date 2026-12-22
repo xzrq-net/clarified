@@ -385,8 +385,8 @@ runs on the main thread.
     - deleted subvolumes (orphan item or refs == 0) are `pending_deletion`
       at start;
     - after the walk, every subvolume whose root wasn't reached is reported
-      as `vanished` (deleted since), `excluded` (its links place it under an
-      exclude), or `unreached_subvolume` (a warning: coverage incomplete).
+      as `vanished` (deleted since) or `unreached_subvolume` (a warning: coverage
+      incomplete), unless its links place it under an exclude.
 
     INODE_REF chains supply the `fs:/…` display paths, and tell the last two
     apart. A torn read can therefore only change how a subvolume is reported,
@@ -577,8 +577,8 @@ rewritten ones matters as much as a long run.
   itself, for at most 32 times its *written* blocks (`work_limit` beyond), so
   holes and sparse files can't inflate the allowance.
 - **Memory.** The blocks indexed, the ranges found (two entries each) and the
-  members of all classes are each limited to the entries the budget holds
-  (`memory_limit` beyond).
+  members of all classes (files with the same extents included) are each limited
+  to the entries the budget holds (`memory_limit` beyond).
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
   all; more are reported as `bucket_capped`.
 - **Changes during a run.** A file that changes or vanishes during lookups
@@ -781,11 +781,10 @@ empty) and the rules.
 
 ### Verify
 
-- *Deduped* bytes come from the successful calls' request arithmetic, counting
-  only the block-aligned part of each. The kernel can silently shorten an EOF
-  tail request, even to zero, if the destination grew. Tails therefore count
-  only when verify observes the tail block shared; otherwise they are reported
-  as `unknown_bytes` (always, for compressed tails in unprivileged mode).
+- *Deduped* bytes come from the successful calls' request arithmetic. The kernel
+  silently leaves out a partial last block if either file has grown, so such a
+  block counts only if both files' content markers are unchanged right after the
+  call; otherwise it is reported as `unknown_bytes`.
 - *Retired* bytes (root only) are planned destination allocations whose extent
   item is gone, or whose generation changed because the address was reused. If
   anything may have been remapped, verify first commits with `syncfs`, which
@@ -909,9 +908,8 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
   `-v` they are streamed per file as they happen (from the whole-file scan,
   once the file's candidate set is done).
-- A missing `run_finished` means the outcome is unknown. A `candidate` with
-  no `operation` in apply mode would make knowledge incomplete; the producer
-  emits one operation per group, so this is a consistency check.
+- A missing `run_finished` means the outcome is unknown. Apply
+  mode emits one `operation` per `candidate`, whatever happens.
 
 ## Code shape
 

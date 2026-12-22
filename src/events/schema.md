@@ -58,8 +58,7 @@ Stream
 
 Report-only runs emit no operations. A fatal or interrupted apply still
 emits one operation per group; groups it didn't reach have actions
-`skipped` with `run_stopped` or `interrupted` (`missing_operation` in
-knowledge is a consistency check). **A missing
+`skipped` with `run_stopped` or `interrupted`. **A missing
 `run_finished` means the outcome is unknown**, whatever came before.
 
 Outcome at a glance
@@ -75,10 +74,6 @@ Read `run_finished` in this order:
 | `totals.groups_failed` | > 0 | 3 | some planned groups failed; see the `operation` records. Groups overtaken by changes to the files are in `totals.groups_skipped` instead |
 | `coverage.status` | `limited` | 0 | known, expected gaps (see Coverage) |
 | otherwise | | 0 | success, including nothing to do |
-
-`knowledge.status: incomplete` means some outcome is unknown; it never
-affects the exit code. Its reasons `unprivileged` and `pending_deletion` are
-normal; others are worth a look.
 
 Space actually freed (root mode) is `totals.retired_bytes.bytes` when its
 `status` is `known`; when `unknown`, `known_bytes` is a lower bound.
@@ -111,14 +106,14 @@ Fields in serialization order:
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
 | `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker` |
 | `operation` | `group_id`, `actions`, `retirement` |
-| `run_finished` | `completion`, `coverage`, `knowledge`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
+| `run_finished` | `completion`, `coverage`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
 
 ### `run_started`
 
 * `intent`: `report_only` or `apply`; `mode`: `root` or `unprivileged`.
 * `filesystem`: `uuid`, `checksum` strings, and `block_size` (the sector
   size, a power of two: the block of checksums, sampling and alignment).
-* `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`, `get_csums`
+* `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
 * `scope`: `kind` (`paths` or `filesystem`), `paths`, `exclusions`, as
   resolved at startup.
@@ -152,14 +147,13 @@ Fields in serialization order:
   it), `bucket_limit` and `per_file_limit`, which describe the matching for
   diagnosis (see `docs/design.md`).
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
-  They never affect coverage, knowledge or `reason_counts`; when partial
+  They never affect coverage or `reason_counts`; when partial
   matching can't start (`memory_limit`), a diagnostic reports the coverage
   loss too.
 
 ### `progress`
 
-`phase` is `walk`, `scan`, `match` (root) or `apply` (`plan`,
-`verify` and `cache` are reserved). `pass` says how far the phase is: `files` of
+`phase` is `walk`, `scan`, `match` (root) or `apply`. `pass` says how far the phase is: `files` of
 `files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
 their data had to be read. It is null where the total
 isn't known: walking, comparing the pairs that matching found, applying. The
@@ -274,7 +268,7 @@ predicted allocation bytes.
 
 * `completion`: `completed`, `fatal_error` or `interrupted`. `interruption`
   is null except for interrupted runs, where it has a numeric `signal`.
-* `coverage`, `knowledge`: see [Coverage and knowledge](#coverage-and-knowledge).
+* `coverage`: see [Coverage](#coverage).
 * `totals`:
 
   | field | meaning |
@@ -282,7 +276,7 @@ predicted allocation bytes.
   | `candidate_bytes` | destination lengths of all candidate actions |
   | `deduped_bytes` | logical bytes the kernel compared and remapped, from request arithmetic (never the kernel's `bytes_deduped`, which can overstate) |
   | `retired_bytes` | an observation: the sum of the operations' |
-  | `unknown_bytes` | requested logical bytes whose remap is unresolved, e.g. a failed call that may have remapped part of its range, or an unverified EOF tail; says nothing about physical retirement |
+  | `unknown_bytes` | requested logical bytes whose remap is unresolved, e.g. a failed call that may have remapped part of its range; says nothing about physical retirement |
   | `pending_retired_bytes` | the sum of the operations' `pending_bytes` |
   | `predicted_retired_bytes` | an estimate: the candidates' predictions summed |
   | `groups_stopped` | groups the run's stop left unfinished: every non-ok action has reason `interrupted` or `run_stopped` (some may have remapped part first); only an interrupted or fatal run has them |
@@ -295,8 +289,8 @@ predicted allocation bytes.
 * `reason_counts`: reason code → count, over each diagnostic (by its
   `count`, so aggregated and `-v` skips count alike), each `unretired`
   record, and each operation action with a reason (including `ok` actions
-  with `uncertain_tail`). Startup warnings, subvolume access reasons and
-  coverage or knowledge reasons are not counted. A code that appears in
+  with `changed`). Startup warnings, subvolume access reasons and
+  coverage reasons are not counted. A code that appears in
   several places (`changed` in the scan and in preflight, say) is counted
   under one key.
 * `cache`: `status: unused` exactly when `run_started.cache` is not `ready`;
@@ -304,8 +298,8 @@ predicted allocation bytes.
   `status: saved` with `entries` (records now in the file) and those dropped:
   `expired` (their files not seen for 30 days) and `evicted` (the oldest, to
   fit 1 GiB); or `status: failed` with `reason` and `message` (the cache file is
-  unchanged). The cache only holds hints, so none of this affects coverage,
-  knowledge or the exit code.
+  unchanged). The cache only holds hints, so none of this affects coverage or the
+  exit code.
 * `sampling`: what partial matching did. `status: disabled` exactly when
   `run_started.sampling` is; `stopped` when it was enabled but didn't finish
   (interrupted, or failed: a diagnostic with reason `error` says so), so no
@@ -317,6 +311,7 @@ predicted allocation bytes.
   |---|---|---|
   | `bucket_dropped` | sampled blocks not indexed: over a hash's limits | `bucket_capped` (limit) |
   | `memory_dropped` | sampled blocks not indexed: over the memory budget | `memory_limit` |
+  | `classes_dropped` | sets of equal ranges that, with every file sharing their extents, didn't fit the memory budget | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
   | `work_skipped` | pairs of files that share a block, not compared further: work limit | `work_limit` (limit) |
   | `mirrors_dropped` | files with another's extents that no longer matched when read again, left out | |
@@ -327,14 +322,12 @@ predicted allocation bytes.
   ranges found), `bytes_read` (read to hash blocks without a usable stored
   checksum: mostly compressed or `NODATASUM` data).
 
-Coverage and knowledge
-----------------------
+Coverage
+--------
 
-`coverage` and `knowledge` each have `status: complete`, or
-`status: incomplete` and a nonempty `reasons` list. Coverage may also be
-`status: limited`, with a nonempty `reasons` list of limits only.
-
-**Coverage** says whether everything in scope was examined under the declared
+`coverage` has `status: complete`, or `status: incomplete` and a nonempty
+`reasons` list, or `status: limited` and a nonempty `reasons` list of limits
+only. It says whether everything in scope was examined under the declared
 policy (the options: partial matching in root mode unless `--whole-files`);
 it doesn't claim to find every possible duplicate. Sampling itself is not a
 coverage loss. The rule:
@@ -354,24 +347,6 @@ coverage loss. The rule:
   apply-phase diagnostics don't affect it.
 
 The diagnostic tables under Reason codes give each code's effect.
-
-**Knowledge** says whether the run knows the outcome of everything it
-reports. It is never limited. It requires completed execution, coverage that
-is complete or limited, all apply operations, and no unknown or pending
-outcome bytes. Its reasons:
-
-| reason | meaning |
-|---|---|
-| `interrupted`, `run_stopped` | the run didn't complete |
-| `coverage_incomplete` | coverage is incomplete |
-| `missing_operation` | some candidate groups have no operation |
-| `pending_deletion` | some retirement waits on the btrfs cleaner |
-| `unprivileged` | retirement can't be observed without root (the normal result of an unprivileged apply) |
-| `verification_incomplete`, `group_stopped` | retirement couldn't be observed |
-| an action's reason (`quota`, `uncertain_tail`, `io_error`, …) | that action left unknown bytes |
-
-Report-only can have complete knowledge of its report, without predicting
-that the kernel will accept candidates or claiming to have measured savings.
 
 Reason codes
 ------------
@@ -394,7 +369,7 @@ particular:
 
 ### `diagnostic` records
 
-Coverage column: see [Coverage and knowledge](#coverage-and-knowledge).
+Coverage column: see [Coverage](#coverage).
 
 `file` is set for per-file diagnostics. Unless `-v` is given, routine skips
 (severity `info`, kind `skip`, with a file) are aggregated: one record per
@@ -412,7 +387,7 @@ its file.
 | `socket` | skip | info | none | A socket; not opened. |
 | `unknown_type` | skip | warning | incomplete | statx reported a file type clarified doesn't know, so the entry wasn't examined. Investigate the entry. |
 | `mount_point` | skip | info | none | Something is mounted here, so the walk didn't cross it. To include it, pass it as its own PATH (if it is the same btrfs). |
-| `excluded` | skip | info | none | Under an `--exclude`: a directory entry, a subvolume linked under an exclusion, or an excluded file. This is what you asked for. |
+| `excluded` | skip | info | none | An `--exclude`d directory (not what is in it) or file. This is what you asked for. |
 | `nested_root` | skip | info | none | This path is also a PATH argument, so it is walked once, as its own root. |
 | `too_deep` | skip | warning | incomplete | The directory is deeper than the file-descriptor budget allows, so its subtree wasn't walked. Raise the hard `RLIMIT_NOFILE`. |
 | `revisited` | skip | info | none | A directory moved during the walk and was reached again; not walked twice. |
@@ -520,7 +495,7 @@ apply).
 
 ### `operation.actions[].reason`
 
-`reason` is null for a plain `ok`. Every non-`ok` outcome has a reason.
+`reason` is null for `ok`, unless `unknown_bytes` is nonzero. Every non-`ok` outcome has a reason.
 `partial` means some bytes were remapped before the action
 ended.
 
@@ -531,7 +506,6 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 
 | code | outcome(s) | meaning |
 |---|---|---|
-| `uncertain_tail` | ok | The action succeeded, but sharing of the file's last partial block couldn't be verified (`unknown_bytes` > 0). This makes knowledge incomplete. |
 | `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The run records it as a rejection. |
 | `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
@@ -546,7 +520,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `file_size_limit` | skipped, partial | The next call would pass the soft `RLIMIT_FSIZE`; the group stopped. |
 | `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
 | `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
-| `changed` | skipped | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. |
+| `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call, so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
@@ -610,12 +584,11 @@ when the scan was interrupted.
 |---|---|---|
 | `report_only` | not_applicable | A run without `--apply`. Only appears here. |
 | `unprivileged` | unknown | An unprivileged apply run. |
-| `group_stopped`, `verification_incomplete` | unknown | Root apply: `group_stopped` if any operation has it, else `verification_incomplete`. `knowledge.reasons` lists them all. |
+| `group_stopped`, `verification_incomplete` | unknown | Root apply: `group_stopped` if any operation has it, else `verification_incomplete`. Each operation has its own. |
 
 #### `run_finished.cache.reason` (`status: failed`)
 
-The cache wasn't saved. This never affects coverage, knowledge or the exit
-code.
+The cache wasn't saved. This never affects coverage or the exit code.
 
 | code | meaning |
 |---|---|

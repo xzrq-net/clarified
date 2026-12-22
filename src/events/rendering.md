@@ -15,8 +15,7 @@ Producers and validation
 * Producers buffer ioctl outcomes until verification can populate the
   independent retirement observation, so each `operation` arrives complete.
 * `Checker` checks a stream against the contract: lifecycle, IDs, range
-  arithmetic, aggregate byte totals, estimate units, and complete-knowledge
-  claims. Tests and debug builds of the binary run every event through it;
+  arithmetic, aggregate byte totals and estimate units. Tests and debug builds of the binary run every event through it;
   release builds don't, as it keeps every group. It cannot check that a
   producer actually observed the filesystem facts it asserts.
 * A renderer error (failed output) is fatal: do not retry the event or emit a

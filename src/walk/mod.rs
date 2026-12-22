@@ -386,9 +386,9 @@ impl Walk {
     /// was live when the scope was resolved but whose root directory the
     /// walk didn't reach. The root tree is read again: one deleted since is
     /// `vanished`; one whose links put it at or under an `--exclude`d
-    /// directory is `excluded`; any other is `unreached_subvolume`, a
-    /// coverage warning (not linked from the top level, or under a
-    /// directory the walk skipped). The links may be torn by concurrent
+    /// directory needs no report, like anything else in there; any other is
+    /// `unreached_subvolume`, a coverage warning (not linked from the top
+    /// level, or under a directory the walk skipped). The links may be torn by concurrent
     /// renames (see [`filesystem`]), which only changes the report.
     fn report_unreached_subvolumes(&mut self) {
         let scope = self.inventory.scope();
@@ -420,12 +420,10 @@ impl Walk {
                         Ok(located) => {
                             let excluded = (scope.excludes.iter())
                                 .any(|e| e.key.is_some_and(|key| located.ancestors.contains(&key)));
-                            let code = if excluded {
-                                Code::Excluded
-                            } else {
-                                Code::UnreachedSubvolume
-                            };
-                            (code, located.path, None)
+                            if excluded {
+                                continue;
+                            }
+                            (Code::UnreachedSubvolume, located.path, None)
                         }
                         Err(filesystem::Unlocated::Unlinked) => {
                             (Code::UnreachedSubvolume, unlocated, None)

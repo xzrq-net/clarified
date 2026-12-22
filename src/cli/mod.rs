@@ -97,9 +97,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             )));
         }
     };
-    let get_csums = sys::get_csums_supported(scope.fs_fd())
+    let supported = sys::get_csums_supported(scope.fs_fd())
         .map_err(|errno| Fatal::new(format!("probing BTRFS_IOC_GET_CSUMS: {}", strerror(errno))))?;
-    if !get_csums {
+    if !supported {
         return Err(Fatal::new(
             "this kernel lacks BTRFS_IOC_GET_CSUMS, which clarified requires",
         ));
@@ -223,7 +223,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             tree_search: probed.tree_search,
             logical_ino: probed.logical_ino,
             open_by_handle: probed.open_by_handle,
-            get_csums,
         },
         scope: events::Scope {
             kind,

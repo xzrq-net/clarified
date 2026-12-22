@@ -53,8 +53,8 @@ fn set(signal: libc::c_int, handler: libc::sighandler_t) -> libc::c_int {
 ///   action for both, so a second one of either kind kills the process at
 ///   once. That is the escape hatch if finishing up stalls (a dedupe call
 ///   or verify blocked in the kernel); killing is content-safe at any point,
-///   and a JSONL consumer sees no `run_finished`, which means incomplete
-///   knowledge.
+///   and a JSONL consumer sees no `run_finished`, which means the
+///   outcome is unknown.
 /// - `SA_RESTART`: a handled signal must not turn a dedupe call or a probe
 ///   into `EINTR`, which apply would treat as a failure that stops the run.
 pub fn install() {

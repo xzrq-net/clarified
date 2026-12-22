@@ -5,9 +5,10 @@ use std::os::fd::AsFd;
 
 use super::{
     ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Rejection,
-    Stage, Stop, Tail, stops_run,
+    Stage, Stop, stops_run,
 };
 use crate::plan::{Action, FileId, Group};
+use crate::scan::ContentMarker;
 use crate::sys::{self, DedupeDest, DedupeStatus};
 
 /// Longest call: one btrfs remap piece (`BTRFS_MAX_DEDUPE_LEN`,
@@ -136,7 +137,10 @@ pub(super) fn run(
             let result = &mut results[d.action];
             let cause = match status {
                 DedupeStatus::Same => {
-                    record_same(ctx, call, d, &group.actions[d.action], result);
+                    let unchanged = |file| unchanged(ctx, files, file);
+                    let whole = call.len.is_multiple_of(ctx.block)
+                        || (unchanged(call.src) && unchanged(d.file));
+                    record_same(ctx, call, d, &group.actions[d.action], whole, result);
                     continue;
                 }
                 DedupeStatus::Differs => {
@@ -171,25 +175,28 @@ pub(super) fn run(
 }
 
 /// A `Same` status for destination `dest` of `call`, which is for `action`.
-/// The action is `Ok` once its last call succeeds.
+/// Without `whole`, the kernel may have left out a partial last block. The
+/// action is `Ok` once its last call succeeds.
 fn record_same(
     ctx: &Context<'_>,
     call: &Call,
     dest: &Dest,
     action: &Action,
+    whole: bool,
     result: &mut ActionResult,
 ) {
-    let aligned = call.len - call.len % ctx.block;
-    result.deduped += aligned;
-    if aligned < call.len {
-        result.tail = Some(Tail {
-            len: call.len - aligned,
-            observed_shared: false,
-        });
-    }
+    let tail = if whole { 0 } else { call.len % ctx.block };
+    result.deduped += call.len - tail;
+    result.uncertain += tail;
     if dest.offset + call.len == action.dst_offset + action.len {
         result.outcome = ActionOutcome::Ok;
     }
+}
+
+/// Whether `file` still has the content the plan rests on, by its marker. A
+/// dedupe doesn't change it.
+fn unchanged(ctx: &Context<'_>, files: &Files, file: FileId) -> bool {
+    sys::statx(files[&file].as_fd()).is_ok_and(|s| ContentMarker::of(&s) == ctx.marker(file))
 }
 
 /// The soft `RLIMIT_FSIZE`: `generic_write_check_limits` (fs/read_write.c)

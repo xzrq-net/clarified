@@ -191,6 +191,7 @@ impl Scanner<'_> {
             failed: None,
             classes: 0,
             layouts_over_budget: 0,
+            classes_over_budget: 0,
             mirrors_dropped: 0,
         };
         if self.cancelled {
@@ -276,6 +277,8 @@ impl Scanner<'_> {
             budget,
             &mut report,
         );
+        // The matcher bounds its classes' members; mirrors multiply them.
+        let mut room = options.max_entries;
         for class in found {
             if self.cancel_now() {
                 return (Partial::empty(), report);
@@ -287,9 +290,16 @@ impl Scanner<'_> {
             if restates_whole_file(&partial, &class, covered) {
                 continue;
             }
-            partial
-                .classes
-                .extend(unshared(&partial, class, self.files.block()));
+            for class in unshared(&partial, class, self.files.block()) {
+                let members: usize = class.members().map(|m| partial.expanded(m).count()).sum();
+                match room.checked_sub(members) {
+                    Some(left) => {
+                        room = left;
+                        partial.classes.push(class);
+                    }
+                    None => report.classes_over_budget += 1,
+                }
+            }
         }
         (partial, report)
     }

@@ -62,7 +62,7 @@ data found nowhere else, so they can't be freed.
 After `--apply`, clarified checks what was really freed:
 
 ```
-done: 3 groups applied, 260 MiB deduped, 264 MiB retired
+done: 3 groups applied, 168 MiB deduped, 168 MiB retired
 ```
 
 The output stays a page or two however large the filesystem; `-v` lists

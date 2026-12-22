@@ -25,7 +25,6 @@ fn started() -> RunStarted {
             tree_search: true,
             logical_ino: true,
             open_by_handle: true,
-            get_csums: true,
         },
         scope: Scope {
             kind: ScopeKind::Paths,
@@ -137,7 +136,6 @@ fn finished() -> RunFinished {
     RunFinished {
         completion: Completion::Completed,
         coverage: Completeness::Complete,
-        knowledge: Completeness::Complete,
         totals: Totals {
             candidate_bytes: 131_072,
             deduped_bytes: 131_072,
@@ -545,6 +543,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         memory_dropped: 0,
         work_skipped: 0,
         layouts_dropped: 0,
+        classes_dropped: 0,
         mirrors_dropped: 0,
         bytes_read: 0,
     };
@@ -612,7 +611,7 @@ fn unknown_remaps_are_not_counted_as_applied_groups() {
             Event::Operation(operation) => {
                 operation.actions[0].deduped_bytes = 0;
                 operation.actions[0].unknown_bytes = 131_072;
-                operation.actions[0].reason = Some(ReasonCode::UncertainTail);
+                operation.actions[0].reason = Some(ReasonCode::Changed);
                 operation.retirement.retired_bytes = ObservedBytes::Unknown {
                     known_bytes: 0,
                     reason: ReasonCode::VerificationIncomplete,
@@ -625,9 +624,6 @@ fn unknown_remaps_are_not_counted_as_applied_groups() {
                     known_bytes: 0,
                     reason: ReasonCode::VerificationIncomplete,
                 };
-                finish.knowledge = Completeness::Incomplete {
-                    reasons: vec![ReasonCode::UncertainTail],
-                };
                 assert_eq!(finish.exit_code(), 0);
             }
             _ => {}
@@ -635,9 +631,7 @@ fn unknown_remaps_are_not_counted_as_applied_groups() {
     }
     let (out, _) = human_output(&events, false);
     assert!(!out.contains("group applied"));
-    assert!(
-        out.contains("uncertain: 128 KiB of file data (sharing of a file's last partial block could not be verified)")
-    );
+    assert!(out.contains("uncertain: 128 KiB of file data (files changed during the run)"));
     assert!(!out.contains("failed:"));
 }
 
@@ -656,9 +650,6 @@ fn displayed_lower_bounds_never_round_up() {
             Event::Operation(operation) => operation.retirement.retired_bytes = unknown.clone(),
             Event::RunFinished(finish) => {
                 finish.totals.retired_bytes = unknown.clone();
-                finish.knowledge = Completeness::Incomplete {
-                    reasons: vec![ReasonCode::VerificationIncomplete],
-                };
             }
             _ => {}
         }
@@ -686,7 +677,6 @@ fn report_only_does_not_claim_retirement_or_require_operations() {
     let (out, _) = human_output(&events, false);
     assert!(out.starts_with("clarified 0.1.0 — REPORT ONLY:"));
     assert!(!out.contains("retired"));
-    assert!(!out.contains("knowledge"));
     let json = json_output(&events);
     assert!(!json.contains("\"type\":\"operation\""));
     assert!(
@@ -719,9 +709,6 @@ fn unprivileged_completed_run_has_unknown_retirement_and_logical_estimate() {
     operation.retirement.retired_bytes = unknown.clone();
     let mut finish = finished();
     finish.totals.retired_bytes = unknown;
-    finish.knowledge = Completeness::Incomplete {
-        reasons: vec![ReasonCode::Unprivileged],
-    };
     assert_eq!(finish.exit_code(), 0);
     let events = [
         Event::RunStarted(start),
@@ -734,7 +721,6 @@ fn unprivileged_completed_run_has_unknown_retirement_and_logical_estimate() {
     assert!(out.contains(
         "done: 1 group applied, 128 KiB deduped, retirement unknown (unprivileged mode)"
     ));
-    assert!(out.contains("knowledge incomplete: unprivileged mode"));
     assert!(json_output(&events).contains(
         "\"retired_bytes\":{\"status\":\"unknown\",\"known_bytes\":0,\"reason\":\"unprivileged\"}"
     ));
@@ -745,9 +731,6 @@ fn interrupted_run_may_leave_candidates_without_operations() {
     let mut finish = finished();
     finish.completion = Completion::Interrupted;
     finish.interruption = Some(Interruption { signal: 2 });
-    finish.knowledge = Completeness::Incomplete {
-        reasons: vec![ReasonCode::Interrupted, ReasonCode::MissingOperation],
-    };
     finish.totals.deduped_bytes = 0;
     finish.totals.retired_bytes = ObservedBytes::Unknown {
         known_bytes: 0,
@@ -773,7 +756,7 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     operation.actions[0] = ActionOutcome {
         action_id: 0,
         outcome: Outcome::Partial,
-        reason: Some(ReasonCode::UncertainTail),
+        reason: Some(ReasonCode::IoError),
         errno: None,
         deduped_bytes: 126_976,
         unknown_bytes: 4096,
@@ -791,9 +774,6 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     finish.totals.retired_bytes = operation.retirement.retired_bytes.clone();
     finish.totals.pending_retired_bytes = 65_536;
     finish.totals.groups_failed = 1;
-    finish.knowledge = Completeness::Incomplete {
-        reasons: vec![ReasonCode::UncertainTail, ReasonCode::PendingDeletion],
-    };
     assert_eq!(finish.exit_code(), 3);
     let events = [
         Event::RunStarted(started()),
@@ -807,7 +787,7 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     assert!(
         human_output(&events, false)
             .0
-            .contains("uncertain: 4 KiB of file data (sharing of a file's last partial block could not be verified)")
+            .contains("uncertain: 4 KiB of file data (io error)")
     );
 }
 
@@ -1200,9 +1180,6 @@ fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
                 known_bytes: 0,
                 reason: ReasonCode::Unprivileged,
             };
-            finish.knowledge = Completeness::Incomplete {
-                reasons: vec![ReasonCode::Unprivileged],
-            };
         }
         let (out, _) = human_output(
             &[
@@ -1379,11 +1356,8 @@ fn failures_are_counted_even_when_all_outcomes_are_known() {
 }
 
 #[test]
-fn completed_run_must_account_for_all_groups_even_with_incomplete_knowledge() {
+fn completed_run_must_account_for_all_groups() {
     let mut finish = finished();
-    finish.knowledge = Completeness::Incomplete {
-        reasons: vec![ReasonCode::MissingOperation],
-    };
     finish.totals.deduped_bytes = 0;
     finish.totals.retired_bytes = ObservedBytes::Unknown {
         known_bytes: 0,
@@ -1800,6 +1774,7 @@ fn sampling_states_the_detection_chance() {
             memory_dropped: 0,
             work_skipped: 0,
             layouts_dropped: 0,
+            classes_dropped: 0,
             mirrors_dropped: 0,
             bytes_read: 0,
         };
@@ -1911,9 +1886,6 @@ fn groups_the_run_stopped_are_not_failures() {
     let mut finish = finished();
     finish.completion = Completion::Interrupted;
     finish.interruption = Some(Interruption { signal: 2 });
-    finish.knowledge = Completeness::Incomplete {
-        reasons: vec![ReasonCode::Interrupted],
-    };
     finish.totals.deduped_bytes = 65_536;
     finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
     finish.totals.groups_stopped = 1;

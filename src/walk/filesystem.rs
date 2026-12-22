@@ -7,8 +7,8 @@
 //! path scope. A location assembled here comes from link items read at
 //! different times (`ROOT_BACKREF`, then each directory's `INODE_REF`), so
 //! under concurrent renames it may be a path that never existed. It only
-//! decides how an unreached subvolume is reported (`excluded` or a
-//! coverage warning) and what it is called.
+//! decides whether an unreached subvolume is reported (not one under an
+//! `--exclude`) and what it is called.
 //!
 //! Display paths start at the top-level subvolume's root directory and are
 //! written `fs:/a/b` (`fs:/` is that directory itself). Paths a run prints

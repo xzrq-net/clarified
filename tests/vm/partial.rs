@@ -859,6 +859,37 @@ fn json_budget(fs: &Btrfs, args: &[&str], budget: u64) -> Stream {
     Stream::parse(&out)
 }
 
+/// A class lists every file with a member's extents, so snapshots or reflinks
+/// multiply it: past the memory budget, classes are left out and reported.
+#[test]
+fn classes_multiplied_by_clones_stay_within_the_memory_budget() {
+    let fs = Btrfs::new();
+    let a = random_bytes(960, 4 * MIB);
+    let mut b = a.clone();
+    for block in (0..1024).step_by(8) {
+        b[block * BLOCK_USIZE] ^= 1;
+    }
+    fs.write("a", &a);
+    fs.write("b", &b);
+    fs.sync();
+    for i in 0..60 {
+        fs.reflink("b", &format!("b{i}"));
+    }
+    fs.sync();
+    let dropped = |entries: usize| {
+        let budget = (entries * clarified::extent::BYTES_PER_ENTRY) as u64;
+        let stream = json_budget(&fs, &[], budget);
+        let finished = stream.finished();
+        let reasons = finished["coverage"]["reasons"].clone();
+        (u64_of(&finished["sampling"]["classes_dropped"]), reasons)
+    };
+    // 128 classes of 62 members.
+    assert_eq!(dropped(8192), (0, serde_json::Value::Null));
+    let (classes, reasons) = dropped(4096);
+    assert_eq!(classes, 128 - 4096 / 62);
+    assert_eq!(reasons, serde_json::json!(["memory_limit"]));
+}
+
 /// A memory budget that can't hold any index leaves partial matching off:
 /// the run matches whole files only, says so up front, and reports the
 /// coverage lost as `memory_limit` (incomplete, exit 3), as it does when
@@ -949,7 +980,6 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     assert_eq!(report.finished()["coverage"]["status"], "limited");
     let reasons = &report.finished()["coverage"]["reasons"];
     assert_eq!(reasons, &serde_json::json!(["class_size_limit"]));
-    assert_eq!(report.finished()["knowledge"]["status"], "complete");
     let human = run_on(&fs, &[]);
     assert_eq!(human.code(), 0);
     assert!(

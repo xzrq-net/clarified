@@ -505,6 +505,18 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             ),
         ));
     }
+    if report.classes_over_budget != 0 {
+        out.push(notice(
+            ReasonCode::MemoryLimit,
+            Severity::Warning,
+            report.classes_over_budget,
+            format!(
+                "partial matching: {} sets of equal ranges, in files with many snapshots \
+                 or reflinks, did not fit this run's memory budget and were left out",
+                report.classes_over_budget
+            ),
+        ));
+    }
     // Policy limits (coverage `limited`, exit 0): what every run with this
     // policy leaves, not something to fix.
     let hot = c.common_blocks_dropped;
@@ -571,6 +583,7 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         memory_dropped: c.memory_blocks_dropped,
         work_skipped: c.diagonals_cut_short,
         layouts_dropped: report.layouts_over_budget,
+        classes_dropped: report.classes_over_budget,
         mirrors_dropped: report.mirrors_dropped,
         bytes_read: scan.stats.extent_bytes_read,
     }
@@ -845,10 +858,7 @@ fn mismatch_reason(m: Mismatch, policy: walk::Policy) -> (ReasonCode, Option<Err
     (reason, None)
 }
 
-/// One action's terminal record. Remapped bytes: aligned bytes the kernel
-/// reported `Same` for, plus a tail verify saw shared; unknown bytes: a
-/// tail verify didn't see shared, and bytes of a failed call (btrfs may
-/// have remapped part of them).
+/// One action's terminal record.
 fn action_outcome(
     action_id: u64,
     result: &ActionResult,
@@ -856,13 +866,7 @@ fn action_outcome(
     stop: Option<Stop>,
     policy: walk::Policy,
 ) -> ActionOutcome {
-    let (tail_shared, tail_unknown) = match result.tail {
-        Some(tail) if tail.observed_shared => (tail.len, 0),
-        Some(tail) => (0, tail.len),
-        None => (0, 0),
-    };
-    let deduped = result.deduped + tail_shared;
-    let unknown = result.uncertain + tail_unknown;
+    let (deduped, unknown) = (result.deduped, result.uncertain);
     let remapped = deduped != 0 || unknown != 0;
     let partial_or = |otherwise| {
         if remapped {
@@ -885,7 +889,8 @@ fn action_outcome(
         }
         GroupState::Completed | GroupState::Stopped(_) => match result.outcome {
             Done::Ok => {
-                let reason = (tail_unknown != 0).then_some(ReasonCode::UncertainTail);
+                // A partial last block, if a file changed during the call.
+                let reason = (unknown != 0).then_some(ReasonCode::Changed);
                 (Outcome::Ok, reason, None)
             }
             Done::Different => (
@@ -1040,7 +1045,6 @@ pub struct Tally {
     candidate_bytes: u64,
     deduped_bytes: u64,
     unknown_bytes: u64,
-    unknown_reasons: BTreeSet<ReasonCode>,
     retired_bytes: u64,
     retirement_unknown_reasons: BTreeSet<ReasonCode>,
     pending_bytes: u64,
@@ -1073,9 +1077,6 @@ impl Tally {
                 for a in &op.actions {
                     if let Some(reason) = a.reason {
                         *self.reason_counts.entry(reason).or_default() += 1;
-                        if a.unknown_bytes != 0 {
-                            self.unknown_reasons.insert(reason);
-                        }
                     }
                     self.deduped_bytes += a.deduped_bytes;
                     self.unknown_bytes += a.unknown_bytes;
@@ -1135,8 +1136,7 @@ impl Tally {
                 reason: ReasonCode::Unprivileged,
             }
         } else if let Some(&reason) = self.retirement_unknown_reasons.first() {
-            // The schema has one summary reason; keep every cause in
-            // knowledge below, with a stable summary regardless of event order.
+            // The operations have the others.
             ObservedBytes::Unknown {
                 known_bytes: self.retired_bytes,
                 reason,
@@ -1146,30 +1146,6 @@ impl Tally {
                 bytes: self.retired_bytes,
             }
         };
-        let mut gaps = Vec::new();
-        match completion {
-            Completion::Completed => {}
-            Completion::Interrupted => gaps.push(ReasonCode::Interrupted),
-            Completion::FatalError => gaps.push(ReasonCode::RunStopped),
-        }
-        // Policy limits are known, stable and listed: they leave what the
-        // run reports fully known.
-        if coverage.is_incomplete() {
-            gaps.push(ReasonCode::CoverageIncomplete);
-        }
-        if apply && self.operations < self.candidates {
-            gaps.push(ReasonCode::MissingOperation);
-        }
-        gaps.extend(self.unknown_reasons.iter().copied());
-        gaps.extend(self.retirement_unknown_reasons.iter().copied());
-        if self.pending_bytes != 0 {
-            gaps.push(ReasonCode::PendingDeletion);
-        }
-        if let ObservedBytes::Unknown { reason, .. } = retired_bytes {
-            gaps.push(reason);
-        }
-        gaps.sort();
-        gaps.dedup();
         let interruption = match completion {
             Completion::Interrupted => Some(Interruption {
                 signal: signal.expect("interrupted by a signal"),
@@ -1179,7 +1155,6 @@ impl Tally {
         RunFinished {
             completion,
             coverage,
-            knowledge: incomplete_if(gaps),
             totals: Totals {
                 candidate_bytes: self.candidate_bytes,
                 deduped_bytes: self.deduped_bytes,
@@ -1206,20 +1181,12 @@ impl Tally {
     }
 }
 
-fn incomplete_if(reasons: Vec<ReasonCode>) -> Completeness {
-    if reasons.is_empty() {
-        Completeness::Complete
-    } else {
-        Completeness::Incomplete { reasons }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Every group result apply can return maps onto an operation the
     //! renderers accept, with the outcome the schema prescribes.
 
-    use clarified::apply::{Failure, Tail};
+    use clarified::apply::Failure;
     use clarified::events::{
         Cache, Capabilities, Checker, Filesystem, Human, HumanOptions, Intent, Mode, Notice,
         Policies, RunStarted, Sampling, ScopeKind,
@@ -1246,7 +1213,6 @@ mod tests {
                 tree_search: root,
                 logical_ino: root,
                 open_by_handle: root,
-                get_csums: true,
             },
             scope: clarified::events::Scope {
                 kind: ScopeKind::Paths,
@@ -1322,7 +1288,7 @@ mod tests {
         result: ActionResult,
         stop: Option<Stop>,
     ) -> (ActionOutcome, RunFinished) {
-        let may_have_remapped = result.deduped > 0 || result.tail.is_some() || result.uncertain > 0;
+        let may_have_remapped = result.deduped > 0 || result.uncertain > 0;
         let retirement = match (may_have_remapped, root) {
             (false, _) => Observed::NotAttempted,
             (true, false) => Observed::Unobservable,
@@ -1372,15 +1338,11 @@ mod tests {
         (action, finished)
     }
 
-    fn result(outcome: Done, deduped: u64, uncertain: u64, tail: Option<bool>) -> ActionResult {
+    fn result(outcome: Done, deduped: u64, uncertain: u64) -> ActionResult {
         ActionResult {
             outcome,
             deduped,
             uncertain,
-            tail: tail.map(|observed_shared| Tail {
-                len: 100,
-                observed_shared,
-            }),
         }
     }
 
@@ -1406,21 +1368,20 @@ mod tests {
     }
 
     #[test]
-    fn completed_actions_count_tails_only_when_observed() {
+    fn a_file_changed_during_the_call_leaves_its_last_block_unknown() {
         let done = check(
             GroupState::Completed,
-            result(Done::Ok, 2 * BLOCK, 0, Some(true)),
+            result(Done::Ok, LEN, 0),
             None,
             (Outcome::Ok, None, LEN, 0),
         );
         assert_eq!(done.exit_code(), 0);
         let uncertain = check(
             GroupState::Completed,
-            result(Done::Ok, 2 * BLOCK, 0, Some(false)),
+            result(Done::Ok, 2 * BLOCK, 100),
             None,
-            (Outcome::Ok, Some(ReasonCode::UncertainTail), 2 * BLOCK, 100),
+            (Outcome::Ok, Some(ReasonCode::Changed), 2 * BLOCK, 100),
         );
-        assert!(!uncertain.knowledge.is_complete());
         assert_eq!(uncertain.exit_code(), 0);
     }
 
@@ -1430,20 +1391,20 @@ mod tests {
         let stopped = GroupState::Stopped(Cause::Different);
         check(
             stopped,
-            result(Done::Different, 0, 0, None),
+            result(Done::Different, 0, 0),
             None,
             (Outcome::Different, different, 0, 0),
         );
         let partial = check(
             stopped,
-            result(Done::Different, BLOCK, 0, None),
+            result(Done::Different, BLOCK, 0),
             None,
             (Outcome::Partial, different, BLOCK, 0),
         );
         assert_eq!(partial.exit_code(), 3);
         check(
             stopped,
-            result(Done::Unfinished, 0, 0, None),
+            result(Done::Unfinished, 0, 0),
             None,
             (Outcome::Skipped, Some(ReasonCode::GroupStopped), 0, 0),
         );
@@ -1455,7 +1416,7 @@ mod tests {
         let failed = GroupState::Stopped(Cause::Failed(quota));
         check(
             failed,
-            result(Done::Failed(quota), 0, LEN, None),
+            result(Done::Failed(quota), 0, LEN),
             None,
             (Outcome::Error, Some(ReasonCode::Quota), 0, LEN),
         );
@@ -1465,7 +1426,7 @@ mod tests {
         };
         check(
             GroupState::Stopped(Cause::Failed(io)),
-            result(Done::Failed(io), BLOCK, BLOCK + 100, None),
+            result(Done::Failed(io), BLOCK, BLOCK + 100),
             Some(Stop::Fatal {
                 group: 0,
                 errno: Errno::IO,
@@ -1479,7 +1440,7 @@ mod tests {
         );
         check(
             GroupState::Stopped(Cause::FileSizeLimit),
-            result(Done::Unfinished, 0, 0, None),
+            result(Done::Unfinished, 0, 0),
             None,
             (Outcome::Skipped, Some(ReasonCode::FileSizeLimit), 0, 0),
         );
@@ -1491,7 +1452,7 @@ mod tests {
         let interrupted = Some(ReasonCode::Interrupted);
         let finished = check(
             GroupState::Stopped(Cause::Cancelled),
-            result(Done::Unfinished, BLOCK, 0, None),
+            result(Done::Unfinished, BLOCK, 0),
             cancel,
             (Outcome::Partial, interrupted, BLOCK, 0),
         );
@@ -1499,7 +1460,7 @@ mod tests {
         assert_eq!(finished.interruption.unwrap().signal, 2);
         check(
             GroupState::NotReached,
-            result(Done::Unfinished, 0, 0, None),
+            result(Done::Unfinished, 0, 0),
             cancel,
             (Outcome::Skipped, interrupted, 0, 0),
         );
@@ -1509,7 +1470,7 @@ mod tests {
         });
         check(
             GroupState::NotReached,
-            result(Done::Unfinished, 0, 0, None),
+            result(Done::Unfinished, 0, 0),
             fatal,
             (Outcome::Skipped, Some(ReasonCode::RunStopped), 0, 0),
         );
@@ -1559,7 +1520,7 @@ mod tests {
         for (mismatch, reason) in cases {
             let finished = check(
                 GroupState::Cancelled(mismatch),
-                result(Done::Unfinished, 0, 0, None),
+                result(Done::Unfinished, 0, 0),
                 None,
                 (Outcome::Skipped, Some(reason), 0, 0),
             );
@@ -1574,17 +1535,12 @@ mod tests {
     fn totals_keep_retirement_causes_and_known_bytes() {
         let stopped = Observed::Gone { bytes: 11 };
         let unknown = Observed::Unknown(Errno::IO);
-        for (observed, reasons) in [
-            (vec![stopped], vec![ReasonCode::GroupStopped]),
-            (vec![unknown], vec![ReasonCode::VerificationIncomplete]),
-            (
-                vec![stopped, unknown],
-                vec![ReasonCode::GroupStopped, ReasonCode::VerificationIncomplete],
-            ),
-            (
-                vec![unknown, stopped],
-                vec![ReasonCode::GroupStopped, ReasonCode::VerificationIncomplete],
-            ),
+        let first = ReasonCode::GroupStopped;
+        for (observed, summary) in [
+            (vec![stopped], first),
+            (vec![unknown], ReasonCode::VerificationIncomplete),
+            (vec![stopped, unknown], first),
+            (vec![unknown, stopped], first),
         ] {
             let mut tally = Tally::default();
             tally.record(&Event::RunStarted(started(true)));
@@ -1604,11 +1560,7 @@ mod tests {
             );
             assert!(matches!(
                 finished.totals.retired_bytes,
-                ObservedBytes::Unknown { known_bytes: 7, reason } if reason == reasons[0]
-            ));
-            assert!(matches!(
-                finished.knowledge,
-                Completeness::Incomplete { reasons: actual } if actual == reasons
+                ObservedBytes::Unknown { known_bytes: 7, reason } if reason == summary
             ));
         }
     }
@@ -1671,6 +1623,7 @@ mod tests {
             }),
             failed: None,
             layouts_over_budget: 0,
+            classes_over_budget: 0,
             mirrors_dropped: 0,
             classes: 0,
         };

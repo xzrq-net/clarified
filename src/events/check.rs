@@ -116,7 +116,7 @@ impl Checker {
             Event::RunStarted(_) => unreachable!(),
             Event::Progress(progress) => {
                 // Apply-phase progress means the plan is complete.
-                if matches!(progress.phase, Phase::Apply | Phase::Verify) {
+                if matches!(progress.phase, Phase::Apply) {
                     require(intent == Intent::Apply, "apply progress in report-only run")?;
                     self.applying = true;
                 }
@@ -235,7 +235,7 @@ impl Checker {
                         Mode::Unprivileged,
                     ) => None,
                     _ => {
-                        return Err("allocation knowledge disagrees with mode");
+                        return Err("known allocations disagree with mode");
                     }
                 };
                 let mut actions = BTreeMap::new();
@@ -406,23 +406,17 @@ impl Checker {
                         && totals.predicted_retired_bytes.basis == basis,
                     "predicted total disagrees with candidates",
                 )?;
-                for completeness in [&finish.coverage, &finish.knowledge] {
-                    match completeness {
-                        Completeness::Complete => {}
-                        Completeness::Limited { reasons } => require(
-                            !reasons.is_empty() && reasons.iter().all(|r| r.is_limit()),
-                            "limited coverage needs reasons that are all policy limits",
-                        )?,
-                        Completeness::Incomplete { reasons } => require(
-                            reasons.iter().any(|r| !r.is_limit()),
-                            "incompleteness needs a reason that is not a policy limit",
-                        )?,
-                    }
+                match &finish.coverage {
+                    Completeness::Complete => {}
+                    Completeness::Limited { reasons } => require(
+                        !reasons.is_empty() && reasons.iter().all(|r| r.is_limit()),
+                        "limited coverage needs reasons that are all policy limits",
+                    )?,
+                    Completeness::Incomplete { reasons } => require(
+                        reasons.iter().any(|r| !r.is_limit()),
+                        "incompleteness needs a reason that is not a policy limit",
+                    )?,
                 }
-                require(
-                    !matches!(finish.knowledge, Completeness::Limited { .. }),
-                    "knowledge is complete or incomplete, never limited",
-                )?;
                 require(
                     (finish.completion == Completion::Interrupted) == finish.interruption.is_some(),
                     "interruption disagrees with completion",
@@ -481,28 +475,18 @@ impl Checker {
                         || matches!(totals.retired_bytes, ObservedBytes::Unknown { .. }),
                     "unknown retirement lost from totals",
                 )?;
+                require(
+                    self.retirement_unknown
+                        || mode == Mode::Unprivileged
+                        || finish.completion != Completion::Completed
+                        || !matches!(totals.retired_bytes, ObservedBytes::Unknown { .. }),
+                    "retirement total unknown, though every operation's is known",
+                )?;
                 let pending = intent == Intent::Apply && self.groups.values().any(Option::is_some);
                 require(
                     finish.completion != Completion::Completed || !pending,
                     "completed apply requires an operation for every candidate",
                 )?;
-                if finish.knowledge.is_complete() {
-                    require(
-                        !pending,
-                        "complete knowledge requires an operation for every candidate",
-                    )?;
-                    require(
-                        finish.completion == Completion::Completed
-                            && !finish.coverage.is_incomplete(),
-                        "complete knowledge requires completed execution and coverage",
-                    )?;
-                    require(
-                        totals.unknown_bytes == 0
-                            && totals.pending_retired_bytes == 0
-                            && !matches!(totals.retired_bytes, ObservedBytes::Unknown { .. }),
-                        "complete knowledge cannot contain unknown or pending bytes",
-                    )?;
-                }
                 self.finished = true;
             }
         }

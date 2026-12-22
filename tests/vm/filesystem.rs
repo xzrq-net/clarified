@@ -414,12 +414,16 @@ fn excludes_cover_nested_subvolumes() {
     ];
     let stream = json(&args, 0);
     let reasons = stream.reasons();
-    for path in ["fs:/d", "fs:/d/sub", "fs:/other"] {
-        let excluded = ("excluded".to_owned(), path.as_bytes().to_vec());
-        assert!(reasons.contains(&excluded), "{path}: {reasons:?}");
+    // Each exclude once, and nothing about what is under it.
+    for path in ["fs:/d", "fs:/other"] {
+        let of_path = reasons
+            .iter()
+            .filter(|(_, p)| p.starts_with(path.as_bytes()));
+        let expected = ("excluded".to_owned(), path.as_bytes().to_vec());
+        assert_eq!(of_path.collect::<Vec<_>>(), [&expected], "{reasons:?}");
     }
     assert!(
-        !reasons.iter().any(|(r, _)| r == "exclude_unreached"),
+        !(reasons.iter()).any(|(r, _)| r == "exclude_unreached" || r == "unreached_subvolume"),
         "{reasons:?}"
     );
     assert!(stream.candidates().is_empty(), "{:?}", pairs(&stream));

@@ -408,7 +408,6 @@ fn report_only_changes_nothing_and_lists_the_groups() {
     }
     let finished = stream.finished();
     assert_eq!(finished["completion"], "completed");
-    assert_eq!(finished["knowledge"]["status"], "complete");
     assert_eq!(finished["totals"]["retired_bytes"]["reason"], "report_only");
 
     let after: Vec<FileState> = files.iter().map(|f| state(&fs.path(f))).collect();
@@ -463,7 +462,6 @@ fn apply_retires_copies_and_a_second_run_plans_nothing() {
         );
     }
     let finished = stream.finished();
-    assert_eq!(finished["knowledge"]["status"], "complete", "{finished}");
     assert_eq!(u64_of(&finished["totals"]["deduped_bytes"]), 2 * len as u64);
     assert_eq!(
         u64_of(&finished["totals"]["retired_bytes"]["bytes"]),
@@ -605,7 +603,6 @@ fn unprivileged_dedupes_only_own_files() {
     assert_eq!(stream.started()["mode"], "unprivileged");
     let caps = &stream.started()["capabilities"];
     assert_eq!(caps["tree_search"], false);
-    assert_eq!(caps["get_csums"], true);
     let pairs = stream.pairs();
     assert!(
         pairs == BTreeSet::from([pair(&fs, "u/mine2", "u/mine1")])

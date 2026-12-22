@@ -29,13 +29,11 @@
 //!    and before each call, so a set flag lets the current call finish and
 //!    then stops the run.
 //!
-//! Then **verify** (`verify`) observes, separately from the ioctl
-//! outcomes: whether each requested EOF tail is shared (the kernel silently
-//! drops a tail whose destination grew), and in root mode, after committing
-//! the transaction, whether each planned allocation is gone.
+//! Then **verify** (`verify`) observes, in root mode and separately from the
+//! ioctl outcomes, whether each planned allocation is gone, after committing
+//! the transaction.
 //!
-//! Deduped bytes are request arithmetic over calls reported `Same`, counting
-//! block-aligned lengths only; tails count only once observed shared.
+//! Deduped bytes are request arithmetic over calls reported `Same`.
 
 mod calls;
 mod layout;
@@ -139,9 +137,9 @@ pub struct GroupResult {
 
 impl GroupResult {
     /// Whether any call of the group remapped, or may have remapped,
-    /// anything: aligned bytes, a requested tail, or a failed call's range.
+    /// anything.
     pub fn may_have_remapped(&self) -> bool {
-        (self.actions.iter()).any(|a| a.deduped > 0 || a.tail.is_some() || a.uncertain > 0)
+        (self.actions.iter()).any(|a| a.deduped > 0 || a.uncertain > 0)
     }
 }
 
@@ -227,17 +225,13 @@ pub enum Mismatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionResult {
     pub outcome: ActionOutcome,
-    /// Bytes remapped by calls reported `Same`: their lengths rounded down to
-    /// the block size, which the kernel never shortens further (calls
-    /// within `RLIMIT_FSIZE`).
+    /// Bytes remapped by calls reported `Same`, within `RLIMIT_FSIZE`.
     pub deduped: u64,
-    /// Bytes requested by a call that failed for this destination with an
-    /// errno. btrfs remaps item by item, so some of them may be remapped
-    /// (content-safe, but not established).
+    /// Bytes that may have been remapped: of a call that failed for this
+    /// destination with an errno (btrfs remaps item by item), and a partial
+    /// block at EOF if one of the files changed before the call was over (the
+    /// kernel silently leaves it out if a file has grown).
     pub uncertain: u64,
-    /// The EOF tail (the action's length past its last block boundary), if
-    /// the call carrying it reported `Same`.
-    pub tail: Option<Tail>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,20 +247,10 @@ pub enum ActionOutcome {
     Unfinished,
 }
 
-/// A partial EOF block the kernel reported `Same` for. It may have remapped
-/// it, or silently dropped it (if the destination had grown): only verify's
-/// observation tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tail {
-    pub len: u64,
-    /// Verify found the destination's tail block mapping the source's.
-    pub observed_shared: bool,
-}
-
 /// Verify's observation of a group's planned allocation, made after all
 /// groups ran. If the cancel flag is set during verification (it was clear
 /// when verification began), the remaining observations are
-/// `Unknown(EINTR)` and remaining tails stay unobserved.
+/// `Unknown(EINTR)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
     /// No call of the group remapped (or may have remapped) anything:
@@ -388,7 +372,6 @@ impl ActionResult {
         outcome: ActionOutcome::Unfinished,
         deduped: 0,
         uncertain: 0,
-        tail: None,
     };
 }
 
@@ -438,7 +421,7 @@ impl<'a> Context<'a> {
     }
 
     /// Asserts the group is shaped as the planner makes them: actions of
-    /// block-aligned ranges (but for tails at both EOFs) between
+    /// block-aligned ranges (but for a partial block at both EOFs) between
     /// pair-compatible files.
     fn check_shape(&self, group: &Group) {
         assert!(

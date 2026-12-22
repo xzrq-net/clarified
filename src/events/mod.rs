@@ -85,7 +85,6 @@ pub struct Capabilities {
     pub tree_search: bool,
     pub logical_ino: bool,
     pub open_by_handle: bool,
-    pub get_csums: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -210,10 +209,7 @@ pub enum Phase {
     Walk,
     Scan,
     Match,
-    Plan,
     Apply,
-    Verify,
-    Cache,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -370,7 +366,7 @@ pub struct ActionOutcome {
     pub errno: Option<u64>,
     /// Remapped logical bytes from request arithmetic, never bytes_deduped.
     pub deduped_bytes: u64,
-    /// Requested logical bytes whose remap could not be established, e.g. tails.
+    /// Requested logical bytes whose remap could not be established.
     pub unknown_bytes: u64,
 }
 
@@ -412,7 +408,6 @@ pub enum ObservedBytes {
 pub struct RunFinished {
     pub completion: Completion,
     pub coverage: Completeness,
-    pub knowledge: Completeness,
     pub totals: Totals,
     /// Authoritative occurrence counts: a diagnostic counts its `count`, so
     /// skips aggregated (without -v) count as their per-file records would.
@@ -456,6 +451,9 @@ pub enum SamplingSummary {
         /// budget (`memory_limit`), and mirrors left out because their
         /// extents were no longer exactly their file's when read again.
         layouts_dropped: u64,
+        /// Classes left out because their members, with the mirrors, didn't
+        /// fit the memory budget (`memory_limit`).
+        classes_dropped: u64,
         mirrors_dropped: u64,
         /// Bytes read to hash blocks without a usable stored checksum.
         bytes_read: u64,
@@ -645,10 +643,10 @@ reason_codes! {
     QgroupsEnabled => "qgroups_enabled",
     Different => "different", SendInProgress => "send_in_progress",
     Quota => "quota", GroupStopped => "group_stopped", Interrupted => "interrupted",
-    UncertainTail => "uncertain_tail", VerificationIncomplete => "verification_incomplete",
+    VerificationIncomplete => "verification_incomplete",
     PendingDeletion => "pending_deletion", Unprivileged => "unprivileged",
-    ReportOnly => "report_only", MissingOperation => "missing_operation",
-    CoverageIncomplete => "coverage_incomplete", IoError => "io_error",
+    ReportOnly => "report_only",
+    IoError => "io_error",
     Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
     NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
     OwnerChanged => "owner_changed", Remapped => "remapped",

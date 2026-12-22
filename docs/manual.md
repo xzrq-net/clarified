@@ -93,8 +93,7 @@ Even a report writes its cache and a lock file, and:
 Root mode needs `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH` (root in a user
 namespace usually gets unprivileged mode). Without them, clarified can't see
 who else references data, so files in a snapshot or reflinked elsewhere can't
-be destinations, and after `--apply` freed space is reported as unknown
-(`knowledge incomplete`, which by itself doesn't affect the exit code).
+be destinations, and after `--apply` freed space is reported as unknown.
 
 ## Partial matching
 

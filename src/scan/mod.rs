@@ -118,6 +118,9 @@ pub struct SamplingReport {
     /// Members' layouts not read because their extents would exceed the
     /// memory budget: their files take no part, and coverage is incomplete.
     pub layouts_over_budget: u64,
+    /// Classes left out because, with their members' mirrors, all classes
+    /// would exceed the memory budget: coverage is incomplete.
+    pub classes_over_budget: u64,
     /// Mirrors dropped because their extents were no longer exactly their
     /// file's when read again (relocation, say): they take no part.
     pub mirrors_dropped: u64,
@@ -315,7 +318,7 @@ pub struct ContentMarker {
 }
 
 impl ContentMarker {
-    fn of(stat: &Stat) -> ContentMarker {
+    pub(crate) fn of(stat: &Stat) -> ContentMarker {
         ContentMarker {
             size: stat.size,
             mtime: stat.mtime,

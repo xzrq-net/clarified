@@ -181,3 +181,12 @@ is out of scope:
 - As root, a compressed file with others of its size was read twice, once to
   fingerprint it and once to match its parts. The block hashes now pass from one
   to the other, and there is one hashing loop instead of two.
+- `knowledge` is gone from `run_finished` and the human output: it restated
+  `completion`, `coverage` and the totals, and an unprivileged apply said
+  "retirement unknown" twice. So is reading back the mapping of a partial last
+  block after a dedupe: that both files are unchanged after the call says that
+  the kernel didn't leave it out.
+- Classes of equal ranges count against the memory budget with every snapshot
+  and reflink that shares their extents, not only the files matched.
+- With `--filesystem`, subvolumes under an exclude are no longer listed one by
+  one.
