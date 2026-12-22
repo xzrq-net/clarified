@@ -1,5 +1,6 @@
 //! Issuing a group's dedupe calls and recording their outcomes.
 
+use std::collections::HashMap;
 use std::os::fd::AsFd;
 
 use super::{
@@ -43,12 +44,14 @@ pub(super) struct Dest {
 pub(super) fn plan_calls(actions: &[Action], chunk: u64, max_dests: usize) -> Vec<Call> {
     // Batches in order of first appearance.
     let mut batches: Vec<((FileId, u64, u64), Vec<usize>)> = Vec::new();
+    let mut batch_of = HashMap::new();
     for (i, a) in actions.iter().enumerate() {
         let key = (a.src, a.src_offset, a.len);
-        match batches.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => members.push(i),
-            None => batches.push((key, vec![i])),
-        }
+        let batch = *batch_of.entry(key).or_insert_with(|| {
+            batches.push((key, Vec::new()));
+            batches.len() - 1
+        });
+        batches[batch].1.push(i);
     }
     let mut calls = Vec::new();
     for ((src, src_offset, len), members) in batches {

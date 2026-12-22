@@ -1,6 +1,6 @@
 //! Preflight: is the filesystem still as the plan expects, for one group?
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{IFlags, StatVfsMountFlags, StatxAttributes};
@@ -156,6 +156,18 @@ fn extent_key(ctx: &Context<'_>, alloc: AllocId) -> (AllocKey, Option<u64>) {
     }
 }
 
+/// Per destination, in id order, the union of the ranges `group` redirects.
+fn redirected(ctx: &Context<'_>, group: &Group) -> BTreeMap<FileId, Vec<(u64, u64)>> {
+    let mut ranges: BTreeMap<FileId, Vec<(u64, u64)>> = BTreeMap::new();
+    for a in &group.actions {
+        let range = (a.dst_offset, a.dst_offset + ctx.round_up(a.len));
+        ranges.entry(a.dst).or_default().push(range);
+    }
+    (ranges.into_iter())
+        .map(|(dst, ranges)| (dst, layout::union(ranges)))
+        .collect()
+}
+
 /// Root mode: every action maps what it expects, the allocations are the
 /// planned ones, and the census of the allocation to retire lists exactly
 /// items of the destinations, which together hold exactly the ranges the
@@ -235,13 +247,7 @@ fn mappings_root(
             _ => return Err(Mismatch::Census),
         }
     }
-    for &dst in dsts {
-        let redirected = layout::union(
-            (group.actions.iter())
-                .filter(|a| a.dst == dst)
-                .map(|a| (a.dst_offset, a.dst_offset + ctx.round_up(a.len)))
-                .collect(),
-        );
+    for (dst, redirected) in redirected(ctx, group) {
         if layout::union(held.remove(&dst).unwrap_or_default()) != redirected {
             return Err(Mismatch::Mapping(dst));
         }
@@ -266,7 +272,7 @@ fn mappings_unprivileged(
         let fd = files[&dst].as_fd();
         extents.insert(dst, sys::fiemap(fd, 0, u64::MAX).map_err(error)?);
     }
-    for &dst in dsts {
+    for (dst, redirected) in redirected(ctx, group) {
         let dst_extents = &extents[&dst];
         if dst_extents
             .iter()
@@ -280,12 +286,6 @@ fn mappings_unprivileged(
         let held = layout::union(
             (dst_extents.iter())
                 .map(|e| (e.logical, e.logical.saturating_add(e.length)))
-                .collect(),
-        );
-        let redirected = layout::union(
-            (group.actions.iter())
-                .filter(|a| a.dst == dst)
-                .map(|a| (a.dst_offset, a.dst_offset + ctx.round_up(a.len)))
                 .collect(),
         );
         if held != redirected {
