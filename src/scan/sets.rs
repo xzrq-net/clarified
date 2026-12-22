@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::Advice;
 
 use super::files::{Files, amplified};
+use super::fingerprint::{Blocks, Stop};
 use super::layout::{self, Layout};
 use super::partial::LongSurvey;
 use super::{
-    Code, Compared, ContentMarker, Digest, Fingerprint, NotModelled, Problem, Seen, Stage, Stats,
-    Unmodelled, fingerprint,
+    BlockHashes, Code, Compared, ContentMarker, Digest, Fingerprint, NotModelled, Problem, Seen,
+    Stage, Stats, Unmodelled, fingerprint,
 };
 use crate::plan::{Compat, Role};
 use crate::sys;
@@ -134,6 +135,8 @@ pub(super) struct Found {
     /// The files of `fingerprints` whose fingerprint was cached.
     pub hinted: Vec<walk::FileId>,
     pub long_surveys: Vec<(walk::FileId, LongSurvey)>,
+    /// Hashes of blocks that had to be read, for partial matching.
+    pub read_hashes: Vec<(walk::FileId, BlockHashes)>,
     pub left_out: Vec<(walk::FileId, Problem)>,
 }
 
@@ -267,9 +270,7 @@ impl SetScan<'_> {
             }
             match self.survey_one(&seen) {
                 Ok(s) => {
-                    if (self.files.options.extent)
-                        .is_some_and(|x| self.files.root && s.marker.size >= x.min_size)
-                    {
+                    if self.files.matches_partially(s.marker.size) {
                         (self.found.long_surveys)
                             .push((s.id, LongSurvey::of(&s, self.files.block())));
                     }
@@ -308,7 +309,7 @@ impl SetScan<'_> {
             let wait = self.files.waits_for_writes(seen.id);
             Layout::from_items(fd, identity.subvol, identity.ino, block, wait)?
         } else {
-            Layout::from_fiemap(fd, block)?
+            Layout::from_fiemap(fd, 0..u64::MAX, block)?
         };
         if amplified(&layout, stat.size, block) {
             return Err(Code::Amplified.into());
@@ -366,7 +367,8 @@ impl SetScan<'_> {
                         layout: s.layout,
                     });
                 }
-                Err(problem) => self.leave_out(s.id, problem),
+                Err(Stop::File(problem)) => self.leave_out(s.id, problem),
+                Err(Stop::Cancelled) => return Vec::new(),
             }
         }
         scanned
@@ -379,10 +381,10 @@ impl SetScan<'_> {
     /// without opening it again. Otherwise its hashes are read, with its
     /// marker still the survey's until after.
     fn fingerprint_one(
-        &self,
+        &mut self,
         s: &Surveyed,
         by_layout: &mut ByLayout,
-    ) -> Result<(Fingerprint, Source), Problem> {
+    ) -> Result<(Fingerprint, Source), Stop> {
         let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
         let hit = (self.files.cached(s.id).map(|c| c.fingerprint))
             .filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum));
@@ -393,26 +395,28 @@ impl SetScan<'_> {
             self.count(|stats| stats.layout_shortcuts += 1);
             (digest, hinted, Source::Layout)
         } else {
-            let fd = self.files.reopen_unchanged(s.id, s.marker)?;
+            let files = self.files;
+            let fd = files.reopen_unchanged(s.id, s.marker)?;
             let fd = fd.as_fd();
             // Discovery reads shouldn't push useful pages out of the cache.
             rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
             let mut sequence = fingerprint::SequenceHasher::new();
-            let mut read = 0;
-            let hashed = fingerprint::block_hashes(
-                fd,
-                s.marker.size,
-                &s.layout,
-                s.compat.nodatasum,
-                &self.files.fs,
-                &mut read,
-                |hash| sequence.push(&hash),
-            );
-            self.count(|stats| stats.fingerprint_bytes_read += read);
+            let (size, nodatasum) = (s.marker.size, s.compat.nodatasum);
+            let mut blocks = Blocks::new(fd, size, nodatasum, &files.fs)
+                .knowing(files.cached_hashes(s.id, s.marker, nodatasum));
+            if files.matches_partially(size) {
+                blocks = blocks.learning(files.hash_room.left());
+            }
+            let hashed =
+                blocks.sequence(&s.layout, || self.cancelled(), |hash| sequence.push(&hash));
+            self.count(|stats| stats.fingerprint_bytes_read += blocks.bytes_read());
             hashed?;
             self.files.hook(Stage::Fingerprint, s.id);
             if ContentMarker::of(&sys::statx(fd)?) != s.marker {
                 return Err(Code::Changed.into());
+            }
+            if let Some(read) = blocks.learned().and_then(|h| files.hash_room.keep(h)) {
+                self.found.read_hashes.push((s.id, read));
             }
             (sequence.finish(), false, Source::Read)
         };

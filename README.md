@@ -53,10 +53,11 @@ not retired, though equal data exists:
 
 `A ← B` means that A will use B's copy of the data, and to *retire* is to free
 an extent on disk. An extent is freed whole, with any part of it that files no
-longer use, so more can be freed than is remapped. The 128 MiB are duplicates
+longer use, so more can be freed than is remapped. The 192 MiB are duplicates
 that the snapshot holds on to: redirecting the other references would free
 nothing. So with rotating snapshots, dedupe new data before the next snapshot
-captures it.
+captures it. The 184 MiB are parts of two extents of the images that also hold
+data found nowhere else, so they can't be freed.
 
 After `--apply`, clarified checks what was really freed:
 

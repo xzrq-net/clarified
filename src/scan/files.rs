@@ -2,10 +2,11 @@
 //! what the run knows about them.
 
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::layout::Layout;
-use super::{Cached, Code, ContentMarker, Options, Problem, Stage};
-use crate::cache::FileFingerprint;
+use super::{BlockHashes, Cached, Code, ContentMarker, Options, Problem, Stage};
+use crate::cache::{FileFingerprint, FileHashes};
 use crate::sys::{FsInfo, Stat};
 use crate::walk::{self, Inventory, Reopen};
 
@@ -36,9 +37,33 @@ pub(super) struct Files<'a> {
     /// Root mode: the filesystem was synced after the walk (see
     /// [`Files::waits_for_writes`]).
     pub synced: bool,
+    pub hash_room: HashRoom,
 }
 
-impl Files<'_> {
+/// Memory left for the block hashes that a run keeps after reading a file,
+/// for partial matching and the cache. Files that don't fit are read again
+/// when needed.
+pub(super) struct HashRoom(AtomicUsize);
+
+impl HashRoom {
+    /// 64M crc32c csums, of 256 GiB of compressed data.
+    pub fn new() -> HashRoom {
+        HashRoom(AtomicUsize::new(256 << 20))
+    }
+
+    pub fn left(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// `hashes`, if they fit.
+    pub fn keep(&self, hashes: BlockHashes) -> Option<BlockHashes> {
+        let take = |left: usize| left.checked_sub(hashes.bytes());
+        let taken = (self.0).try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        taken.is_ok().then_some(hashes)
+    }
+}
+
+impl<'a> Files<'a> {
     pub fn block(&self) -> u64 {
         u64::from(self.fs.sectorsize)
     }
@@ -71,6 +96,24 @@ impl Files<'_> {
             .files
             .get(&self.inventory.file(id).identity)
             .copied()
+    }
+
+    /// The cached block hashes of admitted file `id`, if they are of the
+    /// content that `marker` and `nodatasum` say it has.
+    pub fn cached_hashes(
+        &self,
+        id: walk::FileId,
+        marker: ContentMarker,
+        nodatasum: bool,
+    ) -> Option<&'a BlockHashes> {
+        let identity = self.inventory.file(id).identity;
+        let hashes: &'a FileHashes = self.cached.hashes.get(&identity)?;
+        ((hashes.marker, hashes.nodatasum) == (marker, nodatasum)).then_some(&hashes.hashes)
+    }
+
+    /// Whether partial matching looks at files of `size` bytes.
+    pub fn matches_partially(&self, size: u64) -> bool {
+        self.root && (self.options.extent).is_some_and(|x| size >= x.min_size)
     }
 
     /// Opens admitted file `id` again, if its content marker is still

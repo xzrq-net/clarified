@@ -178,3 +178,6 @@ is out of scope:
   the run will match, once that is known.
 - Cache entries are renewed while their files exist, and a run that learned
   nothing doesn't rewrite the file.
+- As root, a compressed file with others of its size was read twice, once to
+  fingerprint it and once to match its parts. The block hashes now pass from one
+  to the other, and there is one hashing loop instead of two.

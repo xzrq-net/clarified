@@ -31,15 +31,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 
 use rustix::fs::Advice;
 
-use super::fingerprint::{self, Reader};
+use super::fingerprint::{self, Blocks, Stop};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, Cached, Code, ContentMarker, ExtentOptions, FileHashes, Pass, Phase, Problem,
+    BlockHashes, Code, ContentMarker, ExtentOptions, FileHashes, Pass, Phase, Problem,
     SamplingReport, Scanner, Seen, Stage, Stats,
 };
 use crate::csum::{self, Checksum};
@@ -48,7 +48,7 @@ use crate::extent::{
     SamplingPolicy,
 };
 use crate::plan::{self, Compat, FilePos, Role};
-use crate::sys::{self, CsumRangeKind, FiemapFlags, FsInfo};
+use crate::sys;
 use crate::walk;
 
 /// Blocks per lookup window: their hashes are fetched together (one
@@ -57,12 +57,6 @@ const WINDOW: u64 = 256;
 /// Lookup windows kept (each at most `WINDOW` hashes of 34 bytes: about
 /// 35 MiB in all).
 const WINDOWS: usize = 4096;
-/// Bytes of learned block hashes kept in a run (for lookups and the
-/// cache): 64M crc32c csums, 256 GiB of compressed data. Files past it are
-/// read again for lookups, and next run.
-const MEMO_BUDGET: usize = 256 << 20;
-/// Blocks hashed per step while streaming a file.
-const STREAM_CHUNK: u64 = 4096;
 /// Bytes accounted per extent of a member's layout: the layout's own entry,
 /// the model builder's index of it, the planner's model extent and segment.
 const LAYOUT_EXTENT_BYTES: usize = 256;
@@ -223,19 +217,26 @@ impl Scanner<'_> {
         };
         self.stats.pass = Some(Pass::over(entries.iter().map(|e| e.marker.size)));
         let mut found = Vec::new();
+        let memos = (entries.iter())
+            .map(|e| match self.read_hashes.remove(&e.id) {
+                Some(hashes) => Some(Memo::Read(hashes)),
+                None => {
+                    (self.files.cached_hashes(e.id, e.marker, e.compat.nodatasum)).map(Memo::Cached)
+                }
+            })
+            .collect();
         let mut source = Source {
             zero: self.zero_csum(),
             scanner: self,
             entries: &entries,
             windows: Windows::default(),
             failed: HashMap::new(),
-            memos: (0..entries.len()).map(|_| None).collect(),
-            memo_bytes: 0,
+            memos,
         };
         let coverage = extent::find(&infos, matcher, &mut source, |c| found.push(c));
-        // What streaming read is kept for the cache, whatever came after.
-        let learned = source.learned();
-        self.block_hashes.extend(learned);
+        // What was read is kept for the cache, whatever came after.
+        let read = source.into_read();
+        self.block_hashes.extend(read);
         let coverage = match coverage {
             Ok(coverage) => coverage,
             Err(extent::Error::Source(Cancelled)) => {
@@ -695,236 +696,6 @@ fn unshared(partial: &Partial, class: Candidate, block: u64) -> Vec<Candidate> {
     slices
 }
 
-/// One open file's blocks in the matcher's hash domain.
-struct HashSource<'a> {
-    fd: BorrowedFd<'a>,
-    size: u64,
-    nodatasum: bool,
-    fs: &'a FsInfo,
-    /// The native csum of an all-zero block.
-    zero: Checksum,
-    /// Hashes of blocks that need reading, as known for this content
-    /// (cached, or kept from this run's stream): used instead of reading.
-    known: Option<&'a BlockHashes>,
-    /// Where to keep the hashes of every block that needs reading, read or
-    /// known, in block order.
-    learned: Option<&'a mut BlockHashes>,
-    /// Blocks that needed reading and weren't known, and that were.
-    read: u64,
-    known_used: u64,
-}
-
-impl HashSource<'_> {
-    /// Appends the hashes of blocks `[first, first + count)` (all below
-    /// EOF) to `out`: holes and prealloc are [`BlockHash::Unwritten`];
-    /// written data is its native csum, from `GET_CSUMS` where stored, else
-    /// computed from the bytes read (compressed or `NODATASUM` data, zero
-    /// csums; zeros past EOF);
-    /// written zeros are [`BlockHash::Zero`] (a stored csum equal to the
-    /// zero block's counts as zeros, consistently for a file that doesn't
-    /// change). The caller brackets the call with the file's marker.
-    fn hashes(
-        &mut self,
-        first: u64,
-        count: u64,
-        bytes_read: &mut u64,
-        out: &mut Vec<BlockHash>,
-    ) -> Result<(), Problem> {
-        let block = u64::from(self.fs.sectorsize);
-        let start = first * block;
-        let end = ((first + count) * block).min(self.size.next_multiple_of(block));
-        let before = out.len();
-        let mut reader = Reader::new(self.fd, self.size, bytes_read);
-        if self.nodatasum {
-            self.read_unsummed(start, end, &mut reader, out)?;
-        } else {
-            self.stored(start, end, &mut reader, out)?;
-        }
-        if (out.len() - before) as u64 != count {
-            // The ranges the kernel described don't tile the request.
-            return Err(Code::Changed.into());
-        }
-        Ok(())
-    }
-
-    /// The hash of the block at `offset`, which has no usable stored csum:
-    /// known, or read (reading ahead up to `ahead`) and hashed. A csum equal
-    /// to that of zeros is [`BlockHash::Zero`], as for stored csums, so known
-    /// and read hashes classify alike.
-    fn unstored(
-        &mut self,
-        offset: u64,
-        ahead: u64,
-        reader: &mut Reader<'_, '_>,
-    ) -> Result<BlockHash, Problem> {
-        let block = u64::from(self.fs.sectorsize);
-        let index = offset / block;
-        let sum = match self.known.and_then(|k| k.get(index)) {
-            Some(sum) => {
-                self.known_used += 1;
-                sum
-            }
-            None => {
-                self.read += 1;
-                // With hashes known, the next blocks likely are too.
-                let ahead = if self.known.is_some() {
-                    offset + block
-                } else {
-                    ahead
-                };
-                let sum = csum::compute(self.fs.csum_type, reader.block(offset, block, ahead)?);
-                sum.expect("scan checks the csum type first")
-            }
-        };
-        if let Some(learned) = self.learned.as_deref_mut() {
-            learned.push(index, sum);
-        }
-        Ok(if sum == self.zero {
-            BlockHash::Zero
-        } else {
-            BlockHash::Data(sum)
-        })
-    }
-
-    /// Data csums: `GET_CSUMS`, reading only where it has no usable csum.
-    fn stored(
-        &mut self,
-        start: u64,
-        end: u64,
-        reader: &mut Reader<'_, '_>,
-        out: &mut Vec<BlockHash>,
-    ) -> Result<(), Problem> {
-        use CsumRangeKind::{Csums, Encoded, Inline, NoDataSum, Unknown, Zeroed};
-        let block = u64::from(self.fs.sectorsize);
-        let span = Span {
-            start,
-            end,
-            pieces: 1,
-        };
-        let buffer = fingerprint::buffer_len(&span, self.fs);
-        let mut ranges = sys::get_csums_with_buffer(self.fd, self.fs, start, end - start, buffer)?;
-        while let Some(range) = ranges.next()? {
-            match range.kind {
-                Zeroed => {
-                    let n = range.length / block;
-                    out.extend(std::iter::repeat_n(BlockHash::Unwritten, n as usize));
-                    continue;
-                }
-                Csums
-                | Encoded {
-                    encrypted: false, ..
-                } => {}
-                // NODATASUM only changes while a file has no data.
-                NoDataSum => return Err(Code::Changed.into()),
-                Inline { .. } => return Err(Code::Inline.into()),
-                Encoded {
-                    encrypted: true, ..
-                }
-                | Unknown(_) => return Err(Code::Unsupported.into()),
-            }
-            let range_end = range.offset + range.length;
-            let mut stored = range.csums();
-            let mut offset = range.offset;
-            while offset < range_end {
-                let hash = match stored.next() {
-                    Some(sum) if sum.iter().any(|&b| b != 0) => {
-                        let sum = Checksum::from_stored(sum);
-                        if sum == self.zero {
-                            BlockHash::Zero
-                        } else {
-                            BlockHash::Data(sum)
-                        }
-                    }
-                    _ => {
-                        // Read ahead only where no block has a csum.
-                        let ahead = if range.kind == Csums {
-                            offset + block
-                        } else {
-                            range_end
-                        };
-                        self.unstored(offset, ahead, reader)?
-                    }
-                };
-                out.push(hash);
-                offset += block;
-            }
-        }
-        Ok(())
-    }
-
-    /// `NODATASUM` data, where `GET_CSUMS` can't tell holes from data:
-    /// FIEMAP says which blocks are written, and those are read.
-    fn read_unsummed(
-        &mut self,
-        start: u64,
-        end: u64,
-        reader: &mut Reader<'_, '_>,
-        out: &mut Vec<BlockHash>,
-    ) -> Result<(), Problem> {
-        let block = u64::from(self.fs.sectorsize);
-        let unwritten = |out: &mut Vec<BlockHash>, from: u64, to: u64| {
-            out.extend(std::iter::repeat_n(
-                BlockHash::Unwritten,
-                ((to - from) / block) as usize,
-            ));
-        };
-        let mut at = start;
-        for e in sys::fiemap(self.fd, start, end - start)? {
-            let has = |flag| e.flags.contains(flag);
-            if has(FiemapFlags::DATA_INLINE) {
-                return Err(Code::Inline.into());
-            }
-            if has(FiemapFlags::DELALLOC) || has(FiemapFlags::UNKNOWN) {
-                return Err(Code::Changed.into());
-            }
-            if has(FiemapFlags::DATA_ENCRYPTED) {
-                return Err(Code::Unsupported.into());
-            }
-            let e_end = e.logical.saturating_add(e.length);
-            let (s, t) = (e.logical.max(at), e_end.min(end));
-            if t <= s {
-                continue;
-            }
-            if !(s.is_multiple_of(block) && (t.is_multiple_of(block) || t == end)) {
-                return Err(Code::Unsupported.into());
-            }
-            unwritten(out, at, s);
-            if has(FiemapFlags::UNWRITTEN) {
-                unwritten(out, s, t);
-            } else {
-                let mut offset = s;
-                while offset < t {
-                    out.push(self.unstored(offset, t, reader)?);
-                    offset += block;
-                }
-            }
-            at = t;
-        }
-        if at < end {
-            unwritten(out, at, end);
-        }
-        Ok(())
-    }
-}
-
-/// Why a stream stopped.
-enum Stop {
-    File(Problem),
-    Cancelled,
-}
-
-impl From<Problem> for Stop {
-    fn from(problem: Problem) -> Stop {
-        Stop::File(problem)
-    }
-}
-
-impl From<Code> for Stop {
-    fn from(code: Code) -> Stop {
-        Stop::File(code.into())
-    }
-}
-
 /// A stream's spans, runs of one hash merged, handed on as they end.
 struct Spans<'e> {
     each: &'e mut dyn FnMut(HashSpan),
@@ -932,7 +703,7 @@ struct Spans<'e> {
 }
 
 impl Spans<'_> {
-    fn push(&mut self, hash: BlockHash, blocks: u64) {
+    fn push(&mut self, HashSpan { hash, blocks }: HashSpan) {
         if blocks == 0 {
             return;
         }
@@ -992,69 +763,41 @@ struct Source<'s, 'a> {
     windows: Windows,
     /// Files that failed, and how: they fail every later lookup the same way.
     failed: HashMap<usize, FileIssue>,
-    /// Per file, once streamed: the hashes of its blocks that need reading,
-    /// for its lookups (and, if some were read, the cache). `None` past the
-    /// budget: its lookups read.
+    /// Per file, the hashes of its blocks that need reading, if had: used
+    /// instead of reading.
     memos: Vec<Option<Memo<'a>>>,
-    /// Bytes the learned memos hold, within [`MEMO_BUDGET`].
-    memo_bytes: usize,
 }
 
-/// A streamed file's hashes of blocks that need reading.
+/// A file's hashes of blocks that need reading.
 enum Memo<'c> {
-    /// All from the cache.
     Cached(&'c BlockHashes),
-    /// Some read this run: the whole set, for the cache too.
-    Learned(BlockHashes),
+    /// Read this run: for the cache too.
+    Read(BlockHashes),
 }
 
 impl Memo<'_> {
     fn hashes(&self) -> &BlockHashes {
         match self {
             Memo::Cached(hashes) => hashes,
-            Memo::Learned(hashes) => hashes,
+            Memo::Read(hashes) => hashes,
         }
     }
 }
 
-impl<'a> Source<'_, 'a> {
-    fn hash_source<'f>(
-        &'f self,
-        fd: BorrowedFd<'f>,
-        entry: Entry,
-        known: Option<&'f BlockHashes>,
-        learned: Option<&'f mut BlockHashes>,
-    ) -> HashSource<'f> {
-        HashSource {
-            fd,
-            size: entry.marker.size,
-            nodatasum: entry.compat.nodatasum,
-            fs: &self.scanner.files.fs,
-            zero: self.zero,
-            known,
-            learned,
-            read: 0,
-            known_used: 0,
-        }
+impl Source<'_, '_> {
+    /// `hash` in the matcher's terms: written zeros apart from other data.
+    fn matcher_hash(zero: Checksum, hash: fingerprint::BlockHash) -> HashSpan {
+        let (hash, blocks) = match hash {
+            fingerprint::BlockHash::Unwritten(blocks) => (BlockHash::Unwritten, blocks),
+            fingerprint::BlockHash::Data(sum) if sum == zero => (BlockHash::Zero, 1),
+            fingerprint::BlockHash::Data(sum) => (BlockHash::Data(sum), 1),
+        };
+        HashSpan { hash, blocks }
     }
 
-    /// The cache's hashes for `entry`, if they are for its content: the
-    /// same marker and `NODATASUM` flag.
-    fn cached_hashes(&self, entry: Entry) -> Option<&'a BlockHashes> {
-        let cached: &'a Cached<'a> = self.scanner.files.cached;
-        let identity = self.scanner.files.inventory.file(entry.id).identity;
-        let hashes = cached.hashes.get(&identity)?;
-        // The same content; and csums of this filesystem's width (the cache
-        // file says which algorithm it holds, this is belt and braces).
-        let width = u8::try_from(self.scanner.files.fs.csum_size).ok();
-        let usable = (hashes.marker, hashes.nodatasum) == (entry.marker, entry.compat.nodatasum)
-            && (hashes.hashes.is_empty() || Some(hashes.hashes.width()) == width);
-        usable.then_some(&hashes.hashes)
-    }
-
-    /// The learned hashes of the files that read some blocks and stayed
-    /// unchanged throughout, for the cache.
-    fn learned(self) -> Vec<FileHashes> {
+    /// The block hashes read this run, of the files that stayed unchanged,
+    /// for the cache.
+    fn into_read(self) -> Vec<FileHashes> {
         let Source {
             scanner,
             entries,
@@ -1065,7 +808,7 @@ impl<'a> Source<'_, 'a> {
         (memos.into_iter().enumerate())
             .filter(|(i, _)| !failed.contains_key(i))
             .filter_map(|(i, memo)| match memo? {
-                Memo::Learned(hashes) if !hashes.is_empty() => {
+                Memo::Read(hashes) => {
                     let entry = entries[i];
                     Some(FileHashes {
                         identity: scanner.files.inventory.file(entry.id).identity,
@@ -1074,7 +817,7 @@ impl<'a> Source<'_, 'a> {
                         hashes,
                     })
                 }
-                _ => None,
+                Memo::Cached(_) => None,
             })
             .collect()
     }
@@ -1091,99 +834,86 @@ impl<'a> Source<'_, 'a> {
         ReadError::File(issue)
     }
 
-    /// File `i`'s whole sequence, holes and preallocation as counts: the
-    /// layout says where data is, so a huge sparse file costs its data and
-    /// extents, not its size.
+    /// File `i`'s whole sequence.
     fn stream(&mut self, i: usize, each: &mut dyn FnMut(HashSpan)) -> Result<(), Stop> {
         let entry = self.entries[i];
-        let fd = self
-            .scanner
-            .files
-            .reopen_unchanged(entry.id, entry.marker)?;
+        let files = self.scanner.files;
+        let fd = files.reopen_unchanged(entry.id, entry.marker)?;
         let fd = fd.as_fd();
         // Discovery reads shouldn't push useful pages out of the cache.
-        rustix::fs::fadvise(fd, 0, None, Advice::NoReuse).map_err(Problem::from)?;
-        let block = u64::from(self.scanner.files.fs.sectorsize);
-        let identity = self.scanner.files.inventory.file(entry.id).identity;
-        let wait = self.scanner.files.waits_for_writes(entry.id);
-        let layout =
-            Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block, wait)?;
-        let end = entry.marker.size.next_multiple_of(block);
+        rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
+        let identity = files.inventory.file(entry.id).identity;
+        let wait = files.waits_for_writes(entry.id);
+        let layout = Layout::from_items_unidentified(
+            fd,
+            identity.subvol,
+            identity.ino,
+            files.block(),
+            wait,
+        )?;
+        let memo = self.memos[i].take();
+        let nodatasum = entry.compat.nodatasum;
+        let mut blocks = Blocks::new(fd, entry.marker.size, nodatasum, &files.fs)
+            .knowing(memo.as_ref().map(Memo::hashes))
+            .learning(files.hash_room.left());
         let mut spans = Spans { each, span: None };
-        let mut out = Vec::new();
-        let mut at = 0;
-        let known = self.cached_hashes(entry);
-        // Kept while it fits the budget, checked as it grows.
-        let mut learned = BlockHashes::default();
-        let mut learning = true;
-        let (mut misses, mut hits) = (0, 0);
-        for data in layout.data_spans(end) {
-            spans.push(BlockHash::Unwritten, (data.start - at) / block);
-            let (mut first, stop) = (data.start / block, data.end / block);
-            while first < stop {
-                if self.scanner.cancel_now() {
-                    return Err(Stop::Cancelled);
-                }
-                let count = STREAM_CHUNK.min(stop - first);
-                out.clear();
-                let mut read = 0;
-                let keep = learning.then_some(&mut learned);
-                let mut source = self.hash_source(fd, entry, known, keep);
-                let hashed = source.hashes(first, count, &mut read, &mut out);
-                (misses, hits) = (misses + source.read, hits + source.known_used);
-                self.scanner.stats.extent_bytes_read += read;
-                hashed?;
-                if learning && self.memo_bytes + learned.bytes() > MEMO_BUDGET {
-                    learning = false;
-                    learned = BlockHashes::default();
-                }
-                for &hash in &out {
-                    spans.push(hash, 1);
-                }
-                first += count;
-            }
-            at = data.end;
-        }
-        spans.push(BlockHash::Unwritten, (end - at) / block);
+        let streamed = blocks.sequence(
+            &layout,
+            || self.scanner.cancel_now(),
+            |hash| spans.push(Self::matcher_hash(self.zero, hash)),
+        );
+        self.scanner.stats.extent_bytes_read += blocks.bytes_read();
+        streamed?;
         spans.finish();
-        self.scanner.files.hook(Stage::Fingerprint, entry.id);
-        if ContentMarker::of(&sys::statx(fd).map_err(Problem::from)?) != entry.marker {
+        files.hook(Stage::Fingerprint, entry.id);
+        if ContentMarker::of(&sys::statx(fd)?) != entry.marker {
             return Err(Code::Changed.into());
         }
-        if hits > 0 {
+        if blocks.used_known && matches!(memo, Some(Memo::Cached(_))) {
             self.scanner.stats.extent_cache_hits += 1;
         }
-        self.memos[i] = match known {
-            Some(known) if misses == 0 => Some(Memo::Cached(known)),
-            _ if learning => {
-                self.memo_bytes += learned.bytes();
-                Some(Memo::Learned(learned))
-            }
-            _ => None,
-        };
+        let read = blocks.learned().and_then(|h| files.hash_room.keep(h));
+        self.memos[i] = read.map(Memo::Read).or(memo);
         Ok(())
     }
 
+    /// The hashes of lookup window `window` of file `i`.
     fn fill(&mut self, i: usize, window: u64) -> Result<Vec<BlockHash>, Problem> {
         let entry = self.entries[i];
-        let fd = self
-            .scanner
-            .files
-            .reopen_unchanged(entry.id, entry.marker)?;
+        let files = self.scanner.files;
+        let fd = files.reopen_unchanged(entry.id, entry.marker)?;
         let fd = fd.as_fd();
         rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
-        let blocks = entry
-            .marker
-            .size
-            .div_ceil(u64::from(self.scanner.files.fs.sectorsize));
-        let first = window * WINDOW;
-        let count = WINDOW.min(blocks - first);
-        let mut out = Vec::with_capacity(count as usize);
-        let mut read = 0;
-        let known = self.memos[i].as_ref().map(Memo::hashes);
-        let hashed =
-            (self.hash_source(fd, entry, known, None)).hashes(first, count, &mut read, &mut out);
-        self.scanner.stats.extent_bytes_read += read;
+        let block = files.block();
+        let end = entry.marker.size.next_multiple_of(block);
+        let start = window * WINDOW * block;
+        let whole = Span {
+            start,
+            end: end.min(start + WINDOW * block),
+            pieces: 1,
+        };
+        let nodatasum = entry.compat.nodatasum;
+        let data = if nodatasum {
+            let layout = Layout::from_fiemap(fd, whole.start..whole.end, block)?;
+            layout.data_spans(whole.end)
+        } else {
+            vec![whole]
+        };
+        let mut blocks = Blocks::new(fd, entry.marker.size, nodatasum, &files.fs)
+            .knowing(self.memos[i].as_ref().map(Memo::hashes));
+        let count = ((whole.end - whole.start) / block) as usize;
+        let mut out = vec![BlockHash::Unwritten; count];
+        let hashed = data.into_iter().try_for_each(|mut span| {
+            span.start = span.start.max(whole.start);
+            let mut at = ((span.start - whole.start) / block) as usize;
+            blocks.span(span, &mut |hash| {
+                let run = Self::matcher_hash(self.zero, hash);
+                let next = at + run.blocks as usize;
+                out[at..next].fill(run.hash);
+                at = next;
+            })
+        });
+        self.scanner.stats.extent_bytes_read += blocks.bytes_read();
         hashed?;
         if ContentMarker::of(&sys::statx(fd)?) != entry.marker {
             return Err(Code::Changed.into());

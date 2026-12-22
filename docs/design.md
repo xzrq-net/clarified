@@ -862,8 +862,10 @@ skipped retry.
   - **Block hashes**: the native csums of blocks that can only be hashed by
     reading them (compressed, nodatasum, missing stored csum). They
     replace reads only: each run still asks for the file's structure and
-    brackets with the marker, so the matcher sees the same stream. Files past
-    256 MiB of them in memory are read again.
+    brackets with the marker, so the matcher sees the same stream. The
+    same hashes pass from fingerprinting to partial matching within a run, so a
+    compressed file is read once. Files past 256 MiB of them in memory are read
+    again.
   - **Rejections**, described next.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every

@@ -4,6 +4,7 @@
 //! (inline, unparseable, encrypted) takes no part.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::os::fd::BorrowedFd;
 
 use super::Problem;
@@ -160,14 +161,19 @@ impl Layout {
         checked(extents, false, block)
     }
 
-    /// Unprivileged mode: FIEMAP of the whole file, past EOF included. The
+    /// The layout as FIEMAP tells it: of the whole file, past EOF included, in
+    /// unprivileged mode, or of the extents in `range`. The
     /// `SYNC` flag writes back and waits first, so delalloc left over means
     /// a write raced the call. See [`Layout::from_items`] on the lock.
-    pub fn from_fiemap(fd: BorrowedFd<'_>, block: u64) -> Result<Layout, Problem> {
+    pub fn from_fiemap(
+        fd: BorrowedFd<'_>,
+        range: Range<u64>,
+        block: u64,
+    ) -> Result<Layout, Problem> {
         use super::Code::{Changed, Inline, Unsupported};
         let mut extents = Vec::new();
         let mut shared = false;
-        for e in sys::fiemap(fd, 0, u64::MAX)? {
+        for e in sys::fiemap(fd, range.start, range.end - range.start)? {
             let has = |flag| e.flags.contains(flag);
             if has(FiemapFlags::DATA_INLINE) {
                 return Err(Inline.into());

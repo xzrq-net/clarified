@@ -1012,6 +1012,27 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     assert_eq!(matching_read(&resampled), 0);
 }
 
+/// Files of one size are fingerprinted whole before they are matched in part:
+/// compressed blocks, which take a read to hash, are read once for both.
+#[test]
+fn compressed_blocks_are_read_once_for_both_passes() {
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    });
+    let data = compressible(1050, 8 * MIB);
+    let shifted = [compressible(1051, MIB), data[..7 * MIB].to_vec()].concat();
+    fs.write("a", &data);
+    fs.write("b", &shifted);
+    fs.sync();
+    let first = json(&fs, &[], 0);
+    assert!(planned(&first) >= 6 * MIB as u64, "{:?}", actions(&first));
+    assert_eq!(bytes_read(&first), 16 * MIB as u64);
+    let second = json(&fs, &[], 0);
+    assert_eq!(bytes_read(&second), 0, "the cache has them");
+    assert_eq!(actions(&second), actions(&first));
+}
+
 /// Whether a diverged clone rewrote `block`: about `per_mille` in 1000,
 /// scattered (a hash of the block, no pattern).
 fn rewritten(seed: u64, per_mille: u64, block: u64) -> bool {

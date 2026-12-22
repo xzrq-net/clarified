@@ -616,6 +616,7 @@ pub fn scan_with(
         options,
         cached,
         synced,
+        hash_room: files::HashRoom::new(),
     };
     let mut scanner = Scanner {
         files: &files,
@@ -628,6 +629,7 @@ pub fn scan_with(
         unmodelled: Vec::new(),
         left: HashSet::new(),
         long_surveys: HashMap::new(),
+        read_hashes: HashMap::new(),
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
@@ -778,6 +780,8 @@ struct Scanner<'a> {
     /// Files at least `--min-size` long that a whole-file survey has looked
     /// at already: extent-level matching takes them from here.
     long_surveys: HashMap<walk::FileId, partial::LongSurvey>,
+    /// Block hashes of such files that fingerprinting them took reads for.
+    read_hashes: HashMap<walk::FileId, BlockHashes>,
     stats: Stats,
 }
 
@@ -823,6 +827,7 @@ impl Scanner<'_> {
                 self.fingerprints.extend(found.fingerprints);
                 self.hinted.extend(found.hinted);
                 self.long_surveys.extend(found.long_surveys);
+                self.read_hashes.extend(found.read_hashes);
                 for (file, problem) in found.left_out {
                     self.leave_out(file, problem);
                 }
