@@ -104,11 +104,11 @@ share at least `--min-size` (a multiple of the block size) at one offset from
 each other. Blocks that differ in between don't matter, so a VM image and its
 long-diverged copy still match.
 
-It indexes a sample of the block checksums, sized on the first run to a memory
-budget (a quarter of RAM, or of the cgroup's `memory.max` if lower) and kept
-across runs. If the filesystem is small enough, that is every block. Otherwise
-the `sampling` line gives the chance that a `--min-size` match is found; longer
-matches are likelier. To choose again after adding memory, delete the cache.
+It indexes the block checksums of the files it matches, or a sample of them if
+they don't fit its memory budget (a quarter of RAM, or of the cgroup's
+`memory.max` if lower). When it samples, the output ends with a `sampled` line
+that gives the chance that a `--min-size` match is found; longer matches are
+likelier.
 
 A retirement may at most double the number of pieces that part of a file is in,
 or add one per 128 KiB, whichever is more. Where any fragmentation matters, such
@@ -144,21 +144,18 @@ verifies, saves the cache and exits 1; a second signal exits at once.
 
 ## Cache and locks
 
-Root uses `/var/cache/clarified/<fs-uuid>.cache`; other users
-`$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It lets later runs
+Root's cache is `/var/cache/clarified/<fs-uuid>.cache`; other users'
+is in `$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It lets later runs
 reread only changed files.
 
-The cache holds only hints: a wrong entry can cost savings, never data. If it is
-unusable (bad permissions, made by a newer version, in use by another run), the
-run warns and continues without it; one made by an older version is started over. Entries expire 30 days after they were last
-computed; using one doesn't renew it. To reset, delete the file named at the top
-of the output.
+The cache holds only hints: a wrong entry can cost savings, never data. One that
+is damaged or from another version is started over. Entries go 30 days after a
+run last saw their file. To reset it, delete the file, which the output names at
+the top.
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1 at
-once. The lock is a file in `/run/clarified` (root) or `XDG_RUNTIME_DIR`
-(required without root), so it doesn't stop another user's run, or one that sees
-another runtime directory, such as in a container. Such runs waste work at
-worst.
+once. Its lock is next to the cache, so it doesn't stop another user's run, or
+one in a container with a `/var/cache` of its own. Such runs waste work at worst.
 
 ## Known limitations
 

@@ -546,13 +546,15 @@ fn retain_and_slice_keep_the_equal_run_shape() {
 
 #[test]
 fn a_policy_is_sized_to_half_the_budget() {
-    let budget = IndexBudget::new(1000, 200 * BYTES_PER_ENTRY).unwrap();
-    assert_eq!((budget.max_entries, budget.policy.modulus()), (200, 16));
+    let modulus = |blocks, entries| SamplingPolicy::fitting(blocks, entries).modulus();
+    assert_eq!(modulus(0, 200), 1);
+    assert_eq!(modulus(100, 200), 1);
+    assert_eq!(modulus(101, 200), 2);
+    assert_eq!(modulus(1000, 200), 16);
+    assert_eq!(modulus(u64::MAX, 1), 1 << 63);
     for modulus in [0, 3] {
         assert!(SamplingPolicy::new(modulus).is_err());
     }
-    assert!(IndexBudget::new(1, 2 * BYTES_PER_ENTRY - 1).is_err());
-    assert!(IndexBudget::new(u64::MAX, 2 * BYTES_PER_ENTRY).is_err());
     let policy = SamplingPolicy::new(4).unwrap();
     assert_eq!(policy.ideal_hit_probability(0), 0.0);
     assert!((policy.ideal_hit_probability(3) - (1.0 - 0.75f64.powi(3))).abs() < 1e-15);

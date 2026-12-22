@@ -82,7 +82,7 @@ impl RunLock {
 }
 
 impl Cache {
-    pub fn open(fs: &clarified::sys::FsInfo) -> Result<Self, clarified::cache::Error> {
+    pub fn open(fs: &clarified::sys::FsInfo) -> Result<Self, clarified::lock::LockError> {
         Self::try_new(|| clarified::cache::Cache::open(fs))
     }
 }

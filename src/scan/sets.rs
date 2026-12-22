@@ -270,7 +270,8 @@ impl SetScan<'_> {
                     if (self.files.options.extent)
                         .is_some_and(|x| self.files.root && s.marker.size >= x.min_size)
                     {
-                        (self.found.long_surveys).push((s.id, LongSurvey::of(&s)));
+                        (self.found.long_surveys)
+                            .push((s.id, LongSurvey::of(&s, self.files.block())));
                     }
                     groups.entry(s.compat).or_default().push(s)
                 }

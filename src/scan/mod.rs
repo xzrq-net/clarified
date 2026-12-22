@@ -63,7 +63,7 @@ pub use fingerprint::Digest;
 pub use memo::BlockHashes;
 
 use crate::apply::Rejection;
-use crate::cache::{CacheFile, FileFingerprint, FileHashes, ObservedHashes};
+use crate::cache::{FileFingerprint, FileHashes};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Role};
@@ -95,8 +95,6 @@ pub struct ExtentOptions {
     /// positive multiple of the sector size. (Parts of a match may be
     /// planned in shorter pieces.)
     pub min_size: u64,
-    /// The sampling policy; pinned in the cache for P5.
-    pub policy: SamplingPolicy,
     /// Index entries this run may use ([`extent::Options::max_entries`]).
     pub max_entries: usize,
 }
@@ -105,6 +103,8 @@ pub struct ExtentOptions {
 #[derive(Clone, Debug)]
 pub struct SamplingReport {
     pub options: ExtentOptions,
+    /// What was indexed: chosen once the files to match are known.
+    pub policy: SamplingPolicy,
     /// Files streamed through the matcher.
     pub files: u64,
     /// Files with exactly another's extents, matched through that one.
@@ -141,8 +141,6 @@ pub enum Stage {
 /// make the kernel remap unequal bytes.
 #[derive(Debug, Default)]
 pub struct Cached<'a> {
-    /// The run's own cache and lock files: they take neither role.
-    pub own_files: Vec<CacheFile>,
     /// Earlier fingerprints, indexed by identity without copying the records.
     pub files: HashMap<Identity, &'a FileFingerprint>,
     /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
@@ -180,7 +178,7 @@ pub struct Scan {
     /// Block hashes this run read, for the cache: the files partial
     /// matching streamed by reading some blocks (not those it had all from
     /// the cache).
-    pub block_hashes: Vec<ObservedHashes>,
+    pub block_hashes: Vec<FileHashes>,
     /// The walk's diagnostics, in order: those the observer returned
     /// ([`Observer::walk_diagnostic`]).
     pub walk_diagnostics: Vec<walk::Diagnostic>,
@@ -533,7 +531,7 @@ pub fn scan_with(
             });
         }
     }
-    let mut walk = Walk::reserving(scope, options.policy, fd_budget, &cached.own_files);
+    let mut walk = Walk::new(scope, options.policy, fd_budget);
     let mut walk_diagnostics = Vec::new();
     let mut stats = Stats::default();
     let mut cancelled = false;
@@ -772,7 +770,7 @@ struct Scanner<'a> {
     unmodelled: Vec<Unmodelled>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
     hinted: HashSet<walk::FileId>,
-    block_hashes: Vec<ObservedHashes>,
+    block_hashes: Vec<FileHashes>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.

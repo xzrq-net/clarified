@@ -31,26 +31,24 @@ one of which is mostly the other shifted by 32 MiB.
 ```
 # clarified /data
 clarified 0.1.0 — REPORT ONLY: nothing is changed (pass --apply to dedupe)
-filesystem  ddacb290-4ebe-4503-ac6f-82d7473fb661 (crc32c)
+filesystem  4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6 (crc32c)
 mode        root: whole-file and partial matching
 matching    ranges where two files share 128 KiB or more, at any block-aligned offset
-sampling    1 in 4 blocks indexed, to fit memory: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other
 scope       /data
-cache       /var/cache/clarified/ddacb290-4ebe-4503-ac6f-82d7473fb661.cache (0 entries)
-subvolume   256    /data
-subvolume   257    /data/home
-subvolume   259    /data/images
+cache       /var/cache/clarified/4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6.cache (0 entries)
+subvolume   5      /data
+subvolume   256    /data/home
+subvolume   257    /data/images
 subvolume   258    /data/snap-before  read-only: source only
 
-scanned 14 files, 896 MiB (520 MiB read)
-plan: 2 file pairs in 3 groups would retire an estimated 264 MiB (260 MiB of file data)
-  /data/images/vm2.img ← /data/images/vm1.img   252 MiB, estimated retirement 256 MiB
-      32–100 MiB ← 0–68 MiB
-      104–288 MiB ← 72–256 MiB
+scanned 16 files, 944 MiB
+plan: 2 file pairs in 3 groups would retire an estimated 168 MiB (168 MiB of file data)
+  /data/images/vm2.img ← /data/images/vm1.img   160 MiB, estimated retirement 160 MiB
+      128–288 MiB ← 96–256 MiB
   /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
-not retired; checksums match, but no space could be freed, so contents were not compared:
-  128 MiB in 4 allocations: also referenced by source-only files (read-only subvolume)
-already shared: 1 set of equal files (40 MiB of copies that take no extra space)
+not retired, though equal data exists:
+  192 MiB in 6 allocations: also referenced by source-only files (read-only subvolume)
+  184 MiB duplicated, in 2 allocations (256 MiB on disk): no usable copy to share from
 ```
 
 `A ← B` means that A will use B's copy of the data, and to *retire* is to free

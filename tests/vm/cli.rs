@@ -68,19 +68,14 @@ pub(crate) fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
 }
 
 /// The same as [`USER`] (no supplementary groups: std drops them when
-/// root sets a uid), with its runtime directory for the run lock, and its
-/// cache under it (the tool creates it).
+/// root sets a uid), with a cache directory of its own.
 pub(crate) fn user_command<S: AsRef<OsStr>>(args: &[S]) -> Command {
     let dir = PathBuf::from(format!("/run/user/{USER}"));
     fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::chown(&dir, Some(USER), Some(USER)).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let mut command = command(args);
-    command
-        .uid(USER)
-        .gid(USER)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("XDG_RUNTIME_DIR", dir);
+    command.uid(USER).gid(USER).env("XDG_CACHE_HOME", dir);
     command
 }
 
@@ -1547,28 +1542,4 @@ fn routine_skips_are_aggregated_unless_verbose() {
         .count();
     assert_eq!(each, 3);
     assert_eq!(verbose.finished()["reason_counts"]["symlink"], 3);
-}
-
-/// A trust failure names the directory it found untrusted, not
-/// `DIR/..`.
-#[test]
-fn trust_failures_name_the_resolved_directory() {
-    let fs = Btrfs::new();
-    fs.mkdir("u");
-    fs.chown("u", USER, USER);
-    // Its parent, /tmp, is world-writable.
-    let runtime = PathBuf::from(format!("/tmp/clarified-run-{}", std::process::id()));
-    fs::create_dir(&runtime).unwrap();
-    std::os::unix::fs::chown(&runtime, Some(USER), Some(USER)).unwrap();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut command = user_command(&[OsStr::new("--apply"), fs.path("u").as_os_str()]);
-    command.env("XDG_RUNTIME_DIR", &runtime);
-    let out = output(command);
-    fs::remove_dir(&runtime).unwrap();
-    assert_eq!(out.code(), 1, "{}", out.stderr);
-    assert!(
-        out.stderr.contains("run lock /tmp: untrusted"),
-        "{}",
-        out.stderr
-    );
 }

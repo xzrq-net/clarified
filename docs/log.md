@@ -169,3 +169,12 @@ is out of scope:
   mount had made every file source only.
 - Half the system calls of a scan repeated checks already made: 4.74M to 2.49M
   on a Linux source tree, 0.61 s to 0.49 s with cached metadata, same output.
+- The cache and lock files are ordinary files. The checks on every ancestor
+  directory, the symlink resolver, the second trust check before a save and the
+  refusal to replace foreign files are gone: a wrong hint can't cause a wrong
+  dedupe, and the directory is private. The run lock moved next to the cache, so
+  `--apply` without root no longer needs `XDG_RUNTIME_DIR` (cron). Format 4.
+- The sampling rate is no longer pinned in the cache. It is chosen from the data
+  the run will match, once that is known.
+- Cache entries are renewed while their files exist, and a run that learned
+  nothing doesn't rewrite the file.

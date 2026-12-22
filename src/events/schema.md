@@ -44,7 +44,7 @@ the result of earlier ones, so a logical range can be counted again.
 Stream
 ------
 
-1. `run_started`, perhaps followed by a cache notice (`diagnostic`);
+1. `run_started`;
 2. `subvolume` and `progress` records while scanning (with `-v`, also
    per-file info-level `diagnostic` records);
 3. `diagnostic` records for the scan and plan;
@@ -143,20 +143,14 @@ Fields in serialization order:
   - `status: disabled` (`--no-cache`);
   - `status: ready` with `location` (the cache file) and `entries` (records
     loaded; 0 for a new one, or one started over, which a warning names);
-  - `status: unavailable` with nullable `location` and a `reason` (see
+  - `status: unavailable` with a `reason` (see
     Reason codes), detailed by a warning. The run neither uses nor writes it.
 * `sampling`: `status: disabled` exactly when `policies.whole_files`; or
   `status: enabled` with `memory_budget` (`bytes`, and `source`: `ram` for a
   quarter of physical memory, `cgroup` for a quarter of `memory.max` where
-  that is lower, `bound` when capped at 16 GiB), `pin` and
-  `pinned`. `pin` is `cached` (the sampling rate came from the cache),
-  `new` (chosen now, kept in the cache for later runs) or `none` (this run
-  only, because `cache` is not `ready`); `pinned` is `pin == cached`. A plan
-  converges (a second run plans nothing) only under an unchanged rate, so
-  `pin: new` on a later run means results may still change once more. The
-  other fields (`modulus`, `bucket_limit`, `per_file_limit`, `index_entries`)
-  describe the sampling for diagnosis; see
-  `docs/design.md`.
+  that is lower, `bound` when capped at 16 GiB), `index_entries` (what fits in
+  it), `bucket_limit` and `per_file_limit`, which describe the matching for
+  diagnosis (see `docs/design.md`).
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
   They never affect coverage, knowledge or `reason_counts`; when partial
   matching can't start (`memory_limit`), a diagnostic reports the coverage
@@ -306,17 +300,17 @@ predicted allocation bytes.
   several places (`changed` in the scan and in preflight, say) is counted
   under one key.
 * `cache`: `status: unused` exactly when `run_started.cache` is not `ready`;
-  `status: saved` with `entries` (records now in the file) and the records
-  dropped before writing: `expired` (last derived, not merely used, 30 or
-  more days ago), `invalid` (malformed) and `evicted` (the oldest, to fit
-  1 GiB); or `status: failed` with `reason` and `message` (the cache file is
-  unchanged, or, if the failure came after the atomic replacement, holds
-  this run's records without a durability guarantee). The cache only holds
-  hints, so neither outcome affects coverage, knowledge or the exit code.
+  `status: unchanged` with `entries` when the run learned nothing worth saving;
+  `status: saved` with `entries` (records now in the file) and those dropped:
+  `expired` (their files not seen for 30 days) and `evicted` (the oldest, to
+  fit 1 GiB); or `status: failed` with `reason` and `message` (the cache file is
+  unchanged). The cache only holds hints, so none of this affects coverage,
+  knowledge or the exit code.
 * `sampling`: what partial matching did. `status: disabled` exactly when
   `run_started.sampling` is; `stopped` when it was enabled but didn't finish
   (interrupted, or failed: a diagnostic with reason `error` says so), so no
-  partial match was planned; else `completed` with counters. The ones that
+  partial match was planned; else `completed` with counters and `modulus` (one
+  in this many block hashes was indexed). The ones that
   measure loss, with the reason that reports it:
 
   | field | meaning | reported as |
@@ -351,7 +345,7 @@ coverage loss. The rule:
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
 * any warning-level diagnostic emitted before apply (from the walk, scan,
-  plan, or the startup choice of sampling) makes it `incomplete` (exit 3),
+  plan, or partial matching being off for lack of memory) makes it `incomplete` (exit 3),
   except `exclude_unreached`. Its reasons include at least one
   that is not a limit, and may list limits too. An interrupted scan makes it
   `incomplete`, adding `interrupted` to the reasons of the diagnostics
@@ -430,7 +424,6 @@ its file.
 | `pending_deletion` | skip | info | none | A deleted subvolume waiting for the btrfs cleaner; not walked. |
 | `unreached_subvolume` | skip | warning | incomplete | A subvolume the walk didn't reach (not linked from the top level, or under a directory that wasn't walked), so its files weren't examined. |
 | `swapfile` | skip | info | none | An active swapfile; left out. |
-| `cache_file` | skip | info | none | clarified's own cache or lock file; left out. |
 | `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. |
 | `unreadable` | skip | warning | incomplete | A file you own (or, as root, any file) couldn't be opened for reading. Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
 | `unclassified` | skip | warning | incomplete | A check needed to classify the file failed (reading its inode flags). A separate `error` diagnostic for the same path gives the errno. |
@@ -469,7 +462,6 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `cache_derived_dropped` | notice | info | none | The cached content hashes were dropped (the filesystem's checksum algorithm or sector size is no longer the one they were made for), so files are read again to rebuild them. Expect more I/O this run. |
 
 #### Apply
 
@@ -588,14 +580,9 @@ the same reason explains why.
 
 | code | meaning |
 |---|---|
-| `cache_untrusted` | The cache directory or file failed its ownership or permission trust check. |
 | `cache_locked` | Another clarified run holds the cache. |
-| `cache_foreign` | The file isn't a clarified cache, or belongs to another filesystem. It is left alone. |
-| `cache_version` | The cache is from another version of clarified. An older version's is started over; a newer one's is left alone (use that version, or delete the file). |
-| `cache_too_large` | The cache file is over 1 GiB. It is left alone. |
 | `cache_location` | No cache location: `HOME` isn't an absolute path, and there is no usable `XDG_CACHE_HOME`. |
 | `io_error` | An I/O error opening the cache or its lock. |
-| `error` | An unexpected failure; the warning says what. |
 
 ### `run_started.warnings[].reason`
 
@@ -606,10 +593,9 @@ coverage.
 |---|---|
 | `readonly_mount` | A PATH (or the `--filesystem` path) is on a read-only mount, so files under it are source-only. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
-| `sampling_repinned` | The cache's pinned sampling rate needs more index memory than this run's budget, so a coarser one is used (and pinned if the cache is ready). Expect new matches on the next run, then results settle. |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
-| `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
-| `cache_corrupt`, `cache_version` | With `cache.status: ready` and `entries: 0`: the cache file was corrupt, or an older version's, and is being started over. |
+| `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
+| `cache_corrupt`, `cache_version` | The cache file was unusable and is being started over (`cache.entries` is 0). `cache_version`: another version of clarified wrote it, or it is for another checksum algorithm or block size than the filesystem's now. |
 
 ### `run_finished`
 
@@ -633,7 +619,4 @@ code.
 
 | code | meaning |
 |---|---|
-| `cache_untrusted` | The trust check failed at save time. |
-| `cache_foreign`, `cache_version`, `cache_too_large` | The file on disk changed into something clarified won't replace (it is preserved). |
 | `io_error` | An I/O error while writing or replacing the file. |
-| `error` | An unexpected failure, such as a clock before 1970. |

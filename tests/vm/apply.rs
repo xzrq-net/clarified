@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -74,7 +74,7 @@ impl Planned {
         if rustix::process::geteuid().is_root() {
             RunLock::acquire(fs_info).unwrap()
         } else {
-            RunLock::acquire_in(&user_runtime_dir(), fs_info).unwrap()
+            RunLock::acquire_in(&user_lock_dir(), fs_info).unwrap()
         }
     }
 
@@ -90,14 +90,14 @@ impl Planned {
     }
 }
 
-/// `$XDG_RUNTIME_DIR` for [`USER`], as a login manager would make it.
-/// Create it as root with [`make_user_runtime_dir`] first.
-fn user_runtime_dir() -> PathBuf {
+/// A directory for the locks of [`USER`].
+/// Create it as root with [`make_user_lock_dir`] first.
+fn user_lock_dir() -> PathBuf {
     PathBuf::from(format!("/run/user/{USER}"))
 }
 
-fn make_user_runtime_dir() {
-    let dir = user_runtime_dir();
+fn make_user_lock_dir() {
+    let dir = user_lock_dir();
     fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::chown(&dir, Some(USER), Some(USER)).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -265,7 +265,7 @@ fn unprivileged_retires_copies_and_converges() {
         fs.chown(name, USER, USER);
     }
     fs.sync();
-    make_user_runtime_dir();
+    make_user_lock_dir();
     let free_before = free_bytes(&fs);
 
     let (applied, again) = as_user(USER, USER, || {
@@ -417,7 +417,7 @@ fn unprivileged_reflink_before_preflight_shows_shared() {
         fs.chown(name, USER, USER);
     }
     fs.sync();
-    make_user_runtime_dir();
+    make_user_lock_dir();
     as_user(USER, USER, || {
         let p = Planned::new(&fs, &["u"]);
         assert_cancelled(
@@ -554,7 +554,7 @@ fn unprivileged_replaced_or_renamed_out_of_scope() {
     for dir in ["u", "u/in"] {
         fs.chown(dir, USER, USER);
     }
-    make_user_runtime_dir();
+    make_user_lock_dir();
     for replace in [true, false] {
         let data = copies(&fs, "u/in/", 13, 8);
         for name in ["u/in/a", "u/in/b"] {
@@ -593,7 +593,7 @@ fn directory_renamed_out_of_scope() {
         fs.mkdir(dir);
         fs.chown(dir, USER, USER);
     }
-    make_user_runtime_dir();
+    make_user_lock_dir();
     for unprivileged in [false, true] {
         fs.mkdir("u/in/sub");
         fs.chown("u/in/sub", USER, USER);
@@ -721,7 +721,7 @@ fn lock_is_exclusive_per_filesystem() {
     let held = RunLock::acquire(&info).unwrap();
     assert_eq!(
         held.path(),
-        Path::new(&format!("/run/clarified/{}.lock", info.uuid()))
+        Path::new(&format!("/var/cache/clarified/{}.lock", info.uuid()))
     );
     assert_eq!(
         RunLock::acquire(&info).unwrap_err(),
@@ -734,105 +734,11 @@ fn lock_is_exclusive_per_filesystem() {
     drop(held);
     drop(RunLock::acquire(&info).unwrap());
 
-    let meta = fs::metadata("/run/clarified").unwrap();
+    let meta = fs::metadata("/var/cache/clarified").unwrap();
     assert_eq!(meta.mode() & 0o7777, 0o700);
-    let meta = fs::symlink_metadata(format!("/run/clarified/{}.lock", info.uuid())).unwrap();
+    let meta = fs::symlink_metadata(format!("/var/cache/clarified/{}.lock", info.uuid())).unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.mode() & 0o7777, 0o600);
-}
-
-#[test]
-fn lock_refuses_untrusted_places() {
-    let fs = Btrfs::new();
-    let info = clarified::sys::fs_info(fs.root_fd()).unwrap();
-    let base = PathBuf::from(format!("/run/clarified-test-{}", std::process::id()));
-    let untrusted = |dir: &Path| match RunLock::acquire_in(dir, &info) {
-        Err(LockError::Untrusted { problem, .. }) => problem,
-        other => panic!("{other:?}"),
-    };
-
-    // A group-writable runtime directory, or one under /tmp (sticky,
-    // world-writable).
-    let writable = base.join("writable");
-    fs::create_dir_all(&writable).unwrap();
-    fs::set_permissions(&writable, fs::Permissions::from_mode(0o775)).unwrap();
-    assert_eq!(untrusted(&writable), "writable by group or others");
-    let in_tmp = PathBuf::from(format!("/tmp/clarified-lock-{}", std::process::id()));
-    fs::create_dir_all(&in_tmp).unwrap();
-    assert_eq!(untrusted(&in_tmp), "writable by group or others");
-
-    // A symlink or `..` on the runtime directory's path.
-    let link = base.join("link");
-    symlink(&writable, &link).unwrap();
-    assert_eq!(untrusted(&link), "a symlink on the path");
-    assert_eq!(
-        untrusted(&link.join("..")),
-        "not an absolute path without .."
-    );
-    fs::set_permissions(&writable, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(untrusted(&link), "a symlink on the path");
-    assert!(RunLock::acquire_in(&writable, &info).is_ok());
-
-    // The lock directory as a symlink, or with a wider mode.
-    let linked = base.join("linked");
-    fs::create_dir_all(&linked).unwrap();
-    symlink(&in_tmp, linked.join("clarified")).unwrap();
-    assert_eq!(untrusted(&linked), "not a directory");
-    let wide = base.join("wide");
-    fs::create_dir_all(wide.join("clarified")).unwrap();
-    fs::set_permissions(wide.join("clarified"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(untrusted(&wide), "mode is not 0700");
-
-    // The lock file as a symlink, a FIFO, or owned by someone else.
-    let lock_name = format!("{}.lock", info.uuid());
-    let file_cases = [
-        ("symlink", "a symlink"),
-        ("fifo", "not a regular file"),
-        ("owner", "owned by another user"),
-    ];
-    for (case, problem) in file_cases {
-        let runtime = base.join(case);
-        let dir = runtime.join("clarified");
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let lock = dir.join(&lock_name);
-        match case {
-            "symlink" => symlink("/etc/passwd", &lock).unwrap(),
-            "fifo" => rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &lock,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .unwrap(),
-            _ => {
-                fs::File::create(&lock).unwrap();
-                fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
-                std::os::unix::fs::chown(&lock, Some(USER), Some(USER)).unwrap();
-            }
-        }
-        assert_eq!(untrusted(&runtime), problem, "{case}");
-    }
-    fs::remove_dir_all(&base).unwrap();
-    fs::remove_dir_all(&in_tmp).unwrap();
-}
-
-/// An unprivileged user's lock lives in their runtime directory.
-#[test]
-fn unprivileged_lock_in_runtime_dir() {
-    let fs = Btrfs::new();
-    let info = clarified::sys::fs_info(fs.root_fd()).unwrap();
-    make_user_runtime_dir();
-    let path = as_user(USER, USER, || {
-        let lock = RunLock::acquire_in(&user_runtime_dir(), &info).unwrap();
-        // Root's directory is not the user's to use.
-        let refused = RunLock::acquire_in(Path::new("/run"), &info);
-        assert!(refused.is_err(), "{refused:?}");
-        lock.path().to_owned()
-    });
-    let meta = fs::metadata(&path).unwrap();
-    assert_eq!((meta.uid(), meta.mode() & 0o7777), (USER, 0o600));
 }
 
 /// The kernel shortens a remap to `RLIMIT_FSIZE` silently (and signals
@@ -929,7 +835,7 @@ fn crafted_plans_are_refused() {
         fs.chown(name, USER, USER);
     }
     fs.sync();
-    make_user_runtime_dir();
+    make_user_lock_dir();
     as_user(USER, USER, || {
         let mut p = Planned::new(&fs, &["u"]);
         let action = &mut p.plan.groups[0].actions[0];

@@ -4,251 +4,99 @@
 //! the cache: it only ever holds hints.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clarified::apply::Rejection;
-use clarified::cache::{self, Cache, Error, Invalid, LoadStatus, Observed};
+use clarified::cache::{self, Cache, FileFingerprint, Findings, Invalid, LoadStatus};
 use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
-use clarified::extent::SamplingPolicy;
 use clarified::lock::LockError;
 use clarified::scan::{self, Scan};
-use clarified::sys::{Errno, FsInfo};
-
-pub enum State {
-    /// `--no-cache`.
-    Disabled,
-    /// It couldn't be opened.
-    Unavailable,
-    /// Open and locked, but its file isn't ours to use or replace (a newer
-    /// version's, another filesystem's, not a cache at all). Held so that
-    /// the walk still leaves the cache's files alone.
-    Held(Cache),
-    Ready(Cache),
-}
+use clarified::sys::FsInfo;
+use clarified::walk::Identity;
 
 /// How the cache began, for `run_started`.
 pub struct Opened {
-    pub state: State,
+    /// `None` if disabled or unavailable.
+    pub cache: Option<Cache>,
     pub status: events::Cache,
     pub warning: Option<Notice>,
-    /// Records derived from checksums were dropped on load: a notice for
-    /// the stream, once the run has started.
-    pub dropped: Option<events::Diagnostic>,
-}
-
-/// The notice for checksum-derived records dropped on load.
-fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
-    cache.data.dropped_derived.then(|| events::Diagnostic {
-        reason: ReasonCode::CacheDerivedDropped,
-        severity: events::Severity::Info,
-        kind: events::DiagnosticKind::Notice,
-        count: 1,
-        file: None,
-        errno: None,
-        message: format!(
-            "cache {}: its content hashes were dropped (made for another checksum algorithm or \
-             sector size than the filesystem's now); files are read once more to rebuild them",
-            shown(cache.path())
-        ),
-    })
-}
-
-/// A path in a message, reversibly escaped like every other path, with
-/// the `DIR/..` of trust checks resolved.
-fn shown(path: &Path) -> String {
-    super::shown_dir(path)
-}
-
-/// `error`'s message, with its paths escaped (its `Display` shows them
-/// lossily).
-fn error_text(error: &Error) -> String {
-    let errno = |e: Errno| crate::cli::report::strerror(e);
-    match error {
-        Error::Held(path) => format!("{}: cache is locked by another run", shown(path)),
-        Error::Io { path, errno: e } => format!("{}: {}", shown(path), errno(*e)),
-        Error::Preserve { path, reason } => {
-            format!("{}: refusing replacement: {reason}", shown(path))
-        }
-        Error::Trust(LockError::Untrusted { path, problem }) => {
-            format!("{}: untrusted: {problem}", shown(path))
-        }
-        Error::Trust(LockError::Held { path }) => format!("{}: lock is held", shown(path)),
-        Error::Trust(LockError::Io { path, errno: e }) => format!("{}: {}", shown(path), errno(*e)),
-        Error::NoHome | Error::Clock | Error::Trust(LockError::NoRuntimeDir) => error.to_string(),
-    }
-}
-
-fn location(cache: &Cache) -> EventPath {
-    EventPath(cache.path().as_os_str().as_encoded_bytes().to_vec())
-}
-
-fn entries(data: &cache::Data) -> u64 {
-    (data.fingerprints.len() + data.rejections.len() + data.hashes.len()) as u64
 }
 
 pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
     if disabled {
         return Opened {
-            state: State::Disabled,
+            cache: None,
             status: events::Cache::Disabled,
             warning: None,
-            dropped: None,
         };
     }
     let cache = match Cache::open(fs) {
         Ok(cache) => cache,
         Err(error) => {
             let reason = error_reason(&error);
+            let message = format!("cache: {}; running without it", error_text(&error));
             return Opened {
-                state: State::Unavailable,
-                status: events::Cache::Unavailable {
-                    location: None,
-                    reason,
-                },
-                warning: Some(Notice {
-                    reason,
-                    message: format!("cache: {}; running without it", error_text(&error)),
-                }),
-                dropped: None,
+                cache: None,
+                status: events::Cache::Unavailable { reason },
+                warning: Some(Notice { reason, message }),
             };
         }
     };
-    match cache.load_status().clone() {
-        LoadStatus::Missing | LoadStatus::Loaded => Opened {
-            status: events::Cache::Ready {
-                location: location(&cache),
-                entries: entries(&cache.data),
+    let warning = match cache.load_status() {
+        LoadStatus::Missing | LoadStatus::Loaded => None,
+        LoadStatus::Ignored(invalid) => Some(Notice {
+            reason: match invalid {
+                Invalid::Version(_) | Invalid::Checksums => ReasonCode::CacheVersion,
+                Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
             },
-            warning: None,
-            dropped: dropped_notice(&cache),
-            state: State::Ready(cache),
+            message: format!("cache {}: {invalid}; starting it over", shown(cache.path())),
+        }),
+    };
+    Opened {
+        status: events::Cache::Ready {
+            location: EventPath(cache.path().as_os_str().as_encoded_bytes().to_vec()),
+            entries: entries(&cache.data),
         },
-        LoadStatus::Ignored(invalid) if invalid.replaceable() => Opened {
-            warning: Some(Notice {
-                reason: invalid_reason(&invalid),
-                message: format!("cache {}: {invalid}; starting it over", shown(cache.path())),
-            }),
-            status: events::Cache::Ready {
-                location: location(&cache),
-                entries: 0,
-            },
-            dropped: None,
-            state: State::Ready(cache),
-        },
-        LoadStatus::Ignored(invalid) => {
-            let reason = invalid_reason(&invalid);
-            Opened {
-                warning: Some(Notice {
-                    reason,
-                    message: match invalid {
-                        Invalid::Newer(_) | Invalid::Section { .. } => {
-                            format!(
-                                "cache {}: {invalid}; left alone, running without it (use that \
-                                 version of clarified, or delete the file to start over with \
-                                 this one)",
-                                shown(cache.path())
-                            )
-                        }
-                        _ => format!(
-                            "cache {}: {invalid}; left alone, running without it",
-                            shown(cache.path())
-                        ),
-                    },
-                }),
-                status: events::Cache::Unavailable {
-                    location: Some(location(&cache)),
-                    reason,
-                },
-                dropped: None,
-                state: State::Held(cache),
-            }
-        }
+        warning,
+        cache: Some(cache),
     }
 }
 
-fn invalid_reason(invalid: &Invalid) -> ReasonCode {
-    match invalid {
-        Invalid::WrongMagic | Invalid::Filesystem => ReasonCode::CacheForeign,
-        Invalid::Older(_) | Invalid::Newer(_) | Invalid::Section { .. } => ReasonCode::CacheVersion,
-        Invalid::TooLarge => ReasonCode::CacheTooLarge,
-        Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
-    }
-}
-
-fn error_reason(error: &Error) -> ReasonCode {
-    match error {
-        Error::NoHome => ReasonCode::CacheLocation,
-        Error::Trust(LockError::Untrusted { .. }) => ReasonCode::CacheUntrusted,
-        Error::Held(_) => ReasonCode::CacheLocked,
-        Error::Trust(LockError::Io { .. }) | Error::Io { .. } => ReasonCode::IoError,
-        Error::Preserve { reason, .. } => invalid_reason(reason),
-        Error::Trust(LockError::NoRuntimeDir | LockError::Held { .. }) | Error::Clock => {
-            ReasonCode::Error
-        }
-    }
-}
-
-impl State {
-    /// The sampling policy the cache pins, if it is in use and pins one.
-    pub fn pinned_sampling(&self) -> Option<SamplingPolicy> {
-        match self {
-            State::Ready(cache) => cache.data.sampling,
-            _ => None,
-        }
-    }
-
-    /// Pins `policy`, if the cache is in use and pins none yet; saved with
-    /// the run's other findings.
-    pub fn pin_sampling(&mut self, policy: SamplingPolicy) {
-        if let State::Ready(cache) = self {
-            cache.data.sampling.get_or_insert(policy);
-        }
-    }
-
-    /// Replaces the pinned policy, if the cache is in use: the budget no
-    /// longer holds the pinned one.
-    pub fn repin_sampling(&mut self, policy: SamplingPolicy) {
-        if let State::Ready(cache) = self {
-            cache.data.sampling = Some(policy);
-        }
-    }
-
-    /// What the scan may use: the cache's own files to leave alone, and
-    /// (if ready) its hints.
+impl Opened {
     pub fn hints(&self) -> scan::Cached<'_> {
-        match self {
-            State::Ready(cache) => cache.hints(),
-            State::Held(cache) => scan::Cached {
-                own_files: cache.files().collect(),
-                ..scan::Cached::default()
-            },
-            State::Disabled | State::Unavailable => scan::Cached::default(),
-        }
+        self.cache.as_ref().map(Cache::hints).unwrap_or_default()
     }
 
     /// Folds in what `scan` established and the kernel's `rejections`, and
     /// saves: what became of the cache, for `run_finished`.
     pub fn save(&mut self, scan: &Scan, rejections: &[Rejection]) -> CacheSave {
-        let State::Ready(cache) = self else {
+        let Some(cache) = &mut self.cache else {
             return CacheSave::Unused;
         };
-        let observed: Vec<Observed> = (scan.fingerprints.iter())
-            .map(|&(id, fingerprint)| Observed {
+        let fingerprints = (scan.fingerprints.iter())
+            .filter(|(id, _)| !scan.hinted.contains(id))
+            .map(|&(id, fingerprint)| FileFingerprint {
                 identity: scan.inventory.file(id).identity,
                 fingerprint,
-                derived: !scan.hinted.contains(&id),
             })
             .collect();
-        // A clock before 1970 fails the save below, with its own message.
-        let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs());
-        cache
-            .data
-            .record(now, &observed, &scan.block_hashes, rejections);
+        let findings = Findings {
+            fingerprints,
+            hashes: scan.block_hashes.clone(),
+            rejections: rejections.to_vec(),
+        };
+        let seen = |file: Identity| {
+            (scan.inventory.find(file.subvol, file.ino))
+                .is_some_and(|id| scan.inventory.file(id).identity == file)
+        };
+        if !cache.record(findings, seen) {
+            return CacheSave::Unchanged {
+                entries: entries(&cache.data),
+            };
+        }
         match cache.save() {
             Ok(report) => CacheSave::Saved {
                 entries: entries(&cache.data),
                 expired: report.expired as u64,
-                invalid: report.invalid as u64,
                 evicted: report.evicted as u64,
             },
             Err(error) => CacheSave::Failed {
@@ -256,5 +104,33 @@ impl State {
                 message: error_text(&error),
             },
         }
+    }
+}
+
+fn entries(data: &cache::Data) -> u64 {
+    (data.fingerprints.len() + data.rejections.len() + data.hashes.len()) as u64
+}
+
+/// A path in a message, reversibly escaped like every other path.
+fn shown(path: &Path) -> String {
+    events::escape(path.as_os_str().as_encoded_bytes())
+}
+
+/// `error`'s message, with its path escaped (its `Display` shows it lossily).
+fn error_text(error: &LockError) -> String {
+    match error {
+        LockError::NoHome => error.to_string(),
+        LockError::Held { path } => format!("{}: in use by another run", shown(path)),
+        LockError::Io { path, errno } => {
+            format!("{}: {}", shown(path), super::report::strerror(*errno))
+        }
+    }
+}
+
+fn error_reason(error: &LockError) -> ReasonCode {
+    match error {
+        LockError::NoHome => ReasonCode::CacheLocation,
+        LockError::Held { .. } => ReasonCode::CacheLocked,
+        LockError::Io { .. } => ReasonCode::IoError,
     }
 }

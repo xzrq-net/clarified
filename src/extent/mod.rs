@@ -45,7 +45,7 @@ mod index;
 mod policy;
 mod walk;
 
-pub use policy::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
+pub use policy::{BYTES_PER_ENTRY, SamplingPolicy};
 
 use crate::csum::Checksum;
 use crate::plan::{Compat, FileId, FilePos};

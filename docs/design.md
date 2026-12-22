@@ -169,8 +169,7 @@ In priority order. Each is a promise the tests check.
 
   Estimates are labelled as such, and anything unknown is reported as unknown.
 - **P5 Convergence.** After an apply that completed every group, a run with the
-  same options and sampling policy (pinned in the cache, reported in
-  `run_started`) over the otherwise unchanged tree plans nothing. Planning
+  same options and sampling policy (reported in `run_finished`) over the otherwise unchanged tree plans nothing. Planning
   iterates to a fixed point within a run (Plan, rule 7), and range pairings the
   kernel rejected are remembered (see Cache). A failed or skipped group can
   be planned again. Exceptions, each reported but the last two:
@@ -181,8 +180,8 @@ In priority order. Each is a promise the tests check.
     are deduped to one, a later run indexes others;
   - without a usable cache (`--no-cache`, or the cache reported unavailable),
     a rejected pairing can be tried once per run;
-  - a remembered rejection lasts 30 days, or until either file changes or the
-    cache has to evict it; then the pairing can be tried once more;
+  - a remembered rejection lasts until either file changes, or isn't seen for 30
+    days, or the cache has to evict it; then the pairing can be tried once more;
   - partial matching links a sampled block to two others with the same content,
     not to all. If a copy differs from both around that block but would match a
     third, a later run may find that, since deduping changes which copies are
@@ -455,7 +454,6 @@ that far.
   - unreadable files (`unreadable`; another user's in unprivileged mode are
     `other_owner_denied`), files whose owner is unmapped (`unknown_owner`) and
     files that couldn't be classified;
-  - the tool's own cache and lock files (see Cache, Own files).
 - **Source only:**
   - immutable, append-only and fs-verity files;
   - files reached through a read-only walked mount (no override: the kernel
@@ -559,17 +557,13 @@ rewritten ones matters as much as a long run.
   with a `memory_limit` warning. A budget that can't hold any index leaves
   partial matching off for the run: whole files only, announced in
   `run_started.warnings`, and coverage incomplete (`memory_limit`).
-- **Choosing and pinning M.** The first run takes the smallest power of two at
-  which the filesystem's used bytes are expected to fill at most half the
-  index (compressed files and slightly changed copies have more blocks to index
-  than they use on disk), and pins it in the cache, so that it doesn't drift with free RAM.
-  `run_started` reports it, and the status block gives the chance of finding a
-  `--min-size` match unless M is 1. `--min-size` is not pinned: it is a user
-  option, and P5 already assumes unchanged options.
-- **Re-pinning.** If the budget can no longer hold the pinned M (a smaller
-  cgroup, a fuller filesystem), M is re-pinned coarser with a
-  `sampling_repinned` warning. It is never refined automatically; deleting the
-  cache chooses again.
+- **Choosing M.** Once the files to match are surveyed, the run takes the
+  smallest power of two at which a sample of their data fills at most half the
+  index; the matches found share the memory. Files with the same extents count
+  once, and holes and preallocated space don't. `run_finished` reports M, and the
+  output gives the chance of finding a `--min-size` match unless M is 1. M is
+  not kept: deduping leaves less to match, so a later run can only choose a finer
+  one, unless the files or the memory change. It may then find more (P5).
 - **Probability.** The figure is the chance that a match has a sampled block,
   before any of the bounds below. It holds for non-adversarial content and
   counts per distinct sampled hash (repeated identical blocks share one sampling
@@ -849,45 +843,19 @@ skipped retry.
 - **Location.** Root uses `/var/cache/clarified/`; users use
   `$XDG_CACHE_HOME/clarified/` when it is absolute, else
   `$HOME/.cache/clarified/`. There is one file per filesystem uuid, and no
-  path flag (see Rejected alternatives); `--no-cache` disables it. Root
-  requires `/var/cache` to exist; missing user cache parents are created with
-  mode 0700.
-- **Trust check**, descriptor-based, applied before reading and before writing:
-  - the cache directory and every ancestor are owned by root or the effective
-    user and are not group- or world-writable (so not `/tmp`, sticky or
-    not);
-  - the cache directory is owned by the effective user with mode 0700, and its
-    files are regular, owned by the effective user, mode 0600, with a single
-    link, because the cache holds content hashes of other users' files;
-  - ancestors reached through different mounts are told apart by unique mount
-    id, so binding a directory onto its own child can't end the check early;
-  - temporary files are created with `O_EXCL` and installed by rename after
-    file fsync, followed by directory fsync. Temp names include the filesystem
-    UUID; the next lock holder removes that UUID's stale temps with `unlinkat`.
-
-  A failed check prints a warning and the run proceeds uncached. An existing
-  file without our magic header is never replaced, except an empty regular
-  file owned by the user (for example after `: > cache` to reset it).
-  - **User caches only** (root's `/var/cache` and the run lock stay strict):
-    - symlinks in the path that are owned by root or the effective user are
-      resolved step by step, with the same checks on the target chain;
-    - directories writable by the effective user's own group (`gid == egid`,
-      user-private-group distros with umask 002) are accepted. An
-      unprivileged cache holds only hashes of files the user can already
-      read, so the worst a group-mate can do is poison hints, which costs
-      work, never data.
-- **Locks.** A separate lock file, `<uuid>.cache.lock`, is never renamed and
-  is held from before the scan to the end of the run; another run by the same
-  user meanwhile goes without a cache. The run lock for apply lives
-  at `/run/clarified/<uuid>.lock` (root) or `$XDG_RUNTIME_DIR/clarified/`
-  (user), so it excludes applies by the same user.
-  - The path must be absolute, free of symlinks and `..`.
-  - Each ancestor must pass the same trust check as the cache.
-  - Root in containers with a `/run` of their own, or a user with several
-    runtime directories, can hold several of these locks at once. That
-    costs wasted work, not safety.
-  - The lock is taken with `LOCK_NB`, so a held lock fails immediately: an
-    apply can run for hours, and waiting would just fail later.
+  path flag (see Rejected alternatives); `--no-cache` disables it.
+- **Protection.** The directory is created with mode 0700 and the files with
+  0600, because root's cache holds hashes of other users' files. Beyond that the
+  filesystem's permissions decide who may touch them, as for any
+  program's files. Nothing in them can cause a wrong dedupe.
+- **Locks.** `<uuid>.cache.lock` is held from before the scan to the end of the
+  run; another run by the same user meanwhile goes without a cache. `<uuid>.lock`
+  is the run lock for apply. Both are taken with `LOCK_NB`, so a held lock
+  fails immediately: an apply can run for hours, and waiting would just fail
+  later. Runs that don't share the directory (another user's, or in a container)
+  don't exclude each other, which costs wasted work, not safety.
+- **Replacement.** A save writes `<uuid>.cache.tmp`, fsyncs it and renames it, so
+  a crash leaves the old file or the new one.
 - **Contents** (`src/cache/format.rs` is the byte-level contract). Each record
   is keyed by identity and content marker, and used only while both match:
   - **Fingerprints**: the digest of a file's block hash sequence.
@@ -897,43 +865,27 @@ skipped retry.
     brackets with the marker, so the matcher sees the same stream. Files past
     256 MiB of them in memory are read again.
   - **Rejections**, described next.
-  - **The sampling policy**: M (see Nominate, Sampling policy and memory). A
-    change to the matcher's rules or caps bumps the format version.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every
   block pairing inside that window at that alignment, including equal
   sub-ranges (needed for convergence), and only while both markers are
   unchanged. A rejection also drops both files' cached hints, so a poisoned or
   stale hint is corrected on the next run.
-- **Unusable files.** A BLAKE3 trailer catches corruption, not tampering, which
-  is for the trust check. A corrupt cache, or one of an older format
-  version, is reported and started over: it only holds hints. One of a newer
-  version, or with unknown sections, is left alone and the run goes without, so
-  that an old build doesn't erase what a newer one wrote.
-- **Changed checksums.** `btrfstune --csum` changes the csum type under the same
-  fsid without touching inode times. The header records the csum type and sector
-  size, and on a mismatch every csum-derived record is dropped, costing a
-  one-time re-read. Rejections and the pinned policy are kept.
+- **Unusable files.** A BLAKE3 trailer catches corruption. A file that is
+  corrupt, of another format version (older or newer), or made for another
+  checksum algorithm or sector size (`btrfstune --csum` changes it under the same
+  fsid without touching inode times) is reported and started over.
 - **Size.** Capped at 1 GiB. When over it, block hashes are evicted first, then
   fingerprints oldest first, and rejections last, so P5's
   remembered rejections outlive bulk hints.
-- **Expiry and hint lifetime.**
-  - `last_seen` is the time a run last *derived* a record: it read the file's
-    checksums or data for it, or recorded a kernel verdict.
-  - Using a record as a hint never renews it. Records 30 days old or more stop
-    being used as hints at load and are dropped on save, so a wrong hint
-    (including one that wrongly keeps equal files apart, which no kernel
-    verdict would ever correct) lives at most 30 days.
-  - Rejections are dated when recorded and never renewed, so a rejected
-    pairing is retried after 30 days.
+- **Expiry.** An entry goes once no run has seen its file for 30 days. A run
+  renews the entries of the files it sees, rejections included, but only
+  past half that time: one that learns nothing new then has nothing to save.
 - **Save timing.** The cache is saved before any reporting, planning or apply
   error propagates. A broken output pipe therefore doesn't discard a scan's
   fingerprints or an apply's rejections.
-- **Own files.** This filesystem's cache file and cache lock take neither
-  role, but only when this run holds the cache. Caches of other filesystems
-  in the same directory are not excluded. Under `--no-cache`, or when another
-  run holds the lock, they can't be identified reliably. Deduping them is
-  content-safe.
+- **Its own files** get no special treatment. Deduping them is harmless, and a
+  save replaces them anyway.
 
 ## Output
 

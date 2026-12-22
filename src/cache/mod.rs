@@ -1,85 +1,49 @@
-//! Persistent hints, never evidence for correctness or authorization.
+//! What earlier runs learned about a filesystem's files, kept to save reading
+//! them again (docs/design.md "Cache"). Hints only, never evidence for
+//! correctness or authorization, so a file that can't be used is just started
+//! over.
 //!
-//! [`Cache::open`] locates, locks and loads one filesystem's cache. Keep the
-//! handle alive across the read/update/save transaction; drop it to unlock.
-//! Report both open/save errors and [`Cache::load_status`] to the user and
-//! proceed uncached on failure. There is deliberately no path override.
-//!
-//! Root ignores the environment and uses `/var/cache/clarified`. Other users
-//! use absolute `XDG_CACHE_HOME`, or `$HOME/.cache` when unset/empty/relative.
-//! Every ancestor is checked through descriptors; missing user base directories
-//! are created only beneath checked parents. Root requires /var/cache to exist. See [`crate::lock`] for the
-//! shared trust rules. Cache files additionally must have exactly one link.
-//!
-//! [`Cache::hints`] gives a scan its hints and [`Cache::files`], the
-//! filesystem-qualified `(subvol, ino)` keys the walk classifies as neither
-//! source nor destination on its superblock; [`Data::record`] folds a run's
-//! observations back in (`merge.rs`).
-//! It includes the lock, initial cache inode and current cache inode (at most
-//! three). Initial pins live until drop; intermediate replacements are unpinned
-//! when superseded. Refresh keys after save. The cache's
-//! filesystem can differ from the filesystem whose hints it holds.
-//!
-//! Format and version policy are documented in `format.rs`: an older
-//! version is started over, a newer one never replaced, so an old build
-//! cannot silently erase what a newer one wrote.
+//! [`Cache::open`] locks and loads one filesystem's cache, [`Cache::hints`]
+//! gives a scan its hints, [`Data::record`] folds a run's findings back in
+//! (`merge.rs`), and [`Cache::save`] writes them. `format.rs` is the file.
 
 mod format;
 mod merge;
 mod storage;
 
 use std::fmt;
-use std::path::{Path, PathBuf};
 
 use crate::apply::Rejection;
-use crate::extent::SamplingPolicy;
-use crate::lock::LockError;
 use crate::scan::{BlockHashes, ContentMarker, Fingerprint};
-use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
-pub use merge::{Observed, ObservedHashes};
+pub use merge::Findings;
 pub use storage::Cache;
 
-/// Maximum serialized file size, including framing and BLAKE3 trailer.
-/// Both read and save enforce this limit (1 GiB).
+/// The largest file written or read (1 GiB).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
-/// Entries last derived this many seconds ago or more expire when saved
-/// (using an entry doesn't renew it; `merge.rs`).
+/// Entries whose file no run has seen for this many seconds expire.
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
-    /// The extent matcher's sampling policy, pinned by the first run that
-    /// sampled (docs/design.md "Nominate", P5): later runs reuse it rather
-    /// than choosing again from the memory available then. Never expires.
-    pub sampling: Option<SamplingPolicy>,
-    /// Not stored: the file's checksum-derived records (fingerprints and
-    /// block hashes) were dropped on load. They were made for another checksum algorithm or sector size than the filesystem's now
-    /// (`btrfstune --csum` keeps the uuid and every file's marker).
-    pub dropped_derived: bool,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
     /// Block hashes partial matching could only get by reading.
     pub hashes: Vec<Seen<FileHashes>>,
 }
 
-/// Records removed during save preparation. Report nonzero `invalid` and
-/// `evicted` counts: they represent discarded hints, not corrupt disk data.
+/// Records a save dropped: too old, or (the oldest) to fit the size limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[must_use = "report invalid or capacity-evicted cache records"]
+#[must_use = "report what was dropped"]
 pub struct SaveReport {
     pub expired: usize,
-    pub invalid: usize,
     pub evicted: usize,
 }
 
-/// `last_seen` is UTC seconds since the Unix epoch at which a run last
-/// derived the record (read the file, or recorded the kernel's verdict);
-/// using a record as a hint doesn't renew it (`merge.rs`). Future
-/// timestamps are clamped to the save time (clock rollback cannot make an
-/// entry immortal); an age of exactly 30 days expires, and such a record
-/// is no longer a hint even before a save drops it.
+/// A record, and when (UTC seconds since 1970) a run last saw its files. A
+/// run renews it only once it is past half of [`MAX_AGE`], so that one that
+/// learns nothing new seldom has to save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen<T> {
     pub last_seen: u64,
@@ -104,114 +68,34 @@ pub struct FileHashes {
     pub hashes: BlockHashes,
 }
 
-/// A pinned inode of the cache infrastructure, on its *actual* filesystem.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheFile {
-    pub superblock: Superblock,
-    pub subvol: Option<u64>,
-    pub ino: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadStatus {
     Missing,
     Loaded,
-    /// Data is empty. Report this diagnostic; see [`Invalid`] for save rules.
+    /// There is a file, but this run can't use it: a save replaces it.
     Ignored(Invalid),
 }
 
+/// Why a cache file is of no use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invalid {
-    /// This is not ours; never replace it, including a truncated magic.
-    WrongMagic,
-    /// An older format: hints only, so started over.
-    Older(u32),
-    /// A newer format; never overwrite it with this one's semantics.
-    Newer(u32),
-    /// An unknown section or section revision; never overwrite it.
-    Section { kind: u32, version: u32 },
-    /// The file belongs to another filesystem; never overwrite it.
-    Filesystem,
-    /// Too large to read or write; existing files are preserved.
-    TooLarge,
-    /// Recognizable cache of this version, but damaged. Ignored and replaceable on save.
+    /// Another format version.
+    Version(u32),
+    /// The filesystem's checksum algorithm or sector size is no longer the
+    /// one the hashes are in (`btrfstune --csum` keeps the uuid and every
+    /// file's marker).
+    Checksums,
     Corrupt(&'static str),
-}
-
-impl Invalid {
-    /// Whether a save may replace the file: it is a cache of ours that this
-    /// build can't use and no other build would miss.
-    pub fn replaceable(&self) -> bool {
-        matches!(self, Self::Older(_) | Self::Corrupt(_))
-    }
 }
 
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
-            Self::Older(v) => write!(f, "format version {v}, from an older clarified"),
-            Self::Newer(v) => write!(f, "format version {v}, from a newer clarified"),
-            Self::Section { kind, version } => {
-                write!(f, "unsupported cache section {kind} version {version}")
+            Self::Version(v) => write!(f, "format version {v}, from another version of clarified"),
+            Self::Checksums => {
+                f.write_str("made for another checksum algorithm or block size than now")
             }
-            Self::Filesystem => f.write_str("cache belongs to another filesystem"),
-            Self::TooLarge => f.write_str("cache exceeds 1 GiB"),
-            Self::Corrupt(problem) => write!(f, "corrupt cache: {problem}"),
+            Self::Corrupt(problem) => write!(f, "corrupt: {problem}"),
         }
     }
-}
-
-#[derive(Debug)]
-pub enum Error {
-    NoHome,
-    Trust(LockError),
-    Held(PathBuf),
-    Io {
-        path: PathBuf,
-        errno: Errno,
-    },
-    /// Existing data cannot safely be replaced.
-    Preserve {
-        path: PathBuf,
-        reason: Invalid,
-    },
-    /// The clock predates the Unix epoch; no replacement occurred.
-    Clock,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoHome => f.write_str("HOME is not set to an absolute path"),
-            Self::Trust(e) => e.fmt(f),
-            Self::Held(p) => write!(f, "{}: cache is locked by another run", p.display()),
-            Self::Io { path, errno } => write!(f, "{}: {errno}", path.display()),
-            Self::Preserve { path, reason } => {
-                write!(f, "{}: refusing replacement: {reason}", path.display())
-            }
-            Self::Clock => f.write_str("system clock predates the Unix epoch"),
-        }
-    }
-}
-impl std::error::Error for Error {}
-impl From<LockError> for Error {
-    fn from(value: LockError) -> Self {
-        Self::Trust(value)
-    }
-}
-
-fn io(path: &Path, errno: Errno) -> Error {
-    Error::Io {
-        path: path.to_owned(),
-        errno,
-    }
-}
-
-fn untrusted(path: &Path, problem: &'static str) -> Error {
-    LockError::Untrusted {
-        path: path.to_owned(),
-        problem,
-    }
-    .into()
 }

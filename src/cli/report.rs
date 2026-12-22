@@ -229,7 +229,6 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
     match reason {
         Reason::Excluded => ReasonCode::Excluded,
         Reason::Swapfile => ReasonCode::Swapfile,
-        Reason::Cache => ReasonCode::CacheFile,
         Reason::Nocow => ReasonCode::Nocow,
         Reason::Unreadable => ReasonCode::Unreadable,
         Reason::Unclassified => ReasonCode::Unclassified,
@@ -302,7 +301,6 @@ fn neither(
     let (severity, message) = match reason {
         Reason::Excluded => (Severity::Info, "excluded"),
         Reason::Swapfile => (Severity::Info, "active swapfile"),
-        Reason::Cache => (Severity::Info, "clarified's own cache or lock file"),
         Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
         Reason::Unreadable => (Severity::Warning, "not readable"),
         Reason::Unclassified => (Severity::Warning, "could not be classified"),
@@ -491,7 +489,7 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
                  A larger memory budget would index them",
                 c.memory_blocks_dropped,
                 report.options.max_entries,
-                report.options.policy.modulus()
+                report.policy.modulus()
             ),
         ));
     }
@@ -564,6 +562,7 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         return SamplingSummary::Stopped;
     };
     SamplingSummary::Completed {
+        modulus: report.policy.modulus(),
         files: report.files,
         mirrors: report.mirrors,
         indexed: c.indexed_blocks,
@@ -1660,9 +1659,9 @@ mod tests {
         let report = scan::SamplingReport {
             options: scan::ExtentOptions {
                 min_size: 128 << 10,
-                policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
                 max_entries: 1024,
             },
+            policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
             files: 2,
             mirrors: 0,
             coverage: Some(clarified::extent::Coverage {
@@ -1810,7 +1809,6 @@ mod tests {
         start.policies.whole_files = false;
         start.policies.min_size = 128 << 10;
         start.sampling = Sampling::Enabled {
-            modulus: 1,
             bucket_limit: 1,
             per_file_limit: 1,
             index_entries: 1,
@@ -1818,8 +1816,6 @@ mod tests {
                 bytes: 1 << 20,
                 source: events::BudgetSource::Ram,
             },
-            pinned: false,
-            pin: events::Pin::None,
         };
         let mut events = vec![Event::RunStarted(start)];
         let mut tally = Tally::default();

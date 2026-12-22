@@ -265,6 +265,11 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
                 PathBuf::from(annotation(result).unwrap()),
             );
         }
+        let lock = target.parent() == Some(Path::new("/var/cache/clarified"))
+            && target.extension().is_some_and(|e| e == "lock");
+        if lock {
+            continue;
+        }
         if args.contains("O_WRONLY")
             || args.contains("O_RDWR")
             || args.contains("O_TRUNC")
@@ -305,9 +310,7 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
             || target == Path::new("/proc/self/cgroup")
             || (target.starts_with("/sys/fs/cgroup")
                 && target.file_name().is_some_and(|n| n == "memory.max"))
-            || target == Path::new("/run/clarified")
-            || (target.parent() == Some(Path::new("/run/clarified"))
-                && target.extension().is_some_and(|e| e == "lock"))
+            || target == Path::new("/var/cache/clarified")
             || target == scope.parent().unwrap();
         if special || (symlink && !runtime) || excluded || (!in_scope && !runtime) {
             bad.push(raw.to_owned());

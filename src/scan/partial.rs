@@ -39,12 +39,13 @@ use super::fingerprint::{self, Reader};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, Cached, Code, ContentMarker, ExtentOptions, FileHashes, ObservedHashes, Pass,
-    Phase, Problem, SamplingReport, Scanner, Seen, Stage, Stats,
+    BlockHashes, Cached, Code, ContentMarker, ExtentOptions, FileHashes, Pass, Phase, Problem,
+    SamplingReport, Scanner, Seen, Stage, Stats,
 };
 use crate::csum::{self, Checksum};
 use crate::extent::{
     self, BlockHash, BlockSource, Candidate, FileInfo, FileIssue, HashSpan, ReadError,
+    SamplingPolicy,
 };
 use crate::plan::{self, Compat, FilePos, Role};
 use crate::sys::{self, CsumRangeKind, FiemapFlags, FsInfo};
@@ -75,24 +76,29 @@ struct Entry {
     role: Role,
     compat: Compat,
     marker: ContentMarker,
+    /// Bytes stored, not counting holes and preallocated space.
+    data: u64,
 }
 
 /// What a whole-file survey of a file at least `--min-size` long already
 /// tells extent-level matching, besides what the walk saw: its
 /// `NODATASUM` flag and its identified layout's key, if it has one
-/// ([`Scanner::identified_key`]). Its marker was the walk's.
+/// ([`Scanner::identified_key`]), and how much data it has. Its marker was
+/// the walk's.
 pub(super) struct LongSurvey {
     nodatasum: bool,
+    data: u64,
     identified: Option<[u8; 32]>,
 }
 
 impl LongSurvey {
     /// From a survey, which reads identified layouts.
-    pub(super) fn of(s: &super::sets::Surveyed) -> LongSurvey {
+    pub(super) fn of(s: &super::sets::Surveyed, block: u64) -> LongSurvey {
         let nodatasum = s.compat.nodatasum;
         let identified = s.layout.reuse_key(nodatasum);
         LongSurvey {
             nodatasum,
+            data: s.layout.data_bytes(s.marker.size.next_multiple_of(block)),
             identified: identified.map(|e| layout_key(s.marker.size, e)),
         }
     }
@@ -180,8 +186,11 @@ impl Scanner<'_> {
         options: ExtentOptions,
         covered: &HashMap<walk::FileId, usize>,
     ) -> (Partial, SamplingReport) {
+        let (entries, mirror_entries) = self.survey_partial(seen);
+        let data: u64 = entries.iter().map(|e| e.data).sum();
         let mut report = SamplingReport {
             options,
+            policy: SamplingPolicy::fitting(data / self.files.block(), options.max_entries),
             files: 0,
             mirrors: 0,
             coverage: None,
@@ -190,7 +199,6 @@ impl Scanner<'_> {
             layouts_over_budget: 0,
             mirrors_dropped: 0,
         };
-        let (entries, mirror_entries) = self.survey_partial(seen);
         if self.cancelled {
             return (Partial::empty(), report);
         }
@@ -210,7 +218,7 @@ impl Scanner<'_> {
         let matcher = extent::Options {
             block_size: self.files.block(),
             min_size: options.min_size,
-            policy: options.policy,
+            policy: report.policy,
             max_entries: options.max_entries,
         };
         self.stats.pass = Some(Pass::over(entries.iter().map(|e| e.marker.size)));
@@ -312,6 +320,7 @@ impl Scanner<'_> {
                         nodatasum: l.nodatasum,
                     },
                     marker: s.marker,
+                    data: l.data,
                 };
                 if let Some(key) = l.identified {
                     known.push((surveyed.len(), key));
@@ -421,6 +430,7 @@ impl Scanner<'_> {
                 nodatasum,
             },
             marker,
+            data: layout.data_bytes(marker.size.next_multiple_of(block)),
         };
         let key = (!nodatasum).then(|| layout_key(marker.size, &layout.extents));
         Ok((entry, key))
@@ -994,16 +1004,15 @@ struct Source<'s, 'a> {
 enum Memo<'c> {
     /// All from the cache.
     Cached(&'c BlockHashes),
-    /// Some read this run: the whole set, for the cache too, and whether
-    /// cached ones completed it.
-    Learned(BlockHashes, bool),
+    /// Some read this run: the whole set, for the cache too.
+    Learned(BlockHashes),
 }
 
 impl Memo<'_> {
     fn hashes(&self) -> &BlockHashes {
         match self {
             Memo::Cached(hashes) => hashes,
-            Memo::Learned(hashes, _) => hashes,
+            Memo::Learned(hashes) => hashes,
         }
     }
 }
@@ -1045,7 +1054,7 @@ impl<'a> Source<'_, 'a> {
 
     /// The learned hashes of the files that read some blocks and stayed
     /// unchanged throughout, for the cache.
-    fn learned(self) -> Vec<ObservedHashes> {
+    fn learned(self) -> Vec<FileHashes> {
         let Source {
             scanner,
             entries,
@@ -1056,17 +1065,13 @@ impl<'a> Source<'_, 'a> {
         (memos.into_iter().enumerate())
             .filter(|(i, _)| !failed.contains_key(i))
             .filter_map(|(i, memo)| match memo? {
-                Memo::Learned(hashes, reused) if !hashes.is_empty() => {
+                Memo::Learned(hashes) if !hashes.is_empty() => {
                     let entry = entries[i];
-                    let value = FileHashes {
+                    Some(FileHashes {
                         identity: scanner.files.inventory.file(entry.id).identity,
                         marker: entry.marker,
                         nodatasum: entry.compat.nodatasum,
                         hashes,
-                    };
-                    Some(ObservedHashes {
-                        value,
-                        derived: !reused,
                     })
                 }
                 _ => None,
@@ -1152,7 +1157,7 @@ impl<'a> Source<'_, 'a> {
             Some(known) if misses == 0 => Some(Memo::Cached(known)),
             _ if learning => {
                 self.memo_bytes += learned.bytes();
-                Some(Memo::Learned(learned, hits > 0))
+                Some(Memo::Learned(learned))
             }
             _ => None,
         };

@@ -1,165 +1,45 @@
-//! Wire format v3. All integers are little endian, with no implicit padding.
+//! The cache file, format version 4. All integers are little endian, without
+//! padding.
 //!
-//! Header (56 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, csum_type:u32, sector_size:u32
-//! (the filesystem's, when the file was written: what the checksum-derived
-//! records, fingerprints and block hashes, are made of; see
-//! [`Owner`]). Exactly six sections follow, in
-//! order. Each has kind:u32, revision:u32, payload_bytes:u64,
-//! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 93
-//! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
-//! rev 1: the pinned sampling policy, zero or one 8-byte record. Section 4
-//! rev 1: per-file block hash entries, 78 bytes/record. Section 5 rev 1: block
-//! hash spans, 16 bytes/record. Section 6 rev 1: block hash csums, one byte
-//! per record. Trailer: BLAKE3 of every preceding byte.
+//! - Header, 84 bytes: magic\[16\], version:u32, csum_type:u32,
+//!   sector_size:u32, fsid\[16\], then the number of records of each kind
+//!   below, 5 × u64.
+//! - Fingerprints, 93 bytes each: last_seen:u64, identity, marker,
+//!   nodatasum:u8, digest\[32\].
+//! - Rejections, 136 bytes each: last_seen:u64, then identity, marker and
+//!   offset:u64 of the source and of the destination, len:u64.
+//! - Files with block hashes, 78 bytes each: last_seen:u64, identity, marker,
+//!   nodatasum:u8, width:u8 (bytes per csum), spans:u64, blocks:u64.
+//! - Their spans in turn, 16 bytes each: first_block:u64, blocks:u64.
+//! - Their csums in turn, counted in bytes.
+//! - Trailer: BLAKE3 of all that.
 //!
-//! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
-//! mtime:(sec:i64,nsec:u32), ctime:(sec:i64,nsec:u32). Fingerprint record:
-//! last_seen:u64, identity, marker, nodatasum:u8 (0/1), digest[32].
-//! Rejection: last_seen:u64, src identity, src marker, src_offset:u64, dst
-//! identity, dst marker, dst_offset:u64, len:u64. Digest is scan's v1
-//! sequence digest. Sampling policy: modulus:u64 (the extent matcher's
-//! [`SamplingPolicy`]). It never expires and is never evicted: P5 rests on it.
-//! Block hash entry: last_seen:u64, identity, marker, nodatasum:u8 (0/1),
-//! width:u8 (csum bytes: 4, 8 or 32), span_count:u64, block_count:u64.
-//! Its spans (first_block:u64, count:u64; sorted, disjoint, nonempty) and
-//! then its csums (width bytes per block, in span order) follow those of
-//! the entries before it in sections 5 and 6, which hold exactly all of
-//! them: [`crate::scan::BlockHashes`], the native csums of the blocks scan
-//! could only hash by reading.
+//! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64, then
+//! mtime and ctime as sec:i64, nsec:u32.
 //!
-//! Only this version is read. An older file is started over, as it holds only
-//! hints; a newer one is never replaced, so an old build doesn't drop what a
-//! newer one wrote.
-//!
-//! The fsid survives `btrfstune --csum`, the checksum algorithm doesn't. So
-//! checksum-derived records are kept only if the header's csum_type and
-//! sector_size are the filesystem's now: otherwise they are dropped on load
-//! ([`Data::dropped_derived`]), costing one re-read; rejections and the pinned
-//! policy stay.
-//!
-//! Over the size limit, block hashes are evicted first (bulky, and cheap to
-//! learn again), then fingerprints oldest first,
-//! rejections last (each saves a failed kernel compare).
-//! Changing a field/domain/expiry semantics, or changing scan's
-//! fingerprint or block hash domain, or the rules of the
-//! matcher ([`crate::extent`]) that a pinned sampling policy is for, requires a
-//! file-version bump.
-//!
-//! There are no on-disk Rust layouts, usize values or variable-sized records.
-//! Validate the byte budget and exact section lengths before allocating.
+//! The version changes with this layout and with what a record means: the
+//! fingerprint's or block hashes' definition, or when one expires.
 
 use super::{
     Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen,
 };
 use crate::apply::Rejection;
-use crate::extent::SamplingPolicy;
 use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
-pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 3;
-const HEADER: usize = 56;
-const SECTION: usize = 24;
-const TRAILER: usize = 32;
+const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
+const VERSION: u32 = 4;
+const HEADER: usize = 84;
 const FINGERPRINT: usize = 93;
 const REJECTION: usize = 136;
-const SAMPLING: usize = 8;
 const HASHES: usize = 78;
 const SPAN: usize = 16;
-/// Sections of kinds 1 to 6, in order.
-const SECTIONS: u32 = 6;
-const OVERHEAD: usize = HEADER + SECTIONS as usize * SECTION + TRAILER;
+const TRAILER: usize = 32;
 
-fn corrupt(problem: &'static str) -> Invalid {
-    Invalid::Corrupt(problem)
-}
-
-/// Validate the header/checksum and all section framing without allocating
-/// records. Replacement only needs to distinguish what may be started over
-/// ([`Invalid::replaceable`]) from what this writer does not own.
-pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Invalid> {
-    if !bytes.starts_with(MAGIC) {
-        return Err(Invalid::WrongMagic);
-    }
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(Invalid::TooLarge);
-    }
-    let mut r = Reader(&bytes[16..]);
-    let version = r.u32()?;
-    if version > VERSION {
-        return Err(Invalid::Newer(version));
-    }
-    // Every version so far has these at the same place.
-    let sections = r.u32()?;
-    let stored_fsid = r.array::<16>()?;
-    if version < VERSION {
-        return Err(if stored_fsid == owner.fsid {
-            Invalid::Older(version)
-        } else {
-            Invalid::Filesystem
-        });
-    }
-    if r.u64()? != bytes.len() as u64 {
-        return Err(corrupt("file length"));
-    }
-    if bytes.len() < OVERHEAD {
-        return Err(corrupt("truncated file"));
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
-    if blake3::hash(body).as_bytes() != trailer {
-        return Err(corrupt("BLAKE3 mismatch"));
-    }
-    if stored_fsid != owner.fsid {
-        return Err(Invalid::Filesystem);
-    }
-    let made_for = Owner {
-        fsid: stored_fsid,
-        csum_type: r.u32()?,
-        sector_size: r.u32()?,
-    };
-    // A future section must not be dropped even if the writer forgot to bump
-    // the enclosing version. Check every framed section before interpretation.
-    let mut sections_reader = Reader(&body[HEADER..]);
-    if sections as usize > sections_reader.0.len() / SECTION {
-        return Err(corrupt("section count"));
-    }
-    for _ in 0..sections {
-        let kind = sections_reader.u32()?;
-        let revision = sections_reader.u32()?;
-        let len = sections_reader.u64()?;
-        sections_reader.u64()?;
-        sections_reader.take_usize(len)?;
-        if revision != 1 || !(1..=SECTIONS).contains(&kind) {
-            return Err(Invalid::Section {
-                kind,
-                version: revision,
-            });
-        }
-    }
-    if sections != SECTIONS || !sections_reader.0.is_empty() {
-        return Err(corrupt("section framing"));
-    }
-    Ok(Inspected {
-        made_for,
-        sections: &body[HEADER..],
-    })
-}
-
-/// A cache file's framing, checked.
-pub(super) struct Inspected<'a> {
-    /// What its checksum-derived records were made for.
-    pub made_for: Owner,
-    pub sections: &'a [u8],
-}
-
-/// What a cache file belongs to: the filesystem, and the checksum algorithm
-/// and sector size its checksum-derived records (fingerprints and
-/// block hashes) are in. `btrfstune --csum` changes the algorithm
-/// under the same filesystem uuid, without touching any file's marker.
+/// What a cache file belongs to: the filesystem, and what its hashes are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Owner {
+pub(super) struct Owner {
     pub fsid: [u8; 16],
     /// The kernel's `BTRFS_CSUM_TYPE_*`.
     pub csum_type: u32,
@@ -184,329 +64,241 @@ impl Owner {
 }
 
 pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
-    let Inspected { made_for, sections } = inspect(bytes, owner)?;
-    let mut r = Reader(sections);
-    let (mut files, count) = r.section(1, FINGERPRINT)?;
-    let mut fingerprints = Vec::with_capacity(count);
-    for _ in 0..count {
-        let last_seen = files.u64()?;
-        let identity = files.identity()?;
-        let marker = files.marker()?;
-        let nodatasum = match files.array::<1>()?[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(corrupt("nodatasum boolean")),
-        };
-        let digest = Digest(files.array()?);
-        fingerprints.push(Seen {
-            last_seen,
+    let corrupt = Invalid::Corrupt;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(corrupt("larger than 1 GiB"));
+    }
+    let mut header = Reader(bytes);
+    if header.array()? != *MAGIC {
+        return Err(corrupt("not a clarified cache"));
+    }
+    let version = header.u32()?;
+    if version != VERSION {
+        return Err(Invalid::Version(version));
+    }
+    let body = bytes.len().checked_sub(TRAILER).ok_or(TRUNCATED)?;
+    let (body, trailer) = bytes.split_at(body);
+    if blake3::hash(body).as_bytes() != trailer {
+        return Err(corrupt("BLAKE3 mismatch"));
+    }
+
+    // From here on it is what `encode` wrote.
+    let mut r = Reader(&body[MAGIC.len() + 4..]);
+    let made_for = Owner {
+        csum_type: r.u32()?,
+        sector_size: r.u32()?,
+        fsid: r.array()?,
+    };
+    if made_for.fsid != owner.fsid {
+        return Err(corrupt("another filesystem's"));
+    }
+    if made_for != owner {
+        return Err(Invalid::Checksums);
+    }
+    let [fingerprints, rejections, files, spans, csums] =
+        [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+    let mut fingerprints = r.records(fingerprints, FINGERPRINT)?;
+    let mut rejections = r.records(rejections, REJECTION)?;
+    let mut files = r.records(files, HASHES)?;
+    let mut spans = r.records(spans, SPAN)?;
+    let mut csums = r.records(csums, 1)?;
+
+    let mut data = Data::default();
+    while !fingerprints.0.is_empty() {
+        data.fingerprints.push(Seen {
+            last_seen: fingerprints.u64()?,
             value: FileFingerprint {
-                identity,
+                identity: fingerprints.identity()?,
                 fingerprint: Fingerprint {
-                    marker,
-                    nodatasum,
-                    digest,
+                    marker: fingerprints.marker()?,
+                    nodatasum: fingerprints.u8()? != 0,
+                    digest: Digest(fingerprints.array()?),
                 },
             },
         });
     }
-    let (mut rejected, count) = r.section(2, REJECTION)?;
-    let mut rejections = Vec::with_capacity(count);
-    for _ in 0..count {
-        let last_seen = rejected.u64()?;
-        let value = Rejection {
-            src: rejected.identity()?,
-            src_marker: rejected.marker()?,
-            src_offset: rejected.u64()?,
-            dst: rejected.identity()?,
-            dst_marker: rejected.marker()?,
-            dst_offset: rejected.u64()?,
-            len: rejected.u64()?,
-        };
-        check_rejection(&value)?;
-        rejections.push(Seen { last_seen, value });
+    while !rejections.0.is_empty() {
+        data.rejections.push(Seen {
+            last_seen: rejections.u64()?,
+            value: Rejection {
+                src: rejections.identity()?,
+                src_marker: rejections.marker()?,
+                src_offset: rejections.u64()?,
+                dst: rejections.identity()?,
+                dst_marker: rejections.marker()?,
+                dst_offset: rejections.u64()?,
+                len: rejections.u64()?,
+            },
+        });
     }
-    let (mut record, count) = r.section(3, SAMPLING)?;
-    let sampling = match count {
-        0 => None,
-        1 => Some(SamplingPolicy::new(record.u64()?).map_err(|_| corrupt("sampling modulus"))?),
-        _ => return Err(corrupt("sampling policy count")),
-    };
-    // The block hash entries; their spans and csums follow them.
-    let (mut records, count) = r.section(4, HASHES)?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let last_seen = records.u64()?;
-        let identity = records.identity()?;
-        let marker = records.marker()?;
-        let nodatasum = match records.array::<1>()?[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(corrupt("nodatasum boolean")),
-        };
-        let width = records.array::<1>()?[0];
-        let spans = records.u64()?;
-        let blocks = records.u64()?;
-        if !valid_marker(marker) {
-            return Err(corrupt("block hashes marker"));
+    while !files.0.is_empty() {
+        let last_seen = files.u64()?;
+        let identity = files.identity()?;
+        let marker = files.marker()?;
+        let nodatasum = files.u8()? != 0;
+        let width = files.u8()?;
+        let (span_count, blocks) = (files.u64()?, files.u64()?);
+        let mut own = spans.records(span_count, SPAN)?;
+        let mut list = Vec::new();
+        while !own.0.is_empty() {
+            list.push((own.u64()?, own.u64()?));
         }
-        entries.push((last_seen, identity, marker, nodatasum, width, spans, blocks));
-    }
-    let (mut spans, span_count) = r.section(5, SPAN)?;
-    let (mut csums, csum_bytes) = r.section(6, 1)?;
-    let (mut spans_left, mut bytes_left) = (span_count as u64, csum_bytes as u64);
-    let mut hashes = Vec::with_capacity(entries.len());
-    for (last_seen, identity, marker, nodatasum, width, span_n, blocks) in entries {
-        let bytes = blocks
-            .checked_mul(u64::from(width))
-            .filter(|&b| b <= bytes_left && span_n <= spans_left)
-            .ok_or_else(|| corrupt("block hashes length"))?;
-        (spans_left, bytes_left) = (spans_left - span_n, bytes_left - bytes);
-        let mut list = Vec::with_capacity(span_n as usize);
-        for _ in 0..span_n {
-            list.push((spans.u64()?, spans.u64()?));
-        }
-        let blob = csums.take_usize(bytes)?.to_vec();
-        let value = BlockHashes::from_parts(list, blob, width)
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| corrupt("block hashes spans"))?;
-        hashes.push(Seen {
+        let own = csums.records(blocks, usize::from(width))?;
+        let hashes =
+            BlockHashes::from_parts(list, own.0.to_vec(), width).ok_or(corrupt("block hashes"))?;
+        data.hashes.push(Seen {
             last_seen,
             value: FileHashes {
                 identity,
                 marker,
                 nodatasum,
-                hashes: value,
+                hashes,
             },
         });
     }
-    if spans_left != 0 || bytes_left != 0 {
-        return Err(corrupt("block hashes length"));
-    }
-    if !r.0.is_empty() {
-        return Err(corrupt("trailing data"));
-    }
-    // Checksum-derived records are kept only where the file says they are
-    // in this filesystem's checksum algorithm and sector size; the rest
-    // (rejections, the policy) don't depend on them.
-    let dropped_derived = made_for != owner;
-    if dropped_derived {
-        fingerprints.clear();
-        hashes.clear();
-    }
-    Ok(Data {
-        sampling,
-        dropped_derived,
-        fingerprints,
-        rejections,
-        hashes,
-    })
+    Ok(data)
 }
 
-/// Normalize in place, then evict until the file fits: block hashes first,
-/// oldest first (they are the bulk, and the cheapest to derive again);
-/// then fingerprints, oldest first; and rejections last, since a lost one would let a rejected pairing be
-/// planned again (P5). Sorting only occurs on overflow and uses no
-/// proportional scratch allocation.
+/// Drops the entries that expired by `now`, then the oldest until the file
+/// fits `limit` bytes: block hashes first, as they are the bulk; rejections
+/// last, since each saves a failed kernel compare.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
-    assert!((OVERHEAD + SAMPLING..=MAX_FILE_BYTES).contains(&limit));
-    let mut report = SaveReport::default();
-    prune(&mut data.fingerprints, now, &mut report, |f| {
-        valid_marker(f.fingerprint.marker)
-    });
-    prune(&mut data.rejections, now, &mut report, |r| {
-        check_rejection(r).is_ok()
-    });
-    prune(&mut data.hashes, now, &mut report, |h| {
-        valid_marker(h.marker) && !h.hashes.is_empty()
-    });
-    let mut size = encoded_size(data);
-    if size <= limit as u128 {
-        return report;
-    }
-    data.hashes.sort_unstable_by_key(|v| v.last_seen);
-    let mut nh = 0;
-    while size > limit as u128 && nh < data.hashes.len() {
-        size -= hashes_size(&data.hashes[nh].value);
-        nh += 1;
-    }
-    data.hashes.drain(..nh);
-    data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
-    let mut nf = 0;
-    while size > limit as u128 && nf < data.fingerprints.len() {
-        nf += 1;
-        size -= FINGERPRINT as u128;
-    }
-    data.fingerprints.drain(..nf);
-    data.rejections.sort_unstable_by_key(|v| v.last_seen);
-    let mut nr = 0;
-    while size > limit as u128 && nr < data.rejections.len() {
-        nr += 1;
-        size -= REJECTION as u128;
-    }
-    data.rejections.drain(..nr);
-    report.evicted = nh + nf + nr;
-    report
+    let expired = expire(&mut data.fingerprints, now)
+        + expire(&mut data.rejections, now)
+        + expire(&mut data.hashes, now);
+    let mut excess = encoded_size(data).saturating_sub(limit);
+    let evicted = evict(&mut data.hashes, &mut excess, hashes_size)
+        + evict(&mut data.fingerprints, &mut excess, |_| FINGERPRINT)
+        + evict(&mut data.rejections, &mut excess, |_| REJECTION);
+    SaveReport { expired, evicted }
 }
 
-/// Encoded bytes of one file's block hashes: its entry, spans and csums.
-fn hashes_size(h: &FileHashes) -> u128 {
-    (HASHES + h.hashes.spans().len() * SPAN + h.hashes.csums().len()) as u128
-}
-
-fn prune<T>(
-    entries: &mut Vec<Seen<T>>,
-    now: u64,
-    report: &mut SaveReport,
-    valid: impl Fn(&T) -> bool,
-) {
-    entries.retain_mut(|v| {
-        if !valid(&v.value) {
-            report.invalid += 1;
-            return false;
-        }
-        if now.saturating_sub(v.last_seen) >= MAX_AGE {
-            report.expired += 1;
-            return false;
-        }
-        v.last_seen = v.last_seen.min(now);
-        true
+fn expire<T>(entries: &mut Vec<Seen<T>>, now: u64) -> usize {
+    let before = entries.len();
+    entries.retain_mut(|e| {
+        // A clock set back must not make an entry immortal.
+        e.last_seen = e.last_seen.min(now);
+        now - e.last_seen < MAX_AGE
     });
+    before - entries.len()
 }
 
-fn encoded_size(data: &Data) -> u128 {
-    OVERHEAD as u128
-        + data.sampling.map_or(0, |_| SAMPLING as u128)
-        + data.fingerprints.len() as u128 * FINGERPRINT as u128
-        + data.rejections.len() as u128 * REJECTION as u128
-        + data
-            .hashes
-            .iter()
+fn evict<T>(entries: &mut Vec<Seen<T>>, excess: &mut usize, size: fn(&T) -> usize) -> usize {
+    if *excess == 0 {
+        return 0;
+    }
+    entries.sort_by_key(|e| e.last_seen);
+    let mut n = 0;
+    while *excess > 0 && n < entries.len() {
+        *excess = excess.saturating_sub(size(&entries[n].value));
+        n += 1;
+    }
+    entries.drain(..n);
+    n
+}
+
+fn hashes_size(file: &FileHashes) -> usize {
+    HASHES + file.hashes.spans().len() * SPAN + file.hashes.csums().len()
+}
+
+fn encoded_size(data: &Data) -> usize {
+    HEADER
+        + data.fingerprints.len() * FINGERPRINT
+        + data.rejections.len() * REJECTION
+        + (data.hashes.iter())
             .map(|h| hashes_size(&h.value))
-            .sum::<u128>()
+            .sum::<usize>()
+        + TRAILER
 }
 
-/// Only called on the data just returned by prepare, under an exclusive borrow.
 pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
     let size = encoded_size(data);
-    assert!(size <= MAX_FILE_BYTES as u128);
-    let size = size as usize;
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
-    w.u32(SECTIONS);
-    w.0.extend(owner.fsid);
-    w.u64(size as u64);
     w.u32(owner.csum_type);
     w.u32(owner.sector_size);
-    w.section(1, data.fingerprints.len(), FINGERPRINT);
-    for entry in &data.fingerprints {
-        let FileFingerprint {
-            identity,
-            fingerprint,
-        } = entry.value;
-        w.u64(entry.last_seen);
-        w.identity(identity);
-        w.marker(fingerprint.marker);
-        w.0.push(u8::from(fingerprint.nodatasum));
-        w.0.extend(fingerprint.digest.0);
+    w.0.extend(owner.fsid);
+    let hashes = || data.hashes.iter().map(|h| &h.value.hashes);
+    w.u64(data.fingerprints.len() as u64);
+    w.u64(data.rejections.len() as u64);
+    w.u64(data.hashes.len() as u64);
+    w.u64(hashes().map(|h| h.spans().len() as u64).sum());
+    w.u64(hashes().map(|h| h.csums().len() as u64).sum());
+    for Seen { last_seen, value } in &data.fingerprints {
+        w.u64(*last_seen);
+        w.identity(value.identity);
+        w.marker(value.fingerprint.marker);
+        w.0.push(u8::from(value.fingerprint.nodatasum));
+        w.0.extend(value.fingerprint.digest.0);
     }
-    w.section(2, data.rejections.len(), REJECTION);
-    for entry in &data.rejections {
-        let v = entry.value;
-        w.u64(entry.last_seen);
-        w.identity(v.src);
-        w.marker(v.src_marker);
-        w.u64(v.src_offset);
-        w.identity(v.dst);
-        w.marker(v.dst_marker);
-        w.u64(v.dst_offset);
-        w.u64(v.len);
+    for Seen { last_seen, value } in &data.rejections {
+        w.u64(*last_seen);
+        w.identity(value.src);
+        w.marker(value.src_marker);
+        w.u64(value.src_offset);
+        w.identity(value.dst);
+        w.marker(value.dst_marker);
+        w.u64(value.dst_offset);
+        w.u64(value.len);
     }
-    w.section(3, usize::from(data.sampling.is_some()), SAMPLING);
-    if let Some(policy) = data.sampling {
-        w.u64(policy.modulus());
+    for Seen { last_seen, value } in &data.hashes {
+        let width = value.hashes.width();
+        w.u64(*last_seen);
+        w.identity(value.identity);
+        w.marker(value.marker);
+        w.0.push(u8::from(value.nodatasum));
+        w.0.push(width);
+        w.u64(value.hashes.spans().len() as u64);
+        w.u64(value.hashes.csums().len() as u64 / u64::from(width).max(1));
     }
-    w.section(4, data.hashes.len(), HASHES);
-    for entry in &data.hashes {
-        let v = &entry.value;
-        w.u64(entry.last_seen);
-        w.identity(v.identity);
-        w.marker(v.marker);
-        w.0.push(u8::from(v.nodatasum));
-        w.0.push(v.hashes.width());
-        w.u64(v.hashes.spans().len() as u64);
-        let width = u64::from(v.hashes.width());
-        w.u64(v.hashes.csums().len() as u64 / width.max(1));
+    for &(start, count) in hashes().flat_map(|h| h.spans()) {
+        w.u64(start);
+        w.u64(count);
     }
-    let spans: usize = data
-        .hashes
-        .iter()
-        .map(|h| h.value.hashes.spans().len())
-        .sum();
-    w.section(5, spans, SPAN);
-    for entry in &data.hashes {
-        for &(start, count) in entry.value.hashes.spans() {
-            w.u64(start);
-            w.u64(count);
-        }
-    }
-    let csums: usize = data
-        .hashes
-        .iter()
-        .map(|h| h.value.hashes.csums().len())
-        .sum();
-    w.section(6, csums, 1);
-    for entry in &data.hashes {
-        w.0.extend(entry.value.hashes.csums());
+    for h in hashes() {
+        w.0.extend(h.csums());
     }
     w.0.extend(*blake3::hash(&w.0).as_bytes());
     debug_assert_eq!(w.0.len(), size);
     w.0
 }
 
-fn valid_marker(v: ContentMarker) -> bool {
-    v.mtime.nsec < 1_000_000_000 && v.ctime.nsec < 1_000_000_000
-}
-
-fn check_rejection(r: &Rejection) -> Result<(), Invalid> {
-    if !valid_marker(r.src_marker)
-        || !valid_marker(r.dst_marker)
-        || r.len == 0
-        || r.src_offset
-            .checked_add(r.len)
-            .is_none_or(|end| end > r.src_marker.size)
-        || r.dst_offset
-            .checked_add(r.len)
-            .is_none_or(|end| end > r.dst_marker.size)
-    {
-        return Err(corrupt("rejection range"));
-    }
-    Ok(())
-}
+const TRUNCATED: Invalid = Invalid::Corrupt("truncated");
 
 struct Reader<'a>(&'a [u8]);
+
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], Invalid> {
-        let (head, tail) = self
-            .0
-            .split_at_checked(n)
-            .ok_or_else(|| corrupt("truncated field"))?;
+        let (head, tail) = self.0.split_at_checked(n).ok_or(TRUNCATED)?;
         self.0 = tail;
         Ok(head)
     }
-    fn take_usize(&mut self, n: u64) -> Result<&'a [u8], Invalid> {
-        self.take(usize::try_from(n).map_err(|_| corrupt("length overflow"))?)
+
+    /// The next `count` records of `width` bytes.
+    fn records(&mut self, count: u64, width: usize) -> Result<Reader<'a>, Invalid> {
+        let bytes = usize::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(width));
+        Ok(Reader(self.take(bytes.ok_or(TRUNCATED)?)?))
     }
+
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Invalid> {
-        Ok(self.take(N)?.try_into().unwrap())
+        Ok(self.take(N)?.try_into().expect("N bytes"))
     }
+
+    fn u8(&mut self) -> Result<u8, Invalid> {
+        Ok(u8::from_le_bytes(self.array()?))
+    }
+
     fn u32(&mut self) -> Result<u32, Invalid> {
         Ok(u32::from_le_bytes(self.array()?))
     }
+
     fn u64(&mut self) -> Result<u64, Invalid> {
         Ok(u64::from_le_bytes(self.array()?))
     }
+
     fn identity(&mut self) -> Result<Identity, Invalid> {
         Ok(Identity {
             subvol: self.u64()?,
@@ -514,14 +306,14 @@ impl<'a> Reader<'a> {
             generation: self.u32()?,
         })
     }
+
     fn timestamp(&mut self) -> Result<Timestamp, Invalid> {
-        let sec = i64::from_le_bytes(self.array()?);
-        let nsec = self.u32()?;
-        if nsec >= 1_000_000_000 {
-            return Err(corrupt("timestamp nanoseconds"));
-        }
-        Ok(Timestamp { sec, nsec })
+        Ok(Timestamp {
+            sec: i64::from_le_bytes(self.array()?),
+            nsec: self.u32()?,
+        })
     }
+
     fn marker(&mut self) -> Result<ContentMarker, Invalid> {
         Ok(ContentMarker {
             size: self.u64()?,
@@ -529,45 +321,31 @@ impl<'a> Reader<'a> {
             ctime: self.timestamp()?,
         })
     }
-    fn section(&mut self, expected: u32, width: usize) -> Result<(Reader<'a>, usize), Invalid> {
-        if self.u32()? != expected || self.u32()? != 1 {
-            return Err(corrupt("section order"));
-        }
-        let len = self.u64()?;
-        let count = self.u64()?;
-        let bytes = self.take_usize(len)?;
-        if len % width as u64 != 0 || count != len / width as u64 {
-            return Err(corrupt("record count"));
-        }
-        Ok((Reader(bytes), bytes.len() / width))
-    }
 }
+
 struct Writer(Vec<u8>);
+
 impl Writer {
     fn u32(&mut self, v: u32) {
         self.0.extend(v.to_le_bytes());
     }
+
     fn u64(&mut self, v: u64) {
         self.0.extend(v.to_le_bytes());
     }
+
     fn identity(&mut self, v: Identity) {
         self.u64(v.subvol);
         self.u64(v.ino);
         self.u32(v.generation);
     }
+
     fn marker(&mut self, v: ContentMarker) {
-        debug_assert!(valid_marker(v));
         self.u64(v.size);
         for t in [v.mtime, v.ctime] {
             self.0.extend(t.sec.to_le_bytes());
             self.u32(t.nsec);
         }
-    }
-    fn section(&mut self, kind: u32, count: usize, width: usize) {
-        self.u32(kind);
-        self.u32(1);
-        self.u64((count * width) as u64);
-        self.u64(count as u64);
     }
 }
 

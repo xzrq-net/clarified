@@ -40,6 +40,8 @@ pub struct Human<O, E> {
     intent: Intent,
     mode: Mode,
     whole_files: bool,
+    /// `--min-size`, in bytes and in blocks.
+    min_size: (u64, u64),
     plan_shown: bool,
     progress_active: bool,
     last_progress: Option<Progress>,
@@ -133,6 +135,7 @@ impl<O: Write, E: Write> Human<O, E> {
             intent: Intent::ReportOnly,
             mode: Mode::Root,
             whole_files: false,
+            min_size: (0, 0),
             plan_shown: false,
             progress_active: false,
             last_progress: None,
@@ -178,6 +181,9 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.intent = start.intent;
                 self.mode = start.mode;
                 self.whole_files = start.policies.whole_files;
+                let min_size = start.policies.min_size;
+                let block = start.filesystem.block_size.max(1);
+                self.min_size = (min_size, min_size / block);
                 self.status(start)?;
             }
             Event::Progress(progress) => {
@@ -852,17 +858,11 @@ impl<O: Write, E: Write> Human<O, E> {
             CacheSave::Saved {
                 entries,
                 expired,
-                invalid,
                 evicted,
-            } if expired + invalid + evicted != 0 => {
+            } if expired + evicted != 0 => {
                 let mut dropped = Vec::new();
                 if *expired != 0 {
-                    dropped.push(format!(
-                        "{expired} expired (last computed 30 or more days ago)"
-                    ));
-                }
-                if *invalid != 0 {
-                    dropped.push(format!("{invalid} invalid"));
+                    dropped.push(format!("{expired} not seen for 30 days"));
                 }
                 if *evicted != 0 {
                     dropped.push(format!("{evicted} oldest, to fit 1 GiB"));
@@ -878,6 +878,18 @@ impl<O: Write, E: Write> Human<O, E> {
                 writeln!(self.stdout, "cache not saved: {}", escape_text(message))?
             }
             _ => {}
+        }
+        if let SamplingSummary::Completed { modulus, .. } = finish.sampling
+            && modulus != 1
+        {
+            let (min_size, blocks) = self.min_size;
+            writeln!(
+                self.stdout,
+                "sampled 1 in {modulus} blocks, to fit memory: a {} match is found with {} \
+                 probability if its blocks differ from each other",
+                bytes(min_size),
+                hit_probability(modulus, blocks)
+            )?;
         }
         for (label, completeness) in [
             ("coverage", &finish.coverage),
@@ -962,51 +974,19 @@ impl<O: Write, E: Write> Human<O, E> {
                 "matching    ranges where two files share {} or more, at any block-aligned offset",
                 bytes(start.policies.min_size)
             )?;
-            // The policy's name versions the algorithm: for JSON, not here.
-            if let Sampling::Enabled {
-                modulus,
-                pin,
-                memory_budget,
-                ..
-            } = &start.sampling
+            if let Sampling::Enabled { memory_budget, .. } = &start.sampling
+                && self.options.verbose
             {
-                if *modulus != 1 {
-                    let blocks = start.policies.min_size / start.filesystem.block_size.max(1);
-                    writeln!(
-                        self.stdout,
-                        "sampling    1 in {modulus} blocks indexed, to fit memory: a {} match is \
-                         found with {} probability if its blocks differ from each other",
-                        bytes(start.policies.min_size),
-                        hit_probability(*modulus, blocks)
-                    )?;
-                } else if self.options.verbose {
-                    writeln!(self.stdout, "sampling    every block indexed")?;
-                }
-                if self.options.verbose {
-                    let budget = format!(
-                        "this run's {} memory budget ({})",
-                        bytes(memory_budget.bytes),
-                        match memory_budget.source {
-                            BudgetSource::Ram => "a quarter of physical memory",
-                            BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
-                            BudgetSource::Bound => "its fixed bound",
-                        }
-                    );
-                    let why = match pin {
-                        Pin::Cached => "kept from an earlier run (in the cache); delete the cache \
-                                        file to choose again"
-                            .to_owned(),
-                        Pin::New => {
-                            format!(
-                                "chosen to fit {budget}; to be kept in the cache for later runs"
-                            )
-                        }
-                        Pin::None => {
-                            format!("chosen to fit {budget}, for this run only (no cache)")
-                        }
-                    };
-                    writeln!(self.stdout, "            {why}")?;
-                }
+                writeln!(
+                    self.stdout,
+                    "            index memory: at most {} ({})",
+                    bytes(memory_budget.bytes),
+                    match memory_budget.source {
+                        BudgetSource::Ram => "a quarter of physical memory",
+                        BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
+                        BudgetSource::Bound => "its fixed bound",
+                    }
+                )?;
             }
         }
         match start.scope.kind {
@@ -1051,21 +1031,14 @@ impl<O: Write, E: Write> Human<O, E> {
                 "cache       {location} ({})",
                 count(*entries, "entry", "entries")
             )?,
-            Cache::Unavailable {
-                location,
-                reason: code,
-            } => {
+            Cache::Unavailable { reason: code } => {
                 // A bare "io error" says nothing; the warning below names the
                 // path and errno.
                 let why = match code {
                     ReasonCode::IoError => "see the warning below".to_owned(),
                     _ => reason(*code),
                 };
-                write!(self.stdout, "cache       unavailable ({why})")?;
-                if let Some(path) = location {
-                    write!(self.stdout, ": {path}")?;
-                }
-                writeln!(self.stdout)?;
+                writeln!(self.stdout, "cache       unavailable ({why})")?;
             }
         }
         for warning in &start.warnings {

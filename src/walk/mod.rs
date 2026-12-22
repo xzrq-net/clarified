@@ -55,7 +55,6 @@ pub use diag::{Code, Diagnostic, Severity};
 pub use inventory::{FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
 pub use scope::{Filesystem, Root, Scope, ScopeError};
 
-use crate::cache::CacheFile;
 use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_FIRST_FREE_OBJECTID};
 use crate::sys::{self, Errno, Stat};
 use inventory::{DirId, btrfs_fid};
@@ -187,7 +186,6 @@ pub struct Walk {
     overflow_uid: u32,
     swapfiles: HashSet<InodeKey>,
     /// The run's own cache and lock files on this filesystem.
-    own_files: HashSet<InodeKey>,
     /// Directory roots, which are walked once, as roots.
     root_dirs: HashSet<InodeKey>,
     /// Directories entered so far.
@@ -219,20 +217,7 @@ impl Walk {
     /// # Panics
     ///
     /// If the budget leaves no fd for the root directory.
-    pub fn new(scope: Scope, policy: Policy, fd_budget: usize) -> Walk {
-        Walk::reserving(scope, policy, fd_budget, &[])
-    }
-
-    /// [`Walk::new`], classifying `own_files` (the run's cache and lock
-    /// files, [`crate::cache::Cache::files`]) as neither source nor
-    /// destination ([`Reason::Cache`]). They are matched by superblock,
-    /// then `(subvol, ino)`, so bind mounts and hardlinks can't hide them.
-    pub fn reserving(
-        mut scope: Scope,
-        policy: Policy,
-        fd_budget: usize,
-        own_files: &[CacheFile],
-    ) -> Walk {
+    pub fn new(mut scope: Scope, policy: Policy, fd_budget: usize) -> Walk {
         let reserved = scope.held_fds() + TRANSIENT_FDS;
         assert!(
             fd_budget > reserved,
@@ -260,10 +245,6 @@ impl Walk {
             });
             DEFAULT_OVERFLOW_UID
         });
-        let own_files = (own_files.iter())
-            .filter(|f| f.superblock == scope.superblock)
-            .filter_map(|f| Some((f.subvol?, f.ino)))
-            .collect();
         let root_dirs = scope
             .roots()
             .iter()
@@ -277,7 +258,6 @@ impl Walk {
             euid: geteuid(),
             overflow_uid,
             swapfiles,
-            own_files,
             root_dirs,
             visited: HashSet::new(),
             readonly_subvols: HashMap::new(),
@@ -706,9 +686,6 @@ impl Walk {
         }
         if stat.uid == self.overflow_uid {
             reasons.insert(Reason::UnknownOwner);
-        }
-        if self.own_files.contains(&key) {
-            reasons.insert(Reason::Cache);
         }
         let attribute_reasons = [
             (StatxAttributes::IMMUTABLE, Reason::Immutable),

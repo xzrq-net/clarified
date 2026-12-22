@@ -133,14 +133,8 @@ pub struct Policies {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Cache {
     Disabled,
-    Ready {
-        location: EventPath,
-        entries: u64,
-    },
-    Unavailable {
-        location: Option<EventPath>,
-        reason: ReasonCode,
-    },
+    Ready { location: EventPath, entries: u64 },
+    Unavailable { reason: ReasonCode },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,8 +142,6 @@ pub enum Cache {
 pub enum Sampling {
     Disabled,
     Enabled {
-        /// One in this many block hashes is indexed.
-        modulus: u64,
         bucket_limit: u64,
         /// Occurrences of one hash indexed per file.
         per_file_limit: u64,
@@ -157,10 +149,6 @@ pub enum Sampling {
         index_entries: u64,
         /// That budget, and what bounds it.
         memory_budget: MemoryBudget,
-        /// Taken from the cache, where an earlier run pinned it: `pin` is
-        /// `cached`.
-        pinned: bool,
-        pin: Pin,
     },
 }
 
@@ -182,21 +170,6 @@ pub enum BudgetSource {
     Cgroup,
     /// The budget's fixed upper bound.
     Bound,
-}
-
-/// Where a run's sampling policy comes from, and whether it stays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Pin {
-    /// Pinned in the cache by an earlier run.
-    Cached,
-    /// Chosen now from this run's memory budget (first run, or re-pinned
-    /// coarser because the pinned policy no longer fits); pinned when the
-    /// cache is saved.
-    New,
-    /// Chosen for this run only: the cache is disabled or unavailable, so
-    /// later runs may choose differently.
-    None,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -461,6 +434,8 @@ pub enum SamplingSummary {
     /// matcher failed (an `error` diagnostic says so). No partial matches.
     Stopped,
     Completed {
+        /// One in this many block hashes was indexed.
+        modulus: u64,
         /// Files streamed through the matcher.
         files: u64,
         /// Files with exactly another's extents (a snapshot's unchanged
@@ -492,19 +467,18 @@ pub enum SamplingSummary {
 pub enum CacheSave {
     /// No cache was in use: disabled, or unavailable at the start.
     Unused,
-    /// Replaced atomically, holding `entries` records. Before writing,
-    /// `expired` records (last derived 30 or more days ago; use doesn't
-    /// renew them) were dropped, `invalid` ones (malformed) too, and
-    /// `evicted` ones, the oldest, to fit 1 GiB.
+    /// Not saved, as the run learned nothing worth it. It holds `entries`
+    /// records.
+    Unchanged { entries: u64 },
+    /// Replaced atomically, holding `entries` records, without the `expired`
+    /// ones (their files not seen for 30 days) and the `evicted` ones (the
+    /// oldest, to fit 1 GiB).
     Saved {
         entries: u64,
         expired: u64,
-        invalid: u64,
         evicted: u64,
     },
-    /// Not saved; the file on disk is as it was, or (if the failure came
-    /// after the replacement) holds this run's records without a durability
-    /// guarantee.
+    /// Saving failed; the file on disk is as it was.
     Failed { reason: ReasonCode, message: String },
 }
 
@@ -666,7 +640,7 @@ reason_codes! {
     Swapfile => "swapfile", Inline => "inline", Preallocated => "preallocated",
     AlreadyShared => "already_shared", Unsupported => "unsupported",
     Changed => "changed", CensusUnknown => "census_unknown", BucketCapped => "bucket_capped",
-    MemoryLimit => "memory_limit", CacheUntrusted => "cache_untrusted",
+    MemoryLimit => "memory_limit",
     CacheCorrupt => "cache_corrupt", CacheVersion => "cache_version",
     QgroupsEnabled => "qgroups_enabled",
     Different => "different", SendInProgress => "send_in_progress",
@@ -684,13 +658,13 @@ reason_codes! {
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
     NoSource => "no_source", Fragmentation => "fragmentation",
     NoDestination => "no_destination", Shared => "shared",
-    CacheFile => "cache_file", CacheLocked => "cache_locked",
-    CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
+    CacheLocked => "cache_locked",
+
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
     UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
     ClassSizeLimit => "class_size_limit",
     OtherOwnerDenied => "other_owner_denied",
-    SamplingRepinned => "sampling_repinned", CacheDerivedDropped => "cache_derived_dropped",
+
 }
 
 impl ReasonCode {

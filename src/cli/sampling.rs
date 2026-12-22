@@ -1,17 +1,9 @@
-//! The extent matcher's sampling policy for a run (docs/design.md
-//! "Sampling policy and memory"). The first run that samples a filesystem chooses the
-//! modulus M from a memory budget and the filesystem's used space, and the
-//! cache pins it: later runs keep it, so that the sample (and so the plan,
-//! P5) doesn't drift. A run whose budget can no longer hold the pinned M
-//! (a cgroup limit lowered, say) re-pins the coarser M its budget fits,
-//! with a notice; convergence then restarts once. A larger budget never
-//! refines a pinned M.
+//! The memory partial matching may use (docs/design.md "Sampling policy and
+//! memory").
 
-use std::os::fd::BorrowedFd;
 use std::path::Path;
 
 use clarified::events::{BudgetSource, MemoryBudget};
-use clarified::extent::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
 
 /// The memory budget is this fraction of the memory the process may use
 /// (physical memory, or its cgroup's limit if lower)...
@@ -19,61 +11,10 @@ const BUDGET_DIVISOR: u64 = 4;
 /// ...but at most this.
 const MAX_BUDGET: u64 = 16 << 30;
 
-/// The policy and index size of one run.
-#[derive(Clone, Copy, Debug)]
-pub struct Sampling {
-    pub policy: SamplingPolicy,
-    /// Index entries the budget holds.
-    pub max_entries: usize,
-    /// The policy came from the cache (else it was chosen now).
-    pub pinned: bool,
-    /// The cache pinned this finer modulus, which the budget no longer
-    /// holds: `policy` replaces it.
-    pub repinned_from: Option<u64>,
-    pub budget: MemoryBudget,
-}
-
-/// The policy `pinned` in the cache, else one chosen for the filesystem of
-/// `fs_fd` (sector size `sector`) from the memory budget; a pinned one is
-/// replaced by a coarser one if the budget no longer holds it. `Err` (a
-/// message) if the budget can't hold an index at all.
-pub fn choose(
-    pinned: Option<SamplingPolicy>,
-    fs_fd: BorrowedFd<'_>,
-    sector: u32,
-) -> Result<Sampling, String> {
-    let budget = budget();
-    let bytes = usize::try_from(budget.bytes).unwrap_or(usize::MAX);
-    // Size the sample for every block in use on the filesystem, not just
-    // this run's scope: the policy is pinned for the filesystem, and a
-    // later run may cover all of it.
-    let used = sys_used_bytes(fs_fd).unwrap_or(0);
-    let blocks = (used / u64::from(sector)).max(1);
-    let fits = IndexBudget::new(blocks, bytes).map_err(|e| e.to_string())?;
-    let chosen = |repinned_from| Sampling {
-        policy: fits.policy,
-        max_entries: fits.max_entries,
-        pinned: false,
-        repinned_from,
-        budget,
-    };
-    Ok(match pinned {
-        None => chosen(None),
-        Some(policy) if policy.modulus() < fits.policy.modulus() => chosen(Some(policy.modulus())),
-        Some(policy) => Sampling {
-            policy,
-            max_entries: bytes / BYTES_PER_ENTRY,
-            pinned: true,
-            repinned_from: None,
-            budget,
-        },
-    })
-}
-
 /// Bytes the index may use: a quarter of the memory the process may use, up
 /// to [`MAX_BUDGET`]. There is no minimum: a small limit is real, and one too
-/// small for any index is an error from [`choose`].
-fn budget() -> MemoryBudget {
+/// small for any index turns partial matching off.
+pub fn budget() -> MemoryBudget {
     #[cfg(feature = "vm-tests")]
     if let Some(bytes) = std::env::var_os("CLARIFIED_TEST_INDEX_BYTES") {
         let bytes = bytes
@@ -153,13 +94,6 @@ fn lowest_limit(mount: &Path, path: &str) -> Option<u64> {
 
 /// `CGROUP2_SUPER_MAGIC` (include/uapi/linux/magic.h).
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
-
-/// Bytes in use on the filesystem (data and metadata, all copies).
-fn sys_used_bytes(fd: BorrowedFd<'_>) -> Option<u64> {
-    let stat = rustix::fs::fstatfs(fd).ok()?;
-    let used = (stat.f_blocks as u64).saturating_sub(stat.f_bfree as u64);
-    used.checked_mul(stat.f_bsize as u64)
-}
 
 #[cfg(test)]
 mod tests {

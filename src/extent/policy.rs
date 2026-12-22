@@ -11,7 +11,7 @@ pub const BYTES_PER_ENTRY: usize = 80;
 /// still there, or while classes are closed.
 pub(super) const ENTRIES_PER_RANGE: usize = 2;
 
-/// Which block hashes are sampled. Kept unchanged between runs (P5).
+/// Which block hashes are sampled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplingPolicy {
     modulus: u64,
@@ -25,6 +25,16 @@ impl SamplingPolicy {
             return Err(InvalidInput("sampling modulus must be a power of two"));
         }
         Ok(Self { modulus })
+    }
+
+    /// The finest policy at which a sample of `blocks` blocks fills at most
+    /// half of `max_entries`: the ranges found share the memory.
+    pub fn fitting(blocks: u64, max_entries: usize) -> Self {
+        let half = (max_entries as u64 / 2).max(1);
+        let modulus = blocks.div_ceil(half).max(1);
+        Self {
+            modulus: modulus.checked_next_power_of_two().unwrap_or(1 << 63),
+        }
     }
 
     pub fn modulus(self) -> u64 {
@@ -55,38 +65,5 @@ impl SamplingPolicy {
         }
         let log_miss = (-1.0 / self.modulus as f64).ln_1p();
         (-(log_miss * distinct_hashes as f64).exp_m1()).clamp(0.0, 1.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexBudget {
-    pub policy: SamplingPolicy,
-    pub max_entries: usize,
-}
-
-impl IndexBudget {
-    /// The smallest power-of-two M with which a sample of `blocks` blocks is
-    /// expected to fill at most half the budget. The caller knows the blocks
-    /// used on disk, and more may be indexed: compressed files are matched by
-    /// their logical blocks, and copies that differ a little (snapshots of a
-    /// file being changed) each in full.
-    ///
-    /// Use only when creating a policy. On later runs keep the cached policy
-    /// and set `Options::max_entries` from the available budget instead.
-    pub fn new(blocks: u64, bytes: usize) -> Result<Self, InvalidInput> {
-        let max_entries = bytes / BYTES_PER_ENTRY;
-        if max_entries < 2 {
-            return Err(InvalidInput("budget cannot hold one indexed occurrence"));
-        }
-        let needed = (2 * u128::from(blocks))
-            .div_ceil(max_entries as u128)
-            .max(1);
-        let modulus = needed.next_power_of_two();
-        let modulus = u64::try_from(modulus)
-            .map_err(|_| InvalidInput("budget requires an unrepresentable sampling modulus"))?;
-        Ok(Self {
-            policy: SamplingPolicy::new(modulus)?,
-            max_entries,
-        })
     }
 }

@@ -614,74 +614,43 @@ fn identical_layouts_are_matched_once_and_redirected_together() {
     assert!(json(&fs, &["--apply"], 0).candidates().is_empty());
 }
 
-/// The cache file of `fs`.
-fn cache_path(fs: &Btrfs) -> std::path::PathBuf {
-    let uuid = clarified::sys::fs_info(fs.root_fd()).unwrap().uuid();
-    format!("/var/cache/clarified/{uuid}.cache").into()
-}
-
-/// The first run that samples chooses M for its memory and pins it; later
-/// runs keep it, unless their budget no longer holds it: then a coarser M
-/// is pinned instead, with a notice (never a finer one). Without the cache, M
-/// is chosen anew each run, and isn't pinned.
+/// The sample is as fine as the run's memory allows for the data to match:
+/// copies of it in snapshots, holes and preallocated space don't count.
 #[test]
-fn the_sampling_policy_is_pinned_in_the_cache() {
+fn sampling_fits_the_data_to_the_memory() {
     let fs = Btrfs::new();
+    fs.subvolume("vol");
     let vm1 = random_bytes(930, 4 * MIB);
-    fs.write("vm1.img", &vm1);
-    write_pieces(&fs, "vm2.img", &[&random_bytes(931, MIB), &vm1]);
-    let pair = random_bytes(932, 64 << 10);
-    fs.write("c1", &pair);
-    fs.write("c2", &pair);
+    fs.write("vol/vm1.img", &vm1);
+    write_pieces(&fs, "vol/vm2.img", &[&random_bytes(931, MIB), &vm1]);
+    let modulus = |entries: u64| {
+        let bytes = entries * clarified::extent::BYTES_PER_ENTRY as u64;
+        let stream = json_budget(&fs, &[], bytes);
+        assert_eq!(stream.started()["sampling"]["index_entries"], entries);
+        u64_of(&stream.finished()["sampling"]["modulus"])
+    };
+    // 9 MiB: 2304 blocks, in half the entries.
+    let expected = [(4608, 1), (4607, 2), (64, 128)];
+    for (entries, m) in expected {
+        assert_eq!(modulus(entries), m, "{entries} entries");
+    }
+    for n in 0..3 {
+        fs.snapshot("vol", &format!("snap{n}"), true);
+    }
+    let sparse = File::create(fs.path("sparse")).unwrap();
+    sparse.set_len(1 << 40).unwrap();
+    let reserved = File::create(fs.path("reserved")).unwrap();
+    rustix::fs::fallocate(
+        &reserved,
+        rustix::fs::FallocateFlags::empty(),
+        0,
+        64 * MIB as u64,
+    )
+    .unwrap();
     fs.sync();
-    let run = |args: &[&str], budget: u64| {
-        let mut all: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-        all.extend([OsStr::new("--json"), fs.root().as_os_str()]);
-        let mut command = crate::cli::command(&all);
-        command.env("CLARIFIED_TEST_INDEX_BYTES", budget.to_string());
-        let out = output(command);
-        assert!(matches!(out.code(), 0 | 3), "{}", out.stderr);
-        Stream::parse(&out)
-    };
-    let sampling = |stream: &Stream| -> (u64, bool) {
-        let s = &stream.started()["sampling"];
-        assert_eq!(s["status"], "enabled", "{s}");
-        let pinned = s["pinned"].as_bool().unwrap();
-        let cache = stream.started()["cache"]["status"] == "ready";
-        let pin = match (pinned, cache) {
-            (true, _) => "cached",
-            (false, true) => "new",
-            (false, false) => "none",
-        };
-        assert_eq!(s["pin"], pin, "{s}");
-        (u64_of(&s["modulus"]), pinned)
-    };
-    let (tiny, ample) = (64 * clarified::extent::BYTES_PER_ENTRY as u64, 1 << 30);
-
-    let first = run(&[], tiny);
-    let (m, pinned) = sampling(&first);
-    assert!(m > 1 && !pinned, "{m} {pinned}");
-    assert_eq!(first.started()["sampling"]["index_entries"], 64);
-    let second = run(&[], ample);
-    assert_eq!(sampling(&second), (m, true));
-    let unpinned = run(&["--no-cache"], ample);
-    assert_eq!(sampling(&unpinned), (1, false));
-    // c1 and c2's fingerprints.
-    assert!(u64_of(&second.finished()["cache"]["entries"]) >= 2);
-
-    fs::remove_file(cache_path(&fs)).unwrap();
-    run(&[], ample);
-    // A pinned M the budget no longer holds is re-pinned coarser, with a
-    // notice: never left to fill the index run after run.
-    let shrunk = run(&[], tiny);
-    assert_eq!(sampling(&shrunk), (m, false));
-    let warnings = shrunk.started()["warnings"].as_array().unwrap();
-    assert!(
-        warnings.iter().any(|w| w["reason"] == "sampling_repinned"
-            && !w["message"].as_str().unwrap().contains("  ")),
-        "{warnings:?}"
-    );
-    assert_eq!(sampling(&run(&[], ample)), (m, true), "never refined");
+    for (entries, m) in expected {
+        assert_eq!(modulus(entries), m, "{entries} entries, with snapshots");
+    }
 }
 
 /// Both copies of the range are also referenced by a read-only snapshot, so
@@ -936,8 +905,8 @@ fn bytes_read(stream: &Stream) -> u64 {
     u64_of(&progress.last().unwrap()["bytes_read"])
 }
 
-/// Production-like sampling: a small memory budget pins M > 1 (here as a
-/// big filesystem on a modest machine would), and with that M a shifted
+/// Production-like sampling: with a small memory budget M > 1 (as for a
+/// big filesystem on a modest machine), a shifted
 /// 16 MiB range is still found (4096 distinct blocks: certain for any
 /// M ≤ 512), retired, and a second run plans nothing.
 #[test]
@@ -949,14 +918,10 @@ fn sampled_matching_finds_long_ranges_and_converges() {
     pieces.extend(vm1[2 * MIB..18 * MIB].chunks(4 * MIB));
     write_pieces(&fs, "vm2.img", &pieces);
     fs.sync();
-    let tiny = 64 * clarified::extent::BYTES_PER_ENTRY as u64;
-    let first = json_budget(&fs, &[], tiny);
-    let m = u64_of(&first.started()["sampling"]["modulus"]);
-    assert!(m >= 8, "M = {m}");
-    let ample = 1 << 30;
-    let applied = json_budget(&fs, &["--apply"], ample);
-    assert_eq!(applied.started()["sampling"]["pin"], "cached");
-    assert_eq!(u64_of(&applied.started()["sampling"]["modulus"]), m);
+    let budget = 512 * clarified::extent::BYTES_PER_ENTRY as u64;
+    let applied = json_budget(&fs, &["--apply"], budget);
+    let m = u64_of(&applied.finished()["sampling"]["modulus"]);
+    assert_eq!(m, 64);
     assert_eq!(applied.finished()["coverage"]["status"], "complete");
     // vm2's four 4 MiB pieces of vm1 (its first MiB is vm1's too).
     assert!(
@@ -964,7 +929,7 @@ fn sampled_matching_finds_long_ranges_and_converges() {
         "{}",
         retired(&applied)
     );
-    let again = json_budget(&fs, &["--apply"], ample);
+    let again = json_budget(&fs, &["--apply"], budget);
     assert!(again.candidates().is_empty(), "{:?}", actions(&again));
 }
 
@@ -994,22 +959,6 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
         "{}",
         human.text()
     );
-}
-
-/// Without the cache, the sampling choice holds for one run, and says so.
-#[test]
-fn without_a_cache_nothing_is_pinned() {
-    let fs = Btrfs::new();
-    fs.write("a", &random_bytes(1030, MIB));
-    fs.sync();
-    assert_eq!(
-        json(&fs, &["--no-cache"], 0).started()["sampling"]["pin"],
-        "none"
-    );
-    let human = run_on(&fs, &["--no-cache", "-v"]);
-    let text = human.text();
-    assert!(text.contains("for this run only (no cache)"), "{text}");
-    assert!(!text.contains("kept in the cache"), "{text}");
 }
 
 /// What partial matching read to hash blocks (streams and lookups).
@@ -1057,27 +1006,9 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     assert!(!changed.candidates().is_empty());
 
     // Another sampling policy: the block hashes still hold.
-    let path = cache_path(&fs);
-    let mut bytes = fs::read(&path).unwrap();
-    let mut at = 56;
-    for _ in 0..2 {
-        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
-        at += 24 + len as usize;
-    }
-    let modulus = at + 24;
-    assert_eq!(&bytes[modulus..modulus + 8], &1u64.to_le_bytes());
-    bytes[modulus..modulus + 8].copy_from_slice(&2u64.to_le_bytes());
-    let end = bytes.len() - 32;
-    let trailer = blake3::hash(&bytes[..end]);
-    bytes[end..].copy_from_slice(trailer.as_bytes());
-    OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .write_all_at(&bytes, 0)
-        .unwrap();
-    let resampled = json(&fs, &[], 0);
-    assert_eq!(resampled.started()["sampling"]["modulus"], 2);
+    let budget = 512 * clarified::extent::BYTES_PER_ENTRY as u64;
+    let resampled = json_budget(&fs, &[], budget);
+    assert!(u64_of(&resampled.finished()["sampling"]["modulus"]) > 1);
     assert_eq!(matching_read(&resampled), 0);
 }
 

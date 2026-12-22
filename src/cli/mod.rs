@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use clarified::apply;
 use clarified::events::{
     self, Capabilities, Completion, Event, EventPath, Filesystem, Human, HumanOptions, Intent,
-    Jsonl, Mode, Notice, Phase, Pin, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
+    Jsonl, Mode, Notice, Phase, Policies, ReasonCode, RunStarted, Sampling, ScopeKind,
 };
 use clarified::extent;
 use clarified::lock::{LockError, RunLock};
@@ -153,13 +153,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     } else {
         None
     };
-    // Also before scanning: its own files must be left out of the walk.
     let mut cache = cache::open(args.no_cache, &fs);
     warnings.extend(cache.warning.take());
 
-    // Partial matching (root only): its minimum size, and the sampling
-    // policy pinned in the cache or chosen now (and pinned if the cache is
-    // in use).
     let sector = u64::from(fs.sectorsize);
     let min_size = args.min_size.unwrap_or(args::DEFAULT_MIN_SIZE);
     if !min_size.is_multiple_of(sector) {
@@ -173,45 +169,20 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // files are matched, which the warning says up front and a diagnostic
     // reports as lost coverage.
     let mut partial_unavailable = None;
-    let sampling = if root && !args.whole_files {
-        match sampling::choose(cache.state.pinned_sampling(), scope.fs_fd(), fs.sectorsize) {
-            Ok(chosen) => {
-                if let Some(from) = chosen.repinned_from {
-                    cache.state.repin_sampling(chosen.policy);
-                    let pinned = if matches!(cache.status, events::Cache::Ready { .. }) {
-                        "to be kept in the cache for later runs"
-                    } else {
-                        "for this run"
-                    };
-                    warnings.push(Notice {
-                        reason: ReasonCode::SamplingRepinned,
-                        message: format!(
-                            "partial matching: the sampling rate kept in the cache (1 in {from}) needs \
-                             more index memory than {}; using 1 in {} instead, {pinned}. The \
-                             next run may still find new matches under the new rate; after \
-                             that, results settle",
-                            budget_text(chosen.budget),
-                            chosen.policy.modulus()
-                        ),
-                    });
-                } else if !chosen.pinned {
-                    cache.state.pin_sampling(chosen.policy);
-                }
-                Some(chosen)
-            }
-            Err(problem) => {
-                warnings.push(Notice {
-                    reason: ReasonCode::MemoryLimit,
-                    message: format!(
-                        "partial matching disabled: {problem}; only whole files are matched"
-                    ),
-                });
-                partial_unavailable = Some(problem);
-                None
-            }
+    let budget = sampling::budget();
+    let index_entries = budget.bytes / extent::BYTES_PER_ENTRY as u64;
+    let partial = root && !args.whole_files && {
+        if index_entries < 2 {
+            let problem = format!("{} can't hold an index", budget_text(budget));
+            warnings.push(Notice {
+                reason: ReasonCode::MemoryLimit,
+                message: format!(
+                    "partial matching disabled: {problem}; only whole files are matched"
+                ),
+            });
+            partial_unavailable = Some(problem);
         }
-    } else {
-        None
+        partial_unavailable.is_none()
     };
 
     // The walk needs a directory fd beyond what the scope holds (one per
@@ -261,28 +232,22 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         },
         policies: Policies {
             // Whole files have no minimum size.
-            whole_files: sampling.is_none(),
-            min_size: if sampling.is_some() { min_size } else { 0 },
+            whole_files: !partial,
+            min_size: if partial { min_size } else { 0 },
             modify_readonly: args.modify_readonly,
             cross_owner: args.cross_owner,
             include_nocow: args.include_nocow,
         },
         cache: cache.status.clone(),
-        sampling: match sampling {
-            None => Sampling::Disabled,
-            Some(chosen) => Sampling::Enabled {
-                modulus: chosen.policy.modulus(),
+        sampling: if partial {
+            Sampling::Enabled {
                 bucket_limit: extent::BUCKET_CAP as u64,
                 per_file_limit: extent::PER_FILE_CAP as u64,
-                index_entries: chosen.max_entries as u64,
-                memory_budget: chosen.budget,
-                pinned: chosen.pinned,
-                pin: match (chosen.pinned, &cache.status) {
-                    (true, _) => Pin::Cached,
-                    (false, events::Cache::Ready { .. }) => Pin::New,
-                    (false, _) => Pin::None,
-                },
-            },
+                index_entries,
+                memory_budget: budget,
+            }
+        } else {
+            Sampling::Disabled
         },
         warnings,
     };
@@ -293,17 +258,12 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         checker: events::Checker::default(),
     };
     stream.emit(Event::RunStarted(started))?;
-    if let Some(dropped) = cache.dropped.take() {
-        stream.emit(Event::Diagnostic(dropped))?;
-    }
-
     let options = scan::Options {
         policy,
         cross_owner: args.cross_owner,
-        extent: sampling.map(|chosen| scan::ExtentOptions {
+        extent: partial.then_some(scan::ExtentOptions {
             min_size,
-            policy: chosen.policy,
-            max_entries: chosen.max_entries,
+            max_entries: usize::try_from(index_entries).unwrap_or(usize::MAX),
         }),
         ..scan::Options::default()
     };
@@ -322,7 +282,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         last_progress: None,
         error: None,
     };
-    let hints = cache.state.hints();
+    let hints = cache.hints();
     let scanned = scan::scan_with(scope, fd_budget, options, &hints, &mut observer);
     drop(hints);
     let ScanObserver {
@@ -331,7 +291,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     if let Some(fatal) = error {
         // What the scan established is kept, though it can't be reported.
         if let Ok(scan) = &scanned {
-            let _ = cache.state.save(scan, &[]);
+            let _ = cache.save(scan, &[]);
         }
         return Err(fatal);
     }
@@ -438,7 +398,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         Ok((coverage, completion))
     })(&mut rejections);
     // Saved after interruption too: what was established stays established.
-    let cache_save = cache.state.save(&scan, &rejections);
+    let cache_save = cache.save(&scan, &rejections);
     let (coverage, completion) = reported?;
     // A signal that came too late to stop a group (during verification,
     // while reporting, or while saving the cache) still interrupted the
@@ -452,7 +412,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         completion,
         signals::received(),
         cache_save,
-        report::sampling(&scan, sampling.is_some()),
+        report::sampling(&scan, partial),
     );
     let code = finished.exit_code();
     stream.emit(Event::RunFinished(finished))?;
@@ -681,42 +641,18 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
     }
 }
 
-/// `path` with its `..` components resolved lexically: trust checks name
-/// an ancestor as `DIR/..`, and the directories they check are free of
-/// symlinks, so this is the directory itself.
-pub fn resolved(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            component => out.push(component),
-        }
-    }
-    out
-}
-
-/// A trust-check path for a message: resolved, reversibly escaped.
-pub fn shown_dir(path: &Path) -> String {
-    events::escape(resolved(path).as_os_str().as_encoded_bytes())
-}
-
 fn lock_error(error: LockError) -> Fatal {
-    let message = match &error {
+    let shown = |path: &Path| events::escape(path.as_os_str().as_encoded_bytes());
+    Fatal::new(match &error {
         LockError::Held { path } => format!(
             "another clarified run is applying on this filesystem (lock {} is held)",
-            shown_dir(path)
+            shown(path)
         ),
         LockError::Io { path, errno } => {
-            format!("run lock {}: {}", shown_dir(path), strerror(*errno))
+            format!("run lock {}: {}", shown(path), strerror(*errno))
         }
-        LockError::Untrusted { path, problem } => {
-            format!("run lock {}: untrusted: {problem}", shown_dir(path))
-        }
-        LockError::NoRuntimeDir => format!("run lock: {error}"),
-    };
-    Fatal::new(message)
+        LockError::NoHome => format!("run lock: {error}"),
+    })
 }
 
 /// The renderer, and the totals `run_finished` needs.

@@ -90,24 +90,15 @@ impl Checker {
                 "block size must be a power of two",
             )?;
             if let Sampling::Enabled {
-                modulus,
                 bucket_limit,
                 per_file_limit,
                 index_entries,
-                pinned,
-                pin,
                 ..
             } = start.sampling
             {
                 require(
-                    modulus != 0 && bucket_limit != 0 && per_file_limit != 0 && index_entries != 0,
+                    bucket_limit != 0 && per_file_limit != 0 && index_entries != 0,
                     "sampling parameters must be positive",
-                )?;
-                require(pinned == (pin == Pin::Cached), "pinned disagrees with pin")?;
-                let cache_ready = matches!(start.cache, Cache::Ready { .. });
-                require(
-                    (pin == Pin::None) != cache_ready,
-                    "a sampling policy is pinned exactly when the cache is in use",
                 )?;
             }
             let sampling = matches!(start.sampling, Sampling::Enabled { .. });

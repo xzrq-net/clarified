@@ -1077,7 +1077,6 @@ fn with_extents(hook: Option<fn(Stage, &Inventory, walk::FileId)>) -> Options {
     Options {
         extent: Some(scan::ExtentOptions {
             min_size: 128 << 10,
-            policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
             max_entries: 1 << 20,
         }),
         hook,

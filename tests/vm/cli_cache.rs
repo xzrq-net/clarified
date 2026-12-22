@@ -7,15 +7,13 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clarified::cache::{LoadStatus, MAX_AGE};
-use clarified::scan::Digest;
 use clarified::sys;
 use serde_json::Value;
 
-use crate::cli::{Stream, bytes_of, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, USER, random_bytes, run};
+use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
+use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, USER, random_bytes};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
@@ -300,133 +298,166 @@ fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
     fs.chattr("a", "-i");
 }
 
-/// A wrong hint that keeps equal files apart draws no kernel verdict to
-/// contradict it, so it must not last: using a hint never renews it, and 30
-/// days after a run last derived it, it is gone. (Whole files only: partial
-/// matching streams the files' block hashes anyway, so it finds them equal
-/// whatever their whole-file hints say.)
+/// Moves everything in the cache of `fs` into the past.
+fn age(fs: &Btrfs, seconds: u64) {
+    let mut cache = cache(fs);
+    for f in &mut cache.data.fingerprints {
+        f.last_seen -= seconds;
+    }
+    let _ = cache.save().unwrap();
+}
+
+/// A run that learns nothing leaves the cache file alone, until its entries
+/// are past half their life; then it renews them.
 #[test]
-fn a_hint_keeping_equal_files_apart_expires_unrenewed() {
+fn the_cache_is_saved_only_with_something_new() {
     let fs = Btrfs::new();
     let data = random_bytes(207, 256 * BLOCK_USIZE);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
-    assert_eq!(json(&fs, &["--whole-files"], 0).candidates().len(), 1);
+    let first = json(&fs, &[], 0);
+    assert_eq!(first.finished()["cache"]["status"], "saved");
+    let path = PathBuf::from(
+        first.started()["cache"]["location"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let inode = || fs::metadata(&path).unwrap().ino();
+    let before = inode();
+    let second = json(&fs, &[], 0);
+    assert_eq!(
+        second.finished()["cache"],
+        serde_json::json!({"status": "unchanged", "entries": 2})
+    );
+    assert_eq!(inode(), before);
 
-    let mut wrong = cache(&fs);
-    let ib = entry(&wrong, &fs, "b").unwrap();
-    wrong.data.fingerprints[ib].value.fingerprint.digest = Digest([0x55; 32]);
-    let derived_at = wrong.data.fingerprints[ib].last_seen;
-    let _ = wrong.save().unwrap();
-    drop(wrong);
-    for _ in 0..2 {
-        let kept_apart = json(&fs, &["--apply", "--whole-files"], 0);
-        assert!(kept_apart.candidates().is_empty());
-        assert_eq!(reads(&kept_apart).0, 0);
-        let used = cache(&fs);
-        let b = used.data.fingerprints[entry(&used, &fs, "b").unwrap()];
-        assert_eq!(b.value.fingerprint.digest, Digest([0x55; 32]));
-        assert_eq!(b.last_seen, derived_at, "using a hint renews it");
-    }
+    age(&fs, MAX_AGE / 2 + 1);
+    let renewing = json(&fs, &[], 0);
+    assert_eq!(reads(&renewing).1, 2, "still used");
+    assert_eq!(renewing.finished()["cache"]["status"], "saved");
+    assert_eq!(json(&fs, &[], 0).finished()["cache"]["status"], "unchanged");
 
-    // 30 days on (the records made older instead).
-    let mut aged = cache(&fs);
-    for f in &mut aged.data.fingerprints {
+    // Not seen for 30 days.
+    let mut old = cache(&fs);
+    for f in &mut old.data.fingerprints {
         f.last_seen -= MAX_AGE;
     }
-    let report = aged.save().unwrap();
-    assert_eq!(report.expired, 2);
-    drop(aged);
-    let rederived = json(&fs, &["--apply", "--whole-files"], 0);
-    assert_eq!(rederived.operations()[0]["actions"][0]["outcome"], "ok");
-    assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
+    assert_eq!(old.save().unwrap().expired, 2);
 }
 
-/// Removes a bind mount and its directories when dropped.
-struct Bind {
-    base: PathBuf,
-    target: PathBuf,
-}
-
-impl Bind {
-    /// `source` bind-mounted at a fresh trusted directory under /run.
-    fn new(source: &Path) -> Bind {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = PathBuf::from(format!("/run/clarified-bind-{}-{n}", std::process::id()));
-        let target = base.join("home");
-        fs::create_dir_all(&target).unwrap();
-        for dir in [&base, &target] {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let (source, at) = (source.to_str().unwrap(), target.to_str().unwrap());
-        run("mount", &["--bind", source, at]);
-        Bind { base, target }
-    }
-}
-
-impl Drop for Bind {
-    fn drop(&mut self) {
-        run("umount", &[self.target.to_str().unwrap()]);
-        fs::remove_dir_all(&self.base).unwrap();
-    }
-}
-
-/// A user's cache can live on the filesystem being deduplicated, reached by
-/// another mount: the walk still recognizes its files (by superblock and
-/// inode, not path) and leaves them alone, even next to an equal copy.
+/// A cache file that can't be used is reported and started over, whatever is
+/// in it, and what a killed run left next to it doesn't matter.
 #[test]
-fn the_cache_and_its_lock_take_no_part_even_through_a_bind_mount() {
+fn an_unusable_cache_is_started_over() {
+    let fs = Btrfs::new();
+    fs.write("a", &random_bytes(208, 64 * BLOCK_USIZE));
+    fs.write("b", &random_bytes(209, 64 * BLOCK_USIZE));
+    fs.sync();
+    let path = cache_after_a_run(&fs);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    let good = fs::read(&path).unwrap();
+    let mut older = good.clone();
+    older[16] = 3;
+    for (bytes, reason) in [
+        (&b""[..], "cache_corrupt"),
+        (b"something else entirely", "cache_corrupt"),
+        (&good[..good.len() - 1], "cache_corrupt"),
+        (&older, "cache_version"),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        fs::write(path.with_extension("cache.tmp"), &good[..100]).unwrap();
+        let stream = json(&fs, &[], 0);
+        let started = stream.started();
+        assert_eq!(started["cache"]["status"], "ready", "{started}");
+        assert_eq!(started["cache"]["entries"], 0);
+        assert_eq!(started["warnings"][0]["reason"], reason, "{started}");
+        assert_eq!(json(&fs, &[], 0).started()["cache"]["entries"], 2);
+        assert!(!path.with_extension("cache.tmp").exists());
+    }
+}
+
+/// The cache file of `fs`, after a run that made it.
+fn cache_after_a_run(fs: &Btrfs) -> PathBuf {
+    let stream = json(fs, &[], 0);
+    let path = &stream.started()["cache"]["location"]["path"];
+    PathBuf::from(path.as_str().unwrap())
+}
+
+/// While one run holds the cache, another goes without.
+#[test]
+fn a_cache_in_use_is_done_without() {
+    let fs = Btrfs::new();
+    fs.write("a", &random_bytes(210, 64 * BLOCK_USIZE));
+    fs.write("b", &random_bytes(212, 64 * BLOCK_USIZE));
+    fs.sync();
+    cache_after_a_run(&fs);
+    let held = cache(&fs);
+    let stream = json(&fs, &[], 0);
+    let status = &stream.started()["cache"];
+    assert_eq!(
+        *status,
+        serde_json::json!({"status": "unavailable", "reason": "cache_locked"})
+    );
+    assert_eq!(stream.finished()["cache"]["status"], "unused");
+    drop(held);
+    assert_eq!(json(&fs, &[], 0).started()["cache"]["status"], "ready");
+}
+
+/// Without root, everything is under XDG_CACHE_HOME or HOME, wherever that is
+/// and whoever else may write there: here a directory in /tmp, through a
+/// symlink, on the filesystem being deduplicated. A cron job has no more than
+/// HOME, and can apply.
+#[test]
+fn a_home_directory_is_all_a_user_needs() {
     let fs = Btrfs::new();
     fs.mkdir("u");
     fs.chown("u", USER, USER);
-    fs::set_permissions(fs.path("u"), fs::Permissions::from_mode(0o700)).unwrap();
-    let bind = Bind::new(&fs.path("u"));
-    let cache_home = bind.target.join("cache");
-    let user = |args: &[&OsStr]| {
-        let mut command = user_command(args);
-        command.env("XDG_CACHE_HOME", &cache_home);
-        let out = output(command);
-        assert_eq!(out.code(), 0, "{}", out.stderr);
-        Stream::parse(&out)
-    };
+    let data = random_bytes(211, 256 * BLOCK_USIZE);
+    for name in ["u/a", "u/b"] {
+        fs.write(name, &data);
+        fs.chown(name, USER, USER);
+    }
+    fs.sync();
+    std::os::unix::fs::symlink("u", fs.path("home")).unwrap();
     let scope = fs.path("u");
-    let args = [
-        OsStr::new("--json"),
-        OsStr::new("-v"),
-        OsStr::new("--apply"),
-        scope.as_os_str(),
-    ];
+    let run = |env: &[(&str, &Path)]| {
+        let mut command = user_command(&[
+            OsStr::new("--apply"),
+            OsStr::new("--json"),
+            scope.as_os_str(),
+        ]);
+        command.env_remove("XDG_CACHE_HOME");
+        command.envs(env.iter().copied());
+        output(command)
+    };
 
-    let first = user(&args);
+    let neither = run(&[]);
+    assert_eq!(neither.code(), 1);
+    assert!(
+        neither.stderr.contains("HOME is not set"),
+        "{}",
+        neither.stderr
+    );
+    let home = fs.path("home");
+    let first = run(&[("HOME", &home)]);
+    assert_eq!(first.code(), 0, "{}", first.stderr);
+    let first = Stream::parse(&first);
+    assert_eq!(first.operations()[0]["actions"][0]["outcome"], "ok");
     let location = first.started()["cache"]["location"]["path"]
         .as_str()
         .unwrap();
-    let name = Path::new(location).file_name().unwrap().to_owned();
-    let cache_file = fs.path("u/cache/clarified").join(&name);
-    let lock = fs
-        .path("u/cache/clarified")
-        .join(format!("{}.lock", name.to_str().unwrap()));
-    // An equal copy of the cache file, which the next run reads as it is.
-    fs.write("u/twin", &fs::read(&cache_file).unwrap());
-    fs.chown("u/twin", USER, USER);
-
-    let second = user(&args);
-    assert!(second.candidates().is_empty(), "{:?}", second.pairs());
-    let own: Vec<Vec<u8>> = (second.diagnostics().iter())
-        .filter(|d| d["reason"] == "cache_file")
-        .map(|d| crate::cli::path_bytes(&d["file"]))
-        .collect();
-    assert_eq!(own.len(), 2, "{own:?}");
-    for path in [&cache_file, &lock] {
-        assert!(
-            own.contains(&bytes_of(path)),
-            "{} not in {own:?}",
-            path.display()
-        );
-    }
-    drop(bind);
+    assert!(
+        Path::new(location).starts_with(home.join(".cache/clarified")),
+        "{location}"
+    );
+    assert!(fs.path("u/.cache/clarified").is_dir());
+    let elsewhere = fs.path("u/elsewhere");
+    let second = run(&[("HOME", &home), ("XDG_CACHE_HOME", &elsewhere)]);
+    assert_eq!(second.code(), 0, "{}", second.stderr);
+    assert!(elsewhere.join("clarified").is_dir());
 }
 
 /// Unprivileged, equal files that a snapshot also holds show FIEMAP

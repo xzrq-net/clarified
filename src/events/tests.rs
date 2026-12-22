@@ -157,7 +157,6 @@ fn finished() -> RunFinished {
         cache: CacheSave::Saved {
             entries: 14,
             expired: 0,
-            invalid: 0,
             evicted: 0,
         },
         sampling: SamplingSummary::Disabled,
@@ -474,7 +473,6 @@ fn multiple_ranges_share_one_retirement_estimate() {
 fn partial(start: &mut RunStarted) {
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        modulus: 1,
         bucket_limit: 4096,
         per_file_limit: 8,
         index_entries: 1 << 20,
@@ -482,8 +480,6 @@ fn partial(start: &mut RunStarted) {
             bytes: 512 << 20,
             source: BudgetSource::Ram,
         },
-        pinned: false,
-        pin: Pin::New,
     };
 }
 
@@ -540,6 +536,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     };
     finish.reason_counts.clear();
     finish.sampling = SamplingSummary::Completed {
+        modulus: 1,
         files: 4,
         mirrors: 0,
         indexed: 1000,
@@ -1006,12 +1003,10 @@ fn all_external_human_strings_are_escaped() {
     start.scope.paths = vec![path(hostile.as_bytes())];
     start.scope.exclusions = vec![path(b"\xff\x1b")];
     start.cache = Cache::Unavailable {
-        location: Some(path(hostile.as_bytes())),
-        reason: ReasonCode::CacheUntrusted,
+        reason: ReasonCode::IoError,
     };
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        modulus: 16,
         bucket_limit: 64,
         per_file_limit: 8,
         index_entries: 1024,
@@ -1019,8 +1014,6 @@ fn all_external_human_strings_are_escaped() {
             bytes: 512 << 10,
             source: BudgetSource::Cgroup,
         },
-        pinned: false,
-        pin: Pin::None,
     };
     start.warnings[0].message = hostile.into();
     let mut diagnostic = skip();
@@ -1646,7 +1639,6 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     finish.cache = CacheSave::Saved {
         entries: 14,
         expired: 1,
-        invalid: 0,
         evicted: 2,
     };
     let mut start = started();
@@ -1670,7 +1662,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
-            "cache: 14 entries saved; dropped 1 expired (last computed 30 or more days ago), 2 oldest, to fit 1 GiB\n",
+            "cache: 14 entries saved; dropped 1 not seen for 30 days, 2 oldest, to fit 1 GiB\n",
         )),
         "{out}"
     );
@@ -1790,52 +1782,55 @@ fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
 }
 
 /// The sampling line says how likely a --min-size match is found, rounded
-/// down, and whether (and how) the policy stays.
+/// down; without sampling there is none.
 #[test]
-fn sampling_status_states_the_detection_chance_and_the_pin() {
-    let line = |modulus, pin, cache: Cache| {
+fn sampling_states_the_detection_chance() {
+    let text = |sampled| {
         let mut start = started();
         start.intent = Intent::ReportOnly;
         partial(&mut start);
-        start.cache = cache;
-        if let Sampling::Enabled {
-            modulus: m,
-            pin: p,
-            pinned,
-            ..
-        } = &mut start.sampling
-        {
-            (*m, *p, *pinned) = (modulus, pin, pin == Pin::Cached);
-        }
-        let (out, _) = human_output(&[Event::RunStarted(start)], true);
-        out
+        let mut finish = report_only_finish();
+        finish.sampling = SamplingSummary::Completed {
+            modulus: sampled,
+            files: 1,
+            mirrors: 0,
+            indexed: 1,
+            classes: 0,
+            bucket_dropped: 0,
+            memory_dropped: 0,
+            work_skipped: 0,
+            layouts_dropped: 0,
+            mirrors_dropped: 0,
+            bytes_read: 0,
+        };
+        human_output(
+            &[Event::RunStarted(start), Event::RunFinished(finish)],
+            true,
+        )
+        .0
     };
-    let ready = || Cache::Ready {
-        location: path(b"/var/cache/clarified/x.cache"),
-        entries: 0,
-    };
-    let unused = Cache::Disabled;
     // 128 KiB is 32 blocks: 1 − (3/4)^32 = 99.99%, shown as at least 99.9%;
     // 1 − (511/512)^32 = 6.06%, at least 6.0%.
-    let out = line(4, Pin::Cached, ready());
+    let out = text(4);
     assert!(
-        out.contains(
-            "1 in 4 blocks indexed, to fit memory: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"
-        ),
+        out.contains("sampled 1 in 4 blocks, to fit memory: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"),
         "{out}"
     );
-    assert!(out.contains(
-        "kept from an earlier run (in the cache); delete the cache file to choose again"
-    ));
-    let out = line(512, Pin::New, ready());
-    assert!(out.contains("found with ≥ 6.0% probability"), "{out}");
-    assert!(
-        out.contains("to be kept in the cache for later runs"),
-        "{out}"
-    );
-    let out = line(512, Pin::None, unused);
-    assert!(out.contains("for this run only (no cache)"), "{out}");
-    assert!(!out.contains("pinned"), "{out}");
+    assert!(text(512).contains("found with ≥ 6.0% probability"));
+    assert!(!text(1).contains("sampled"));
+}
+
+/// The finish of a report-only run that found nothing.
+fn report_only_finish() -> RunFinished {
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.predicted_retired_bytes.bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    finish.reason_counts.clear();
+    finish
 }
 
 #[test]

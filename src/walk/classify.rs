@@ -21,8 +21,6 @@ pub enum Reason {
     Excluded,
     /// An active swapfile (listed in /proc/swaps).
     Swapfile,
-    /// One of this tool's own cache or lock files, held by the run.
-    Cache,
     /// `FS_NOCOW_FL`: sharing would make its in-place writes COW. Also implies
     /// `NODATASUM`, which pairing must match.
     Nocow,
@@ -51,10 +49,9 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Reason; 13] = [
+    const ALL: [Reason; 12] = [
         Reason::Excluded,
         Reason::Swapfile,
-        Reason::Cache,
         Reason::Nocow,
         Reason::Unreadable,
         Reason::Unclassified,
@@ -71,7 +68,6 @@ impl Reason {
         match self {
             Reason::Excluded => "excluded",
             Reason::Swapfile => "swapfile",
-            Reason::Cache => "cache_file",
             Reason::Nocow => "nocow",
             Reason::Unreadable => "unreadable",
             Reason::Unclassified => "unclassified",
@@ -93,7 +89,6 @@ impl Reason {
             Reason::ReadonlySubvolume if policy.modify_readonly => Role::SourceAndDestination,
             Reason::Excluded
             | Reason::Swapfile
-            | Reason::Cache
             | Reason::Nocow
             | Reason::Unreadable
             | Reason::Unclassified
