@@ -63,7 +63,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 ```json
 {"completion":"completed","coverage":"complete","knowledge":"complete","why":[]}
 {"completion":"completed","coverage":"complete","knowledge":"incomplete","why":["quota"]}
-{"completion":"completed","coverage":"limited","knowledge":"complete","why":["bucket_capped","class_size_limit"]}
+{"completion":"completed","coverage":"limited","knowledge":"complete","why":["bucket_capped"]}
 ```
 
 - `completion` is `completed`, `interrupted` or `fatal_error`. An interrupted
@@ -157,7 +157,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 {"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
 {"already_shared":1,"source_only":4}
 {"quota":3}
-{"bucket_capped":2040,"uncertain_matches":1,"class_size_limit":1}
+{"bucket_capped":65528}
 ```
 
 The first line is from the qgroup run; none of the three runs has a

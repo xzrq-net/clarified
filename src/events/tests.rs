@@ -541,7 +541,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "matching    equal ranges of 128 KiB or more, at any offset\n\
+            "matching    ranges where two files share 128 KiB or more, at any block-aligned offset\n\
              sampling    every block indexed\n\
              \x20           chosen to fit this run's 512 MiB memory budget (a quarter of \
              physical memory); to be kept in the cache for later runs\n"

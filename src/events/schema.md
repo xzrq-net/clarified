@@ -1,4 +1,4 @@
-JSONL output contract, version 6
+JSONL output contract, version 7
 ================================
 
 `clarified --json` writes one JSON object per line to stdout, and nothing
@@ -137,7 +137,8 @@ Fields in serialization order:
   `memory_limit` warning in `run_started.warnings` says the memory budget
   can't hold any index. Such a run still declared partial matching, so a
   `memory_limit` diagnostic makes its coverage incomplete. `min_size` is the
-  shortest equal range partial matching looks for (`--min-size`); 0 with
+  least two files must share at one offset for partial matching to match
+  them, in however many pieces (`--min-size`); 0 with
   whole files.
 * `cache`: one of
   - `status: disabled` (`--no-cache`);
@@ -148,7 +149,7 @@ Fields in serialization order:
 * `sampling`: `status: disabled` exactly when `policies.whole_files`; or
   `status: enabled` with `memory_budget` (`bytes`, and `source`: `ram` for a
   quarter of physical memory, `cgroup` for a quarter of `memory.max` where
-  that is lower, `bound` when clamped to 256 MiB–16 GiB), `pin` and
+  that is lower, `bound` when capped at 16 GiB), `pin` and
   `pinned`. `pin` is `cached` (the sampling rate came from the cache),
   `new` (chosen now, kept in the cache for later runs) or `none` (this run
   only, because `cache` is not `ready`); `pinned` is `pin == cached`. A plan
@@ -322,8 +323,7 @@ predicted allocation bytes.
   | `bucket_dropped` | sampled blocks not indexed: over a hash's limits | `bucket_capped` (limit) |
   | `memory_dropped` | sampled blocks not indexed: over the memory budget | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
-  | `work_skipped` | candidate matches not compared: work limit | `work_limit` (limit) |
-  | `uncertain_bytes` | written bytes of files whose matches may be incomplete for reasons other than sampling, or dropped because the file changed: a ceiling, not an estimate | `uncertain_matches` (info, no coverage effect) |
+  | `work_skipped` | pairs of files that share a block, not compared further: work limit | `work_limit` (limit) |
   | `mirrors_dropped` | files with another's extents that no longer matched when read again, left out | |
 
   The rest describe the work done: `files` (files streamed through the
@@ -346,8 +346,7 @@ it doesn't claim to find every possible duplicate. Sampling itself is not a
 coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
-  nothing fixed: partial matching's caps (`bucket_capped`, `work_limit`,
-  `class_size_limit`), a file still being written (`busy`), and in
+  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`), a file still being written (`busy`), and in
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
@@ -455,17 +454,16 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index or the extents didn't fit, or extending a match didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
+| `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index, files' extents or the matches found didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
 | `bucket_capped` | notice | info | **limited** | Sampled blocks of very common content weren't indexed (over the bucket or per-file cap). This is a fixed policy cap. |
-| `work_limit` | notice | info | **limited** | Candidate matches weren't compared, or match extensions stopped, at the work limit. This is a fixed policy cap. |
-| `class_size_limit` | notice | info | **limited** | Sets of equal ranges had too many copies to pair exhaustively and were paired through two hub copies. A later run may find more among them. |
-| `uncertain_matches` | notice | info | none | Matches among `count` files may be incomplete; the message gives a byte bound. This is informational only. |
+| `work_limit` | notice | info | **limited** | Pairs of files that share a block weren't compared further: one of them had already been compared with others for 32 times its data. This is a fixed policy cap. |
 | `error` | notice | warning | incomplete | Partial matching failed (a bug); only whole files were matched. `run_finished.sampling.status` is `stopped`. |
 
 #### Planner
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
+| `class_size_limit` | notice | info | **limited** | `count` sets of equal data are stored in more than 32 different ways, too many to compare each with every other; each copy was compared with two of them. A later run may find more to retire. |
 | `error` | notice | warning | incomplete | The planner left out malformed input (a bug; `file` may be set). |
 
 #### Cache (emitted right after `run_started`)

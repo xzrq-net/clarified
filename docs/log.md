@@ -66,3 +66,32 @@ the contract's version history was dropped. The fragmentation bound was
 validated on 24 realistic VM scenarios; the study found larger misses in
 the matcher (scattered divergence at 128K min-size, unreported) and the
 retirement order (database-like layouts), filed for later.
+
+## 2026-12-21 broad review: fewer heuristics
+
+The user asked for a broad review with a target of modest complexity and no
+heuristics that need trials to converge. State found: gate green, two open
+issues, both heuristics misbehaving at defaults (et42mk, renjv7), and an
+unlogged comparison with duperemove, bees and others in temp/competitive.
+GPT (ception) and agy each reviewed heuristics and correctness separately;
+both independently proposed cutting the same matcher machinery.
+
+- Matcher: run discovery, gap bridging, round-robin scheduling, sparse
+  proofs, bucket repair and the divergence audit replaced by one walk per
+  nominated diagonal. Planner: largest first, one fragmentation rule, exact
+  linking up to 32 layouts instead of all pairs up to 16 members.
+- Measured with the veher2 harness (27 scenarios, up to 256 MiB each, a
+  rerun after every apply): at defaults it now frees what the oracle says is
+  achievable, except where a snapshot holds the fragmented copy (by design).
+  The old build frees 4 of 160 MiB on a sqlite copy with 1% churn; the new
+  one all of it, for 21% more pieces. The sampling rate (1, 16, 64) made no
+  difference. renjv7's diagnosis was partly wrong: with 10% churn the
+  per-stretch bound, not the order, lost the savings.
+- Considered and not done: GPT's proposal to match only at equal offsets,
+  which needs no sampling, caps or index at all but loses shifted content
+  (appended or prepended data) and repeats within a file. Dropping deferral
+  in the planner: no bytes in any scenario, but it keeps a contiguous copy
+  where one exists, and has nothing to tune.
+- Given up: deduping a file filled with a short repeating pattern within
+  itself.
+- About twenty correctness and reporting fixes from the reviews.

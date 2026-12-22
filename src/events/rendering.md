@@ -44,7 +44,7 @@ Human output
 * The plan line counts file pairs as well as groups where the two differ
   ("21 file pairs in 173 groups"). The default plan lists the ten groups with
   the largest prediction, descending, with group ID breaking ties; verbose
-  lists all groups, every skip, and the `uncertain_matches` notice.
+  lists all groups, and every skip.
 * With partial matching, groups whose actions all redirect one destination
   file to one source file are listed by that pair instead: its data and
   predicted retirement, then its destination ranges and their sources, merged

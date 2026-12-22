@@ -93,7 +93,7 @@ fn diverged(per: u64, original: Original) -> (u64, Vec<AllocId>) {
         stretches.push((start, BLOCKS));
     }
     let copy = w.rw(BLOCKS, &exts);
-    // The equal runs a scan bridging the rewritten gaps finds.
+    // The equal runs the matcher finds between the rewritten blocks.
     for (s, e) in stretches {
         w.equal(copy, s, orig, s, e - s);
     }

@@ -135,14 +135,18 @@ In priority order. Each is a promise the tests check.
   sampling policy (pinned in the cache, reported in `run_started`) over an
   unchanged tree plans nothing. Planning iterates to a fixed point within a run
   (Plan, rule 7), and range pairings the kernel has already rejected are
-  remembered (see Cache). Exceptions, each reported:
+  remembered (see Cache). Exceptions, each reported but the last:
   - partial matching's losses: `memory_limit` (including partial matching
-    not running at all), `work_limit`, and large classes paired through hubs
-    (`class_size_limit`);
+    not running at all) and `work_limit`;
+  - sets of copies stored in too many different ways (`class_size_limit`);
   - without a usable cache (`--no-cache`, or the cache reported unavailable
     in `run_started`), a rejected pairing is re-tried once per run;
   - a remembered rejection expires after 30 days, and the pairing is re-tried
-    once.
+    once;
+  - partial matching compares a file with two others per sampled block, not
+    with all that hold it. Which two depends on which files are mirrors, and
+    deduping makes more of them. If a file differs from both around that
+    block but would match a third, a later run may find that.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
   with different owners. Sharing is observable to each owner (FIEMAP `SHARED`,
   physical address changes), which would confirm that someone else holds
@@ -509,34 +513,39 @@ B = C in another. So each class must list every member known to be equal.
 then by the sequence of block hashes.
 
 **Extent-level (root mode, unless `--whole-files`).** The matcher is
-`src/extent`, a pure module whose header lists its numbered invariants;
-`src/scan/partial.rs` feeds it. In outline: each file's sampled block hashes
-are streamed into an index; each bucket of equal sampled hashes yields seed
-pairs; seeds are extended by looking up neighbouring hashes, and bridged
-across short differences; connected matches are emitted as classes.
+`src/extent`, a pure module whose header states its rules, what it misses and
+its bounds; `src/scan/partial.rs` feeds it. In outline: a sample of every
+file's block hashes is indexed; an indexed hash that two files share
+nominates them at one offset from each other; they are compared there block by
+block, in both directions, across blocks that differ; if what is equal adds up
+to `--min-size`, its ranges, however short, are matches; connected matches are
+emitted as classes.
+
+This is what retires diverged clones, such as a VM image copied and then
+rewritten in scattered places: an allocation is freed only if every block of
+it still referenced has a source, so an equal block between two rewritten ones
+matters as much as a long run. A clone with 30% of its blocks rewritten
+retires completely.
 
 #### Sampling policy and memory
 
 - **Sampling.** Index only blocks whose native csum falls in a deterministic
   1-in-M sample (all-zero blocks excluded), so runs are reproducible and P5
-  holds. Per file, retained occurrences of a hash are spaced at least
-  `--min-size` apart, so short-period data still matches.
+  holds.
 - **Memory budget.** A quarter of the smaller of RAM and the cgroup's
-  `memory.max`, clamped to 256 MiB–16 GiB. The index costs an estimated
-  512 B per entry (`extent::BYTES_PER_ENTRY`, which allows for seeds and
-  bridge witnesses); member layouts count against the budget at 256 B per
-  extent, and files past it are left out with a `memory_limit` warning. A
-  budget that can't hold any index (unreachable above the 256 MiB floor;
-  tests force it) leaves partial matching off for the run: whole files only,
-  announced in `run_started.warnings`, and coverage incomplete
-  (`memory_limit`).
+  `memory.max`, at most 16 GiB. The index costs an estimated 256 B per entry
+  (`extent::BYTES_PER_ENTRY`); member layouts count against the budget at
+  256 B per extent, and files that don't fit are left out with a
+  `memory_limit` warning. A budget that can't hold any index leaves partial
+  matching off for the run: whole files only, announced in
+  `run_started.warnings`, and coverage incomplete (`memory_limit`).
 - **Choosing and pinning M.** On the first run, M follows from the budget and
-  the filesystem's used bytes, and is pinned in the cache with the caps
-  (bucket and per-file occurrence caps, see Bounds) and the policy version
-  (`SamplingPolicy::VERSION`, bumped whenever sampling changes), so it
-  doesn't drift with free RAM. `run_started` reports it and the status block
-  states the detection probability for a `--min-size` match. `--min-size` is
-  not pinned: it is a user option, and P5 already assumes unchanged options.
+  the filesystem's used bytes, and is pinned in the cache with the caps and
+  the policy version (`SamplingPolicy::VERSION`, bumped whenever the matcher's
+  rules change), so it doesn't drift with free RAM. `run_started` reports it
+  and the status block states the detection probability for a `--min-size`
+  match. `--min-size` is not pinned: it is a user option, and P5 already
+  assumes unchanged options.
 - **Re-pinning.** If the budget can no longer hold the pinned M (for example
   under a smaller cgroup), M is re-pinned coarser with a `sampling_repinned`
   warning. It is never refined automatically; deleting the cache chooses
@@ -548,46 +557,16 @@ across short differences; connected matches are emitted as classes.
   and counts per distinct sampled hash (repeated identical blocks share one
   sampling decision). Crafted content gets no probabilistic guarantee.
 
-#### Seeds, extension and bridging
-
-- **Seeds.** Each bucket (occurrences of one sampled hash) links its
-  occurrences as a star around one centre occurrence, plus each member to its
-  predecessor, so seeds are linear in bucket size. Seeds are extended in both
-  directions block by block while hashes match, with neighbour hashes fetched
-  on demand. Zero blocks extend a match; holes and prealloc stop it.
-- **Gap bridging.** A run of at least `--min-size` anchors bridging along
-  its diagonal (file pair and offset delta) in both directions, across up
-  to `ceil(min_size / block)` consecutive mismatching blocks. Equal segments
-  between them enter the class output even when shorter than `--min-size`.
-  This is what retires diverged clones: a VM image copied and then rewritten
-  in scattered places. A 512 MiB clone with 1% of its blocks rewritten
-  retires completely. The gap limit is by design and not reported; stops for
-  work or memory are (`work_limit`, `memory_limit`).
-- **Output is classes, not pairs.**
-  - Connected matches become classes over their common intervals; nested
-    intervals give several classes.
-  - Periodic data within one file becomes classes of tiles.
-  - `--min-size` filters *maximal* matches. Slices the planner composes from
-    them may be shorter; the fragmentation bound governs those.
-- **Uncertainty.** Seeds link each occurrence only to the centre and to its
-  predecessor, so other pairs in a bucket are found only through those
-  links, which fails when the extensions diverge. Every pair in a bucket must
-  therefore be explained by a completed search or a retained *witness* (a
-  record of a completed extension); one that isn't is reported as
-  `uncertain_matches`, with an upper bound on the data affected, rather than
-  silently. Clean clones report none.
-
 #### Bounds
 
-- **Work.** Lookups are charged against an allowance proportional to
-  *written* blocks (at most 24× written blocks), so holes and sparse files
-  can't inflate the budget. Extension is round-robin, up to 256 steps per
-  pair per turn, so the lookup window cache doesn't thrash with thousands of
-  concurrently extending pairs.
-- **Caps.** Buckets beyond a backstop cap (very common content) and per-file
-  occurrence caps are reported as `bucket_capped`.
+- **Work.** A file is compared with others for at most 32 times its *written*
+  blocks (`work_limit` beyond), so holes and sparse files can't inflate the
+  allowance. Within one pair, blocks compared in vain are in proportion to
+  equal ones found, because that decides how long a gap is crossed.
+- **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
+  all; more are reported as `bucket_capped`.
 - **Changes during a run.** A file that changes or vanishes during lookups
-  invalidates only its own seeds; its bucket neighbours are re-linked.
+  loses its matches; others keep theirs.
 
 #### Integration
 
@@ -601,8 +580,7 @@ across short differences; connected matches are emitted as classes.
    that restate a whole-file class, and cut sub-ranges where every member
    already shares bytes. The cut is what lets a converged second run read
    nothing.
-5. Hand classes to Confirm, as runs sized for the planner (see Plan, Large
-   classes).
+5. Hand classes to Confirm.
 
 Whole-file classes stay in the same model as an exact special case (no
 sampling, no minimum size). Retirement is counted per allocation, so a
@@ -676,46 +654,35 @@ rule 8, and root-only deferral.
    Unprivileged whole-file mode also needs the whole file covered.
 2. No allocation is both retired and used as a source within one round.
 3. Source choice is greedy, not optimal.
-   - **Retirement order.** Allocations are tried for retirement least
-     efficient first: fewest logical blocks served per disk byte. Ties: the
-     larger first, then the higher `disk_bytenr` first, so the lower-address
-     copy tends to stay. The order depends only on layout, never on walk
-     order.
+   - **Retirement order.** The largest allocations are tried first, so that
+     many small ones can't each keep a piece of a large one as their source.
+     Ties: the one serving fewer logical blocks first, then the higher
+     `disk_bytenr`, so the lower-address copy tends to stay. The order depends
+     only on layout, never on walk order.
    - Each round starts by marking kept allocations (see Concepts).
    - **Source preference.** At each block, the planner prefers a source in a
      kept allocation, then the longest reach.
    - A block can still be remapped in two rounds. Avoiding that in general
      needs lookahead, which is not worth the cost.
-   - **Fragmentation bound** (`src/plan/fragmentation.rs`). A remap may leave
-     a destination no more fragmented than it already is, or than an
-     ordinary compressed copy of the same data (btrfs compressed extents are
-     at most 128 KiB).
-     - The bound is judged per *stretch*: a run of adjacent destination
-       blocks that all reference the allocation being retired. Pieces are
-       counted *physically*: a run referencing consecutive bytes of one
-       allocation is one piece, however many source files supply it. After
-       the remap, a stretch may be in at most `max(current pieces, 1 +
-       ceil((L − block) / 128 KiB))` pieces, where L is the stretch's
-       length. Ordinary compressed sources therefore pass. Diverged clones
-       pass too: each rewritten block cuts the clone into short stretches,
-       and each stretch is judged on its own growth.
-     - A per-file rule caps growth: the pieces gained, summed over a
-       destination file's stretches in a group, may not exceed
-       `ceil(footprint / 128 KiB)`. This refuses a deliberately fragmented
-       source even when every stretch is short (for example every third
-       block rewritten, with a source in 4 KiB allocations).
+   - **Fragmentation bound** (`src/plan/fragmentation.rs`). For each
+     destination file, the blocks that reference the allocation being retired
+     may end up in at most twice as many pieces as they are in, or one more
+     per 128 KiB of them, whichever allows more. The second is what an
+     ordinary compressed copy costs a contiguous file (btrfs's compressed
+     extents are at most 128 KiB); the first lets a file that is already
+     fragmented, such as a database or a diverged clone, become somewhat more
+     so. Together they refuse a source shredded into small allocations.
+     - Pieces are counted *physically*: a run referencing consecutive bytes
+       of one allocation is one piece, however many source files supply it.
      - The bound is evaluated before splitting into actions, so splitting
        can't bypass it. When it refuses the preferred sources, the planner
        retries with the fewest possible pieces, regardless of keeping. This
        also stops an attacker from steering victims onto a deliberately
        fragmented copy.
-     - In root mode, a retirement that would add pieces to some stretch is
+     - In root mode, a retirement that would add pieces to some file is
        deferred to the end of its round if the source allocations it would
        newly keep are, in disk size, at least as large as the allocation it
        retires, so the less fragmenting alternative goes first.
-     - Stretches lined up adversarially so that each straddles a compressed
-       source's 128 KiB extent boundary can still be refused. That is a
-       missed opportunity, never a wrong action.
 4. Ranges are block aligned, except a final range ending at both files' EOF.
 5. Ranges whose source and destination already map the same disk bytes are not
    planned. This follows from rule 2.
@@ -727,30 +694,22 @@ rule 8, and root-only deferral.
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
 
-**Large classes.** Linking every member of a class to every other is
-quadratic, so large classes are linked sparsely, independently of walk order.
+**Linking classes** (`src/plan/edges.rs`). Linking every member of a class to
+every other would be quadratic. Instead the members that may be paired are
+grouped by layout (which allocation bytes each block references), so twins such
+as a file and its reflink are always treated alike and file ids never enter a
+choice. Every member takes every other group as a source, through one
+representative each: as good as linking all pairs, since a group's members
+reference the same bytes. Beyond 32 groups it takes only two *hub* groups:
 
-- **In the planner** (`src/plan/edges.rs`), any run of up to 16 members gets
-  all pairs. A larger run is split by pair compatibility; parts of up to 16
-  members get all pairs. Larger parts are grouped by layout (which allocation
-  bytes each block references), so twins such as a file and its reflink are
-  always treated alike and file ids never enter a choice. Every member takes
-  as sources the (up to two) *hub* groups other than its own, through one
-  representative each:
-  1. the best by a layout-only score: a copy the fragmentation bound accepts,
-     then the most blocks in held allocations, then the most written blocks,
-     then retirement order;
-  2. the group whose written blocks differ most from the first's.
+1. the best by a layout-only score: a copy the fragmentation bound accepts,
+   then the most blocks in held allocations, then the most written blocks;
+2. the group whose written blocks differ most from the first's.
 
-  Hubs are re-chosen every round, so a retirement in round 0 can't leave
-  copies sourceless.
-- **For extent-level classes** (`runs_of` in `src/scan/partial.rs`), copies
-  are first grouped by the bytes they reference. With more than 16 copies
-  but at most 32 groups, the class is handed over as two-member runs linking
-  every copy to one representative of every group, so pairing stays
-  complete. Beyond 32 groups it is handed over as one run, gets the
-  planner's hubs, and is reported as `class_size_limit` (coverage
-  `limited`); P5 is not promised for it.
+Hubs are re-chosen every round, so a retirement in round 0 can't leave copies
+sourceless. If a class still has more than 32 groups once the plan is done, it
+is reported as `class_size_limit` (coverage `limited`), and P5 is not promised
+for it.
 
 Property tests (`tests/plan`) derive post-remap references independently, by
 simulating the remap, and check retirement, P5 (plan → simulate → plan is
@@ -837,10 +796,9 @@ A reason code names one cause wherever it appears: `memory_limit` always
 means the memory budget cost partial-matching coverage, some or all of it.
 
 - **limited** (exit 0): known and not actionable; the limits are listed.
-  - partial matching's caps: `bucket_capped`, `work_limit` (including
-    bridging stopped by the work allowance) and `class_size_limit`. A later
-    run may still find more after the last two (see P5, which also excepts
-    `memory_limit`);
+  - `bucket_capped` and `work_limit` (partial matching) and
+    `class_size_limit`. A later run may still find more after the last two
+    (see P5, which also excepts `memory_limit`);
   - files being written during the run (`busy`): a file dropped as changed
     that changed again within 1 s of the scan's end;
   - in unprivileged mode, other users' entries closed to the user
@@ -849,7 +807,7 @@ means the memory budget cost partial-matching coverage, some or all of it.
   fix can help. Examples: an interruption, the user's own unreadable entries,
   root-mode permission errors, `too_deep`, an unreached subvolume, an unknown
   census, a one-off change during the scan (`changed`), or `memory_limit`
-  (including bridging stopped by capacity, and no index fitting at all).
+  (including no index fitting at all).
 
 ## Cache
 

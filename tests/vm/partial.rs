@@ -145,7 +145,7 @@ fn shifted_vm_images_share_their_common_range() {
     let text = report.text();
     assert!(text.contains("whole-file and partial matching"), "{text}");
     assert!(
-        text.contains("matching    equal ranges of 128 KiB or more, at any offset"),
+        text.contains("matching    ranges where two files share 128 KiB or more, at any block-aligned offset"),
         "{text}"
     );
     let vm1_path = fs.path("vm1.img");
@@ -628,40 +628,12 @@ fn cache_path(fs: &Btrfs) -> std::path::PathBuf {
     format!("/var/cache/clarified/{uuid}.cache").into()
 }
 
-/// Rewrites a version 5 cache file as version 1: the same fingerprints and
-/// rejections, without the checksum type and sector size header fields or
-/// the later sections, resealed.
-fn downgrade_to_v1(path: &std::path::Path) {
-    let v5 = fs::read(path).unwrap();
-    assert_eq!(&v5[16..24], &[5, 0, 0, 0, 7, 0, 0, 0]);
-    let mut at = 88;
-    for _ in 0..2 {
-        let len = u64::from_le_bytes(v5[at + 8..at + 16].try_into().unwrap());
-        at += 24 + len as usize;
-    }
-    assert_eq!(&v5[at..at + 4], &3u32.to_le_bytes());
-    let mut v1 = v5[..80].to_vec();
-    v1.extend(&v5[88..at]);
-    v1[16..24].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
-    let len = (v1.len() + 32) as u64;
-    v1[40..48].copy_from_slice(&len.to_le_bytes());
-    let trailer = blake3::hash(&v1);
-    v1.extend(trailer.as_bytes());
-    // In place: the same trusted inode, owner and mode.
-    let file = OpenOptions::new().write(true).open(path).unwrap();
-    file.set_len(0).unwrap();
-    file.write_all_at(&v1, 0).unwrap();
-}
-
 /// The first run that samples chooses M for its memory and pins it; later
 /// runs keep it, unless their budget no longer holds it: then a coarser M
-/// is pinned instead, with a notice (never a finer one). Without the cache, M is
-/// chosen anew each run, and isn't pinned. A version 1 cache keeps its
-/// rejections (its fingerprints are of an unrecorded checksum algorithm),
-/// has no policy pinned yet, and is written back as version 5 with the
-/// run's choice.
+/// is pinned instead, with a notice (never a finer one). Without the cache, M
+/// is chosen anew each run, and isn't pinned.
 #[test]
-fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
+fn the_sampling_policy_is_pinned_in_the_cache() {
     let fs = Btrfs::new();
     let vm1 = random_bytes(930, 4 * MIB);
     fs.write("vm1.img", &vm1);
@@ -702,31 +674,11 @@ fn the_sampling_policy_is_pinned_and_a_version_1_cache_is_migrated() {
     assert_eq!(sampling(&second), (m, true));
     let unpinned = run(&["--no-cache"], ample);
     assert_eq!(sampling(&unpinned), (1, false));
-    // c1 and c2's fingerprints; a version 1 file has them, but they go.
+    // c1 and c2's fingerprints.
     assert!(u64_of(&second.finished()["cache"]["entries"]) >= 2);
 
-    downgrade_to_v1(&cache_path(&fs));
-    let migrated = run(&[], ample);
-    assert_eq!(migrated.started()["cache"]["status"], "ready");
-    // An older format's checksum-derived records are dropped, and said so.
-    assert!(
-        (migrated.of_type("diagnostic").iter()).any(|d| d["reason"] == "cache_derived_dropped"),
-        "{:?}",
-        migrated.of_type("diagnostic")
-    );
-    assert_eq!(u64_of(&migrated.started()["cache"]["entries"]), 0);
-    assert_eq!(
-        sampling(&migrated),
-        (1, false),
-        "chosen anew, for this memory"
-    );
-    assert_eq!(migrated.finished()["cache"]["status"], "saved");
-    let bytes = fs::read(cache_path(&fs)).unwrap();
-    assert_eq!(
-        &bytes[16..20],
-        &5u32.to_le_bytes(),
-        "written back as version 5"
-    );
+    fs::remove_file(cache_path(&fs)).unwrap();
+    run(&[], ample);
     // A pinned M the budget no longer holds is re-pinned coarser, with a
     // notice: never left to fill the index run after run.
     let shrunk = run(&[], tiny);
@@ -1060,8 +1012,8 @@ fn sampled_matching_finds_long_ranges_and_converges() {
     assert!(again.candidates().is_empty(), "{:?}", actions(&again));
 }
 
-/// A class with more distinct copies than pairwise runs allow is planned
-/// as one run, a star: the run says so, as a limit (exit 0).
+/// A class with more distinct copies than the planner compares pairwise is
+/// reported as a limit (exit 0).
 #[test]
 fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     let fs = Btrfs::new();
@@ -1082,7 +1034,7 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     assert!(
         human
             .text()
-            .contains("coverage limited: partial matching skipped some pairings"),
+            .contains("coverage limited: some pairings in large sets of copies were skipped"),
         "{}",
         human.text()
     );

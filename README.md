@@ -5,9 +5,10 @@ filesystem. It only reports unless you pass `--apply`.
 
 Candidates are found from the checksums btrfs already stores, so mostly only
 data that looks duplicated is read. Compressed data has no usable stored
-checksums, so the first run reads it; later runs reuse the cache. Data is shared only through the kernel's
-`FIDEDUPERANGE`, which compares the bytes before sharing them: a bug in
-clarified can cost savings, but cannot change file contents.
+checksums, so the first run reads it; later runs reuse the cache. Data is
+shared only through the kernel's `FIDEDUPERANGE`, which compares the bytes
+before sharing them: a bug in clarified can cost savings, but cannot change
+file contents.
 
 Status: 0.1.0. Design and reasoning: [docs/design.md](docs/design.md).
 
@@ -31,8 +32,8 @@ clarified 0.1.0 — REPORT ONLY: no dedupe will be applied (pass --apply to dedu
 filesystem  ddacb290-4ebe-4503-ac6f-82d7473fb661 (crc32c)
 mode        root: whole-file and partial matching
             counts every reference to the data (snapshots, reflinks) to predict the space freed
-matching    equal ranges of 128 KiB or more, at any offset
-sampling    1 in 8 blocks indexed: a 128 KiB match is found with ≥ 98.6% probability if its blocks differ from each other
+matching    ranges where two files share 128 KiB or more, at any block-aligned offset
+sampling    1 in 4 blocks indexed: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other
             chosen to fit this run's 4 GiB memory budget (a quarter of physical memory); to be kept in the cache for later runs
 scope       /data
 cache       /var/cache/clarified/ddacb290-4ebe-4503-ac6f-82d7473fb661.cache (0 entries)
@@ -154,7 +155,7 @@ All PATHs must be on one btrfs filesystem.
 | `-v` | list every group, skipped file and read-only subvolume |
 | `--exclude PATH` | leave a file or subtree out entirely; repeatable; must exist |
 | `--whole-files` | whole identical files only, no partial matching |
-| `--min-size SIZE` | shortest partial match (default `128K`; a multiple of the block size) |
+| `--min-size SIZE` | least two files must share to match partially (default `128K`; a multiple of the block size) |
 | `--filesystem` | the whole filesystem containing the one PATH, including unmounted subvolumes (root only) |
 | `--modify-readonly` | allow files in read-only subvolumes, or under a read-only mount elsewhere, as destinations |
 | `--cross-owner` | allow pairing files of different owners |
@@ -162,8 +163,8 @@ All PATHs must be on one btrfs filesystem.
 | `--no-cache` | neither read nor write the cache |
 
 - **`--whole-files`** where fragmentation matters, e.g. databases or VM images
-  rewritten in place. Partial matching bounds the fragmentation it causes but
-  doesn't avoid it.
+  rewritten in place. Partial matching bounds the fragmentation it causes (at
+  most double, or one piece more per 128 KiB) but doesn't avoid it.
 - **`--include-nocow`**: sharing NOCOW data makes later in-place writes
   copy-on-write, which defeats the point of NOCOW.
 - **`--modify-readonly`** leaves snapshot contents intact but rewrites their
@@ -179,8 +180,11 @@ sees another runtime directory, such as in a container.
 
 ### Partial matching
 
-In root mode, clarified finds equal ranges of at least `--min-size` at any
-offset: VM images, container layers, appended logs. It indexes a
+In root mode, clarified also finds equal ranges inside files, at any
+block-aligned offset: VM images, container layers, appended logs. Two files
+match if they share at least `--min-size` at one offset; blocks that differ
+in between don't matter, so a VM image and its long-diverged copy still do.
+It indexes a
 deterministic sample of block checksums, sized on the first run to a memory
 budget (a quarter of RAM, or of the cgroup's `memory.max` if lower) and kept
 across runs. The `sampling` line gives the chance that a `--min-size` match

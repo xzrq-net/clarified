@@ -78,17 +78,17 @@ pub struct Args {
     pub no_cache: bool,
 
     /// Only deduplicate files that are identical as a whole. By default (as
-    /// root) clarified also finds equal ranges inside files of any size and
-    /// at any offset: VM images and containers that share most of their
-    /// blocks, appended logs, data repeated within one file.
+    /// root) clarified also finds equal ranges inside files of any size, at
+    /// any block-aligned offset: VM images and containers that share most of
+    /// their blocks, appended logs, data repeated within one file.
     #[arg(long)]
     pub whole_files: bool,
 
-    /// Partial matching looks for equal ranges at least this long (default
-    /// 128K; K, M and G mean KiB, MiB and GiB). Shorter ones are not looked
-    /// for, though a long match may be deduped in shorter pieces. Must be a
-    /// multiple of the filesystem's block size. Smaller finds more and costs
-    /// more memory and time.
+    /// Partial matching ignores two files that share less than this at one
+    /// offset (default 128K; K, M and G mean KiB, MiB and GiB). What they
+    /// share need not be in one piece: rewritten blocks may lie between. Must
+    /// be a multiple of the filesystem's block size. Smaller finds more and
+    /// takes more time.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "whole_files")]
     pub min_size: Option<u64>,
 }

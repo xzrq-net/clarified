@@ -953,8 +953,7 @@ fn fragmentation_bound_is_reported() {
 /// refuses it as a source, but the other members still pair with each other,
 /// and one retires onto the other. The survivor's only other copy is the
 /// fragmented one, so it is unretired for `Fragmentation`, which is not a
-/// structural obstacle. (Before small runs were planned as cliques, such a
-/// member as a star's hub hid the retirement entirely.)
+/// structural obstacle.
 #[test]
 fn a_fragmented_member_does_not_hide_a_retirement() {
     let mut w = World::default();
@@ -997,9 +996,8 @@ fn identical_with_one_immutable(n: usize, at: usize) -> (World, AllocId) {
 
 #[test]
 fn immutable_copy_is_the_keeper_wherever_it_is_walked() {
-    // The regression: with the immutable copy walked last, the star's hub was
-    // a destination-capable copy, which got pinned as a source while the
-    // immutable one was stuck: 2 of 3 retired, on every later run too.
+    // Were another copy chosen as the source, it would stay as well as the
+    // immutable one: 2 of 3 retired, on every later run too.
     for at in 0..4 {
         let (w, immutable) = identical_with_one_immutable(4, at);
         let p = check(&w);
@@ -1163,9 +1161,7 @@ fn twins_outside_their_run(a_first: bool) -> (Vec<usize>, AllocId, AllocId) {
 
 #[test]
 fn rejections_carry_only_within_the_run_that_makes_twins() {
-    // Before, B1 != D1 was carried onto A (B's twin in block 0, and the
-    // star's representative when listed first) beyond block 0, cancelling
-    // A1 = D1.
+    // B1 != D1 says nothing about A, B's twin only in block 0, in block 1.
     let (first, a1, d1) = twins_outside_their_run(true);
     let (second, ..) = twins_outside_their_run(false);
     assert_eq!(first, second);

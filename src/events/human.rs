@@ -859,7 +859,7 @@ impl<O: Write, E: Write> Human<O, E> {
         if !start.policies.whole_files {
             writeln!(
                 self.stdout,
-                "matching    equal ranges of {} or more, at any offset",
+                "matching    ranges where two files share {} or more, at any block-aligned offset",
                 bytes(start.policies.min_size)
             )?;
             // The policy's name versions the algorithm: for JSON, not here.

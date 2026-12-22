@@ -37,8 +37,7 @@
 //! 5. If the filesystem's csum is weak (crc32c, xxhash64): **plan
 //!    provisionally** on the model of every nominated class (in root mode,
 //!    taking the census of each allocation that could be retired), then
-//!    **confirm** by reading the members the planner could use, split by
-//!    content. A class whose every allocation the provisional plan finds
+//!    **confirm** by reading the members, split by content. A class whose every allocation the provisional plan finds
 //!    pinned (by a source-only or preallocated reference, or an incomplete
 //!    census) can't retire anything even if equal, so it is reported as
 //!    that plan explains it ([`Scan::unconfirmed`]), unread.

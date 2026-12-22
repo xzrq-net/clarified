@@ -55,7 +55,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         BucketCapped => "partial matching skipped very common content",
         MemoryLimit => "partial matching was short of memory",
         WorkLimit => "partial matching reached its work limit",
-        ClassSizeLimit => "partial matching skipped some pairings in large sets of copies",
+        ClassSizeLimit => "some pairings in large sets of copies were skipped",
         CensusUnknown => "references to the data could not all be listed",
         TooDeep => "directory depth exceeded the file descriptor budget",
         Different => "kernel comparison found different data",
