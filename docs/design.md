@@ -174,8 +174,10 @@ otherwise. There is no read-everything fallback mode.
   remapped (for example before an `EDQUOT`). Failed ranges count as
   *uncertain*.
 - `RLIMIT_FSIZE` silently shortens a dedupe (`generic_write_check_limits`),
-  and a call starting past the limit raises `SIGXFSZ`. The CLI raises the soft
-  limit at startup; apply refuses calls past the current limit.
+  and a call starting past the limit fails with `EFBIG` and raises `SIGXFSZ`.
+  The CLI raises the soft limit at startup and ignores the signal (so that a
+  cache file over a hard limit is only a failed save); apply refuses calls
+  past the current limit.
 - `dest_count` above about 127 fails with `ENOMEM` (`fs/ioctl.c:428`).
   Per-destination status is separate from the top-level return; a source that
   shrank yields a top-level `EINVAL`.

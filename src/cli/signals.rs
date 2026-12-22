@@ -1,5 +1,5 @@
 //! SIGINT and SIGTERM during apply: finish the call in progress, stop,
-//! verify, report, exit 1 (docs/design.md "Apply").
+//! verify, report, exit 1 (docs/design.md "Apply"). SIGXFSZ: ignored.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -71,6 +71,16 @@ pub fn install() {
         let ret = libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
         assert_eq!(ret, 0, "pthread_sigmask");
     }
+}
+
+/// Ignores SIGXFSZ, whose default action kills the process: a write past
+/// `RLIMIT_FSIZE` then fails with `EFBIG` like any other failed write, so a
+/// cache too large to save costs a warning, not the report of what an apply
+/// did.
+pub fn ignore_file_size_signal() {
+    // SAFETY: SIG_IGN runs no handler.
+    let previous = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    assert_ne!(previous, libc::SIG_ERR, "signal(SIGXFSZ)");
 }
 
 /// The signal that set [`CANCEL`], if any.

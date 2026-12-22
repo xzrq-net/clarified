@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clarified::cache::{LoadStatus, MAX_AGE};
@@ -13,7 +14,7 @@ use clarified::scan::Digest;
 use clarified::sys;
 use serde_json::Value;
 
-use crate::cli::{Stream, bytes_of, clarified, output, physical, u64_of, user_command};
+use crate::cli::{Stream, bytes_of, clarified, command, output, physical, u64_of, user_command};
 use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, random_bytes, run};
 use crate::scan::forge_crc32c;
 
@@ -463,4 +464,43 @@ fn unprivileged_copies_held_by_a_snapshot_are_reported_as_not_compared() {
         "{}",
         out.text()
     );
+}
+
+/// A hard `RLIMIT_FSIZE` the cache doesn't fit in: the save fails and says
+/// so; the apply before it stands and is reported.
+#[test]
+fn a_file_size_limit_only_costs_the_cache() {
+    let fs = Btrfs::new();
+    let limit = 2 * BLOCK_USIZE;
+    // Enough fingerprints to outgrow the limit.
+    for i in 0..60 {
+        let data = random_bytes(1200 + i, limit);
+        fs.write(&format!("a{i}"), &data);
+        fs.write(&format!("b{i}"), &data);
+    }
+    fs.sync();
+    let run = command(&[
+        OsStr::new("--apply"),
+        OsStr::new("--json"),
+        fs.root().as_os_str(),
+    ]);
+    let mut limited = Command::new("prlimit");
+    limited
+        .arg(format!("--fsize={limit}:{limit}"))
+        .arg(run.get_program())
+        .args(run.get_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = output(limited);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let finished = stream.finished();
+    assert_eq!(finished["totals"]["groups_failed"], 0, "{finished}");
+    assert_eq!(
+        u64_of(&finished["totals"]["deduped_bytes"]),
+        60 * limit as u64
+    );
+    assert_eq!(finished["cache"]["status"], "failed", "{finished}");
+    assert_eq!(finished["cache"]["reason"], "io_error", "{finished}");
 }

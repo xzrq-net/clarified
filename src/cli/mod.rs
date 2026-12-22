@@ -66,6 +66,7 @@ pub fn run(args: Args) -> u8 {
 }
 
 fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
+    signals::ignore_file_size_signal();
     raise_soft_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE");
     raise_soft_limit(libc::RLIMIT_FSIZE, "RLIMIT_FSIZE");
 

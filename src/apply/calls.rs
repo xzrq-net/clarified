@@ -190,8 +190,8 @@ fn record_same(
 }
 
 /// The soft `RLIMIT_FSIZE`: `generic_write_check_limits` (fs/read_write.c)
-/// silently shortens a remap to it, and signals `SIGXFSZ` (fatal by default)
-/// for one starting at or past it. Read before each call, since another
+/// silently shortens a remap to it, and for one starting at or past it fails
+/// with `EFBIG` and signals `SIGXFSZ` (fatal by default). Read before each call, since another
 /// thread may change it.
 fn file_size_limit() -> u64 {
     let mut limit = libc::rlimit {
