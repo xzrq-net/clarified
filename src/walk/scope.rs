@@ -119,6 +119,11 @@ pub enum ScopeError {
     NotDirectoryOrFile {
         path: Vec<u8>,
     },
+    /// A regular file whose directory, needed to check it against the
+    /// excludes, could not be found.
+    DirectoryUnknown {
+        path: Vec<u8>,
+    },
     NotBtrfs {
         path: Vec<u8>,
     },
@@ -386,7 +391,7 @@ fn path_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
 /// in (file roots only, for the exclude check), and its filesystem.
 fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), ScopeError> {
     let err = path_error(path);
-    let (parent, pin) = pin_path(path).map_err(&err)?;
+    let pin = sys::openat2(CWD, path, OFlags::PATH, ResolveFlags::empty()).map_err(&err)?;
     let stat = sys::statx(pin.as_fd()).map_err(&err)?;
     // Checked on the pin, before any open or ioctl; first with fstatfs,
     // which every kernel has, so that a missing statmount isn't reported
@@ -401,7 +406,10 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     }
     let (fd, parent) = match stat.file_type {
         FileType::Directory => (open_dir(pin.as_fd()), None),
-        FileType::RegularFile => (open_file(pin.as_fd()), parent),
+        FileType::RegularFile => match directory_of(path, &stat).map_err(&err)? {
+            Some(parent) => (open_file(pin.as_fd()), Some(parent)),
+            None => return Err(ScopeError::DirectoryUnknown { path: path.into() }),
+        },
         _ => return Err(ScopeError::NotDirectoryOrFile { path: path.into() }),
     };
     let fd = fd.map_err(&err)?;
@@ -450,30 +458,28 @@ fn mount_readonly(fd: BorrowedFd<'_>) -> sys::Result<bool> {
     Ok(flags.contains(StatVfsMountFlags::RDONLY))
 }
 
-/// Pins what `path` names, following symlinks, together with the directory
-/// its final component was found in. Symlinks in the final component are
-/// followed here, one at a time, so that the directory is the one holding
-/// the actual file. `None` for the directory when the path ends in `/`,
-/// `.` or `..` (it names a directory then).
-fn pin_path(path: &[u8]) -> sys::Result<(Option<OwnedFd>, OwnedFd)> {
+/// Pins the directory that holds the regular file `path` names, whose statx
+/// is `file`. Symlinks in the final component are followed here, one at a
+/// time, so that the directory is the one holding the actual file.
+///
+/// `None` if that leads to another file than `file`. A magic link
+/// (`/proc/self/fd/N`) leads to its file directly, but reads as a path, which
+/// names something else if a mount hides the file or it was moved.
+fn directory_of(path: &[u8], file: &Stat) -> sys::Result<Option<OwnedFd>> {
     let (mut base, mut path) = (None::<OwnedFd>, path.to_vec());
     // Linux's own limit on symlinks per resolution (MAXSYMLINKS).
     for _ in 0..40 {
         let base_fd = base.as_ref().map_or(CWD, |b| b.as_fd());
         let Some((dir, name)) = split_last(&path) else {
-            let pin = sys::openat2(
-                base_fd,
-                path.as_slice(),
-                OFlags::PATH,
-                ResolveFlags::empty(),
-            )?;
-            return Ok((None, pin));
+            return Ok(None); // a directory
         };
         let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
         let parent = sys::openat2(base_fd, dir, dir_flags, ResolveFlags::empty())?;
         let pin = sys::openat2(parent.as_fd(), name, PIN, ResolveFlags::empty())?;
-        if sys::statx(pin.as_fd())?.file_type != FileType::Symlink {
-            return Ok((Some(parent), pin));
+        let found = sys::statx(pin.as_fd())?;
+        if found.file_type != FileType::Symlink {
+            let key = |s: &Stat| (s.mnt_id, s.subvol, s.ino);
+            return Ok((key(&found) == key(file)).then_some(parent));
         }
         // A relative target resolves from the symlink's directory; an
         // absolute one ignores the base.

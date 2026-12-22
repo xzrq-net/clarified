@@ -6,7 +6,7 @@ use std::ffi::{CString, OsStr};
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -734,6 +734,44 @@ fn scope_errors() {
     }
     let x = other.path("x").as_os_str().as_bytes().to_vec();
     assert_eq!(unreached, [x]);
+}
+
+/// A magic link names its inode, not whatever its printed path leads to
+/// now: another directory was mounted over that one.
+#[test]
+fn magic_links_name_what_they_link_to() {
+    let fs = Btrfs::new();
+    for dir in ["d", "over"] {
+        fs.mkdir(dir);
+        fs.write(&format!("{dir}/f"), b"f");
+    }
+    let (dir, file) = (fs.open("d"), fs.open("d/f"));
+    let ino = fs::metadata(fs.path("d/f")).unwrap().ino();
+    let link = |f: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+    let resolve = |f| Scope::resolve(&[link(f)], &[] as &[PathBuf]);
+    assert!(resolve(&file).is_ok());
+    let (over, d) = (fs.path("over"), fs.path("d"));
+    run(
+        "mount",
+        &["--bind", over.to_str().unwrap(), d.to_str().unwrap()],
+    );
+
+    let mut walk = Walk::new(
+        resolve(&dir).unwrap(),
+        Policy::default(),
+        default_fd_budget(),
+    );
+    let mut files = Vec::new();
+    while let Some(event) = walk.next() {
+        if let Event::File(file) = event {
+            files.push(file.record.identity.ino);
+        }
+    }
+    assert_eq!(files, [ino]);
+    assert!(matches!(
+        resolve(&file),
+        Err(ScopeError::DirectoryUnknown { .. })
+    ));
 }
 
 /// Root mode needs `CAP_DAC_READ_SEARCH` as well as `CAP_SYS_ADMIN`:

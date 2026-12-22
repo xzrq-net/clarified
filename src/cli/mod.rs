@@ -661,6 +661,11 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
         ScopeError::NotDirectoryOrFile { path: p } => {
             Fatal::usage(format!("{}: not a directory or regular file", path(&p)))
         }
+        ScopeError::DirectoryUnknown { path: p } => Fatal::usage(format!(
+            "{}: cannot tell which directory holds this file: the path it is shown under \
+             leads elsewhere (another mount hides it, or it was moved)",
+            path(&p)
+        )),
         ScopeError::NotBtrfs { path: p } => Fatal::usage(format!("{}: not on btrfs", path(&p))),
         ScopeError::OtherFilesystem { path: p } => Fatal::usage(format!(
             "{}: not on the same btrfs filesystem as the first PATH",
