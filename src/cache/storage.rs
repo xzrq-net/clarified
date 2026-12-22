@@ -112,7 +112,7 @@ impl Cache {
             temp_prefix: format!(".cache-{}-", fs.uuid()),
             status: LoadStatus::Missing,
             files: vec![(lock_pin, lock_key)],
-            data: Data::new(),
+            data: Data::default(),
         };
         cache.check_trust()?;
         cache.remove_stale_temps()?;
@@ -358,7 +358,7 @@ fn getegid() -> u32 {
 /// This is not proof of a private group: a shared primary group can affect
 /// hints, causing extra work/missed opportunities, never authorizing dedupe.
 /// Only non-root caches use this exception. Their final directory/files stay
-/// private (0700/0600); no group's members can read the confirmation key.
+/// private (0700/0600); no group's members can read its hashes of file contents.
 fn create_base(path: &Path, euid: u32, egid: u32) -> Result<OwnedFd, Error> {
     if euid == 0 {
         return lock::open_trusted_dir(path, euid).map_err(Into::into);

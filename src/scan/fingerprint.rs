@@ -9,7 +9,7 @@ use crate::csum::{self, Checksum};
 use crate::sys::uapi::BtrfsIoctlGetCsumsEntry;
 use crate::sys::{self, CsumRangeKind, Errno, FsInfo};
 
-/// Bytes read per call when hashing by reading, and when confirming.
+/// Bytes read per call when hashing by reading.
 pub(super) const READ_CHUNK: usize = 1 << 20;
 
 /// What a file's blocks hold, in the one block hash domain: the native
@@ -28,8 +28,8 @@ pub(super) enum BlockHash {
 }
 
 /// The digest of a file's block hash sequence. Files with equal digests
-/// have equal block hashes, which for weak csums (crc32c, xxhash64) is not
-/// yet equal content: see `confirm`.
+/// have equal block hashes, which is taken for equal content: the kernel
+/// compares the bytes before it dedupes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest(pub [u8; 32]);
 

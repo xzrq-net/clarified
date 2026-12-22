@@ -17,9 +17,8 @@ only are in that module's header.
    redirect all of them to equal data elsewhere, or none.
 3. *How it finds data.* btrfs stores a checksum per block. Files whose
    checksums are all equal are candidates, and so are ranges, found by indexing
-   a sample of the checksums and comparing outwards from each hit. Checksums
-   that can be forged only nominate: the content is read and compared before
-   planning.
+   a sample of the checksums and comparing outwards from each hit. Contents are
+   compared once, by the kernel, as it dedupes.
 4. *How it decides.* A pure function goes through the allocations, largest
    first, and plans each whose references can all move without fragmenting a
    file beyond a fixed bound. It repeats on the predicted result until nothing
@@ -34,7 +33,7 @@ only are in that module's header.
 
 Sections: Objective · Platform invariants · Concepts · Properties (P1–P6) ·
 Kernel facts · Modes · Pipeline (Walk and scope, Survey, Fingerprint, Nominate,
-Confirm, Plan, Apply, Verify) · Coverage · Cache · Output · Code shape ·
+Plan, Apply, Verify) · Coverage · Cache · Output · Code shape ·
 Testing · Rejected alternatives.
 
 ## Objective
@@ -327,16 +326,14 @@ user namespace (`Mode::probe`, `src/mode.rs`). Root mode needs both
 ## Pipeline
 
 ```
-walk → survey → fingerprint → nominate → confirm → model + census → plan ⟲
+walk → survey → fingerprint → nominate → model + census → plan ⟲
      → [apply → verify] → report
 ```
 
-Two orderings aren't visible in the diagram. In root mode the filesystem is
+One step isn't visible in the diagram. In root mode the filesystem is
 synced (`syncfs`) after the walk, so that recent writes reach the extent tree
 and their census can be taken; if that fails, the run warns and goes on, waiting
-for each file's writes instead. And where candidates must be confirmed by
-reading, a provisional model and plan run first, so that data no plan could act
-on isn't read (see Confirm).
+for each file's writes instead.
 
 ### Walk and scope
 
@@ -599,46 +596,36 @@ rewritten ones matters as much as a long run.
    fill is bracketed by the content marker.
 4. Post-process classes: drop those with no possible destination, drop those
    that restate a whole-file class, and cut sub-ranges where every member
-   already shares bytes. The cut is what lets a converged second run read
-   (almost) nothing.
-5. Hand classes to Confirm.
+   already shares bytes.
 
 Whole-file classes stay in the same model as an exact special case (no
 sampling, no minimum size). Retirement is counted per allocation, so a
 twice-stated equality never double-counts.
 
-### Confirm
+### Equal checksums are taken for equal data
 
-Weak csums (crc32c, xxhash64) can be crafted to collide. A crafted file could
-then join a class, be chosen as the source, and turn every real dedupe into
-`EBADE`.
+Classes go into the plan as nominated: nobody compares contents before the
+kernel does, whatever the checksum algorithm. crc32c and xxhash64 can collide,
+which costs a failed group, never data (P1).
 
-- **Gate.** An extent-level class becomes final planner input only as a
-  `Confirmed` value, whose constructor is private
-  (`src/extent/confirmation.rs`). It trusts the scan to derive the digests from
-  the files' bytes.
-- When the filesystem's csum algorithm is not collision resistant, nominated
-  ranges are confirmed by comparing a keyed BLAKE3 hash of their content before
-  planning: read now, or cached from an earlier run. This reads only candidates,
-  and only their data spans, since sparseness is already equal within a class.
-  Confirmation reads don't use `NOREUSE`, so the kernel compare that follows
-  mostly hits the page cache.
-- sha256 and blake2b filesystems skip confirmation for whole-file classes.
-  Extent classes are always confirmed: on strong csums by deriving the range's
-  native csums again, unless cached or taken from an identical layout (this
-  reads only blocks without a stored csum).
-- The confirm key lives in the 0600 cache, so confirm digests can be reused
-  across runs while the content marker is unchanged.
-- **Census before confirm** (weak csums only). Survey → fingerprint →
-  nominate → provisional model and plan (which take the census once per
-  allocation) → confirm → final model. A class is left unread only if every
-  one of its allocations is held (see Concepts). Such
-  classes are reported as unretired with `equality: unconfirmed`. Skipping
-  every class the provisional plan didn't act on would be wrong: confirmation
-  can split a class, a split class gets other pairings, and so the
-  provisional plan's source choices prove nothing about the final one.
-- What was matched by a strong csum alone is marked so in the output
-  (`evidence: csum`).
+- **By accident**, a false match needs two files of one size and owner whose
+  blocks all have equal checksums. Files that differ in one block have a chance
+  of 2^-32. A home directory with 4.8M files over 2 KiB had 8·10^8 same-size
+  pairs, so it can expect 0.2 false matches at the very most. Partial matching
+  also compares the blocks that differ between near-copies: 16 TiB of them make
+  about one false match.
+- **On purpose**, a crafted file can join a class and be chosen as its source.
+  Every group that uses it fails and the run exits 3. The kernel's verdicts are
+  remembered (see Cache, Rejection evidence), so the next run plans around it
+  (`a_forged_file_only_delays_the_dedupe_of_real_copies`). Two cases can last:
+  several crafted files in a class stored in more than 32 ways can keep the hub
+  places (Plan, Linking classes), and an unprivileged copy that got part of its
+  data shared before the mismatch is no longer a destination. The loss is
+  savings, and with the default same-owner rule someone can only cause it among
+  files with their own owner.
+- **What comparing first would cost** is reading every candidate, which the
+  kernel then reads again: half of a cold run on that home directory.
+- Damaged data is found only at apply, for the same reason (see Apply).
 
 ### Plan
 
@@ -675,7 +662,7 @@ rule 8, and root-only deferral (rule 3).
 1. A destination allocation is planned only if:
    - its census is complete;
    - every reference is admitted, a permitted destination and pair-compatible;
-   - every reference range is covered by confirmed runs, with no hole or
+   - every reference range is covered by equal runs, with no hole or
      prealloc range on either side of any action.
 
    Unprivileged whole-file mode also needs the whole file covered.
@@ -784,10 +771,9 @@ empty) and the rules.
     space, and every later group would fail too.
 - **Damaged data** doesn't keep the rest from being deduped. A file that can't
   be read during the scan is left out with a warning; one that fails during
-  apply fails its group. On a filesystem with strong csums, stored csums are
-  trusted without reading the data, so a file with a damaged block can be
-  planned, and its group fails on every run until the file is repaired, deleted
-  or excluded.
+  apply fails its group. Stored csums are trusted without reading the data, so a
+  file with a damaged block can be planned, and its group fails on every run
+  until the file is repaired, deleted or excluded.
 - SIGINT and SIGTERM: finish the current call, stop, verify what was done,
   save the cache, report, exit 1. Interruption at any point is content-safe.
   - The handlers are installed before the walk. They only set a flag (polled
@@ -898,9 +884,7 @@ skipped retry.
     apply can run for hours, and waiting would just fail later.
 - **Contents** (`src/cache/format.rs` is the byte-level contract). Each record
   is keyed by identity and content marker, and used only while both match:
-  - **Fingerprints**: the digest of a file's block hash sequence, and its
-    confirm digest where one was taken.
-  - **Range confirmation digests**, by offset and length.
+  - **Fingerprints**: the digest of a file's block hash sequence.
   - **Block hashes**: the native csums of blocks that can only be hashed by
     reading them (compressed, nodatasum, missing stored csum). They
     replace reads only: each run still asks for the file's structure and
@@ -916,15 +900,16 @@ skipped retry.
   unchanged. A rejection also drops both files' cached hints, so a poisoned or
   stale hint is corrected on the next run.
 - **Unusable files.** A BLAKE3 trailer catches corruption, not tampering, which
-  is for the trust check. A corrupt cache is reported and started over. One of
-  another format version, or with unknown sections, is left alone and the run
-  goes without: it belongs to another build.
+  is for the trust check. A corrupt cache, or one of an older format
+  version, is reported and started over: it only holds hints. One of a newer
+  version, or with unknown sections, is left alone and the run goes without, so
+  that an old build doesn't erase what a newer one wrote.
 - **Changed checksums.** `btrfstune --csum` changes the csum type under the same
   fsid without touching inode times. The header records the csum type and sector
   size, and on a mismatch every csum-derived record is dropped, costing a
-  one-time re-read. Rejections, the pinned policy and the confirm key are kept.
+  one-time re-read. Rejections and the pinned policy are kept.
 - **Size.** Capped at 1 GiB. When over it, block hashes are evicted first, then
-  fingerprints and range digests oldest first, and rejections last, so P5's
+  fingerprints oldest first, and rejections last, so P5's
   remembered rejections outlive bulk hints.
 - **Expiry and hint lifetime.**
   - `last_seen` is the time a run last *derived* a record: it read the file's
@@ -933,7 +918,6 @@ skipped retry.
     being used as hints at load and are dropped on save, so a wrong hint
     (including one that wrongly keeps equal files apart, which no kernel
     verdict would ever correct) lives at most 30 days.
-  - Confirm digests live and die with their fingerprint entry.
   - Rejections are dated when recorded and never renewed, so a rejected
     pairing is retried after 30 days.
 - **Save timing.** The cache is saved before any reporting, planning or apply
@@ -973,7 +957,7 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
 A library crate plus a thin binary (`src/cli/`, which maps library values to
 events in `report.rs`). The top-level modules follow the pipeline: `sys` (raw
 ioctls, size-asserted against the kernel headers), `mode`, `walk`, `scan` (up to
-Confirm and the model), `plan`, `apply` (with verify), `events`. `extent` (the
+the model), `plan`, `apply` (with verify), `events`. `extent` (the
 matcher) and `plan` are pure. `layout` (extent tree readers) is shared by `scan`
 and `apply`, so that what is checked before acting is read the same way as what
 was planned from. `cache` and `lock` keep state across runs.

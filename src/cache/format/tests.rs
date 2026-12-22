@@ -8,6 +8,8 @@ const FSID: Owner = Owner {
     sector_size: 4096,
 };
 const NOW: u64 = MAX_AGE * 2;
+/// Encoded bytes of [`example`].
+const EXAMPLE: usize = 469;
 
 fn example() -> Data {
     let src = Identity {
@@ -28,7 +30,6 @@ fn example() -> Data {
         },
     };
     Data {
-        confirm_key: ConfirmKey([0x42; 32]),
         sampling: Some(SamplingPolicy::new(8).unwrap()),
         fingerprints: vec![Seen {
             last_seen: NOW,
@@ -39,7 +40,6 @@ fn example() -> Data {
                     nodatasum: true,
                     digest: Digest([0xab; 32]),
                 },
-                confirmed: Some(Digest([0xcd; 32])),
             },
         }],
         rejections: vec![Seen {
@@ -54,28 +54,11 @@ fn example() -> Data {
                 len: 4097,
             },
         }],
-        ranges: Vec::new(),
         hashes: Vec::new(),
         dropped_derived: false,
     }
 }
 
-/// [`example`] with one range digest.
-fn with_range() -> Data {
-    let mut data = example();
-    let fingerprint = data.fingerprints[0].value;
-    data.ranges.push(Seen {
-        last_seen: NOW,
-        value: RangeDigest {
-            identity: fingerprint.identity,
-            marker: fingerprint.fingerprint.marker,
-            offset: 4096,
-            len: 4097,
-            digest: Digest([0xef; 32]),
-        },
-    });
-    data
-}
 fn encoded(data: &Data) -> Vec<u8> {
     let mut data = data.clone();
     let _ = prepare(&mut data, NOW, MAX_FILE_BYTES);
@@ -97,64 +80,35 @@ fn change(original: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 fn cache_format_roundtrip_and_wire_layout() {
     let data = example();
     let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 558);
+    assert_eq!(bytes.len(), EXAMPLE);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[2, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[3, 0, 0, 0, 6, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID.fsid);
-    assert_eq!(&bytes[40..48], &558u64.to_le_bytes());
-    assert_eq!(&bytes[48..80], &[0x42; 32]);
+    assert_eq!(&bytes[40..48], &(EXAMPLE as u64).to_le_bytes());
     // What the checksum-derived records are in: crc32c, 4 KiB sectors.
-    assert_eq!(&bytes[80..84], &0u32.to_le_bytes());
-    assert_eq!(&bytes[84..88], &4096u32.to_le_bytes());
-    // One 126-byte fingerprint: explicit identity and signed timestamp bytes.
-    assert_eq!(&bytes[88..96], &[1, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[96..104], &126u64.to_le_bytes());
-    assert_eq!(&bytes[104..112], &1u64.to_le_bytes());
-    assert_eq!(&bytes[120..128], &256u64.to_le_bytes());
-    assert_eq!(&bytes[136..140], &13u32.to_le_bytes());
-    assert_eq!(&bytes[148..156], &(-123i64).to_le_bytes());
-    assert_eq!(bytes[172], 1);
-    assert_eq!(&bytes[173..205], &[0xab; 32]);
-    assert_eq!(bytes[205], 1);
-    assert_eq!(&bytes[206..238], &[0xcd; 32]);
-    assert_eq!(&bytes[238..246], &[2, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[246..254], &136u64.to_le_bytes());
+    assert_eq!(&bytes[48..52], &0u32.to_le_bytes());
+    assert_eq!(&bytes[52..56], &4096u32.to_le_bytes());
+    // One 93-byte fingerprint: explicit identity and signed timestamp bytes.
+    assert_eq!(&bytes[56..64], &[1, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[64..72], &93u64.to_le_bytes());
+    assert_eq!(&bytes[72..80], &1u64.to_le_bytes());
+    assert_eq!(&bytes[88..96], &256u64.to_le_bytes());
+    assert_eq!(&bytes[104..108], &13u32.to_le_bytes());
+    assert_eq!(&bytes[116..124], &(-123i64).to_le_bytes());
+    assert_eq!(bytes[140], 1);
+    assert_eq!(&bytes[141..173], &[0xab; 32]);
+    assert_eq!(&bytes[173..181], &[2, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[181..189], &136u64.to_le_bytes());
     // The pinned policy.
-    assert_eq!(&bytes[398..406], &[3, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(&bytes[406..414], &8u64.to_le_bytes());
-    assert_eq!(&bytes[414..422], &1u64.to_le_bytes());
-    assert_eq!(&bytes[422..430], &8u64.to_le_bytes());
-    // No range digests.
-    for (at, kind) in [(430, 4u8), (454, 5), (478, 6), (502, 7)] {
+    assert_eq!(&bytes[333..341], &[3, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&bytes[341..349], &8u64.to_le_bytes());
+    assert_eq!(&bytes[349..357], &1u64.to_le_bytes());
+    assert_eq!(&bytes[357..365], &8u64.to_le_bytes());
+    // No block hashes.
+    for (at, kind) in [(365, 4u8), (389, 5), (413, 6)] {
         assert_eq!(&bytes[at..at + 8], &[kind, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(&bytes[at + 8..at + 24], &[0; 16]);
-    }
-}
-
-#[test]
-fn cache_range_digests_roundtrip_and_are_checked() {
-    let data = with_range();
-    let bytes = encoded(&data);
-    assert_eq!(bytes.len(), 558 + RANGE);
-    assert_eq!(decode(&bytes, FSID), Ok(data));
-    assert_eq!(&bytes[462..470], &108u64.to_le_bytes());
-    assert_eq!(&bytes[470..478], &1u64.to_le_bytes());
-    assert_eq!(&bytes[538..546], &4096u64.to_le_bytes());
-    assert_eq!(&bytes[546..554], &4097u64.to_le_bytes());
-    assert_eq!(&bytes[554..586], &[0xef; 32]);
-    for (offset, value) in [
-        (546, 0u64),     // empty
-        (538, u64::MAX), // overflowing
-        (538, 8192),     // past the marker's size
-    ] {
-        assert!(
-            matches!(
-                decode(&change(&bytes, offset, &value.to_le_bytes()), FSID),
-                Err(Invalid::Corrupt(_))
-            ),
-            "{offset}"
-        );
     }
 }
 
@@ -188,11 +142,11 @@ fn cache_block_hashes_roundtrip_are_checked_and_evicted_by_size() {
     let data = with_hashes(example());
     let bytes = encoded(&data);
     // Two entries, three spans, five csums.
-    assert_eq!(bytes.len(), 558 + 2 * HASHES + 3 * SPAN + 5 * 4);
+    assert_eq!(bytes.len(), EXAMPLE + 2 * HASHES + 3 * SPAN + 5 * 4);
     assert_eq!(decode(&bytes, FSID), Ok(data.clone()));
     // The first entry: identity, marker, nodatasum, width, spans, blocks.
-    assert_eq!(&bytes[438..446], &(2 * HASHES as u64).to_le_bytes());
-    let entry = 454;
+    assert_eq!(&bytes[373..381], &(2 * HASHES as u64).to_le_bytes());
+    let entry = 389;
     assert_eq!(&bytes[entry + 8..entry + 16], &256u64.to_le_bytes());
     assert_eq!(&bytes[entry + 16..entry + 24], &42u64.to_le_bytes());
     assert_eq!(&bytes[entry + 60..entry + 62], &[0, 4]);
@@ -214,8 +168,8 @@ fn cache_block_hashes_roundtrip_are_checked_and_evicted_by_size() {
         );
     }
     // Spans: overlapping or empty ones are corrupt.
-    // Section 4's entries, section 5's header, section 6's header.
-    let first_span = 454 + 2 * HASHES + SECTION + SECTION;
+    // Section 4's entries, then section 5's header.
+    let first_span = entry + 2 * HASHES + SECTION;
     assert_eq!(
         &bytes[first_span..first_span + 16],
         &[5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
@@ -237,21 +191,6 @@ fn cache_block_hashes_roundtrip_are_checked_and_evicted_by_size() {
 }
 
 #[test]
-fn cache_unconfirmed_fingerprints_have_a_zero_digest() {
-    let mut data = example();
-    data.fingerprints[0].value.confirmed = None;
-    let bytes = encoded(&data);
-    assert_eq!(bytes[205], 0);
-    assert_eq!(&bytes[206..238], &[0; 32]);
-    assert_eq!(decode(&bytes, FSID), Ok(data));
-    // A digest without the flag is not canonical.
-    assert!(matches!(
-        decode(&change(&bytes, 206, &[1]), FSID),
-        Err(Invalid::Corrupt(_))
-    ));
-}
-
-#[test]
 fn cache_empty_format_and_expiry() {
     let empty_data = Data {
         fingerprints: Vec::new(),
@@ -259,14 +198,14 @@ fn cache_empty_format_and_expiry() {
         ..example()
     };
     let empty = encoded(&empty_data);
-    assert_eq!(empty.len(), 296);
+    assert_eq!(empty.len(), 240);
     assert_eq!(decode(&empty, FSID).unwrap(), empty_data);
     let unpinned = Data {
         sampling: None,
         ..empty_data
     };
     let bare = encoded(&unpinned);
-    assert_eq!(bare.len(), 288);
+    assert_eq!(bare.len(), 232);
     assert_eq!(decode(&bare, FSID).unwrap(), unpinned);
     let mut data = example();
     let entry = data.fingerprints[0];
@@ -317,7 +256,7 @@ fn cache_all_truncations_and_single_bit_corruptions() {
             let result = decode(&corrupt, FSID);
             match at {
                 0..16 => assert_eq!(result, Err(Invalid::WrongMagic)),
-                16..20 => assert!(matches!(result, Err(Invalid::Version(_)))),
+                16..20 => assert!(matches!(result, Err(Invalid::Older(_) | Invalid::Newer(_)))),
                 _ => assert!(
                     matches!(result, Err(Invalid::Corrupt(_))),
                     "byte {at} bit {bit}: {result:?}"
@@ -339,18 +278,17 @@ fn cache_rejects_resealed_bad_framing_and_values() {
     for (offset, value) in [
         (20, u32::MAX.to_le_bytes().to_vec()),          // section count
         (40, u64::MAX.to_le_bytes().to_vec()),          // file size
-        (96, u64::MAX.to_le_bytes().to_vec()),          // payload size
-        (104, u64::MAX.to_le_bytes().to_vec()),         // record count
-        (156, 1_000_000_000u32.to_le_bytes().to_vec()), // mtime nsec
-        (168, u32::MAX.to_le_bytes().to_vec()),         // ctime nsec
-        (172, vec![2]),                                 // boolean
-        (205, vec![2]),                                 // confirmed boolean
-        (238, 1u32.to_le_bytes().to_vec()),             // duplicate section
-        (390, 0u64.to_le_bytes().to_vec()),             // empty rejection
-        (390, u64::MAX.to_le_bytes().to_vec()),         // overflowing rejection
-        (414, 2u64.to_le_bytes().to_vec()),             // two policies
-        (422, 6u64.to_le_bytes().to_vec()),             // modulus not a power of 2
-        (422, 0u64.to_le_bytes().to_vec()),             // modulus zero
+        (64, u64::MAX.to_le_bytes().to_vec()),          // payload size
+        (72, u64::MAX.to_le_bytes().to_vec()),          // record count
+        (124, 1_000_000_000u32.to_le_bytes().to_vec()), // mtime nsec
+        (136, u32::MAX.to_le_bytes().to_vec()),         // ctime nsec
+        (140, vec![2]),                                 // boolean
+        (173, 1u32.to_le_bytes().to_vec()),             // duplicate section
+        (325, 0u64.to_le_bytes().to_vec()),             // empty rejection
+        (325, u64::MAX.to_le_bytes().to_vec()),         // overflowing rejection
+        (349, 2u64.to_le_bytes().to_vec()),             // two policies
+        (357, 6u64.to_le_bytes().to_vec()),             // modulus not a power of 2
+        (357, 0u64.to_le_bytes().to_vec()),             // modulus zero
     ] {
         assert!(
             matches!(
@@ -365,12 +303,23 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 #[test]
 fn cache_unknown_versions_sections_and_filesystems() {
     let bytes = encoded(&example());
-    for v in [VERSION - 1, VERSION + 1] {
+    // An older file is started over; a newer one is left alone.
+    for (v, invalid) in [
+        (VERSION - 1, Invalid::Older(VERSION - 1)),
+        (VERSION + 1, Invalid::Newer(VERSION + 1)),
+    ] {
         let other = decode(&change(&bytes, 16, &v.to_le_bytes()), FSID);
-        assert_eq!(other, Err(Invalid::Version(v)));
+        assert_eq!(invalid.replaceable(), v < VERSION);
+        assert_eq!(other, Err(invalid));
     }
+    let older = change(&bytes, 16, &(VERSION - 1).to_le_bytes());
+    let elsewhere = Owner {
+        fsid: [1; 16],
+        ..FSID
+    };
+    assert_eq!(decode(&older, elsewhere), Err(Invalid::Filesystem));
     assert_eq!(
-        decode(&change(&bytes, 88, &8u32.to_le_bytes()), FSID),
+        decode(&change(&bytes, 56, &8u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
             kind: 8,
             version: 1
@@ -383,7 +332,7 @@ fn cache_unknown_versions_sections_and_filesystems() {
     assert_eq!(decode(&bytes, other), Err(Invalid::Filesystem));
     // Another checksum algorithm or sector size (`btrfstune --csum` keeps
     // the uuid): the checksum-derived records go, the rest stay.
-    let full = with_hashes(with_range());
+    let full = with_hashes(example());
     let bytes = encoded(&full);
     for owner in [
         Owner {
@@ -397,7 +346,7 @@ fn cache_unknown_versions_sections_and_filesystems() {
     ] {
         let read = decode(&bytes, owner).unwrap();
         assert!(read.dropped_derived);
-        assert!(read.fingerprints.is_empty() && read.ranges.is_empty());
+        assert!(read.fingerprints.is_empty());
         assert!(read.hashes.is_empty());
         assert_eq!(
             (read.rejections, read.sampling),

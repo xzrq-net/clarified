@@ -1233,8 +1233,7 @@ fn a_second_signal_kills() {
 }
 
 /// Copies that a read-only snapshot taken afterwards also holds: nothing is
-/// retirable, so nothing is read to confirm them, and the run says why, per
-/// allocation and in a summary, as equal by checksum only.
+/// retirable, and the run says why, per allocation and in a summary.
 #[test]
 fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     let fs = Btrfs::new();
@@ -1256,7 +1255,7 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     for u in &unretired {
         assert_eq!(u["reason"], "source_only", "{u}");
         assert_eq!(u["detail"], "readonly_subvolume");
-        assert_eq!(u["equality"], "unconfirmed");
+        assert_eq!(u["equality"], "csum");
         assert_eq!(u["bytes"]["basis"], "allocation");
         assert_eq!(u64_of(&u["bytes"]["bytes"]), 64 * BLOCK);
         assert_eq!(u64_of(&u["allocation"]["disk_num_bytes"]), 64 * BLOCK);
@@ -1277,7 +1276,7 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     assert!(
         text.contains(concat!(
             "plan: nothing to dedupe\n",
-            "not retired; checksums match, but no space could be freed, so contents were not compared:\n",
+            "not retired, though equal data exists:\n",
             "  768 KiB in 3 allocations: also referenced by source-only files (read-only subvolume)\n",
         )),
         "{text}"
@@ -1495,93 +1494,38 @@ fn a_file_being_written_is_busy_not_incomplete() {
     );
 }
 
-/// Copies left unconfirmed, since a snapshot holds them all, are explained as
-/// they are. A file that would have been deduped onto one of them, had it not
-/// changed before it was confirmed, isn't listed as if it had been.
-#[test]
-fn unconfirmed_copies_do_not_list_a_file_that_only_might_have_joined() {
-    let fs = Btrfs::new();
-    let half = 128 * BLOCK_USIZE;
-    let both = random_bytes(123, 2 * half);
-    fs.subvolume("vol");
-    fs.write("vol/whole", &both);
-    fs.write("vol/start", &both[..half]);
-    fs.snapshot("vol", "snap", true);
-    let live = fs.write("live", &both[half..]);
-    fs.sync();
-
-    let mut command = command(&[OsStr::new("--json"), fs.root().as_os_str()]);
-    command.env("CLARIFIED_TEST_WRITE_DURING_SCAN", &live);
-    command.env("CLARIFIED_TEST_WRITE_ONCE", "confirm");
-    let out = output(command);
-    assert_eq!(out.code(), 3, "{}", out.stderr);
-    let stream = Stream::parse(&out);
-    assert!(stream.candidates().is_empty());
-    let names = |u: &Value| -> BTreeSet<String> {
-        let root = fs.root().join("");
-        (u["files"].as_array().unwrap().iter())
-            .map(|f| String::from_utf8(path_bytes(f)).unwrap())
-            .map(|f| f.strip_prefix(root.to_str().unwrap()).unwrap().into())
-            .collect()
-    };
-    // Not the records of what the snapshot shares already.
-    let mut unretired = stream.of_type("unretired");
-    unretired.retain(|u| u["reason"] != "already_shared");
-    for u in &unretired {
-        assert_eq!(u["equality"], "unconfirmed", "{u}");
-        assert_eq!(u64_of(&u["duplicated_bytes"]), half as u64, "{u}");
-    }
-    let files: BTreeSet<_> = unretired.iter().map(|u| names(u)).collect();
-    let copies = |name| BTreeSet::from(["vol", "snap"].map(|v| format!("{v}/{name}")));
-    assert_eq!(files, BTreeSet::from([copies("start"), copies("whole")]));
-}
-
 /// A damaged block costs only what it is part of, and the rest is deduped.
-/// Where contents are compared before planning (crc32c), the damaged copy is
-/// left out by the scan; with a strong checksum (sha256) nothing is read until
-/// the kernel compares, so that group fails and the next ones go on.
+/// Nothing is read until the kernel compares, so the damaged pair's group fails
+/// and the next ones go on.
 #[test]
 fn a_damaged_block_does_not_stop_the_run() {
-    for csum in ["crc32c", "sha256"] {
-        let fs = Btrfs::with(fixture::Config {
-            csum,
-            ..Default::default()
-        });
-        // The larger pair is planned first.
-        let (damaged, good) = (
-            random_bytes(124, 64 * BLOCK_USIZE),
-            random_bytes(125, 32 * BLOCK_USIZE),
-        );
-        for (name, data) in [
-            ("a1", &damaged),
-            ("a2", &damaged),
-            ("b1", &good),
-            ("b2", &good),
-        ] {
-            fs.write(name, data);
-        }
-        fs.corrupt(&damaged[5 * BLOCK_USIZE..6 * BLOCK_USIZE]);
+    let fs = Btrfs::new();
+    // The larger pair is planned first.
+    let (damaged, good) = (
+        random_bytes(124, 64 * BLOCK_USIZE),
+        random_bytes(125, 32 * BLOCK_USIZE),
+    );
+    for (name, data) in [
+        ("a1", &damaged),
+        ("a2", &damaged),
+        ("b1", &good),
+        ("b2", &good),
+    ] {
+        fs.write(name, data);
+    }
+    fs.corrupt(&damaged[5 * BLOCK_USIZE..6 * BLOCK_USIZE]);
 
-        let out = clarified(&["--json".as_ref(), "--apply".as_ref(), fs.root().as_os_str()]);
-        assert_eq!(out.code(), 3, "{csum}: {}", out.stderr);
-        let stream = Stream::parse(&out);
-        let finished = stream.finished();
-        assert_eq!(finished["completion"], "completed", "{csum}");
-        assert_eq!(
-            finished["totals"]["retired_bytes"]["bytes"],
-            32 * BLOCK,
-            "{csum}"
-        );
-        assert_eq!(
-            finished["reason_counts"]["io_error"], 1,
-            "{csum}: {finished}"
-        );
-        let planned = if csum == "crc32c" { 1 } else { 2 };
-        assert_eq!(stream.candidates().len(), planned, "{csum}");
-        assert_eq!(finished["totals"]["groups_failed"], planned - 1, "{csum}");
-        for name in ["b1", "b2"] {
-            assert_eq!(fs::read(fs.path(name)).unwrap(), good);
-        }
+    let out = clarified(&["--json".as_ref(), "--apply".as_ref(), fs.root().as_os_str()]);
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let finished = stream.finished();
+    assert_eq!(finished["completion"], "completed");
+    assert_eq!(finished["totals"]["retired_bytes"]["bytes"], 32 * BLOCK);
+    assert_eq!(finished["reason_counts"]["io_error"], 1, "{finished}");
+    assert_eq!(stream.candidates().len(), 2);
+    assert_eq!(finished["totals"]["groups_failed"], 1);
+    for name in ["b1", "b2"] {
+        assert_eq!(fs::read(fs.path(name)).unwrap(), good);
     }
 }
 

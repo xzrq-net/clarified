@@ -21,7 +21,7 @@
 //! filesystem can differ from the filesystem whose hints it holds.
 //!
 //! Format and version policy are documented in `format.rs`: an older
-//! version is started over, an unknown one never replaced, so an old build
+//! version is started over, a newer one never replaced, so an old build
 //! cannot silently erase what a newer one wrote.
 
 mod format;
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use crate::apply::Rejection;
 use crate::extent::SamplingPolicy;
 use crate::lock::LockError;
-use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
+use crate::scan::{BlockHashes, ContentMarker, Fingerprint};
 use crate::sys::{Errno, Superblock};
 use crate::walk::Identity;
 
@@ -48,43 +48,20 @@ pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 /// (using an entry doesn't renew it; `merge.rs`).
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
-    /// The key of every `FileFingerprint::confirmed` digest. Secret: it is
-    /// why the cache must be private. Chosen at random for a new cache.
-    pub confirm_key: ConfirmKey,
     /// The extent matcher's sampling policy, pinned by the first run that
     /// sampled (docs/design.md "Nominate", P5): later runs reuse it rather
     /// than choosing again from the memory available then. Never expires.
     pub sampling: Option<SamplingPolicy>,
-    /// Not stored: the file's checksum-derived records (fingerprints, range
-    /// digests, block hashes) were dropped on load. They were made for
-    /// another checksum algorithm or sector size than the filesystem's now
+    /// Not stored: the file's checksum-derived records (fingerprints and
+    /// block hashes) were dropped on load. They were made for another checksum algorithm or sector size than the filesystem's now
     /// (`btrfstune --csum` keeps the uuid and every file's marker).
     pub dropped_derived: bool,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
-    /// Confirmation digests of ranges partial matching read.
-    pub ranges: Vec<Seen<RangeDigest>>,
     /// Block hashes partial matching could only get by reading.
     pub hashes: Vec<Seen<FileHashes>>,
-}
-
-impl Data {
-    /// No records, and a fresh random confirm key. (Deliberately no
-    /// `Default`: an empty cache's key must be secret, not a default value.)
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Data {
-        Data {
-            confirm_key: ConfirmKey::random(),
-            sampling: None,
-            dropped_derived: false,
-            fingerprints: Vec::new(),
-            rejections: Vec::new(),
-            ranges: Vec::new(),
-            hashes: Vec::new(),
-        }
-    }
 }
 
 /// Records removed during save preparation. Report nonzero `invalid` and
@@ -113,21 +90,6 @@ pub struct Seen<T> {
 pub struct FileFingerprint {
     pub identity: Identity,
     pub fingerprint: Fingerprint,
-    /// The file's confirmation digest under [`Data::confirm_key`], if one
-    /// was taken. Holds while `fingerprint.marker` does.
-    pub confirmed: Option<Digest>,
-}
-
-/// The confirmation digest of `len` bytes of a file from `offset`, as of
-/// `marker`: keyed under [`Data::confirm_key`] on a weak csum, of the
-/// range's native block hashes on a strong one. Holds while the marker does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RangeDigest {
-    pub identity: Identity,
-    pub marker: ContentMarker,
-    pub offset: u64,
-    pub len: u64,
-    pub digest: Digest,
 }
 
 /// A file's block hashes that partial matching could only get by reading it
@@ -162,8 +124,10 @@ pub enum LoadStatus {
 pub enum Invalid {
     /// This is not ours; never replace it, including a truncated magic.
     WrongMagic,
-    /// Another format; never overwrite it with this one's semantics.
-    Version(u32),
+    /// An older format: hints only, so started over.
+    Older(u32),
+    /// A newer format; never overwrite it with this one's semantics.
+    Newer(u32),
     /// An unknown section or section revision; never overwrite it.
     Section { kind: u32, version: u32 },
     /// The file belongs to another filesystem; never overwrite it.
@@ -178,7 +142,7 @@ impl Invalid {
     /// Whether a save may replace the file: it is a cache of ours that this
     /// build can't use and no other build would miss.
     pub fn replaceable(&self) -> bool {
-        matches!(self, Self::Corrupt(_))
+        matches!(self, Self::Older(_) | Self::Corrupt(_))
     }
 }
 
@@ -186,10 +150,8 @@ impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
-            Self::Version(v) => write!(
-                f,
-                "cache format version {v}, from another version of clarified"
-            ),
+            Self::Older(v) => write!(f, "format version {v}, from an older clarified"),
+            Self::Newer(v) => write!(f, "format version {v}, from a newer clarified"),
             Self::Section { kind, version } => {
                 write!(f, "unsupported cache section {kind} version {version}")
             }

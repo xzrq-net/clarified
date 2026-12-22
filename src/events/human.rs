@@ -46,7 +46,6 @@ pub struct Human<O, E> {
     group_count: u64,
     candidate_bytes: u64,
     predicted_bytes: u64,
-    unconfirmed_actions: u64,
     // Default output retains only the ten largest groups, not the whole plan.
     displayed_groups: Vec<Candidate>,
     /// With partial matching: the plan by (destination, source) file.
@@ -106,8 +105,6 @@ struct UnretiredSummary {
 enum Section {
     /// Equal, and not retired: a shortfall with a reason.
     Equal,
-    /// Equal checksums, not confirmed: nothing could be retired anyway.
-    Unconfirmed,
     /// Already sharing their data: nothing to gain.
     Shared,
     /// Same size, never compared: nothing could be retired anyway.
@@ -117,8 +114,7 @@ enum Section {
 impl Section {
     fn of(equality: Equality) -> Section {
         match equality {
-            Equality::Csum | Equality::Confirmed => Section::Equal,
-            Equality::Unconfirmed => Section::Unconfirmed,
+            Equality::Csum => Section::Equal,
             Equality::Extents => Section::Shared,
             Equality::SizeOnly => Section::NotCompared,
         }
@@ -141,7 +137,6 @@ impl<O: Write, E: Write> Human<O, E> {
             group_count: 0,
             candidate_bytes: 0,
             predicted_bytes: 0,
-            unconfirmed_actions: 0,
             displayed_groups: Vec::new(),
             pairs: BTreeMap::new(),
             paths: BTreeSet::new(),
@@ -198,13 +193,9 @@ impl<O: Write, E: Write> Human<O, E> {
                     } else {
                         match progress.pass {
                             Some(p) => {
-                                let what = match progress.phase {
-                                    Phase::Confirm => "ranges",
-                                    _ => "files",
-                                };
                                 write!(
                                     self.stderr,
-                                    ": {} of {} {what}, {} of {}",
+                                    ": {} of {} files, {} of {}",
                                     p.files,
                                     p.files_total,
                                     bytes(p.bytes),
@@ -288,7 +279,6 @@ impl<O: Write, E: Write> Human<O, E> {
         let mut files = Vec::with_capacity(candidate.actions.len());
         for a in &candidate.actions {
             self.candidate_bytes = self.candidate_bytes.saturating_add(a.destination.length);
-            self.unconfirmed_actions += u64::from(matches!(a.evidence, Evidence::Csum));
             let pair = (self.path(&a.destination), self.path(&a.source));
             self.file_pairs.insert(pair.clone());
             files.push(pair);
@@ -545,13 +535,6 @@ impl<O: Write, E: Write> Human<O, E> {
             if hidden != 0 {
                 writeln!(self.stdout, "  … and {hidden} more (-v for all)")?;
             }
-            if self.unconfirmed_actions != 0 {
-                writeln!(
-                    self.stdout,
-                    "  {} matched by checksum only; not confirmed by reading",
-                    count(self.unconfirmed_actions, "range", "ranges")
-                )?;
-            }
         }
         self.unretired_summary()?;
         self.displayed_groups = Vec::new();
@@ -580,21 +563,12 @@ impl<O: Write, E: Write> Human<O, E> {
             };
             // Sets left out before planning, or the plan's allocations.
             let what = match code {
-                ReasonCode::NoDestination if section == Section::Unconfirmed => count(
-                    n,
-                    "set of files with matching checksums",
-                    "sets of files with matching checksums",
-                ),
                 ReasonCode::NoDestination => count(n, "set of equal files", "sets of equal files"),
                 _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
                 _ => count(n, "file's data", "files' data"),
             };
             let title = match section {
                 Section::Equal => Some("not retired, though equal data exists:"),
-                Section::Unconfirmed => Some(
-                    "not retired; checksums match, but no space could be freed, \
-                     so contents were not compared:",
-                ),
                 Section::Shared | Section::NotCompared => None,
             };
             if let Some(title) = title
@@ -604,7 +578,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 heading = Some(section);
             }
             match section {
-                Section::Equal | Section::Unconfirmed => writeln!(
+                Section::Equal => writeln!(
                     self.stdout,
                     "  {}: {why}",
                     duplicated(summary.duplicated, summary.bytes, &what, root)
@@ -663,9 +637,7 @@ impl<O: Write, E: Write> Human<O, E> {
                             count(records, "file's data", "files' data")
                         };
                         write!(self.stdout, "  {}", duplicated(dup, total, &what, root))?;
-                    } else if dup != total
-                        && matches!(section, Section::Equal | Section::Unconfirmed)
-                    {
+                    } else if dup != total && section == Section::Equal {
                         let one = if root {
                             "an allocation"
                         } else {
@@ -1311,7 +1283,6 @@ fn phase(value: Phase) -> &'static str {
         Phase::Walk => "walk",
         Phase::Scan => "scan",
         Phase::Match => "match",
-        Phase::Confirm => "confirm",
         Phase::Plan => "plan",
         Phase::Apply => "apply",
         Phase::Verify => "verify",

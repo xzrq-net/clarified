@@ -14,7 +14,7 @@ use clarified::cache::{
     Data, Error, FileFingerprint, Invalid, LoadStatus, MAX_AGE, MAX_FILE_BYTES, Seen,
 };
 use clarified::lock::LockError;
-use clarified::scan::{ConfirmKey, ContentMarker, Digest, Fingerprint};
+use clarified::scan::{ContentMarker, Digest, Fingerprint};
 use clarified::sys::{self, FsInfo, Timestamp};
 use clarified::walk::Identity;
 
@@ -246,9 +246,7 @@ fn data() -> Data {
         .parse()
         .unwrap();
     Data {
-        confirm_key: ConfirmKey([3; 32]),
         sampling: Some(clarified::extent::SamplingPolicy::new(2).unwrap()),
-        ranges: Vec::new(),
         hashes: Vec::new(),
         dropped_derived: false,
         fingerprints: vec![Seen {
@@ -260,7 +258,6 @@ fn data() -> Data {
                     nodatasum: false,
                     digest: Digest([7; 32]),
                 },
-                confirmed: Some(Digest([6; 32])),
             },
         }],
         rejections: vec![Seen {
@@ -455,8 +452,8 @@ fn preserve(info: &FsInfo) {
     let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
-    // Another format version, an unknown section, another section revision.
-    for (offset, value) in [(16, 7u32), (88, 8), (92, 2)] {
+    // A newer format version, an unknown section, another section revision.
+    for (offset, value) in [(16, 7u32), (56, 8), (60, 2)] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);
@@ -464,11 +461,22 @@ fn preserve(info: &FsInfo) {
         let mut cache = Cache::open(info).unwrap();
         assert!(matches!(
             cache.load_status(),
-            LoadStatus::Ignored(Invalid::Version(_) | Invalid::Section { .. })
+            LoadStatus::Ignored(Invalid::Newer(_) | Invalid::Section { .. })
         ));
         assert!(matches!(cache.save(), Err(Error::Preserve { .. })));
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
+    // An older format version is started over.
+    let mut older = valid.clone();
+    older[16..20].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut older);
+    private_file(&path, &older);
+    let mut cache = Cache::open(info).unwrap();
+    assert_eq!(cache.load_status(), &LoadStatus::Ignored(Invalid::Older(1)));
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    drop(cache);
+    assert_eq!(Cache::open(info).unwrap().data, data());
     let mut other_fs = valid.clone();
     other_fs[24] ^= 1;
     reseal(&mut other_fs);

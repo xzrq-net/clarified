@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing
 else goes there. This is the contract for consuming it. The schema version is
-in `run_started.schema_version`, currently 1. Recipes:
+in `run_started.schema_version`, currently 2. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -164,10 +164,10 @@ Fields in serialization order:
 
 ### `progress`
 
-`phase` is `walk`, `scan`, `match` (root), `confirm` or `apply` (`plan`,
+`phase` is `walk`, `scan`, `match` (root) or `apply` (`plan`,
 `verify` and `cache` are reserved). `pass` says how far the phase is: `files` of
 `files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
-their data had to be read (ranges, for `confirm`). It is null where the total
+their data had to be read. It is null where the total
 isn't known: walking, comparing the pairs that matching found, applying. The
 other counters are cumulative for the run. `cache_hits` counts
 cached hints used instead of reading data; `groups_done` counts the groups
@@ -193,10 +193,8 @@ have a null file; see Reason codes for which reasons aggregate.
 One planned group.
 
 * `actions`: `action_id`, `source` and `destination` ranges (equal, positive
-  lengths), `evidence`: `csum` (equal checksums under a collision-resistant
-  algorithm, not read; exactly on sha256 and blake2b filesystems) or
-  `confirmed` (read and compared; exactly on crc32c and xxhash64). Action IDs
-  are unique within a group; group IDs within a run.
+  lengths), whose checksums are equal; only the kernel compares the contents,
+  when it dedupes. Action IDs are unique within a group; group IDs within a run.
 * `allocations`: the destination allocations: `status: known` and a list of
   allocations, or `status: unknown` with `reason` (unprivileged: allocation
   identity is unobservable). An allocation never occurs in two groups of a
@@ -229,9 +227,7 @@ reason is about (`source_only`, `preallocated`), else null.
 | `equality` | meaning | occurs |
 |---|---|---|
 | `extents` | they share extents | exactly the `already_shared` sets |
-| `csum` | equal checksums, not read | sha256 or blake2b filesystems |
-| `confirmed` | read and compared | crc32c or xxhash64 filesystems |
-| `unconfirmed` | equal checksums, not read: every allocation of these copies is held by a source-only or preallocated reference or an incomplete census, so nothing could be retired even if they are equal | crc32c or xxhash64 filesystems |
+| `csum` | equal checksums; contents not compared | everything else |
 | `size_only` | same size and owner, contents never compared; no allocation | `no_destination` or `shared` sets |
 
 Sizes:
@@ -333,9 +329,8 @@ predicted allocation bytes.
   The rest describe the work done: `files` (files streamed through the
   matcher), `mirrors` (files with exactly another's extents, matched through
   that one), `indexed` (sampled hashes indexed), `classes` (sets of equal
-  ranges found), `confirmed` (runs confirmed into the plan), `bytes_read`
-  (read to hash blocks without a usable stored checksum: mostly compressed
-  or `NODATASUM` data).
+  ranges found), `bytes_read` (read to hash blocks without a usable stored
+  checksum: mostly compressed or `NODATASUM` data).
 
 Coverage and knowledge
 ----------------------
@@ -599,7 +594,7 @@ the same reason explains why.
 | `cache_untrusted` | The cache directory or file failed its ownership or permission trust check. |
 | `cache_locked` | Another clarified run holds the cache. |
 | `cache_foreign` | The file isn't a clarified cache, or belongs to another filesystem. It is left alone. |
-| `cache_version` | The cache is from another version of clarified. It is left alone; use that version, or delete the file. |
+| `cache_version` | The cache is from another version of clarified. An older version's is started over; a newer one's is left alone (use that version, or delete the file). |
 | `cache_too_large` | The cache file is over 1 GiB. It is left alone. |
 | `cache_location` | No cache location: `HOME` isn't an absolute path, and there is no usable `XDG_CACHE_HOME`. |
 | `io_error` | An I/O error opening the cache or its lock. |
@@ -618,7 +613,7 @@ coverage.
 | `sampling_repinned` | The cache's pinned sampling rate needs more index memory than this run's budget, so a coarser one is used (and pinned if the cache is ready). Expect new matches on the next run, then results settle. |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
-| `cache_corrupt` | The cache file was corrupt and is being started over. `cache.status` is `ready` with `entries: 0`. |
+| `cache_corrupt`, `cache_version` | With `cache.status: ready` and `entries: 0`: the cache file was corrupt, or an older version's, and is being started over. |
 
 ### `run_finished`
 

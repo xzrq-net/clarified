@@ -1,6 +1,6 @@
 //! Finds equal ranges across files from their block hashes: a sampled index
 //! nominates pairs of files at an offset, and comparing them block by block
-//! settles which ranges are equal. (As far as the hashes go: confirmation
+//! settles which ranges are equal. (As far as the hashes go: the kernel
 //! compares content.)
 //!
 //! 1. **Index** (`index`). Of the blocks holding data, a pinned 1-in-M sample
@@ -41,16 +41,14 @@
 //! members of all classes, each.
 
 mod classes;
-mod confirmation;
 mod index;
 mod policy;
 mod walk;
 
-pub use confirmation::{Confirmed, confirm};
 pub use policy::{BYTES_PER_ENTRY, IndexBudget, SamplingPolicy};
 
 use crate::csum::Checksum;
-use crate::plan::{Compat, EqualRun, FileId, FilePos};
+use crate::plan::{Compat, FileId, FilePos};
 use std::fmt;
 
 /// Blocks linked per bucket.
@@ -130,14 +128,7 @@ pub struct Options {
     pub max_entries: usize,
 }
 
-/// Unconfirmed equality class. Only [`confirm`] constructs a [`Confirmed`].
-/// There is no `From<Candidate>` conversion to the planner's type.
-///
-/// ```compile_fail
-/// fn bypass(candidate: clarified::extent::Candidate) -> clarified::plan::EqualRun {
-///     candidate.into()
-/// }
-/// ```
+/// Ranges with equal block hashes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Candidate {
     members: Vec<FilePos>,

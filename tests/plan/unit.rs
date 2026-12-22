@@ -986,7 +986,6 @@ fn a_fragmented_member_does_not_hide_a_retirement() {
     assert_eq!(retired(&p), [(0, c_alloc.0)], "{p:#?}");
     let u = p.unretired.iter().find(|u| u.alloc == b_alloc).unwrap();
     assert_eq!(u.obstacle, Obstacle::Fragmentation);
-    assert!(!u.obstacle.is_structural());
 }
 
 /// Identical files, one of them immutable (source-only), listed at `at`

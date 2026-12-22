@@ -1,5 +1,5 @@
 //! From walk to planner model on real btrfs trees (docs/design.md
-//! "Fingerprint", "Nominate", "Confirm", "Census input"). Every scenario
+//! "Fingerprint", "Nominate", "Census input"). Every scenario
 //! also feeds its model through the planner as an end-to-end sanity check.
 
 use std::ffi::OsStr;
@@ -11,9 +11,7 @@ use std::path::PathBuf;
 
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
-use clarified::scan::{
-    self, AllocIdentity, CensusGap, Code, Diagnostic, Evidence, Options, Scan, Stage,
-};
+use clarified::scan::{self, AllocIdentity, CensusGap, Code, Diagnostic, Options, Scan, Stage};
 use clarified::sys::{CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums};
 use clarified::walk::{self, Inventory, Scope, default_fd_budget};
 
@@ -166,8 +164,6 @@ fn identical_files_form_one_class() {
     // The lone size is never opened.
     assert_eq!(s.scan.stats.fingerprinted, 3);
     assert_eq!(s.scan.stats.fingerprint_bytes_read, 0);
-    assert_eq!(s.scan.evidence, Evidence::Confirmed);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 3 * 16 * BLOCK);
     for name in ["a", "b", "c"] {
         assert_eq!(
             s.listed(s.census(name, 0)),
@@ -261,23 +257,6 @@ fn compressed_and_uncompressed_copies_match_without_reading_the_uncompressed() {
     assert_eq!(s.scan.stats.fingerprint_bytes_read, data.len() as u64);
     // The uncompressed allocation is the less efficient one: it goes.
     assert_eq!(s.planned(), pairs(&[&[("plain", "packed")]]));
-}
-
-#[test]
-fn strong_csums_skip_confirmation() {
-    let fs = Btrfs::with(Config {
-        csum: "sha256",
-        ..Config::default()
-    });
-    let data = random_bytes(3, 4 * BLOCK_USIZE);
-    fs.write("a", &data);
-    fs.write("b", &data);
-    fs.sync();
-    let s = scan(&fs, &["."]);
-    assert_eq!(s.classes(), strings(&[&["a", "b"]]));
-    assert_eq!(s.scan.evidence, Evidence::Csum);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 0);
-    assert_eq!(s.plan().groups.len(), 1);
 }
 
 #[test]
@@ -434,8 +413,6 @@ fn reflinked_files_are_fingerprinted_once() {
     let s = scan(&fs, &["."]);
     assert_eq!(s.classes(), strings(&[&["a", "b", "c"]]));
     assert_eq!(s.scan.stats.layout_shortcuts, 1);
-    assert_eq!(s.scan.stats.confirm_shortcuts, 1);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 2 * 16 * BLOCK);
     assert_eq!(
         s.listed(s.census("a", 0)),
         [(Some("a".into()), 0), (Some("b".into()), 0)]
@@ -461,16 +438,17 @@ fn census_lists_references_outside_the_scope() {
 
     let s = scan(&fs, &["snapped", "alone"]);
     // The snapshot (out of scope) also references the snapped copies, so
-    // the census taken before confirmation shows nothing of theirs can be
-    // retired: they are left unread, explained per allocation.
-    assert_eq!(s.classes(), strings(&[&["alone/a", "alone/b"]]));
-    assert_eq!(s.scan.stats.unconfirmed_classes, 1);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 2 * 4 * BLOCK);
-    let unconfirmed = &s.scan.unconfirmed;
-    let mut explained: Vec<(String, plan::Obstacle)> = (unconfirmed.unretired.iter())
+    // none of theirs can be retired: that is explained per allocation.
+    assert_eq!(
+        s.classes(),
+        strings(&[&["alone/a", "alone/b"], &["snapped/a", "snapped/b"]])
+    );
+    let plan = s.plan();
+    let mut explained: Vec<(String, plan::Obstacle)> = (plan.unretired.iter())
+        .filter(|u| matches!(u.obstacle, plan::Obstacle::Census(_)))
         .map(|u| {
             let [file] = u.files[..] else { panic!("{u:?}") };
-            (s.rel_of(unconfirmed.files[file.0]), u.obstacle)
+            (s.rel_of(s.scan.files[file.0]), u.obstacle)
         })
         .collect();
     explained.sort_by(|a, b| a.0.cmp(&b.0));
@@ -512,7 +490,6 @@ fn unprivileged_asserts_unshared_only_without_shared_or_unwritten() {
     assert_eq!(class.len(), 5);
     // FIEMAP can't tell an address from its reuse: no layout shortcuts.
     assert_eq!(s.scan.stats.layout_shortcuts, 0);
-    assert_eq!(s.scan.stats.confirm_shortcuts, 0);
     let model = &s.scan.model;
     for (i, alloc) in model.allocations.iter().enumerate() {
         let AllocIdentity::FileData { file } = s.scan.allocations[i] else {
@@ -623,72 +600,6 @@ fn with_crc32c(data: &[u8], fix: usize, target: u32) -> Vec<u8> {
     }
     assert_eq!(crc(&out), target);
     out
-}
-
-#[test]
-fn crafted_crc32c_collision_is_split_off_by_confirm() {
-    let fs = Btrfs::new();
-    let data = random_bytes(14, 4 * BLOCK_USIZE);
-    let forged: Vec<u8> = (data.chunks(BLOCK_USIZE))
-        .flat_map(|block| forge_crc32c(block, 100, 200))
-        .collect();
-    assert_ne!(forged, data);
-    fs.write("a", &data);
-    fs.write("b", &data);
-    fs.write("forged", &forged);
-    fs.sync();
-    let csums = |name| {
-        let file = fs.open(name);
-        let mut ranges = get_csums(file.as_fd(), 0, 4 * BLOCK).unwrap();
-        let range = ranges.next().unwrap().unwrap();
-        range.csums().map(<[u8]>::to_vec).collect::<Vec<_>>()
-    };
-    assert_eq!(csums("a"), csums("forged"));
-
-    let s = scan(&fs, &["."]);
-    // All three were nominated together (one digest) and read to confirm.
-    let digests: Vec<_> = s.scan.fingerprints.iter().map(|(_, f)| f.digest).collect();
-    assert!(digests.len() == 3 && digests.iter().all(|d| *d == digests[0]));
-    assert_eq!(s.scan.stats.confirm_bytes_read, 3 * 4 * BLOCK);
-    assert_eq!(s.classes(), strings(&[&["a", "b"]]));
-    assert_eq!(s.plan().groups.len(), 1);
-}
-
-/// The case that sank skipping classes the provisional plan didn't act on:
-/// a crafted crc32c collision `a` (source-only, fragmented, first in walk
-/// order, so the class's hub) makes every destination's only source too
-/// fragmented to use, so a plan of the unconfirmed class retires nothing.
-/// Its allocations aren't pinned, though, so the class is confirmed, `a`
-/// splits off, and `b` and `c` are deduplicated.
-#[test]
-fn a_crafted_hub_cannot_keep_a_class_from_being_confirmed() {
-    let fs = Btrfs::new();
-    let data = random_bytes(32, 8 * BLOCK_USIZE);
-    let forged: Vec<u8> = (data.chunks(BLOCK_USIZE))
-        .flat_map(|block| forge_crc32c(block, 100, 200))
-        .collect();
-    // One extent per block: each write is committed on its own.
-    let a = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(fs.path("a"))
-        .unwrap();
-    for (i, block) in forged.chunks(BLOCK_USIZE).enumerate() {
-        a.write_all_at(block, (i * BLOCK_USIZE) as u64).unwrap();
-        a.sync_data().unwrap();
-    }
-    drop(a);
-    fs.chattr("a", "+i");
-    fs.write("b", &data);
-    fs.write("c", &data);
-    fs.sync();
-
-    let s = scan(&fs, &["."]);
-    assert_eq!(s.scan.stats.unconfirmed_classes, 0);
-    assert_eq!(s.scan.stats.confirm_bytes_read, 3 * 8 * BLOCK);
-    assert_eq!(s.classes(), strings(&[&["b", "c"]]));
-    assert_eq!(s.planned().len(), 1);
-    fs.chattr("a", "-i");
 }
 
 /// Rewrites one byte of `path` with its own value, which changes nothing
@@ -811,9 +722,7 @@ fn huge_sparse_files_cost_only_their_data() {
             scan(&fs, &["u"])
         };
         assert_eq!(s.classes(), strings(&[&["u/a", "u/b"]]));
-        // Data was only read to confirm.
         assert_eq!(s.scan.stats.fingerprint_bytes_read, 0);
-        assert_eq!(s.scan.stats.confirm_bytes_read, 2 * (BLOCK + 100));
         // Root mode retires one copy of each block; unprivileged mode, one
         // file onto the other.
         let groups = if unprivileged { 1 } else { 2 };
@@ -837,7 +746,6 @@ fn nodatasum_files_never_reuse_digests() {
     let s = scan(&fs, &["."]);
     assert_eq!(s.classes(), strings(&[&["a", "b", "c"]]));
     assert_eq!(s.scan.stats.layout_shortcuts, 0);
-    assert_eq!(s.scan.stats.confirm_shortcuts, 0);
     assert_eq!(s.scan.stats.fingerprint_bytes_read, 3 * data.len() as u64);
 }
 
@@ -949,23 +857,6 @@ fn census_sees_writes_the_scan_found_uncommitted() {
         assert_eq!(s.listed(s.census(name, 0)), [(Some(name.to_string()), 0)]);
     }
     assert_eq!(s.plan().groups.len(), 1);
-}
-
-#[test]
-fn file_changed_before_confirm_is_left_out() {
-    let fs = Btrfs::new();
-    let data = random_bytes(25, 4 * BLOCK_USIZE);
-    for name in ["victim", "twin", "triplet"] {
-        fs.write(name, &data);
-    }
-    fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Confirm, inventory, id);
-    let s = scan_with(&fs, &["."], with_hook(hook));
-    assert_eq!(
-        s.file_diagnostics(),
-        [("victim".to_string(), Code::Changed)]
-    );
-    assert_eq!(s.classes(), strings(&[&["triplet", "twin"]]));
 }
 
 #[test]
@@ -1285,29 +1176,6 @@ fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
     assert_eq!(s.plan().groups, []);
 }
 
-/// A file changed while its range is read to confirm loses its matches.
-#[test]
-fn a_file_changed_while_its_range_is_confirmed_is_left_out() {
-    let fs = Btrfs::new();
-    let common = random_bytes(961, 1 << 20);
-    for (name, seed) in [("victim", 962), ("twin", 963)] {
-        let mut file = fs::File::create(fs.path(name)).unwrap();
-        let head = random_bytes(seed, (seed as usize - 960) * 64 * BLOCK_USIZE);
-        for part in [&head, &common] {
-            std::io::Write::write_all(&mut file, part).unwrap();
-            file.sync_all().unwrap();
-        }
-    }
-    fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Confirm, inventory, id);
-    let s = scan_with(&fs, &["."], with_extents(Some(hook)));
-    assert_eq!(
-        s.file_diagnostics(),
-        [("victim".to_string(), Code::Changed)]
-    );
-    assert!(s.scan.model.equal.is_empty());
-}
-
 /// One copy with many reflinks (one group of identical copies) and many
 /// files holding the same range among other data: one run of all the copies.
 #[test]
@@ -1395,14 +1263,7 @@ fn every_pass_ends_at_its_total() {
     let cached = scan::Cached::default();
     scan::scan_with(scope, default_fd_budget(), options, &cached, &mut passes).unwrap();
     let phases: Vec<scan::Phase> = passes.0.iter().map(|p| p.0).collect();
-    assert_eq!(
-        phases,
-        [
-            scan::Phase::Fingerprint,
-            scan::Phase::Match,
-            scan::Phase::Confirm
-        ]
-    );
+    assert_eq!(phases, [scan::Phase::Fingerprint, scan::Phase::Match]);
     for (phase, pass) in passes.0 {
         assert_eq!(
             (pass.files, pass.bytes),

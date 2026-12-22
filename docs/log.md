@@ -131,3 +131,11 @@ As root, a whole report-only run went from 963 s to 633 s (scan 425 s to 117 s)
 with the same candidate bytes to within 0.02%, on a filesystem in use.
 Unprivileged, confirmation started after 276 s instead of 430 s. As root, half
 of what remains is confirmation, mostly 3.5M small ranges read one at a time.
+
+Files and ranges with equal checksums are no longer read and compared before
+planning ("confirm"). It guarded against crafted crc32c collisions, which the
+kernel's compare catches anyway, and took half of a cold run. With it went the
+provisional plan, the secret key and range digests in the cache (format 3), and
+`evidence` in the JSONL (schema 2). About 1,700 lines, all told. An older cache
+is now started over; before, it was left alone, so that a build with a new
+format would have run without a cache until someone deleted the file.

@@ -15,7 +15,7 @@ use clarified::sys;
 use serde_json::Value;
 
 use crate::cli::{Stream, bytes_of, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, random_bytes, run};
+use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, USER, random_bytes, run};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
@@ -66,11 +66,11 @@ fn touch(fs: &Btrfs, rel: &str) {
     file.write_all_at(&byte, 0).unwrap();
 }
 
-/// Report-only twice, then apply, then once more: the second run reads
-/// nothing (fingerprints and confirmation digests come from the cache) and
-/// plans the same; after apply, a run reads and plans nothing.
+/// Report-only twice, then apply, then once more: the second run takes the
+/// fingerprints from the cache and plans the same; after apply, a run plans
+/// nothing.
 #[test]
-fn a_second_run_reads_nothing_again_and_converges_after_apply() {
+fn a_second_run_uses_the_cache_and_converges_after_apply() {
     let fs = Btrfs::new();
     let data = random_bytes(200, 8 * MIB);
     fs.write("a", &data);
@@ -81,8 +81,7 @@ fn a_second_run_reads_nothing_again_and_converges_after_apply() {
     assert_eq!(first.started()["cache"]["status"], "ready");
     assert_eq!(first.started()["cache"]["entries"], 0);
     let location = first.started()["cache"]["location"]["path"].clone();
-    // crc32c: both were read to confirm them.
-    assert_eq!(reads(&first), (16 * MIB as u64, 0));
+    assert_eq!(reads(&first), (0, 0), "stored checksums only");
     assert_eq!(first.candidates().len(), 1);
     let saved = &first.finished()["cache"];
     assert_eq!(saved["status"], "saved", "{saved}");
@@ -91,15 +90,11 @@ fn a_second_run_reads_nothing_again_and_converges_after_apply() {
     let second = json(&fs, &[], 0);
     assert_eq!(second.started()["cache"]["entries"], 2);
     assert_eq!(second.started()["cache"]["location"]["path"], location);
-    // Two fingerprints and two confirmation digests reused.
-    assert_eq!(reads(&second), (0, 4));
+    assert_eq!(reads(&second), (0, 2));
     assert_eq!(second.pairs(), first.pairs());
-    for candidate in second.candidates() {
-        assert_eq!(candidate["actions"][0]["evidence"], "confirmed");
-    }
 
     let applied = json(&fs, &["--apply"], 0);
-    assert_eq!(reads(&applied), (0, 4));
+    assert_eq!(reads(&applied), (0, 2));
     assert_eq!(applied.operations()[0]["actions"][0]["outcome"], "ok");
     assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
 
@@ -114,13 +109,12 @@ fn a_second_run_reads_nothing_again_and_converges_after_apply() {
     assert_eq!(fs::read(fs.path("b")).unwrap(), data);
 }
 
-/// Copies pinned by a read-only snapshot can't be retired: the census says
-/// so before confirmation, so not even the first run reads them, and a
-/// second run reads nothing either: it reuses the three files' cached
-/// fingerprints, and the snapshot's copies (laid out exactly like them)
-/// derive theirs from those, with no cache records of their own.
+/// Copies pinned by a read-only snapshot can't be retired. A second run
+/// reuses the three files' cached fingerprints, and the snapshot's copies
+/// (laid out exactly like them) derive theirs from those, with no cache
+/// records of their own.
 #[test]
-fn snapshot_pinned_copies_are_never_read() {
+fn snapshot_copies_need_no_cache_records() {
     let fs = Btrfs::new();
     fs.subvolume("vol");
     let data = random_bytes(201, 64 * MIB);
@@ -137,7 +131,7 @@ fn snapshot_pinned_copies_are_never_read() {
         assert_eq!(unretired.len(), 3, "{unretired:?}");
         for u in unretired {
             assert_eq!(u["reason"], "source_only");
-            assert_eq!(u["equality"], "unconfirmed");
+            assert_eq!(u["equality"], "csum");
         }
     }
 }
@@ -175,16 +169,12 @@ fn no_cache_leaves_the_cache_alone() {
     );
 }
 
-/// A wrong cached fingerprint (a sha256 filesystem: no confirmation) pairs
-/// two different files; the kernel's compare refuses, nothing changes, the
+/// A wrong cached fingerprint pairs two different files; the kernel's compare refuses, nothing changes, the
 /// wrong hints are dropped, and the next run, fingerprinting afresh, plans
 /// nothing.
 #[test]
 fn a_poisoned_fingerprint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
-    let fs = Btrfs::with(Config {
-        csum: "sha256",
-        ..Config::default()
-    });
+    let fs = Btrfs::new();
     let x = random_bytes(203, 256 * BLOCK_USIZE);
     let y = random_bytes(204, 256 * BLOCK_USIZE);
     fs.write("x", &x);
@@ -230,65 +220,46 @@ fn a_poisoned_fingerprint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
     assert_ne!(digest("x"), digest("y"));
 }
 
-/// A crc32c collision (equal block csums, different bytes) whose cached
-/// confirmation digest is made to match: the kernel refuses the dedupe, and
-/// the hints that paired the files are dropped. Rederived, they split the
-/// pair. Should hints claim equality again while both files are unchanged,
-/// the kernel's verdict keeps the pair from being tried again; once a file
-/// changes, the pair is compared again, and once really equal, deduped.
+/// `data` with every block replaced by another of the same crc32c.
+fn forge(data: &[u8]) -> Vec<u8> {
+    (data.chunks(BLOCK_USIZE))
+        .flat_map(|block| forge_crc32c(block, 100, 200))
+        .collect()
+}
+
+/// A crc32c collision (equal block csums, different bytes): the kernel refuses
+/// the dedupe, and while both files are unchanged its verdict keeps the pair
+/// from being tried again. Once a file changes, the pair is tried again, and
+/// once really equal, deduped.
 #[test]
 fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     let fs = Btrfs::new();
     let a = random_bytes(205, 256 * BLOCK_USIZE);
-    let forged: Vec<u8> = (a.chunks(BLOCK_USIZE))
-        .flat_map(|block| forge_crc32c(block, 100, 200))
-        .collect();
+    let forged = forge(&a);
+    assert_ne!(forged, a);
     fs.write("a", &a);
     fs.write("f", &forged);
     fs.sync();
-    let size = a.len() as u64;
-    let first = json(&fs, &[], 0);
-    assert!(first.candidates().is_empty());
-    assert_eq!(reads(&first).0, 2 * size, "confirmation split them");
-
-    // Gives f's cached confirmation digest a's value.
-    let poison = || {
-        let mut poisoned = cache(&fs);
-        let (ia, i_f) = (entry(&poisoned, &fs, "a"), entry(&poisoned, &fs, "f"));
-        let confirmed: Option<Digest> = poisoned.data.fingerprints[ia.unwrap()].value.confirmed;
-        assert!(confirmed.is_some());
-        poisoned.data.fingerprints[i_f.unwrap()].value.confirmed = confirmed;
-        let _ = poisoned.save().unwrap();
+    // One verdict per allocation of f.
+    let refuse = |allocations| {
+        let refused = json(&fs, &["--apply"], 3);
+        let action = &refused.operations()[0]["actions"][0];
+        assert_eq!(action["outcome"], "different", "{action}");
+        assert_eq!(fs::read(fs.path("a")).unwrap(), a);
+        assert_eq!(fs::read(fs.path("f")).unwrap(), forged);
+        assert_eq!(cache(&fs).data.rejections.len(), allocations);
     };
-    poison();
-    let refused = json(&fs, &["--apply"], 3);
-    assert_eq!(reads(&refused), (0, 4));
-    let action = &refused.operations()[0]["actions"][0];
-    assert_eq!(action["outcome"], "different", "{action}");
-    assert_eq!(fs::read(fs.path("a")).unwrap(), a);
-    assert_eq!(fs::read(fs.path("f")).unwrap(), forged);
+    refuse(1);
+    for _ in 0..2 {
+        let not_retried = json(&fs, &["--apply"], 0);
+        assert!(not_retried.candidates().is_empty());
+        assert!(not_retried.of_type("unretired").is_empty());
+        assert_eq!(cache(&fs).data.rejections.len(), 1);
+    }
 
-    // The hints were dropped: compared afresh, and split.
-    let corrected = json(&fs, &["--apply"], 0);
-    assert!(corrected.candidates().is_empty());
-    assert_eq!(reads(&corrected).0, 2 * size);
-    assert_eq!(cache(&fs).data.rejections.len(), 1);
-
-    // Hints claiming equality again, both files unchanged: not tried.
-    poison();
-    let not_retried = json(&fs, &["--apply"], 0);
-    assert_eq!(reads(&not_retried), (0, 4));
-    assert!(not_retried.candidates().is_empty());
-    assert!(not_retried.of_type("unretired").is_empty());
-    assert_eq!(cache(&fs).data.rejections.len(), 1);
-
-    // Changed (same bytes, new marker): the verdict lapses; f is compared
-    // again (a's digest still holds), and split.
+    // Its first block rewritten (same bytes, new marker): the verdict lapses.
     touch(&fs, "f");
-    let retried = json(&fs, &["--apply"], 0);
-    assert!(retried.candidates().is_empty());
-    assert_eq!(reads(&retried).0, size);
-    assert!(cache(&fs).data.rejections.is_empty());
+    refuse(2);
 
     // Really equal now: deduped.
     fs.write("f", &a);
@@ -296,6 +267,37 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     let deduped = json(&fs, &["--apply"], 0);
     assert_eq!(deduped.operations()[0]["actions"][0]["outcome"], "ok");
     assert_eq!(physical(&fs, "a"), physical(&fs, "f"));
+}
+
+/// A forged collision among real copies costs failed groups and another
+/// run, not their dedupe: whichever file the plan pairs with it, the next run
+/// knows better. The worst case for the plan is a forgery that may only be a
+/// source.
+#[test]
+fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
+    let fs = Btrfs::new();
+    let data = random_bytes(206, 64 * BLOCK_USIZE);
+    let forged = forge(&data);
+    let copies = ["b", "c", "d"];
+    fs.write("a", &forged);
+    fs.chattr("a", "+i");
+    for name in copies {
+        fs.write(name, &data);
+    }
+    fs.sync();
+    let runs = (1..=4).find(|_| {
+        let all = [OsStr::new("--apply"), fs.root().as_os_str()];
+        let done = clarified(&all).code() == 0;
+        assert_eq!(fs::read(fs.path("a")).unwrap(), forged);
+        for name in copies {
+            assert_eq!(fs::read(fs.path(name)).unwrap(), data);
+        }
+        done
+    });
+    assert_eq!(runs, Some(2));
+    assert_eq!(physical(&fs, "b"), physical(&fs, "c"));
+    assert_eq!(physical(&fs, "b"), physical(&fs, "d"));
+    fs.chattr("a", "-i");
 }
 
 /// A wrong hint that keeps equal files apart draws no kernel verdict to

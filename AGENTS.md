@@ -33,7 +33,7 @@
 ## Map
 
 `sys` (ioctls), `mode` (root or not) → `walk` (scope and roles) → `scan`
-(survey, fingerprints, nomination, confirmation, model), using `extent` (pure
+(survey, fingerprints, nomination, model), using `extent` (pure
 matcher), `layout` (extent tree readers) and `csum` → `plan` (pure planner;
 `tests/plan` has an independent simulator) → `apply` (preflight, dedupe,
 verify). `cache` and `lock` hold state across runs. `events` defines the output

@@ -27,7 +27,7 @@ pub struct Model {
     /// census as [`CensusRef::Outside`].
     pub files: Vec<File>,
     pub allocations: Vec<Allocation>,
-    /// Confirmed equal-content runs. A group of N identical whole files is one
+    /// Runs of equal content. A group of N identical whole files is one
     /// run with N members.
     pub equal: Vec<EqualRun>,
     /// Rejection evidence still valid for the current content markers: the
@@ -218,24 +218,6 @@ pub enum Obstacle {
     /// Every block has a source, but no choice of them keeps a destination
     /// file within the fragmentation bound.
     Fragmentation,
-}
-
-impl Obstacle {
-    /// Whether no choice of equal runs (none, fewer, or others) could remove
-    /// it: a source-only or preallocated reference, or census evidence that
-    /// doesn't account for the references as given. Those refer to the
-    /// model's input, and remaps never add such references. (`Shared` may
-    /// come of remaps planned in earlier rounds, `NoSource` and
-    /// `Fragmentation` of the runs, so they are not.) An allocation with a
-    /// structural obstacle is retired by no plan of the same files and
-    /// allocations, whatever their runs and rejections.
-    pub fn is_structural(self) -> bool {
-        match self {
-            Obstacle::SourceOnly { .. } | Obstacle::Prealloc { .. } => true,
-            Obstacle::Census(shortfall) => shortfall != Shortfall::Shared,
-            Obstacle::NoSource | Obstacle::Fragmentation => false,
-        }
-    }
 }
 
 /// Why an allocation's census is incomplete.

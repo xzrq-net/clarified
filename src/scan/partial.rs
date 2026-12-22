@@ -1,7 +1,7 @@
 //! Extent-level (partial-file) nomination, root mode (docs/design.md
-//! "Nominate": extent-level; "Confirm"). Every file that could take part is
+//! "Nominate": extent-level). Every file that could take part is
 //! streamed once through the sampled matcher of [`crate::extent`]; its
-//! classes of equal ranges are confirmed by content and modelled together
+//! classes of equal ranges are modelled together
 //! with the whole-file classes.
 //!
 //! 1. **Survey** each file at least `--min-size` long: reopened, its marker
@@ -10,8 +10,7 @@
 //!    then told apart by their identified layouts ([`Layout::reuse_key`]):
 //!    a file whose extents are exactly another's (a snapshot's unchanged
 //!    copy, a reflink) is a *mirror*. Only the first of each such set is
-//!    matched; the others join its classes at the same offsets once those
-//!    are confirmed. Files of a compatibility that has no possible
+//!    matched; the others join its classes at the same offsets. Files of a compatibility that has no possible
 //!    destination are not matched at all.
 //! 2. **Match.** The matcher streams each file's block hashes and looks up
 //!    neighbouring blocks on demand ([`Source`]). Hashes come from
@@ -28,18 +27,7 @@
 //!    (or mirror) may be a destination, or if it only restates a whole-file
 //!    class (same files, same offsets). Sub-ranges where every member
 //!    already references the same bytes are cut out: nothing can be
-//!    retired there, so they are neither read nor modelled.
-//! 4. **Confirm** (the triage before it is the whole-file one, in
-//!    [`super::scan_with`]): each member a plan could use is digested,
-//!    members are split by digest, and each part becomes a
-//!    [`crate::extent::Confirmed`], the only way to an [`EqualRun`]. With a
-//!    weak csum the digest is the keyed BLAKE3 of the range's bytes; with a
-//!    strong one, a BLAKE3 of the range's native block hashes, derived
-//!    again. Members referencing the same bytes as one already digested
-//!    (same identified allocations and offsets, data csums) share its
-//!    digest.
-//!
-//! [`EqualRun`]: crate::plan::EqualRun
+//!    retired there, so they are not modelled.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -47,14 +35,13 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use rustix::fs::Advice;
 
-use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
+use super::fingerprint::{self, Reader};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes,
-    ObservedHashes, Pass, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage, Stats,
+    BlockHashes, Cached, Code, ContentMarker, ExtentOptions, FileHashes, ObservedHashes, Pass,
+    Phase, Problem, SamplingReport, Scanner, Seen, Stage, Stats,
 };
-use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
 use crate::extent::{
     self, BlockHash, BlockSource, Candidate, FileInfo, FileIssue, HashSpan, ReadError,
@@ -62,7 +49,6 @@ use crate::extent::{
 use crate::plan::{self, Compat, FilePos, Role};
 use crate::sys::{self, CsumRangeKind, FiemapFlags, FsInfo};
 use crate::walk;
-use crate::walk::Identity;
 
 /// Blocks per lookup window: their hashes are fetched together (one
 /// `GET_CSUMS` call, or one read) and kept together.
@@ -112,8 +98,8 @@ impl LongSurvey {
     }
 }
 
-/// A member of a class, with what the model and confirmation need: its
-/// layout read after matching, with allocation generations.
+/// A member of a class, with what the model needs: its layout read after
+/// matching, with allocation generations.
 pub(super) struct PartialFile {
     pub role: Role,
     pub compat: Compat,
@@ -121,7 +107,7 @@ pub(super) struct PartialFile {
     pub layout: Layout,
 }
 
-/// What extent-level matching found, before confirmation.
+/// What extent-level matching found.
 pub(super) struct Partial {
     /// Matcher file `i` is inventory file `ids[i]`.
     ids: Vec<walk::FileId>,
@@ -130,16 +116,11 @@ pub(super) struct Partial {
     /// A matched file's mirrors: files with exactly its extents, matched
     /// through it.
     mirrors: HashMap<walk::FileId, Vec<walk::FileId>>,
-    /// Classes in matcher ids, ready to confirm.
+    /// Classes in matcher ids.
     pub classes: Vec<Candidate>,
 }
 
 impl Partial {
-    /// The length of every class member: what confirming goes over.
-    pub fn member_lengths(&self) -> impl Iterator<Item = u64> {
-        (self.classes.iter()).flat_map(|c| c.members().map(|_| c.len_bytes()))
-    }
-
     fn empty() -> Partial {
         Partial {
             ids: Vec::new(),
@@ -162,13 +143,19 @@ impl Partial {
             .map(move |f| (f, member.offset))
     }
 
-    /// The class's members, mirrors included, unconfirmed: what the
-    /// provisional plan models.
-    pub fn provisional_run(&self, class: &Candidate) -> Run {
-        Run {
-            members: class.members().flat_map(|m| self.expanded(m)).collect(),
-            len: class.len_bytes(),
-        }
+    /// The classes as the model takes them, mirrors included, without the
+    /// files in `left`.
+    pub fn runs(&self, left: &HashSet<walk::FileId>) -> Vec<Run> {
+        (self.classes.iter())
+            .map(|class| Run {
+                members: (class.members())
+                    .flat_map(|m| self.expanded(m))
+                    .filter(|(file, _)| !left.contains(file))
+                    .collect(),
+                len: class.len_bytes(),
+            })
+            .filter(|run| run.members.len() >= 2)
+            .collect()
     }
 }
 
@@ -200,7 +187,6 @@ impl Scanner<'_> {
             coverage: None,
             failed: None,
             classes: 0,
-            runs: 0,
             layouts_over_budget: 0,
             mirrors_dropped: 0,
         };
@@ -570,231 +556,6 @@ impl Scanner<'_> {
         let zeros = vec![0; self.block() as usize];
         csum::compute(self.fs.csum_type, &zeros).expect("scan checks the csum type first")
     }
-
-    /// Step 4 for every class of `partial`: the confirmed runs, with
-    /// mirrors. Members of files left out meanwhile (changed, say) are
-    /// dropped from every run, including runs confirmed before they were.
-    pub(super) fn confirm_partial(
-        &mut self,
-        partial: &Partial,
-        key: Option<ConfirmKey>,
-        report: &mut SamplingReport,
-    ) -> Vec<Run> {
-        let rejected = Rejected::new(&self.cached.rejections);
-        let mut memo = HashMap::new();
-        let mut runs = Vec::new();
-        for class in &partial.classes {
-            if self.cancel_now() {
-                return Vec::new();
-            }
-            runs.extend(self.confirm_class(partial, class, key.as_ref(), &rejected, &mut memo));
-        }
-        runs.retain_mut(|run| {
-            run.members.retain(|(f, _)| !self.left.contains(f));
-            run.members.len() >= 2
-        });
-        report.runs = runs.len() as u64;
-        runs
-    }
-
-    /// One class, split by content. Members the kernel found different from
-    /// every other member, at these offsets and under the same markers
-    /// (cached rejections), are left out unread: no plan can pair them.
-    fn confirm_class(
-        &mut self,
-        partial: &Partial,
-        class: &Candidate,
-        key: Option<&ConfirmKey>,
-        rejected: &Rejected,
-        memo: &mut HashMap<[u8; 32], [u8; 32]>,
-    ) -> Vec<Run> {
-        let len = class.len_bytes();
-        // Each member's copies (it and its mirrors), as rejections name them.
-        let copies = |m: FilePos| -> Vec<(Identity, ContentMarker, u64)> {
-            (partial.expanded(m))
-                .map(|(id, offset)| {
-                    let identity = self.inventory.file(id).identity;
-                    (identity, partial.files[&id].marker, offset)
-                })
-                .collect()
-        };
-        let members: Vec<FilePos> = class.members().collect();
-        let pairable = rejected.pairable(&members, len, copies);
-        let mut digests: HashMap<FilePos, [u8; 32]> = HashMap::new();
-        for (&member, &pairable) in members.iter().zip(&pairable) {
-            let id = partial.walk_id(member);
-            self.done(len);
-            if !pairable || self.left.contains(&id) || self.cancel_now() {
-                continue;
-            }
-            match self.range_digest(partial, id, member.offset, len, key, memo) {
-                Ok(digest) => {
-                    digests.insert(member, digest);
-                }
-                Err(problem) => self.leave_out(id, problem),
-            }
-            self.observer.progress(Phase::Confirm, &self.stats);
-        }
-        let mut by_content: BTreeMap<[u8; 32], BTreeSet<FilePos>> = BTreeMap::new();
-        for (&member, &digest) in &digests {
-            by_content.entry(digest).or_default().insert(member);
-        }
-        let mut runs = Vec::new();
-        for members in by_content.values().filter(|m| m.len() >= 2) {
-            let Some(part) = class.retain(|m| members.contains(&m)) else {
-                continue;
-            };
-            let confirmed = extent::confirm(part, |m, _| Ok::<_, Cancelled>(digests[&m]));
-            if let Ok(Some(confirmed)) = confirmed {
-                let run = confirmed.into_equal_run();
-                runs.push(Run {
-                    members: (run.members.iter())
-                        .flat_map(|&m| partial.expanded(m))
-                        .collect(),
-                    len: run.len,
-                });
-            }
-        }
-        runs
-    }
-
-    /// The confirmation digest of `len` bytes of `id` from `offset`: keyed
-    /// BLAKE3 of the bytes under `key`, or without one (a strong csum) a
-    /// BLAKE3 of their native block hashes. Taken from the cache when it has
-    /// one for this range under the file's marker (and key); else from a
-    /// range referencing exactly the bytes of one digested before (same
-    /// identified allocations and offsets, data csums); else read, and kept
-    /// for the cache.
-    fn range_digest(
-        &mut self,
-        partial: &Partial,
-        id: walk::FileId,
-        offset: u64,
-        len: u64,
-        key: Option<&ConfirmKey>,
-        memo: &mut HashMap<[u8; 32], [u8; 32]>,
-    ) -> Result<[u8; 32], Problem> {
-        let file = &partial.files[&id];
-        let identity = self.inventory.file(id).identity;
-        let same_key = match key {
-            Some(key) => self.cached.confirm_key.as_ref() == Some(key),
-            // Native digests have no key; the cache's are of this filesystem.
-            None => true,
-        };
-        let cached = (self.cached.ranges.get(&(identity, offset, len)))
-            .filter(|&&(marker, _)| same_key && marker == file.marker);
-        if let Some(&(_, digest)) = cached {
-            self.stats.confirm_cache_hits += 1;
-            return Ok(digest.0);
-        }
-        let record = |scanner: &mut Self, digest: [u8; 32]| {
-            if scanner.cached.confirm_key.is_some() {
-                scanner.range_digests.push(RangeDigest {
-                    identity,
-                    marker: file.marker,
-                    offset,
-                    len,
-                    digest: Digest(digest),
-                });
-            }
-        };
-        let physical = physical_key(&file.layout, file.compat.nodatasum, offset, len);
-        if let Some(&digest) = physical.and_then(|k| memo.get(&k)) {
-            self.stats.confirm_shortcuts += 1;
-            record(self, digest);
-            return Ok(digest);
-        }
-        self.hook(Stage::Confirm, id);
-        let fd = self.reopen_unchanged(id, file.marker)?;
-        let fd = fd.as_fd();
-        let digest = match key {
-            Some(key) => {
-                let read = &mut self.stats.confirm_bytes_read;
-                keyed_digest(fd, offset, len, key, read)?
-            }
-            None => {
-                let zero = self.zero_csum();
-                let read = &mut self.stats.confirm_bytes_read;
-                native_digest(fd, file, &self.fs, zero, offset, len, read)?
-            }
-        };
-        if ContentMarker::of(&sys::statx(fd)?) != file.marker {
-            return Err(Code::Changed.into());
-        }
-        if let Some(k) = physical {
-            memo.insert(k, digest);
-        }
-        record(self, digest);
-        Ok(digest)
-    }
-}
-
-/// Cached rejection evidence, for telling which class members no plan can
-/// pair with any other.
-struct Rejected<'a> {
-    /// By (identity, identity), in both orders.
-    windows: HashMap<(Identity, Identity), Vec<&'a Rejection>>,
-}
-
-impl<'a> Rejected<'a> {
-    fn new(rejections: &'a [Rejection]) -> Rejected<'a> {
-        let mut windows: HashMap<(Identity, Identity), Vec<&'a Rejection>> = HashMap::new();
-        for r in rejections {
-            windows.entry((r.src, r.dst)).or_default().push(r);
-            windows.entry((r.dst, r.src)).or_default().push(r);
-        }
-        Rejected { windows }
-    }
-
-    /// Whether the kernel found `len` bytes of `a` and `b` different, under
-    /// these markers: a rejection window contains the pairing at its
-    /// alignment (and so does the planner's subtraction of it).
-    fn rejects(
-        &self,
-        (a, a_marker, a_offset): (Identity, ContentMarker, u64),
-        (b, b_marker, b_offset): (Identity, ContentMarker, u64),
-        len: u64,
-    ) -> bool {
-        let Some(windows) = self.windows.get(&(a, b)) else {
-            return false;
-        };
-        windows.iter().any(|r| {
-            let src = (r.src, r.src_marker, r.src_offset);
-            let dst = (r.dst, r.dst_marker, r.dst_offset);
-            [(src, dst), (dst, src)].iter().any(|&(x, y)| {
-                let within = |offset: u64, start: u64| {
-                    offset
-                        .checked_sub(start)
-                        .filter(|at| at.saturating_add(len) <= r.len)
-                };
-                let at = within(a_offset, x.2);
-                (x.0, x.1, y.0, y.1) == (a, a_marker, b, b_marker)
-                    && at.is_some()
-                    && at == within(b_offset, y.2)
-            })
-        })
-    }
-
-    /// For each member, whether some copy of it (the member or a mirror,
-    /// from `copies`) isn't rejected with some copy of another member.
-    fn pairable(
-        &self,
-        members: &[FilePos],
-        len: u64,
-        copies: impl Fn(FilePos) -> Vec<(Identity, ContentMarker, u64)>,
-    ) -> Vec<bool> {
-        if self.windows.is_empty() {
-            return vec![true; members.len()];
-        }
-        let copies: Vec<Vec<(Identity, ContentMarker, u64)>> =
-            members.iter().map(|&m| copies(m)).collect();
-        let free = |i: usize, j: usize| {
-            (copies[i].iter()).any(|&a| copies[j].iter().any(|&b| !self.rejects(a, b, len)))
-        };
-        (0..members.len())
-            .map(|i| (0..members.len()).any(|j| j != i && free(i, j)))
-            .collect()
-    }
 }
 
 /// A key of a file's size and extents, equal for files laid out the same.
@@ -817,46 +578,6 @@ fn layout_key(size: u64, extents: &[super::layout::Extent]) -> [u8; 32] {
         }
     }
     *hasher.finalize().as_bytes()
-}
-
-/// The bytes `[offset, offset + len)` of a file reference, as a key equal
-/// for ranges referencing exactly the same bytes: written data of
-/// identified allocations, at the same offsets into them, throughout; and
-/// data csums, so those bytes never change in place. `None` otherwise.
-fn physical_key(layout: &Layout, nodatasum: bool, offset: u64, len: u64) -> Option<[u8; 32]> {
-    if nodatasum {
-        return None;
-    }
-    let end = offset.checked_add(len)?;
-    let mut hasher = blake3::Hasher::new_derive_key("clarified 2026-10-01 physical range v1");
-    hasher.update(&len.to_le_bytes());
-    let mut at = offset;
-    let first = layout.extents.partition_point(|e| e.end() <= offset);
-    for e in &layout.extents[first..] {
-        if at >= end {
-            break;
-        }
-        if e.offset > at || e.prealloc {
-            return None;
-        }
-        let Place::Item {
-            alloc,
-            offset: into,
-        } = e.place
-        else {
-            return None;
-        };
-        let generation = alloc.generation?;
-        let stop = e.end().min(end);
-        hasher.update(&(at - offset).to_le_bytes());
-        hasher.update(&(stop - at).to_le_bytes());
-        hasher.update(&alloc.disk_bytenr.to_le_bytes());
-        hasher.update(&alloc.disk_num_bytes.to_le_bytes());
-        hasher.update(&generation.to_le_bytes());
-        hasher.update(&(into + (at - e.offset)).to_le_bytes());
-        at = stop;
-    }
-    (at >= end).then(|| *hasher.finalize().as_bytes())
 }
 
 /// Whether every member of `class` sits at the same offset in files of
@@ -923,8 +644,8 @@ fn unshared(partial: &Partial, class: Candidate, block: u64) -> Vec<Candidate> {
     bounds.sort_unstable();
     bounds.dedup();
     // Every member is looked up at every bound (each lookup a binary
-    // search): too many, and the class is confirmed whole, which its cached
-    // digests make cheap on a tree that converged.
+    // search): too many, and the class stays whole. The planner finds
+    // nothing to retire in what is shared.
     if (pieces.len() as u128) * (bounds.len() as u128) > CUT_WORK {
         return vec![class];
     }
@@ -962,77 +683,6 @@ fn unshared(partial: &Partial, class: Candidate, block: u64) -> Vec<Candidate> {
         }
     }
     slices
-}
-
-/// Keyed BLAKE3 of the range's bytes (and its length). Pages read stay
-/// cached: the kernel compares the same bytes at apply.
-fn keyed_digest(
-    fd: BorrowedFd<'_>,
-    offset: u64,
-    len: u64,
-    key: &ConfirmKey,
-    bytes_read: &mut u64,
-) -> Result<[u8; 32], Problem> {
-    let mut hasher = blake3::Hasher::new_keyed(&key.0);
-    hasher.update(b"range");
-    hasher.update(&len.to_le_bytes());
-    let mut buf = Vec::new();
-    let mut at = offset;
-    let end = offset + len;
-    while at < end {
-        let n = (end - at).min(READ_CHUNK as u64) as usize;
-        buf.resize(n, 0);
-        read_exact_at(fd, &mut buf, at)?;
-        hasher.update(&buf);
-        *bytes_read += n as u64;
-        at += n as u64;
-    }
-    Ok(*hasher.finalize().as_bytes())
-}
-
-/// BLAKE3 of the range's native block hashes (and its length), derived
-/// again: under a collision-resistant csum, as strong as the bytes'.
-fn native_digest(
-    fd: BorrowedFd<'_>,
-    file: &PartialFile,
-    fs: &FsInfo,
-    zero: Checksum,
-    offset: u64,
-    len: u64,
-    bytes_read: &mut u64,
-) -> Result<[u8; 32], Problem> {
-    let block = u64::from(fs.sectorsize);
-    let mut hasher = blake3::Hasher::new_derive_key("clarified 2026-10-01 native range v1");
-    hasher.update(&len.to_le_bytes());
-    let (first, last) = (offset / block, (offset + len).div_ceil(block));
-    let mut out = Vec::new();
-    let mut at = first;
-    while at < last {
-        let count = STREAM_CHUNK.min(last - at);
-        out.clear();
-        // Read for real: a confirmation never rests on a hint.
-        let mut source = HashSource {
-            fd,
-            size: file.marker.size,
-            nodatasum: file.compat.nodatasum,
-            fs,
-            zero,
-            known: None,
-            learned: None,
-            read: 0,
-            known_used: 0,
-        };
-        source.hashes(at, count, bytes_read, &mut out)?;
-        for hash in &out {
-            match hash {
-                BlockHash::Data(sum) => hasher.update(&[1]).update(sum.as_bytes()),
-                BlockHash::Zero => hasher.update(&[0]),
-                BlockHash::Unwritten => hasher.update(&[2]),
-            };
-        }
-        at += count;
-    }
-    Ok(*hasher.finalize().as_bytes())
 }
 
 /// One open file's blocks in the matcher's hash domain.
@@ -1679,63 +1329,6 @@ mod tests {
     fn window_fills_stay_bounded_however_many_pairs_extend_at_once() {
         let rate = fills_per_lookup(2 * WINDOWS, 64);
         assert!(rate < 0.05, "{rate} fills per lookup");
-    }
-
-    /// A member the kernel found different from every other one, at the
-    /// class's offsets and under the same markers, is not worth reading;
-    /// one still pairable with someone is.
-    #[test]
-    fn rejected_pairings_leave_members_unread() {
-        use crate::sys::Timestamp;
-        let id = |ino| Identity {
-            subvol: 5,
-            ino,
-            generation: 1,
-        };
-        let marker = |t| ContentMarker {
-            size: 1 << 20,
-            mtime: Timestamp { sec: t, nsec: 0 },
-            ctime: Timestamp { sec: t, nsec: 0 },
-        };
-        // a@0 vs b@4096 over [0, 64 KiB) of a, and a@0 vs c@0 likewise.
-        let window = |dst, dst_offset| Rejection {
-            src: id(1),
-            src_marker: marker(1),
-            src_offset: 0,
-            dst: id(dst),
-            dst_marker: marker(1),
-            dst_offset,
-            len: 64 << 10,
-        };
-        let rejections = [window(2, 4096), window(3, 0)];
-        let rejected = Rejected::new(&rejections);
-        let pos = |file, offset| FilePos {
-            file: plan::FileId(file),
-            offset,
-        };
-        let members = [pos(1, 0), pos(2, 4096), pos(3, 0)];
-        let who = |m: FilePos| vec![(id(m.file.0 as u64), marker(1), m.offset)];
-        // a is rejected with both others; b and c still pair with each other.
-        assert_eq!(
-            rejected.pairable(&members, 32 << 10, who),
-            [false, true, true]
-        );
-        // Longer than the window, or another alignment, or another marker:
-        // not covered by the rejection.
-        assert_eq!(rejected.pairable(&members, 128 << 10, who), [true; 3]);
-        let shifted = [pos(1, 0), pos(2, 8192), pos(3, 4096)];
-        assert_eq!(rejected.pairable(&shifted, 4096, who), [true; 3]);
-        let changed = |m: FilePos| vec![(id(m.file.0 as u64), marker(2), m.offset)];
-        assert_eq!(rejected.pairable(&members, 4096, changed), [true; 3]);
-        // A mirror of a isn't in the rejections: a pairs through it.
-        let mirrored = |m: FilePos| {
-            let mut copies = who(m);
-            if m.file.0 == 1 {
-                copies.push((id(9), marker(1), m.offset));
-            }
-            copies
-        };
-        assert_eq!(rejected.pairable(&members, 32 << 10, mirrored), [true; 3]);
     }
 
     /// The reviewer's setup: 2048 and 4096 pairs sharing 2 MiB.

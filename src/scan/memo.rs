@@ -1,10 +1,9 @@
 //! The hashes of a file's blocks that can only be hashed by reading them:
 //! compressed and `NODATASUM` data, and blocks whose stored csum came back
-//! as zero bytes. Kept per file so that, while its
-//! content marker holds, neither extension lookups in the same run nor a
-//! later run (through the cache) read them again. Hints, like every cached
-//! value: a wrong one can only nominate a wrong class, which confirmation
-//! (by reading) rejects.
+//! as zero bytes. Kept per file so that, while its content marker holds,
+//! neither extension lookups in the same run nor a later run (through the
+//! cache) read them again. Hints, like every cached value: a wrong one can
+//! only nominate a wrong class, which the kernel refuses to dedupe.
 
 use crate::csum::Checksum;
 

@@ -1,53 +1,48 @@
-//! Wire format v2. All integers are little endian, with no implicit padding.
+//! Wire format v3. All integers are little endian, with no implicit padding.
 //!
-//! Header (88 bytes): magic[16], version:u32, section_count:u32, fsid[16],
-//! total_file_bytes:u64, confirm_key[32], csum_type:u32, sector_size:u32
+//! Header (56 bytes): magic[16], version:u32, section_count:u32, fsid[16],
+//! total_file_bytes:u64, csum_type:u32, sector_size:u32
 //! (the filesystem's, when the file was written: what the checksum-derived
-//! records, fingerprints, range digests and block hashes, are made of; see
-//! [`Owner`]). Exactly seven sections follow, in
+//! records, fingerprints and block hashes, are made of; see
+//! [`Owner`]). Exactly six sections follow, in
 //! order. Each has kind:u32, revision:u32, payload_bytes:u64,
-//! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 126
+//! record_count:u64 (24 bytes). Section 1 rev 1: fingerprints, 93
 //! bytes/record. Section 2 rev 1: rejections, 136 bytes/record. Section 3
 //! rev 1: the pinned sampling policy, zero or one 8-byte record. Section 4
-//! rev 1: per-file block hash entries, 78 bytes/record. Section 5 rev 1:
-//! range confirmation digests, 108 bytes/record. Section 6 rev 1: block
-//! hash spans, 16 bytes/record. Section 7 rev 1: block hash csums, one byte
+//! rev 1: per-file block hash entries, 78 bytes/record. Section 5 rev 1: block
+//! hash spans, 16 bytes/record. Section 6 rev 1: block hash csums, one byte
 //! per record. Trailer: BLAKE3 of every preceding byte.
 //!
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64,
 //! mtime:(sec:i64,nsec:u32), ctime:(sec:i64,nsec:u32). Fingerprint record:
-//! last_seen:u64, identity, marker, nodatasum:u8 (0/1), digest[32],
-//! confirmed:u8 (0/1), confirm_digest[32] (all zero unless confirmed).
+//! last_seen:u64, identity, marker, nodatasum:u8 (0/1), digest[32].
 //! Rejection: last_seen:u64, src identity, src marker, src_offset:u64, dst
 //! identity, dst marker, dst_offset:u64, len:u64. Digest is scan's v1
-//! sequence digest; confirm_digest is scan's keyed confirmation digest
-//! under confirm_key. Sampling policy: modulus:u64 (the extent matcher's
-//! [`SamplingPolicy`]). It never expires and is never evicted: P5 rests on it. Range digest: last_seen:u64,
-//! identity, marker, offset:u64, len:u64, digest[32]: scan's confirmation
-//! digest of that range (keyed under confirm_key on a weak csum, of its
-//! native block hashes on a strong one; the header's csum_type fixes which).
+//! sequence digest. Sampling policy: modulus:u64 (the extent matcher's
+//! [`SamplingPolicy`]). It never expires and is never evicted: P5 rests on it.
 //! Block hash entry: last_seen:u64, identity, marker, nodatasum:u8 (0/1),
 //! width:u8 (csum bytes: 4, 8 or 32), span_count:u64, block_count:u64.
 //! Its spans (first_block:u64, count:u64; sorted, disjoint, nonempty) and
 //! then its csums (width bytes per block, in span order) follow those of
-//! the entries before it in sections 6 and 7, which hold exactly all of
+//! the entries before it in sections 5 and 6, which hold exactly all of
 //! them: [`crate::scan::BlockHashes`], the native csums of the blocks scan
 //! could only hash by reading.
 //!
-//! Only this version is read, and a file of another is never replaced: a reader
-//! must not drop what another build wrote.
+//! Only this version is read. An older file is started over, as it holds only
+//! hints; a newer one is never replaced, so an old build doesn't drop what a
+//! newer one wrote.
 //!
 //! The fsid survives `btrfstune --csum`, the checksum algorithm doesn't. So
 //! checksum-derived records are kept only if the header's csum_type and
 //! sector_size are the filesystem's now: otherwise they are dropped on load
-//! ([`Data::dropped_derived`]), costing one re-read; rejections, the pinned
-//! policy and the confirm key stay.
+//! ([`Data::dropped_derived`]), costing one re-read; rejections and the pinned
+//! policy stay.
 //!
 //! Over the size limit, block hashes are evicted first (bulky, and cheap to
-//! learn again), then fingerprints and range digests oldest first,
+//! learn again), then fingerprints oldest first,
 //! rejections last (each saves a failed kernel compare).
 //! Changing a field/domain/expiry semantics, or changing scan's
-//! fingerprint, confirmation or block hash domain, or the rules of the
+//! fingerprint or block hash domain, or the rules of the
 //! matcher ([`crate::extent`]) that a pinned sampling policy is for, requires a
 //! file-version bump.
 //!
@@ -55,28 +50,26 @@
 //! Validate the byte budget and exact section lengths before allocating.
 
 use super::{
-    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport,
-    Seen,
+    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen,
 };
 use crate::apply::Rejection;
 use crate::extent::SamplingPolicy;
-use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
+use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 2;
-const HEADER: usize = 88;
+const VERSION: u32 = 3;
+const HEADER: usize = 56;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
-const FINGERPRINT: usize = 126;
+const FINGERPRINT: usize = 93;
 const REJECTION: usize = 136;
 const SAMPLING: usize = 8;
-const RANGE: usize = 108;
 const HASHES: usize = 78;
 const SPAN: usize = 16;
-/// Sections of kinds 1 to 7, in order.
-const SECTIONS: u32 = 7;
+/// Sections of kinds 1 to 6, in order.
+const SECTIONS: u32 = 6;
 const OVERHEAD: usize = HEADER + SECTIONS as usize * SECTION + TRAILER;
 
 fn corrupt(problem: &'static str) -> Invalid {
@@ -95,11 +88,19 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     }
     let mut r = Reader(&bytes[16..]);
     let version = r.u32()?;
-    if version != VERSION {
-        return Err(Invalid::Version(version));
+    if version > VERSION {
+        return Err(Invalid::Newer(version));
     }
+    // Every version so far has these at the same place.
     let sections = r.u32()?;
     let stored_fsid = r.array::<16>()?;
+    if version < VERSION {
+        return Err(if stored_fsid == owner.fsid {
+            Invalid::Older(version)
+        } else {
+            Invalid::Filesystem
+        });
+    }
     if r.u64()? != bytes.len() as u64 {
         return Err(corrupt("file length"));
     }
@@ -113,7 +114,6 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     if stored_fsid != owner.fsid {
         return Err(Invalid::Filesystem);
     }
-    let confirm_key = ConfirmKey(r.array()?);
     let made_for = Owner {
         fsid: stored_fsid,
         csum_type: r.u32()?,
@@ -142,7 +142,6 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
         return Err(corrupt("section framing"));
     }
     Ok(Inspected {
-        confirm_key,
         made_for,
         sections: &body[HEADER..],
     })
@@ -150,15 +149,14 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
 
 /// A cache file's framing, checked.
 pub(super) struct Inspected<'a> {
-    pub confirm_key: ConfirmKey,
     /// What its checksum-derived records were made for.
     pub made_for: Owner,
     pub sections: &'a [u8],
 }
 
 /// What a cache file belongs to: the filesystem, and the checksum algorithm
-/// and sector size its checksum-derived records (fingerprints, range
-/// digests, block hashes) are in. `btrfstune --csum` changes the algorithm
+/// and sector size its checksum-derived records (fingerprints and
+/// block hashes) are in. `btrfstune --csum` changes the algorithm
 /// under the same filesystem uuid, without touching any file's marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -186,11 +184,7 @@ impl Owner {
 }
 
 pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
-    let Inspected {
-        confirm_key,
-        made_for,
-        sections,
-    } = inspect(bytes, owner)?;
+    let Inspected { made_for, sections } = inspect(bytes, owner)?;
     let mut r = Reader(sections);
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
@@ -204,11 +198,6 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
             _ => return Err(corrupt("nodatasum boolean")),
         };
         let digest = Digest(files.array()?);
-        let confirmed = match (files.array::<1>()?[0], Digest(files.array()?)) {
-            (0, digest) if digest == Digest([0; 32]) => None,
-            (1, digest) => Some(digest),
-            _ => return Err(corrupt("confirm digest")),
-        };
         fingerprints.push(Seen {
             last_seen,
             value: FileFingerprint {
@@ -218,7 +207,6 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
                     nodatasum,
                     digest,
                 },
-                confirmed,
             },
         });
     }
@@ -244,7 +232,7 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         1 => Some(SamplingPolicy::new(record.u64()?).map_err(|_| corrupt("sampling modulus"))?),
         _ => return Err(corrupt("sampling policy count")),
     };
-    // The block hash entries; their spans and csums follow the range digests.
+    // The block hash entries; their spans and csums follow them.
     let (mut records, count) = r.section(4, HASHES)?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -264,22 +252,8 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         }
         entries.push((last_seen, identity, marker, nodatasum, width, spans, blocks));
     }
-    let (mut records, count) = r.section(5, RANGE)?;
-    let mut ranges = Vec::with_capacity(count);
-    for _ in 0..count {
-        let last_seen = records.u64()?;
-        let value = RangeDigest {
-            identity: records.identity()?,
-            marker: records.marker()?,
-            offset: records.u64()?,
-            len: records.u64()?,
-            digest: Digest(records.array()?),
-        };
-        check_range(&value)?;
-        ranges.push(Seen { last_seen, value });
-    }
-    let (mut spans, span_count) = r.section(6, SPAN)?;
-    let (mut csums, csum_bytes) = r.section(7, 1)?;
+    let (mut spans, span_count) = r.section(5, SPAN)?;
+    let (mut csums, csum_bytes) = r.section(6, 1)?;
     let (mut spans_left, mut bytes_left) = (span_count as u64, csum_bytes as u64);
     let mut hashes = Vec::with_capacity(entries.len());
     for (last_seen, identity, marker, nodatasum, width, span_n, blocks) in entries {
@@ -314,28 +288,24 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
     }
     // Checksum-derived records are kept only where the file says they are
     // in this filesystem's checksum algorithm and sector size; the rest
-    // (rejections, the policy, the key) don't depend on them.
+    // (rejections, the policy) don't depend on them.
     let dropped_derived = made_for != owner;
     if dropped_derived {
         fingerprints.clear();
-        ranges.clear();
         hashes.clear();
     }
     Ok(Data {
-        confirm_key,
         sampling,
         dropped_derived,
         fingerprints,
         rejections,
-        ranges,
         hashes,
     })
 }
 
 /// Normalize in place, then evict until the file fits: block hashes first,
 /// oldest first (they are the bulk, and the cheapest to derive again);
-/// then fingerprints and range digests, oldest first across both; and
-/// rejections last, since a lost one would let a rejected pairing be
+/// then fingerprints, oldest first; and rejections last, since a lost one would let a rejected pairing be
 /// planned again (P5). Sorting only occurs on overflow and uses no
 /// proportional scratch allocation.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
@@ -346,9 +316,6 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     });
     prune(&mut data.rejections, now, &mut report, |r| {
         check_rejection(r).is_ok()
-    });
-    prune(&mut data.ranges, now, &mut report, |r| {
-        check_range(r).is_ok()
     });
     prune(&mut data.hashes, now, &mut report, |h| {
         valid_marker(h.marker) && !h.hashes.is_empty()
@@ -365,22 +332,12 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     }
     data.hashes.drain(..nh);
     data.fingerprints.sort_unstable_by_key(|v| v.last_seen);
-    data.ranges.sort_unstable_by_key(|v| v.last_seen);
-    let (mut nf, mut ng) = (0, 0);
-    while size > limit as u128 && (nf < data.fingerprints.len() || ng < data.ranges.len()) {
-        let age = |seen: Option<u64>| seen.unwrap_or(u64::MAX);
-        let f = age(data.fingerprints.get(nf).map(|v| v.last_seen));
-        let g = age(data.ranges.get(ng).map(|v| v.last_seen));
-        if nf < data.fingerprints.len() && f <= g {
-            nf += 1;
-            size -= FINGERPRINT as u128;
-        } else {
-            ng += 1;
-            size -= RANGE as u128;
-        }
+    let mut nf = 0;
+    while size > limit as u128 && nf < data.fingerprints.len() {
+        nf += 1;
+        size -= FINGERPRINT as u128;
     }
     data.fingerprints.drain(..nf);
-    data.ranges.drain(..ng);
     data.rejections.sort_unstable_by_key(|v| v.last_seen);
     let mut nr = 0;
     while size > limit as u128 && nr < data.rejections.len() {
@@ -388,7 +345,7 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
         size -= REJECTION as u128;
     }
     data.rejections.drain(..nr);
-    report.evicted = nh + nf + ng + nr;
+    report.evicted = nh + nf + nr;
     report
 }
 
@@ -422,7 +379,6 @@ fn encoded_size(data: &Data) -> u128 {
         + data.sampling.map_or(0, |_| SAMPLING as u128)
         + data.fingerprints.len() as u128 * FINGERPRINT as u128
         + data.rejections.len() as u128 * REJECTION as u128
-        + data.ranges.len() as u128 * RANGE as u128
         + data
             .hashes
             .iter()
@@ -441,7 +397,6 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
     w.u32(SECTIONS);
     w.0.extend(owner.fsid);
     w.u64(size as u64);
-    w.0.extend(data.confirm_key.0);
     w.u32(owner.csum_type);
     w.u32(owner.sector_size);
     w.section(1, data.fingerprints.len(), FINGERPRINT);
@@ -449,15 +404,12 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         let FileFingerprint {
             identity,
             fingerprint,
-            confirmed,
         } = entry.value;
         w.u64(entry.last_seen);
         w.identity(identity);
         w.marker(fingerprint.marker);
         w.0.push(u8::from(fingerprint.nodatasum));
         w.0.extend(fingerprint.digest.0);
-        w.0.push(u8::from(confirmed.is_some()));
-        w.0.extend(confirmed.unwrap_or(Digest([0; 32])).0);
     }
     w.section(2, data.rejections.len(), REJECTION);
     for entry in &data.rejections {
@@ -487,22 +439,12 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         let width = u64::from(v.hashes.width());
         w.u64(v.hashes.csums().len() as u64 / width.max(1));
     }
-    w.section(5, data.ranges.len(), RANGE);
-    for entry in &data.ranges {
-        let v = entry.value;
-        w.u64(entry.last_seen);
-        w.identity(v.identity);
-        w.marker(v.marker);
-        w.u64(v.offset);
-        w.u64(v.len);
-        w.0.extend(v.digest.0);
-    }
     let spans: usize = data
         .hashes
         .iter()
         .map(|h| h.value.hashes.spans().len())
         .sum();
-    w.section(6, spans, SPAN);
+    w.section(5, spans, SPAN);
     for entry in &data.hashes {
         for &(start, count) in entry.value.hashes.spans() {
             w.u64(start);
@@ -514,7 +456,7 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
         .iter()
         .map(|h| h.value.hashes.csums().len())
         .sum();
-    w.section(7, csums, 1);
+    w.section(6, csums, 1);
     for entry in &data.hashes {
         w.0.extend(entry.value.hashes.csums());
     }
@@ -525,17 +467,6 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
 
 fn valid_marker(v: ContentMarker) -> bool {
     v.mtime.nsec < 1_000_000_000 && v.ctime.nsec < 1_000_000_000
-}
-
-fn check_range(r: &RangeDigest) -> Result<(), Invalid> {
-    let within = r
-        .offset
-        .checked_add(r.len)
-        .is_some_and(|end| end <= r.marker.size);
-    if !valid_marker(r.marker) || r.len == 0 || !within {
-        return Err(corrupt("range digest range"));
-    }
-    Ok(())
 }
 
 fn check_rejection(r: &Rejection) -> Result<(), Invalid> {

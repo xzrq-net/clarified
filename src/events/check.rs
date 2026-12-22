@@ -16,9 +16,6 @@ pub struct Checker {
     cache_ready: bool,
     /// `run_started` enabled partial matching (sampling).
     sampling: bool,
-    /// `run_started`'s checksum is collision resistant (`Some(true)`), weak
-    /// (`Some(false)`), or unknown: what the evidence for equality can be.
-    strong_checksum: Option<bool>,
     finished: bool,
     applying: bool,
     // Retain IDs even after completion to reject duplicates. Pending groups
@@ -120,11 +117,6 @@ impl Checker {
             self.sampling = sampling;
             self.start = Some((start.intent, start.mode));
             self.cache_ready = matches!(start.cache, Cache::Ready { .. });
-            self.strong_checksum = match start.filesystem.checksum.as_str() {
-                "sha256" | "blake2b" => Some(true),
-                "crc32c" | "xxhash64" => Some(false),
-                _ => None,
-            };
             return Ok(());
         }
         let (intent, mode) = self.start.ok_or("run_started must be first")?;
@@ -157,15 +149,6 @@ impl Checker {
                     (unretired.equality == Equality::Extents)
                         == (unretired.reason == ReasonCode::AlreadyShared),
                     "exactly the already shared are equal by extents",
-                )?;
-                let by_checksum = match unretired.equality {
-                    Equality::Csum => Some(true),
-                    Equality::Confirmed | Equality::Unconfirmed => Some(false),
-                    Equality::Extents | Equality::SizeOnly => None,
-                };
-                require(
-                    by_checksum.is_none() || by_checksum == self.strong_checksum,
-                    "equality evidence disagrees with the checksum algorithm",
                 )?;
                 if unretired.equality == Equality::SizeOnly {
                     require(
@@ -285,11 +268,6 @@ impl Checker {
                         "duplicate action_id",
                     )?;
                     add(&mut self.candidate_bytes, length)?;
-                    let strong = matches!(action.evidence, Evidence::Csum);
-                    require(
-                        self.strong_checksum == Some(strong),
-                        "evidence disagrees with the checksum algorithm",
-                    )?;
                 }
                 add(
                     &mut self.predicted_bytes,

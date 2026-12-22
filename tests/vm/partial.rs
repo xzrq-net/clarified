@@ -1,5 +1,5 @@
 //! Partial (extent-level) dedupe end to end, with the real binary
-//! (docs/design.md "Nominate": extent-level, "Confirm", "Plan", P3, P5).
+//! (docs/design.md "Nominate": extent-level, "Plan", P3, P5).
 //!
 //! Retirement is of whole allocations, so the fixtures write the data that
 //! is to be shared as allocations of its own (a flush after each piece),
@@ -188,7 +188,6 @@ fn shifted_vm_images_share_their_common_range() {
     let again = json(&fs, &["--apply"], 0);
     assert!(again.candidates().is_empty(), "converged");
     assert!(again.of_type("unretired").is_empty());
-    // What is shared now is cut before confirmation: nothing is read again.
     let progress = again.of_type("progress");
     assert_eq!(u64_of(&progress.last().unwrap()["bytes_read"]), 0);
 }
@@ -422,11 +421,10 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
 
 /// `b` holds a 2 MiB range of `a` at another offset, but with one block
 /// replaced by a crafted one with the same crc32c. The block hashes match
-/// throughout, so the matcher nominates the range; confirmation reads it,
-/// finds it different, and nothing is planned: no kernel compare ever sees
-/// the forged pairing.
+/// throughout, so the range is planned; the kernel finds it different, and
+/// the next run leaves the pairing alone.
 #[test]
-fn a_crafted_crc32c_collision_in_a_range_is_rejected_by_confirmation() {
+fn a_crafted_crc32c_collision_in_a_range_is_refused_once() {
     let fs = Btrfs::new();
     let a = random_bytes(870, 2 * MIB);
     let mut copy = a.clone();
@@ -439,13 +437,11 @@ fn a_crafted_crc32c_collision_in_a_range_is_rejected_by_confirmation() {
     fs.sync();
     let hashes = [hash(&fs, "a"), hash(&fs, "b")];
 
-    let applied = json(&fs, &["--apply"], 0);
-    assert!(applied.candidates().is_empty(), "{:?}", actions(&applied));
-    let summary = &applied.finished()["sampling"];
-    assert_eq!(summary["status"], "completed", "{summary}");
-    assert!(u64_of(&summary["classes"]) >= 1, "nominated: {summary}");
-    assert_eq!(u64_of(&summary["confirmed"]), 0, "{summary}");
+    let applied = json(&fs, &["--apply"], 3);
+    assert_eq!(applied.finished()["reason_counts"]["different"], 1);
     assert_eq!([hash(&fs, "a"), hash(&fs, "b")], hashes);
+    let again = json(&fs, &["--apply"], 0);
+    assert!(again.candidates().is_empty(), "{:?}", actions(&again));
 }
 
 /// `b` holds 1 MiB of `a` at another offset. `--min-size` above that finds
@@ -532,10 +528,9 @@ fn unprivileged_runs_match_whole_files_only() {
     );
 }
 
-/// The checksum algorithms with no weakness skip reading to confirm, and
-/// so does partial matching: its classes are confirmed by their block
-/// hashes derived again. NODATASUM files have no stored csums at all: their
-/// blocks are read, holes told from data by FIEMAP.
+/// Partial matching on another checksum algorithm, and on NODATASUM files,
+/// which have no stored csums at all: their blocks are read, holes told from
+/// data by FIEMAP.
 #[test]
 fn strong_checksums_and_nodatasum_files_match_partially() {
     let fs = Btrfs::with(Config {
@@ -556,11 +551,6 @@ fn strong_checksums_and_nodatasum_files_match_partially() {
         .collect();
 
     let applied = json(&fs, &["--apply"], 0);
-    for c in applied.candidates() {
-        for a in c["actions"].as_array().unwrap() {
-            assert_eq!(a["evidence"], "csum");
-        }
-    }
     // vm2's copy (datasum), and of the three nodatasum copies two; never a
     // datasum file with a nodatasum one.
     assert_eq!(retired(&applied), 12 * MIB as u64);
@@ -694,12 +684,10 @@ fn the_sampling_policy_is_pinned_in_the_cache() {
     assert_eq!(sampling(&run(&[], ample)), (m, true), "never refined");
 }
 
-/// Census before confirm, for partial matches too: both copies of the
-/// range are also referenced by a read-only snapshot, so neither can be
-/// retired. That is clear before confirmation, so the range isn't read; it
-/// is reported unretired, with checksum-only equality.
+/// Both copies of the range are also referenced by a read-only snapshot, so
+/// neither can be retired: they are reported unretired.
 #[test]
-fn a_range_pinned_by_a_read_only_snapshot_is_not_read_to_confirm() {
+fn a_range_pinned_by_a_read_only_snapshot_is_explained() {
     let fs = Btrfs::new();
     fs.subvolume("vol");
     let vm1 = random_bytes(950, 4 * MIB);
@@ -723,7 +711,7 @@ fn a_range_pinned_by_a_read_only_snapshot_is_not_read_to_confirm() {
         .collect();
     assert!(!pinned.is_empty(), "{unretired:?}");
     for u in pinned {
-        assert_eq!(u["equality"], "unconfirmed", "{u}");
+        assert_eq!(u["equality"], "csum", "{u}");
         assert_eq!(u["detail"], "readonly_subvolume", "{u}");
     }
 }
@@ -1008,33 +996,12 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     );
 }
 
-/// Confirmation reads a class's ranges once: a second report-only run takes
-/// their digests from the cache, and so does a run over a class too large
-/// to cut, once it has converged.
+/// Without the cache, the sampling choice holds for one run, and says so.
 #[test]
-fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
+fn without_a_cache_nothing_is_pinned() {
     let fs = Btrfs::new();
-    let range = random_bytes(1030, 128 << 10);
-    for i in 0..70 {
-        let mut file = File::create(fs.path(&format!("f{i}"))).unwrap();
-        for piece in [&range, &random_bytes(1031 + i, 64 << 10)] {
-            file.write_all(piece).unwrap();
-            file.sync_all().unwrap();
-        }
-    }
+    fs.write("a", &random_bytes(1030, MIB));
     fs.sync();
-    let first = json(&fs, &[], 0);
-    assert!(
-        bytes_read(&first) >= 70 * (128 << 10),
-        "{}",
-        bytes_read(&first)
-    );
-    let second = json(&fs, &[], 0);
-    assert_eq!(bytes_read(&second), 0, "digests from the cache");
-    json(&fs, &["--apply"], 0);
-    let converged = json(&fs, &["--apply"], 0);
-    assert_eq!(bytes_read(&converged), 0);
-    // Without the cache the same run reads the ranges again.
     assert_eq!(
         json(&fs, &["--no-cache"], 0).started()["sampling"]["pin"],
         "none"
@@ -1074,7 +1041,6 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     assert!(!first.candidates().is_empty());
     let second = json(&fs, &[], 0);
     assert_eq!(matching_read(&second), 0, "hashes from the cache");
-    assert_eq!(bytes_read(&second), 0, "and confirmation digests too");
     assert_eq!(actions(&second), actions(&first), "the same plan");
 
     // b grows: its marker changes, so b alone is hashed again.
@@ -1093,7 +1059,7 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     // Another sampling policy: the block hashes still hold.
     let path = cache_path(&fs);
     let mut bytes = fs::read(&path).unwrap();
-    let mut at = 88;
+    let mut at = 56;
     for _ in 0..2 {
         let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
         at += 24 + len as usize;

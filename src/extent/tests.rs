@@ -517,17 +517,6 @@ fn class() -> Candidate {
 }
 
 #[test]
-fn only_matching_digests_confirm() {
-    let differs = confirm(class(), |m, _| Ok::<_, ()>([m.file.0 as u8; 32]));
-    assert!(differs.unwrap().is_none());
-    assert!(confirm(class(), |_, _| Err::<[u8; 32], _>("changed")).is_err());
-    let equal = confirm(class(), |_, _| Ok::<_, ()>([1; 32])).unwrap();
-    let run = equal.unwrap().into_equal_run();
-    assert_eq!(run.members, class().members().collect::<Vec<_>>());
-    assert_eq!(run.len, class().len_bytes());
-}
-
-#[test]
 fn retain_and_slice_keep_the_equal_run_shape() {
     let class = class();
     // Subsets: two or more members, in order.

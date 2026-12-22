@@ -16,9 +16,9 @@ Reference for what the [README](../README.md) only touches on.
 - Duplicates stay as long as any snapshot holds them. With rotating snapshots
   (snapper, timeshift), run clarified before the next snapshot captures new
   duplicates.
-- crc32c (the btrfs default) and xxhash64 checksums can be forged, so on those
-  filesystems candidates are read and compared before planning. That is most
-  of what "read" counts after the first run.
+- Files count as equal when their btrfs checksums are. Only the kernel compares
+  the contents, just before it shares them, so a report-only run shows what
+  should match, not what was compared.
 
 Plan and results go to stdout; progress, and messages about single files, to
 stderr. The default output shows the largest items of each kind and counts the
@@ -148,8 +148,8 @@ Root uses `/var/cache/clarified/<fs-uuid>.cache`; other users
 reread only changed files.
 
 The cache holds only hints: a wrong entry can cost savings, never data. If it is
-unusable (bad permissions, made by another version, in use by another run), the
-run warns and continues without it. Entries expire 30 days after they were last
+unusable (bad permissions, made by a newer version, in use by another run), the
+run warns and continues without it; one made by an older version is started over. Entries expire 30 days after they were last
 computed; using one doesn't renew it. To reset, delete the file named at the top
 of the output.
 

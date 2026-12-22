@@ -559,7 +559,6 @@ impl scan::Observer for ScanObserver<'_> {
             scan::Phase::Walk => Phase::Walk,
             scan::Phase::Fingerprint => Phase::Scan,
             scan::Phase::Match => Phase::Match,
-            scan::Phase::Confirm => Phase::Confirm,
         };
         self.emit(Event::Progress(report::progress(phase, stats)));
     }

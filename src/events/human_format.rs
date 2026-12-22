@@ -63,7 +63,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         GroupStopped => "group stopped before completion",
         CacheUntrusted => "cache failed its trust check",
         CacheCorrupt => "cache is corrupt",
-        CacheVersion => "cache from another version of clarified; left alone",
+        CacheVersion => "cache from another version of clarified",
         CacheFile => "clarified's own cache or lock file",
         CacheLocked => "cache in use by another clarified run",
         CacheForeign => "not this filesystem's clarified cache; left alone",

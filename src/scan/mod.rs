@@ -1,6 +1,6 @@
 //! From a walk to the planner's input, for whole-file and (root mode)
 //! extent-level dedupe (docs/design.md "Fingerprint", "Nominate",
-//! "Confirm", "Cache", and "Plan": census input).
+//! "Cache", and "Plan": census input).
 //!
 //! [`scan`] runs in passes, opening one file at a time:
 //!
@@ -34,27 +34,15 @@
 //!    (no sampling) and have no minimum size; an extent-level class that
 //!    only restates one is dropped, and the planner counts retirement per
 //!    allocation, so equality stated twice is never counted twice.
-//! 5. If the filesystem's csum is weak (crc32c, xxhash64): **plan
-//!    provisionally** on the model of every nominated class (in root mode,
-//!    taking the census of each allocation that could be retired), then
-//!    **confirm** by reading the members, split by content. A class whose every allocation the provisional plan finds
-//!    pinned (by a source-only or preallocated reference, or an incomplete
-//!    census) can't retire anything even if equal, so it is reported as
-//!    that plan explains it ([`Scan::unconfirmed`]), unread.
-//!    Cached confirmation digests of unchanged files are used instead of
-//!    reading. (Extent-level classes are always confirmed, under a strong
-//!    csum by their native block hashes: see `partial.rs`.)
-//! 6. **Model**: the (confirmed) classes' members, their extents and
-//!    allocations, in root mode the census of each allocation that a class
-//!    touches and that could be retired, and the cached rejections that
-//!    still hold.
+//! 5. **Model**: the classes' members, their extents and allocations, in
+//!    root mode the census of each allocation that a class touches and that
+//!    could be retired, and the cached rejections that still hold.
 //!
-//! Cached hints never establish anything: a fingerprint only nominates, a
-//! weak one is confirmed (by reading, or by a digest under the cache's
-//! secret key), and the kernel compares every byte before it remaps.
+//! Equal checksums are taken for equal content, also weak ones (crc32c,
+//! xxhash64), and so are cached hints: the kernel compares every byte before
+//! it remaps, so a wrong class costs a failed dedupe, never data.
 
 mod census;
-mod confirm;
 mod fingerprint;
 mod layout;
 mod memo;
@@ -68,12 +56,11 @@ use std::time::Duration;
 use rustix::fs::Advice;
 
 pub use census::CensusGap;
-pub use confirm::ConfirmKey;
 pub use fingerprint::Digest;
 pub use memo::BlockHashes;
 
 use crate::apply::Rejection;
-use crate::cache::{CacheFile, FileFingerprint, FileHashes, ObservedHashes, RangeDigest};
+use crate::cache::{CacheFile, FileFingerprint, FileHashes, ObservedHashes};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Compat, Role};
@@ -130,9 +117,8 @@ pub struct SamplingReport {
     /// Mirrors dropped because their extents were no longer exactly their
     /// file's when read again (relocation, say): they take no part.
     pub mirrors_dropped: u64,
-    /// Classes the matcher found, and runs confirmed into the model.
+    /// Classes of equal ranges the matcher found.
     pub classes: u64,
-    pub runs: u64,
 }
 
 /// Where the test hook is called.
@@ -144,8 +130,6 @@ pub enum Stage {
     /// After its hashes are read (not for a fingerprint taken from the
     /// cache or a file laid out the same way), before the closing marker.
     Fingerprint,
-    /// Before it is reopened to confirm it.
-    Confirm,
     /// At the end of the scan, before a file left out as changed is looked
     /// at again ([`Scanner::settle_changed`]).
     Settle,
@@ -163,17 +147,9 @@ pub struct Cached<'a> {
     /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
     /// the recorded markers keep the planner from pairing the ranges again.
     pub rejections: Vec<Rejection>,
-    /// Earlier confirmation digests of ranges, by (identity, offset,
-    /// length), with the marker they hold for: used, like `files`'
-    /// confirmation digests, only under the same key and marker.
-    pub ranges: HashMap<(Identity, u64, u64), (ContentMarker, Digest)>,
     /// Earlier block hashes that could only be had by reading, by identity:
     /// used where the marker and `NODATASUM` flag are the same.
     pub hashes: HashMap<Identity, &'a FileHashes>,
-    /// The key of the `files`' confirmation digests, and of this run's. If
-    /// `None`, this run confirms under a random key of its own, reuses no
-    /// confirmation digest, and reports none ([`Scan::confirmed`]).
-    pub confirm_key: Option<ConfirmKey>,
 }
 
 /// What a scan found.
@@ -192,8 +168,6 @@ pub struct Scan {
     pub markers: Vec<ContentMarker>,
     /// What extent-level matching did, if it ran.
     pub sampling: Option<SamplingReport>,
-    /// How the model's equal runs were established.
-    pub evidence: Evidence,
     /// Every file fingerprinted by reading, or whose cached fingerprint was
     /// used, whether or not it ended up in a class: the records a cache
     /// keeps. Files laid out exactly like one of these (snapshot copies,
@@ -202,14 +176,6 @@ pub struct Scan {
     /// The files of `fingerprints` whose fingerprint came from a cached
     /// hint rather than from what this run read.
     pub hinted: HashSet<walk::FileId>,
-    /// Confirmation digests this run derived by reading (directly, or from
-    /// a file laid out the same way) under [`Cached::confirm_key`], each for
-    /// the file's fingerprint marker. Cached digests used are not repeated
-    /// here; empty without a cached key.
-    pub confirmed: Vec<(walk::FileId, Digest)>,
-    /// Range confirmation digests this run derived by reading, for the
-    /// cache (as `confirmed`: none taken from it, none without its key).
-    pub range_digests: Vec<RangeDigest>,
     /// Block hashes this run read, for the cache: the files partial
     /// matching streamed by reading some blocks (not those it had all from
     /// the cache).
@@ -220,9 +186,6 @@ pub struct Scan {
     pub diagnostics: Vec<Diagnostic>,
     /// Sets of same-size files that the model leaves out, and why.
     pub unmodelled: Vec<Unmodelled>,
-    /// Classes left unconfirmed because every allocation of theirs is
-    /// pinned: why, per allocation, under their own indices.
-    pub unconfirmed: Unconfirmed,
     pub stats: Stats,
     /// [`Observer::cancelled`] ended the scan early: the inventory and
     /// diagnostics cover what was reached, and the model is empty.
@@ -260,27 +223,10 @@ pub enum NotModelled {
 pub enum Compared {
     /// They reference the same extents: equal, without reading.
     Extents,
-    /// Equal block hashes under a collision-resistant csum (sha256,
-    /// blake2b), not read.
+    /// Equal block hashes.
     Csum,
-    /// Equal block hashes under a weak csum, not read to confirm.
-    Unconfirmed,
-    /// Equal block hashes, then equal keyed BLAKE3 hashes of the bytes.
-    Confirmed,
     /// Only their size (and owner): never compared.
     Size,
-}
-
-/// Why the allocations of some classes stay, by a plan of those alone: classes whose
-/// every allocation is pinned, which were therefore not confirmed. Their
-/// equality rests on weak block hashes only. Indices are into `files` and
-/// `allocations`, not [`Scan::model`]'s.
-#[derive(Clone, Debug, Default)]
-pub struct Unconfirmed {
-    /// Index `i` is inventory file `files[i]`.
-    pub files: Vec<walk::FileId>,
-    pub allocations: Vec<AllocIdentity>,
-    pub unretired: Vec<plan::Unretired>,
 }
 
 /// What a scan reports while it runs, and how it is stopped. Called on the
@@ -327,8 +273,6 @@ pub enum Phase {
     /// Extent-level: streaming files through the matcher, then (with no
     /// [`Stats::pass`]) comparing the pairs it nominates.
     Match,
-    /// Reading candidates to confirm them.
-    Confirm,
 }
 
 /// Observes nothing and never cancels.
@@ -352,16 +296,6 @@ pub enum AllocIdentity {
     FileData { file: plan::FileId },
 }
 
-/// The basis on which the model's equal runs are believed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Evidence {
-    /// Equal block hashes under a collision-resistant csum (sha256,
-    /// blake2b), not read.
-    Csum,
-    /// Equal block hashes, then equal keyed BLAKE3 hashes of the bytes.
-    Confirmed,
-}
-
 /// A file's content as of a moment: equal markers taken before and after
 /// reading mean nothing changed in between. Multigrain timestamps give a
 /// write after an observed ctime a new ctime (docs/design.md "Kernel
@@ -374,8 +308,7 @@ pub enum Evidence {
 /// before the data landed agree with a later marker. Only someone who can
 /// write the file can do that, so at worst a file they control joins a
 /// class it doesn't belong to, and the kernel's compare refuses the dedupe
-/// (`EBADE`). On weak csums, confirmation reads the file again later, which
-/// narrows the window.
+/// (`EBADE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ContentMarker {
     pub size: u64,
@@ -403,7 +336,7 @@ pub struct Fingerprint {
     pub digest: Digest,
 }
 
-/// How far a pass over a known set of files (or, confirming, of ranges) is.
+/// How far a pass over a known set of files is.
 /// Whatever came of a file, its whole size counts as done.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pass {
@@ -439,19 +372,8 @@ pub struct Stats {
     pub layout_shortcuts: u64,
     /// Bytes read to hash blocks without a usable stored csum.
     pub fingerprint_bytes_read: u64,
-    /// Bytes read to confirm classes.
-    pub confirm_bytes_read: u64,
-    /// Files whose confirmation was reused from an identically laid out
-    /// member of their class.
-    pub confirm_shortcuts: u64,
-    /// Classes left unconfirmed (unread) because every allocation of theirs
-    /// is pinned.
-    pub unconfirmed_classes: u64,
     /// Files whose cached fingerprint was used instead of reading.
     pub fingerprint_cache_hits: u64,
-    /// Files whose cached confirmation digest was used instead of reading
-    /// (a file can count here and in `fingerprint_cache_hits`).
-    pub confirm_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
     /// (referenced by a source-only file or as prealloc, or touched by no
     /// class).
@@ -593,7 +515,7 @@ fn amplified(layout: &Layout, size: u64, block: u64) -> bool {
 }
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
-/// fingerprints, nominates and confirms classes of equal content (whole
+/// fingerprints and nominates classes of equal content (whole
 /// files, and in root mode with [`Options::extent`] equal ranges) and
 /// models them for the planner. The scan runs the walk itself, so it sees
 /// every file the walk admits. Reads credentials from the calling thread,
@@ -700,8 +622,6 @@ pub fn scan_with(
             Err(errno) => diagnostics.push(Diagnostic::Sync { errno }),
         }
     }
-    let confirm_key = (confirm::needed(fs.csum_type))
-        .then(|| cached.confirm_key.unwrap_or_else(ConfirmKey::random));
     let mut scanner = Scanner {
         inventory: &inventory,
         fs,
@@ -710,11 +630,8 @@ pub fn scan_with(
         observer,
         cancelled,
         cached,
-        confirm_key,
         fingerprints: Vec::new(),
         hinted: HashSet::new(),
-        confirmed: Vec::new(),
-        range_digests: Vec::new(),
         block_hashes: Vec::new(),
         diagnostics,
         unmodelled: Vec::new(),
@@ -770,60 +687,12 @@ pub fn scan_with(
     }
     drop(long_files);
 
-    // Passes 5 and 6.
-    let block = u64::from(fs.sectorsize);
-    let layouts = (nominated.iter().flatten())
-        .map(|s| (s.id, &s.layout))
-        .chain((partial.iter()).flat_map(|p| p.files.iter().map(|(&id, f)| (id, &f.layout))));
-    let mut builder = model::Builder::new(&inventory, block, layouts);
-    let mut unconfirmed = Unconfirmed::default();
-    let (classes, extent_runs) = if scanner.cancelled {
-        (Vec::new(), Vec::new())
-    } else if scanner.confirm_key.is_none() {
-        // A strong csum: whole files are equal by their block hashes;
-        // extent-level classes still go through confirmation.
-        let runs = match (&partial, &mut sampling) {
-            (Some(partial), Some(report)) => {
-                scanner.stats.pass = Some(Pass::over(partial.member_lengths()));
-                scanner.confirm_partial(partial, None, report)
-            }
-            _ => Vec::new(),
-        };
-        (nominated, runs)
-    } else {
-        let provisional = {
-            let extent_runs: Vec<model::Run> = (partial.iter())
-                .flat_map(|p| p.classes.iter().map(|c| p.provisional_run(c)))
-                .collect();
-            let files = model_files(&nominated, partial.as_ref());
-            let mut runs = whole_runs(&nominated);
-            runs.extend(extent_runs);
-            builder.build(&files, &runs, &cached.rejections)
-        };
-        let (viable, skipped, explained) = triage(provisional, nominated, partial.as_mut());
-        scanner.stats.unconfirmed_classes = skipped as u64;
-        unconfirmed = explained;
-        let whole = (viable.iter().flatten()).map(|s| s.fingerprint.marker.size);
-        let ranges = (partial.iter()).flat_map(|p| p.member_lengths());
-        scanner.stats.pass = Some(Pass::over(whole.chain(ranges)));
-        let mut confirmed = Vec::new();
-        for class in viable {
-            confirmed.extend(scanner.confirm(class));
-        }
-        let runs = match (&partial, &mut sampling) {
-            (Some(partial), Some(report)) => {
-                scanner.confirm_partial(partial, scanner.confirm_key, report)
-            }
-            _ => Vec::new(),
-        };
-        (confirmed, runs)
-    };
+    // Pass 5.
+    let block = scanner.block();
     scanner.settle_changed();
     let Scanner {
         fingerprints,
         hinted,
-        confirmed,
-        range_digests,
         block_hashes,
         mut diagnostics,
         unmodelled,
@@ -834,29 +703,22 @@ pub fn scan_with(
     } = scanner;
 
     // A cancelled scan models nothing: its classes are a partial view.
-    let (classes, extent_runs) = if cancelled {
-        (Vec::new(), Vec::new())
-    } else {
-        (classes, extent_runs)
-    };
+    if cancelled {
+        nominated.clear();
+        partial = None;
+    }
     // A file left out at any point (changed, say, while partial matching
-    // read it after its whole-file class was confirmed) takes no part in
+    // read it after its whole-file class was nominated) takes no part in
     // any class: its diagnostic says so, and the plan agrees.
-    let classes: Vec<Vec<Scanned>> = (classes.into_iter())
-        .map(|class| {
-            (class.into_iter())
-                .filter(|s| !left.contains(&s.id))
-                .collect::<Vec<_>>()
-        })
-        .filter(|class| class.len() >= 2)
-        .collect();
-    let built = {
-        let files = model_files(&classes, partial.as_ref());
-        let mut runs = whole_runs(&classes);
-        runs.extend(extent_runs);
-        builder.build(&files, &runs, &cached.rejections)
-    };
-    for (alloc, gap) in builder.census_gaps() {
+    for class in &mut nominated {
+        class.retain(|s| !left.contains(&s.id));
+    }
+    nominated.retain(|class| class.len() >= 2);
+    let mut runs = whole_runs(&nominated);
+    runs.extend(partial.iter().flat_map(|p| p.runs(&left)));
+    let files = model_files(&nominated, partial.as_ref());
+    let built = model::build(&inventory, block, &files, &runs, &cached.rejections);
+    for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
     let stats = Stats {
@@ -870,20 +732,13 @@ pub fn scan_with(
         allocations: built.allocations,
         markers: built.markers,
         sampling,
-        evidence: match confirm_key {
-            Some(_) => Evidence::Confirmed,
-            None => Evidence::Csum,
-        },
         inventory,
         fingerprints,
         hinted,
-        confirmed,
-        range_digests,
         block_hashes,
         walk_diagnostics,
         diagnostics,
         unmodelled,
-        unconfirmed,
         stats,
         cancelled,
     })
@@ -926,88 +781,6 @@ fn whole_runs(classes: &[Vec<Scanned>]) -> Vec<model::Run> {
             len: class[0].fingerprint.marker.size,
         })
         .collect()
-}
-
-/// Splits nominated classes (whole-file ones, and `partial`'s, filtered in
-/// place) into those worth confirming and those that can retire nothing
-/// even if equal, by the provisional plan of `provisional` (their model).
-/// Returns the whole-file classes worth confirming, the number left
-/// unconfirmed, and why their allocations stay.
-///
-/// A class is left unconfirmed only if every allocation its members
-/// reference within its ranges is pinned for reasons no choice of sources
-/// changes ([`plan::Obstacle::is_structural`]). Confirmation can split a
-/// class, and a split class gets other hubs and so other pairings, so the
-/// provisional plan's sources (its groups, or `no_source` and
-/// `fragmentation`) prove nothing.
-fn triage(
-    provisional: model::Built,
-    nominated: Vec<Vec<Scanned>>,
-    partial: Option<&mut partial::Partial>,
-) -> (Vec<Vec<Scanned>>, usize, Unconfirmed) {
-    let Ok(plan) = plan::plan(&provisional.model) else {
-        // Not a model the planner takes: confirm everything, as without the
-        // provisional plan, and let the final plan report the error.
-        return (nominated, 0, Unconfirmed::default());
-    };
-    let pinned: HashSet<plan::AllocId> = (plan.unretired.iter())
-        .filter(|u| u.obstacle.is_structural())
-        .map(|u| u.alloc)
-        .collect();
-    let index: HashMap<walk::FileId, plan::FileId> = (provisional.files.iter())
-        .enumerate()
-        .map(|(i, &id)| (id, plan::FileId(i)))
-        .collect();
-    // The allocations referenced within `len` bytes from each member.
-    let referenced = |members: &[(walk::FileId, u64)], len: u64| -> HashSet<plan::AllocId> {
-        let of_member = |&(id, offset): &(walk::FileId, u64)| {
-            // The builder lists a file's extents in layout order: sorted and
-            // disjoint, so the overlapping ones are a slice.
-            let extents = &provisional.model.files[index[&id].0].extents;
-            debug_assert!(extents.windows(2).all(|w| w[0].offset < w[1].offset));
-            let end = offset.saturating_add(len);
-            let first = extents.partition_point(|e| e.offset + e.len <= offset);
-            (extents[first..].iter())
-                .take_while(move |e| e.offset < end)
-                .map(|e| e.alloc)
-        };
-        members.iter().flat_map(of_member).collect()
-    };
-    // Whether each class is skipped, in the order of the model's runs.
-    let mut skipped: Vec<bool> = Vec::new();
-    let mut skip = |members: &[(walk::FileId, u64)], len: u64| {
-        let skip = referenced(members, len).is_subset(&pinned);
-        skipped.push(skip);
-        skip
-    };
-    let mut viable = nominated;
-    viable.retain(|class| {
-        let len = class[0].fingerprint.marker.size;
-        let members: Vec<(walk::FileId, u64)> = class.iter().map(|s| (s.id, 0)).collect();
-        !skip(&members, len)
-    });
-    if let Some(partial) = partial {
-        let mut classes = std::mem::take(&mut partial.classes);
-        classes.retain(|class| {
-            let run = partial.provisional_run(class);
-            !skip(&run.members, run.len)
-        });
-        partial.classes = classes;
-    }
-    // What explains them: a plan of these alone, since the provisional one also
-    // counts what the other classes' groups would remap.
-    let mut model = provisional.model;
-    assert_eq!(skipped.len(), model.equal.len(), "a run per class");
-    let mut skips = skipped.iter();
-    model.equal.retain(|_| *skips.next().expect("as many"));
-    let count = model.equal.len();
-    let unretired = plan::plan(&model).map_or(Vec::new(), |plan| plan.unretired);
-    let unconfirmed = Unconfirmed {
-        files: provisional.files,
-        allocations: provisional.allocations,
-        unretired,
-    };
-    (viable, count, unconfirmed)
 }
 
 /// An admitted file that may take part, as the walk saw it.
@@ -1133,12 +906,8 @@ struct Scanner<'a> {
     cancelled: bool,
     cached: &'a Cached<'a>,
     unmodelled: Vec<Unmodelled>,
-    /// Present when the csum is weak: classes are confirmed by reading.
-    confirm_key: Option<ConfirmKey>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
     hinted: HashSet<walk::FileId>,
-    confirmed: Vec<(walk::FileId, Digest)>,
-    range_digests: Vec<RangeDigest>,
     block_hashes: Vec<ObservedHashes>,
     diagnostics: Vec<Diagnostic>,
     /// Files left out with a diagnostic: each is reported once, and takes
@@ -1183,7 +952,7 @@ impl Scanner<'_> {
         !(self.synced && readonly)
     }
 
-    /// Counts a file (or range) of `size` as done in the current pass.
+    /// Counts a file of `size` as done in the current pass.
     fn done(&mut self, size: u64) {
         if let Some(pass) = &mut self.stats.pass {
             pass.files += 1;
@@ -1264,16 +1033,10 @@ impl Scanner<'_> {
             let key = (s.compat, s.fingerprint.digest);
             classes.entry(key).or_default().push(s);
         }
-        // Equal block hashes mean equal content only for a strong csum; weak
-        // ones are confirmed later.
-        let compared = match self.confirm_key {
-            Some(_) => Compared::Unconfirmed,
-            None => Compared::Csum,
-        };
         (classes.into_values())
             .filter_map(|c| {
                 let (size, nodatasum) = (c[0].fingerprint.marker.size, c[0].compat.nodatasum);
-                self.keep(c, compared, Scanned::member, size, nodatasum)
+                self.keep(c, Compared::Csum, Scanned::member, size, nodatasum)
             })
             .collect()
     }
@@ -1500,81 +1263,6 @@ impl Scanner<'_> {
             digest,
         };
         Ok((fingerprint, from))
-    }
-
-    /// Splits a nominated class by its members' content.
-    fn confirm(&mut self, class: Vec<Scanned>) -> Vec<Vec<Scanned>> {
-        let Some(key) = self.confirm_key else {
-            return vec![class];
-        };
-        let mut by_content: BTreeMap<Digest, Vec<Scanned>> = BTreeMap::new();
-        // Members confirmed so far, by layout.
-        let mut by_layout = ByLayout::new();
-        for s in class {
-            if self.cancel_now() {
-                break;
-            }
-            let confirmed = self.confirm_one(&s, &key, &mut by_layout);
-            self.done(s.fingerprint.marker.size);
-            self.observer.progress(Phase::Confirm, &self.stats);
-            match confirmed {
-                Ok((digest, hinted)) => {
-                    if !hinted && self.cached.confirm_key.is_some() {
-                        self.confirmed.push((s.id, digest));
-                    }
-                    by_content.entry(digest).or_default().push(s);
-                }
-                Err(problem) => self.leave_out(s.id, problem),
-            }
-        }
-        if self.cancelled {
-            return Vec::new();
-        }
-        (by_content.into_values())
-            .filter_map(|c| {
-                let (size, nodatasum) = (c[0].fingerprint.marker.size, c[0].compat.nodatasum);
-                self.keep(c, Compared::Confirmed, Scanned::member, size, nodatasum)
-            })
-            .collect()
-    }
-
-    /// The confirmation digest of `s` and whether it came from a hint:
-    /// cached under the cache's key for its fingerprint, or read with its
-    /// marker unchanged throughout.
-    fn confirm_one(
-        &mut self,
-        s: &Scanned,
-        key: &ConfirmKey,
-        by_layout: &mut ByLayout,
-    ) -> Result<(Digest, bool), Problem> {
-        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
-        self.hook(Stage::Confirm, s.id);
-        let marker = s.fingerprint.marker;
-        let fd = self.reopen_unchanged(s.id, marker)?;
-        let fd = fd.as_fd();
-        let hit = (self.cached.confirm_key.as_ref() == Some(key))
-            .then(|| self.cached(s.id))
-            .flatten()
-            .filter(|c| c.fingerprint == s.fingerprint)
-            .and_then(|c| c.confirmed);
-        let derived = if let Some(digest) = hit {
-            self.stats.confirm_cache_hits += 1;
-            (digest, true)
-        } else if let Some(&derived) = reuse_key.and_then(|k| by_layout.get(k)) {
-            self.stats.confirm_shortcuts += 1;
-            derived
-        } else {
-            let read = &mut self.stats.confirm_bytes_read;
-            let digest = confirm::content_digest(fd, marker.size, &s.layout, key, read)?;
-            if ContentMarker::of(&sys::statx(fd)?) != marker {
-                return Err(Code::Changed.into());
-            }
-            (digest, false)
-        };
-        if let Some(k) = reuse_key {
-            by_layout.entry(k.to_vec()).or_insert(derived);
-        }
-        Ok(derived)
     }
 
     /// Opens admitted file `id` again, if its content marker is still

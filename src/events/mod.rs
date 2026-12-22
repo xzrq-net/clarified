@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -214,16 +214,15 @@ pub struct Progress {
     /// How far the phase is, where its extent is known: not while walking,
     /// comparing the pairs matching nominated, or applying.
     pub pass: Option<Pass>,
-    /// Cached hints used instead of reading data: a file's fingerprint, a
-    /// confirmation digest (of a file, or of a range with partial matching)
-    /// and a file's block hashes for partial matching count once each.
+    /// Cached hints used instead of reading data: a file's fingerprint and its
+    /// block hashes for partial matching count once each.
     pub cache_hits: u64,
     /// Groups the apply phase is done with, whatever came of them.
     pub groups_done: u64,
 }
 
-/// The files (ranges, when confirming) a phase is done with, and all it goes
-/// over. Each phase starts again from 0.
+/// The files a phase is done with, and all it goes over. Each phase starts
+/// again from 0.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Pass {
     pub files: u64,
@@ -238,7 +237,6 @@ pub enum Phase {
     Walk,
     Scan,
     Match,
-    Confirm,
     Plan,
     Apply,
     Verify,
@@ -326,15 +324,6 @@ pub struct Action {
     pub action_id: u64,
     pub source: FileRange,
     pub destination: FileRange,
-    pub evidence: Evidence,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Evidence {
-    /// Nominated by checksums; not confirmed by reading a strong hash.
-    Csum,
-    Confirmed,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -384,15 +373,8 @@ pub struct Unretired {
 pub enum Equality {
     /// They reference the same extents (`already_shared`).
     Extents,
-    /// Equal checksums under a collision-resistant algorithm; not read.
+    /// Equal checksums. The kernel compares the contents before it dedupes.
     Csum,
-    /// Equal checksums under a weak algorithm; not read to confirm, because
-    /// every allocation of theirs is pinned (source-only or preallocated
-    /// references, or an incomplete census): nothing could be retired even
-    /// if equal.
-    Unconfirmed,
-    /// Equal checksums, then read and compared (keyed BLAKE3).
-    Confirmed,
     /// Same size (and owner) only; contents never compared, because no
     /// copy could be a destination.
     SizeOnly,
@@ -413,7 +395,7 @@ pub struct ActionOutcome {
     pub outcome: Outcome,
     pub reason: Option<ReasonCode>,
     pub errno: Option<u64>,
-    /// Confirmed logical bytes from request arithmetic, never bytes_deduped.
+    /// Remapped logical bytes from request arithmetic, never bytes_deduped.
     pub deduped_bytes: u64,
     /// Requested logical bytes whose remap could not be established, e.g. tails.
     pub unknown_bytes: u64,
@@ -486,10 +468,8 @@ pub enum SamplingSummary {
         mirrors: u64,
         /// Sampled block hashes indexed.
         indexed: u64,
-        /// Classes of equal ranges found, and runs confirmed into the
-        /// planner's model.
+        /// Classes of equal ranges found.
         classes: u64,
-        confirmed: u64,
         /// Sampled blocks not indexed: over a hot bucket's or a file's
         /// limit (`bucket_capped`, info), and over the memory budget
         /// (`memory_limit`, warning). Pairs of files sharing a block but not

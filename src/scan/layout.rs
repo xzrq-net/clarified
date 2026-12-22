@@ -193,7 +193,7 @@ impl Layout {
     }
 
     /// The one rule for the identical-layout shortcut: files with equal keys
-    /// have the same content, so a digest or confirmation of one holds for
+    /// have the same content, so the digest of one holds for
     /// the other. `None` where that can't be told:
     ///
     /// - Unprivileged layouts don't identify allocations.

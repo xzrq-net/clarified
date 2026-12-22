@@ -100,7 +100,6 @@ fn candidate() -> Candidate {
                 length: 131_072,
                 size: 131_072,
             },
-            evidence: Evidence::Confirmed,
         }],
         allocations: Allocations::Known {
             allocations: vec![Allocation {
@@ -353,7 +352,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
     events.insert(
         4,
         Event::Progress(Progress {
-            phase: Phase::Confirm,
+            phase: Phase::Match,
             files_scanned: 2,
             bytes_scanned: 262_144,
             bytes_read: 524_288,
@@ -378,7 +377,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
         tty,
         concat!(
             "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)",
-            "\r\x1b[2Kconfirm: 1 of 2 ranges, 128 KiB of 256 KiB (512 KiB read)",
+            "\r\x1b[2Kmatch: 1 of 2 files, 128 KiB of 256 KiB (512 KiB read)",
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )
     );
@@ -517,7 +516,6 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
                 action_id: 0,
                 source: range(src, src_offset, len, sizes.0),
                 destination: range(dst, dst_offset, len, sizes.1),
-                evidence: Evidence::Confirmed,
             }],
             allocations: Allocations::Known {
                 allocations: vec![Allocation {
@@ -545,7 +543,6 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         mirrors: 0,
         indexed: 1000,
         classes: 2,
-        confirmed: 2,
         bucket_dropped: 0,
         memory_dropped: 0,
         work_skipped: 0,
@@ -677,9 +674,7 @@ fn displayed_lower_bounds_never_round_up() {
 fn report_only_does_not_claim_retirement_or_require_operations() {
     let mut start = started();
     start.intent = Intent::ReportOnly;
-    start.filesystem.checksum = "sha256".into();
-    let mut candidate = candidate();
-    candidate.actions[0].evidence = Evidence::Csum;
+    let candidate = candidate();
     let mut finish = finished();
     finish.totals.deduped_bytes = 0;
     finish.totals.retired_bytes = ObservedBytes::NotApplicable {
@@ -692,7 +687,6 @@ fn report_only_does_not_claim_retirement_or_require_operations() {
     ];
     let (out, _) = human_output(&events, false);
     assert!(out.starts_with("clarified 0.1.0 — REPORT ONLY:"));
-    assert!(out.contains("1 range matched by checksum only; not confirmed by reading\n"));
     assert!(!out.contains("retired"));
     assert!(!out.contains("knowledge"));
     let json = json_output(&events);
@@ -1586,7 +1580,7 @@ fn unretired_example() -> Unretired {
     Unretired {
         reason: ReasonCode::SourceOnly,
         detail: Some(ReasonCode::ReadonlySubvolume),
-        equality: Equality::Confirmed,
+        equality: Equality::Csum,
         allocation: Some(Allocation {
             disk_bytenr: 2_097_152,
             disk_num_bytes: 131_072,
@@ -1653,9 +1647,6 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     };
     let mut start = started();
     start.intent = Intent::ReportOnly;
-    let mut unconfirmed = unretired_example();
-    unconfirmed.equality = Equality::Unconfirmed;
-    unconfirmed.allocation.as_mut().unwrap().disk_bytenr = 3 << 20;
     let mut uncompared = shared.clone();
     uncompared.reason = ReasonCode::NoDestination;
     uncompared.equality = Equality::SizeOnly;
@@ -1665,7 +1656,6 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         Event::Unretired(uncompared),
         Event::Unretired(unretired_example()),
         Event::Unretired(shared),
-        Event::Unretired(unconfirmed),
         Event::RunFinished(finish),
     ];
     let (out, _) = human_output(&events, false);
@@ -1673,8 +1663,6 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         out.ends_with(concat!(
             "plan: nothing to dedupe\n",
             "not retired, though equal data exists:\n",
-            "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
-            "not retired; checksums match, but no space could be freed, so contents were not compared:\n",
             "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
@@ -1695,7 +1683,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     );
     let json = json_output(&events);
     assert!(json.contains(
-        r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume","equality":"confirmed""#
+        r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume","equality":"csum""#
     ));
     assert!(json.contains(r#""reason":"no_destination","detail":null,"equality":"size_only""#));
 }
@@ -1754,19 +1742,6 @@ fn unretired_data_is_checked() {
     uncompared.equality = Equality::SizeOnly;
     uncompared.duplicated_bytes = None;
     rejected(&with(uncompared));
-    // Evidence must fit the filesystem's checksum (crc32c here).
-    let mut strong = unretired_example();
-    strong.equality = Equality::Csum;
-    rejected(&with(strong));
-    let mut csum = candidate();
-    csum.actions[0].evidence = Evidence::Csum;
-    rejected(&[Event::RunStarted(started()), Event::Candidate(csum)]);
-    let mut start = started();
-    start.filesystem.checksum = "sha256".into();
-    rejected(&[
-        Event::RunStarted(start),
-        Event::Unretired(unretired_example()),
-    ]);
     let mut start = started();
     start.mode = Mode::Unprivileged;
     rejected(&[
@@ -1880,7 +1855,6 @@ fn short_ranges_print_exact_endpoints() {
             action_id: 0,
             source: range(b"/v/a", 3 << 20),
             destination: range(b"/v/b", 1 << 20),
-            evidence: Evidence::Confirmed,
         }],
         allocations: Allocations::Known {
             allocations: vec![Allocation {

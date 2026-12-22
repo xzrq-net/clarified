@@ -63,8 +63,7 @@ impl Pause {
 ///   PATH (as admitted) when the scan surveys it, and again when it is
 ///   looked at again at the end of the scan: a file being written (only
 ///   the first time if `CLARIFIED_TEST_WRITE_ONCE` is set: a file that
-///   changed, then settled; `confirm` there means when the scan first
-///   confirms it, instead).
+///   changed, then settled).
 ///
 /// The hook is a plain `fn`, so it reads the environment each time.
 pub fn scan_hook()
@@ -77,10 +76,9 @@ pub fn scan_hook()
     Some(|stage, inventory, id| {
         use clarified::scan::Stage;
         if let Some(path) = std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN")
-            && match std::env::var("CLARIFIED_TEST_WRITE_ONCE").as_deref() {
-                Err(_) => matches!(stage, Stage::Survey | Stage::Settle),
-                Ok("confirm") => stage == Stage::Confirm,
-                Ok(_) => stage == Stage::Survey,
+            && match std::env::var_os("CLARIFIED_TEST_WRITE_ONCE") {
+                None => matches!(stage, Stage::Survey | Stage::Settle),
+                Some(_) => stage == Stage::Survey,
             }
             && inventory.path(id) == path.as_encoded_bytes()
         {

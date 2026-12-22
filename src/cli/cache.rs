@@ -3,7 +3,6 @@
 //! before the finish. Any failure is reported and the run goes on without
 //! the cache: it only ever holds hints.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +19,7 @@ pub enum State {
     Disabled,
     /// It couldn't be opened.
     Unavailable,
-    /// Open and locked, but its file isn't ours to use or replace (another
+    /// Open and locked, but its file isn't ours to use or replace (a newer
     /// version's, another filesystem's, not a cache at all). Held so that
     /// the walk still leaves the cache's files alone.
     Held(Cache),
@@ -84,7 +83,7 @@ fn location(cache: &Cache) -> EventPath {
 }
 
 fn entries(data: &cache::Data) -> u64 {
-    (data.fingerprints.len() + data.rejections.len() + data.ranges.len() + data.hashes.len()) as u64
+    (data.fingerprints.len() + data.rejections.len() + data.hashes.len()) as u64
 }
 
 pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
@@ -142,7 +141,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 warning: Some(Notice {
                     reason,
                     message: match invalid {
-                        Invalid::Version(_) | Invalid::Section { .. } => {
+                        Invalid::Newer(_) | Invalid::Section { .. } => {
                             format!(
                                 "cache {}: {invalid}; left alone, running without it (use that \
                                  version of clarified, or delete the file to start over with \
@@ -170,7 +169,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
 fn invalid_reason(invalid: &Invalid) -> ReasonCode {
     match invalid {
         Invalid::WrongMagic | Invalid::Filesystem => ReasonCode::CacheForeign,
-        Invalid::Version(_) | Invalid::Section { .. } => ReasonCode::CacheVersion,
+        Invalid::Older(_) | Invalid::Newer(_) | Invalid::Section { .. } => ReasonCode::CacheVersion,
         Invalid::TooLarge => ReasonCode::CacheTooLarge,
         Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
     }
@@ -233,24 +232,18 @@ impl State {
         let State::Ready(cache) = self else {
             return CacheSave::Unused;
         };
-        let confirmed: HashMap<_, _> = scan.confirmed.iter().copied().collect();
         let observed: Vec<Observed> = (scan.fingerprints.iter())
             .map(|&(id, fingerprint)| Observed {
                 identity: scan.inventory.file(id).identity,
                 fingerprint,
                 derived: !scan.hinted.contains(&id),
-                confirmed: confirmed.get(&id).copied(),
             })
             .collect();
         // A clock before 1970 fails the save below, with its own message.
         let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_secs());
-        cache.data.record(
-            now,
-            &observed,
-            &scan.range_digests,
-            &scan.block_hashes,
-            rejections,
-        );
+        cache
+            .data
+            .record(now, &observed, &scan.block_hashes, rejections);
         match cache.save() {
             Ok(report) => CacheSave::Saved {
                 entries: entries(&cache.data),
