@@ -373,7 +373,8 @@ pub struct Stats {
     pub layout_shortcuts: u64,
     /// Bytes read to hash blocks without a usable stored csum.
     pub fingerprint_bytes_read: u64,
-    /// Files whose cached fingerprint was used instead of reading.
+    /// Files whose cached fingerprint, or block hashes, were used instead of
+    /// reading.
     pub fingerprint_cache_hits: u64,
     /// Allocations without a census because they can't be retired anyway
     /// (referenced by a source-only file or as prealloc, or touched by no

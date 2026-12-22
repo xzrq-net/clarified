@@ -520,7 +520,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `file_size_limit` | skipped, partial | The next call would pass the soft `RLIMIT_FSIZE`; the group stopped. |
 | `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
 | `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
-| `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call, so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
+| `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |

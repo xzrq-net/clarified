@@ -30,8 +30,7 @@ impl SamplingPolicy {
     /// The finest policy at which a sample of `blocks` blocks fills at most
     /// half of `max_entries`: the ranges found share the memory.
     pub fn fitting(blocks: u64, max_entries: usize) -> Self {
-        let half = (max_entries as u64 / 2).max(1);
-        let modulus = blocks.div_ceil(half).max(1);
+        let modulus = blocks.saturating_mul(2).div_ceil(max_entries.max(1) as u64);
         Self {
             modulus: modulus.checked_next_power_of_two().unwrap_or(1 << 63),
         }

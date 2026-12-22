@@ -562,7 +562,7 @@ fn a_policy_is_sized_to_half_the_budget() {
 
 /// Another sample would need another cache format version.
 #[test]
-fn the_sample_is_pinned() {
+fn the_sample_is_fixed() {
     let policy = SamplingPolicy::new(8).unwrap();
     let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
     let sampled: Vec<u32> = (0..64).filter(sampled).collect();

@@ -405,11 +405,15 @@ impl SetScan<'_> {
             let mut blocks = Blocks::new(fd, size, nodatasum, &files.fs)
                 .knowing(files.cached_hashes(s.id, s.marker, nodatasum));
             if files.matches_partially(size) {
-                blocks = blocks.learning(files.hash_room.left());
+                // The other threads may be learning too.
+                blocks = blocks.learning(files.hash_room.left() / super::pool::THREADS);
             }
             let hashed =
                 blocks.sequence(&s.layout, || self.cancelled(), |hash| sequence.push(&hash));
-            self.count(|stats| stats.fingerprint_bytes_read += blocks.bytes_read());
+            self.count(|stats| {
+                stats.fingerprint_bytes_read += blocks.bytes_read();
+                stats.fingerprint_cache_hits += u64::from(blocks.used_known);
+            });
             hashed?;
             self.files.hook(Stage::Fingerprint, s.id);
             if ContentMarker::of(&sys::statx(fd)?) != s.marker {

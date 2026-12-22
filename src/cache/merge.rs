@@ -113,12 +113,12 @@ fn seen<T>(now: u64) -> impl Fn(T) -> Seen<T> {
 }
 
 /// Dates entries past half their life now, if their files exist. Whether
-/// there were any.
+/// there were any. Not expired ones: the run didn't use them.
 fn renew<T>(entries: &mut [Seen<T>], now: u64, exists: impl Fn(&T) -> bool) -> bool {
     let mut renewed = false;
     for entry in entries {
-        let aging = now.saturating_sub(entry.last_seen) >= MAX_AGE / 2;
-        if aging && exists(&entry.value) {
+        let age = now.saturating_sub(entry.last_seen);
+        if (MAX_AGE / 2..MAX_AGE).contains(&age) && exists(&entry.value) {
             entry.last_seen = now;
             renewed = true;
         }
@@ -232,6 +232,8 @@ mod tests {
         let hints = data.hints(MAX_AGE);
         assert_eq!((hints.files.len(), hints.hashes.len()), (1, 1));
         assert!(hints.files.contains_key(&identity(1)));
+        // Expired entries were no hints, and don't come back.
+        assert!(!data.record(half + MAX_AGE, Findings::default(), |_| true));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! settles which ranges are equal. (As far as the hashes go: the kernel
 //! compares content.)
 //!
-//! 1. **Index** (`index`). Of the blocks holding data, a pinned 1-in-M sample
+//! 1. **Index** (`index`). Of the blocks holding data, a fixed 1-in-M sample
 //!    of the *hashes* is indexed, so two copies of a block are both in the
 //!    sample or both not. Blocks of equal hash and length in files that may
 //!    be paired form a bucket. At most [`PER_FILE_CAP`] blocks of a file and
