@@ -130,7 +130,7 @@ partial block. The stored checksum is now trusted there too.
 As root, a whole report-only run went from 963 s to 633 s (scan 425 s to 117 s)
 with the same candidate bytes to within 0.02%, on a filesystem in use.
 Unprivileged, confirmation started after 276 s instead of 430 s. As root, half
-of what remains is confirmation, mostly 3.5M small ranges read one at a time.
+of what remains is confirmation, mostly 3.5M small files read one at a time.
 
 Files and ranges with equal checksums are no longer read and compared before
 planning ("confirm"). It guarded against crafted crc32c collisions, which the
@@ -139,3 +139,5 @@ provisional plan, the secret key and range digests in the cache (format 3), and
 `evidence` in the JSONL (schema 2). About 1,700 lines, all told. An older cache
 is now started over; before, it was left alone, so that a build with a new
 format would have run without a cache until someone deleted the file.
+Unprivileged, the whole run on that home directory now takes 257 s, from 693 s
+before the last-block change.
