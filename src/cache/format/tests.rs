@@ -57,7 +57,7 @@ fn example() -> Data {
         }],
         ranges: Vec::new(),
         hashes: Vec::new(),
-        dropped_derived: None,
+        dropped_derived: false,
     }
 }
 
@@ -101,7 +101,7 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(bytes.len(), 574);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[5, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[6, 0, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID.fsid);
     assert_eq!(&bytes[40..48], &574u64.to_le_bytes());
     assert_eq!(&bytes[48..80], &[0x42; 32]);
@@ -241,85 +241,6 @@ fn cache_block_hashes_roundtrip_are_checked_and_evicted_by_size() {
     assert_eq!(encode(&data, FSID).len(), full - (HASHES + SPAN + 2 * 4));
 }
 
-/// An older version: the same records, without the sections it didn't
-/// have (1: policy and range digests; 2: range digests), resealed.
-fn downgrade(v4: &[u8], version: u32) -> Vec<u8> {
-    let keep = sections_of(version).unwrap();
-    // Versions before 5 had no checksum type and sector size.
-    let mut old = v4[..OLD_HEADER].to_vec();
-    let mut at = HEADER;
-    while at < v4.len() - TRAILER {
-        let kind = u32::from_le_bytes(v4[at..at + 4].try_into().unwrap());
-        let len = u64::from_le_bytes(v4[at + 8..at + 16].try_into().unwrap()) as usize;
-        if keep.contains(&kind) {
-            old.extend(&v4[at..at + SECTION + len]);
-        }
-        at += SECTION + len;
-    }
-    old[16..20].copy_from_slice(&version.to_le_bytes());
-    old[20..24].copy_from_slice(&(keep.len() as u32).to_le_bytes());
-    let len = (old.len() + TRAILER) as u64;
-    old[40..48].copy_from_slice(&len.to_le_bytes());
-    old.extend([0; TRAILER]);
-    reseal(&mut old);
-    old
-}
-
-#[test]
-fn cache_version_1_is_migrated_with_no_policy_pinned() {
-    let data = Data {
-        sampling: None,
-        ..example()
-    };
-    let v1 = downgrade(&encoded(&data), 1);
-    assert_eq!(v1.len(), 422);
-    assert_eq!(inspect(&v1, FSID).unwrap().version, 1);
-    let read = decode(&v1, FSID).unwrap();
-    // Versions before 5 don't say what checksums their fingerprints, range
-    // digests and block hashes are in: those go; rejections stay.
-    let without_derived = |data: Data| Data {
-        fingerprints: Vec::new(),
-        ranges: Vec::new(),
-        hashes: Vec::new(),
-        dropped_derived: Some(Dropped::OlderFormat),
-        ..data
-    };
-    assert_eq!(read, without_derived(data.clone()));
-    assert_eq!(read.rejections, data.rejections);
-    // Saved again, it is version 5 (with whatever policy the run pinned).
-    let pinned = Data {
-        sampling: Some(SamplingPolicy::new(1).unwrap()),
-        dropped_derived: None,
-        ..read
-    };
-    let v5 = encoded(&pinned);
-    assert_eq!(&v5[16..20], &5u32.to_le_bytes());
-    assert_eq!(decode(&v5, FSID), Ok(pinned));
-    // Version 2: the policy, no range digests; version 3: those, no block
-    // hashes; version 4: all, no checksum algorithm.
-    let full = with_hashes(with_range());
-    let v2 = downgrade(&encoded(&full), 2);
-    assert_eq!(v2.len(), 470);
-    assert_eq!(decode(&v2, FSID), Ok(without_derived(example())));
-    let v3 = downgrade(&encoded(&full), 3);
-    assert_eq!(v3.len(), 494 + RANGE);
-    assert_eq!(decode(&v3, FSID), Ok(without_derived(example())));
-    let v4 = downgrade(&encoded(&full), 4);
-    assert_eq!(v4.len(), encoded(&full).len() - 8);
-    assert_eq!(decode(&v4, FSID), Ok(without_derived(example())));
-    // Version 1 never had section 3: one there is unknown, not a policy.
-    let mut with_policy = downgrade(&encoded(&example()), 3);
-    with_policy[16..24].copy_from_slice(&[1, 0, 0, 0, 4, 0, 0, 0]);
-    reseal(&mut with_policy);
-    assert_eq!(
-        decode(&with_policy, FSID),
-        Err(Invalid::Section {
-            kind: 3,
-            version: 1
-        })
-    );
-}
-
 #[test]
 fn cache_unconfirmed_fingerprints_have_a_zero_digest() {
     let mut data = example();
@@ -401,11 +322,9 @@ fn cache_all_truncations_and_single_bit_corruptions() {
             let result = decode(&corrupt, FSID);
             match at {
                 0..16 => assert_eq!(result, Err(Invalid::WrongMagic)),
-                // 3 with one bit flipped may be 1 or 2, which this build
-                // reads: then the trailer catches it.
                 16..20 => assert!(matches!(
                     result,
-                    Err(Invalid::Version(_) | Invalid::Corrupt(_))
+                    Err(Invalid::Version(_) | Invalid::OldVersion(_))
                 )),
                 _ => assert!(
                     matches!(result, Err(Invalid::Corrupt(_))),
@@ -454,10 +373,9 @@ fn cache_rejects_resealed_bad_framing_and_values() {
 #[test]
 fn cache_unknown_versions_sections_and_filesystems() {
     let bytes = encoded(&example());
-    assert_eq!(
-        decode(&change(&bytes, 16, &6u32.to_le_bytes()), FSID),
-        Err(Invalid::Version(6))
-    );
+    let version = |v: u32| decode(&change(&bytes, 16, &v.to_le_bytes()), FSID);
+    assert_eq!(version(VERSION + 1), Err(Invalid::Version(VERSION + 1)));
+    assert_eq!(version(VERSION - 1), Err(Invalid::OldVersion(VERSION - 1)));
     assert_eq!(
         decode(&change(&bytes, 88, &8u32.to_le_bytes()), FSID),
         Err(Invalid::Section {
@@ -503,7 +421,7 @@ fn cache_unknown_versions_sections_and_filesystems() {
         },
     ] {
         let read = decode(&bytes, owner).unwrap();
-        assert_eq!(read.dropped_derived, Some(Dropped::OtherChecksum));
+        assert!(read.dropped_derived);
         assert!(read.fingerprints.is_empty() && read.ranges.is_empty());
         assert!(read.hashes.is_empty());
         assert_eq!(

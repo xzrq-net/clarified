@@ -902,17 +902,17 @@ skipped retry.
     that catches corruption, not tampering; the trust check covers tampering.
   - Files are capped at 1 GiB, and every length is checked against the file
     size before record allocation.
-  - Length and BLAKE3 are verified before the header is interpreted, so header
-    corruption is recoverable. A recognizable but corrupt cache is reported
-    and started over. A file of an unknown (newer) version, or with unknown
-    sections, is ignored and never overwritten, so a newer tool's pinned
-    policy survives an older one. Older formats are read and migrated.
+  - Length and BLAKE3 are verified before the header is interpreted (but for
+    magic and version), so corruption past those is recoverable. A recognizable cache that is corrupt or of an
+    older version is reported and started over. A file of an unknown (newer)
+    version, or with unknown sections, is ignored and never overwritten, so
+    a newer tool's pinned policy survives an older one.
   - The header records the filesystem's csum type and sector size.
     `btrfstune --csum` changes the csum type under the same fsid without
-    touching inode times, so on a mismatch (or a format that predates the
-    field) every csum-derived record (fingerprints, range digests, block
-    hashes) is dropped, costing a one-time re-read. Rejections, the pinned
-    policy and the confirm key are kept.
+    touching inode times, so on a mismatch every csum-derived record
+    (fingerprints, range digests, block hashes) is dropped, costing a
+    one-time re-read. Rejections, the pinned policy and the confirm key are
+    kept.
   - **Pinned sampling policy**: version, M and the caps (see Nominate,
     Sampling policy and memory).
   - **Range confirmation digests**, keyed by (identity, marker, offset,

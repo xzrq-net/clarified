@@ -310,7 +310,7 @@ impl Cache {
             } else {
                 format::inspect(&bytes, self.owner).map(|_| ())
             }
-        }) && !matches!(reason, Invalid::Corrupt(_))
+        }) && !reason.replaceable()
         {
             return Err(Error::Preserve {
                 path: self.path.clone(),

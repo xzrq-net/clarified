@@ -39,13 +39,7 @@ pub struct Opened {
 
 /// The notice for checksum-derived records dropped on load.
 fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
-    let why = match cache.data.dropped_derived? {
-        cache::Dropped::OlderFormat => "written by an older clarified, which didn't record them",
-        cache::Dropped::OtherChecksum => {
-            "made for another checksum algorithm or sector size than the filesystem's now"
-        }
-    };
-    Some(events::Diagnostic {
+    cache.data.dropped_derived.then(|| events::Diagnostic {
         reason: ReasonCode::CacheDerivedDropped,
         severity: events::Severity::Info,
         kind: events::DiagnosticKind::Notice,
@@ -53,8 +47,8 @@ fn dropped_notice(cache: &Cache) -> Option<events::Diagnostic> {
         file: None,
         errno: None,
         message: format!(
-            "cache {}: its content hashes were dropped ({why}); files are read once more to \
-             rebuild them",
+            "cache {}: its content hashes were dropped (made for another checksum algorithm or \
+             sector size than the filesystem's now); files are read once more to rebuild them",
             shown(cache.path())
         ),
     })
@@ -137,9 +131,9 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
             dropped: dropped_notice(&cache),
             state: State::Ready(cache),
         },
-        LoadStatus::Ignored(invalid @ Invalid::Corrupt(_)) => Opened {
+        LoadStatus::Ignored(invalid) if invalid.replaceable() => Opened {
             warning: Some(Notice {
-                reason: ReasonCode::CacheCorrupt,
+                reason: invalid_reason(&invalid),
                 message: format!("cache {}: {invalid}; starting it over", shown(cache.path())),
             }),
             status: events::Cache::Ready {
@@ -183,9 +177,10 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
 fn invalid_reason(invalid: &Invalid) -> ReasonCode {
     match invalid {
         Invalid::WrongMagic | Invalid::Filesystem => ReasonCode::CacheForeign,
-        Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. } => {
-            ReasonCode::CacheVersion
-        }
+        Invalid::Version(_)
+        | Invalid::OldVersion(_)
+        | Invalid::Section { .. }
+        | Invalid::Policy { .. } => ReasonCode::CacheVersion,
         Invalid::TooLarge => ReasonCode::CacheTooLarge,
         Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
     }

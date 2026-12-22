@@ -330,7 +330,7 @@ mod tests {
             rejections: Vec::new(),
             ranges: Vec::new(),
             hashes: Vec::new(),
-            dropped_derived: None,
+            dropped_derived: false,
         }
     }
 

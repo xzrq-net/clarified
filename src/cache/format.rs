@@ -1,4 +1,4 @@
-//! Wire format v5. All integers are little endian, with no implicit padding.
+//! Wire format v6. All integers are little endian, with no implicit padding.
 //!
 //! Header (88 bytes): magic[16], version:u32, section_count:u32, fsid[16],
 //! total_file_bytes:u64, confirm_key[32], csum_type:u32, sector_size:u32
@@ -36,16 +36,12 @@
 //! them: [`crate::scan::BlockHashes`], the native csums of the blocks scan
 //! could only hash by reading.
 //!
-//! Older versions are read explicitly. Version 1 is version 2 without
-//! section 3, version 2 version 3 without section 5, version 3 version 4
-//! without sections 4, 6 and 7: no policy pinned yet, no range digests, no
-//! block hashes. Version 4 is version 5 without csum_type and sector_size
-//! (an 80-byte header). Every save writes version 5; that is the migration.
+//! Only this version is read. An older one ([`Invalid::OldVersion`]) is
+//! started over, like a corrupt file: it only held hints.
 //!
 //! The fsid survives `btrfstune --csum`, the checksum algorithm doesn't. So
 //! checksum-derived records are kept only if the header's csum_type and
-//! sector_size are the filesystem's now: from an older version (which
-//! doesn't say) or another algorithm they are dropped on load
+//! sector_size are the filesystem's now: otherwise they are dropped on load
 //! ([`Data::dropped_derived`]), costing one re-read; rejections, the pinned
 //! policy and the confirm key stay.
 //!
@@ -66,9 +62,11 @@
 //! There are no on-disk Rust layouts, usize values or variable-sized records.
 //! Validate the byte budget and exact section lengths before allocating.
 
+use std::cmp::Ordering;
+
 use super::{
-    Data, Dropped, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest,
-    SaveReport, Seen,
+    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport,
+    Seen,
 };
 use crate::apply::Rejection;
 use crate::extent::{self, SamplingPolicy};
@@ -77,11 +75,8 @@ use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 5;
-/// The header of version 5; versions 1 to 4 end it after the confirm key
-/// ([`OLD_HEADER`]).
+const VERSION: u32 = 6;
 const HEADER: usize = 88;
-const OLD_HEADER: usize = 80;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
 const FINGERPRINT: usize = 126;
@@ -90,18 +85,9 @@ const SAMPLING: usize = 24;
 const RANGE: usize = 108;
 const HASHES: usize = 78;
 const SPAN: usize = 16;
-const OVERHEAD: usize = HEADER + 7 * SECTION + TRAILER;
-
-/// The section kinds of each version this build reads, in order.
-fn sections_of(version: u32) -> Option<&'static [u32]> {
-    match version {
-        1 => Some(&[1, 2]),
-        2 => Some(&[1, 2, 3]),
-        3 => Some(&[1, 2, 3, 5]),
-        4 | 5 => Some(&[1, 2, 3, 4, 5, 6, 7]),
-        _ => None,
-    }
-}
+/// Sections of kinds 1 to 7, in order.
+const SECTIONS: u32 = 7;
+const OVERHEAD: usize = HEADER + SECTIONS as usize * SECTION + TRAILER;
 
 /// The caps a policy is pinned with: those of this build's matcher. Another
 /// set means another algorithm, whatever the policy version says.
@@ -119,10 +105,8 @@ fn corrupt(problem: &'static str) -> Invalid {
 
 /// Validate the header/checksum and all section framing without allocating
 /// records, and that a pinned sampling policy is not a newer build's.
-/// Replacement only needs to distinguish corruption (and older versions,
-/// which are migrated) from a format whose semantics this writer does not
-/// own.
-/// Returns the version and the sections.
+/// Replacement only needs to distinguish what may be started over
+/// ([`Invalid::replaceable`]) from what this writer does not own.
 pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Invalid> {
     if !bytes.starts_with(MAGIC) {
         return Err(Invalid::WrongMagic);
@@ -132,16 +116,17 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     }
     let mut r = Reader(&bytes[16..]);
     let version = r.u32()?;
-    let Some(kinds) = sections_of(version) else {
-        return Err(Invalid::Version(version));
-    };
+    match version.cmp(&VERSION) {
+        Ordering::Less => return Err(Invalid::OldVersion(version)),
+        Ordering::Equal => {}
+        Ordering::Greater => return Err(Invalid::Version(version)),
+    }
     let sections = r.u32()?;
     let stored_fsid = r.array::<16>()?;
     if r.u64()? != bytes.len() as u64 {
         return Err(corrupt("file length"));
     }
-    let header = if version >= 5 { HEADER } else { OLD_HEADER };
-    if bytes.len() < header + kinds.len() * SECTION + TRAILER {
+    if bytes.len() < OVERHEAD {
         return Err(corrupt("truncated file"));
     }
     let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
@@ -151,19 +136,15 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     if stored_fsid != owner.fsid {
         return Err(Invalid::Filesystem);
     }
-    // Versions 1 to 4 didn't record what their checksum-derived records
-    // were made with.
-    let made_for = (version >= 5).then(|| {
-        let mut r = Reader(&bytes[OLD_HEADER..HEADER]);
-        Owner {
-            fsid: stored_fsid,
-            csum_type: r.u32().unwrap_or(u32::MAX),
-            sector_size: r.u32().unwrap_or(0),
-        }
-    });
+    let confirm_key = ConfirmKey(r.array()?);
+    let made_for = Owner {
+        fsid: stored_fsid,
+        csum_type: r.u32()?,
+        sector_size: r.u32()?,
+    };
     // A future section must not be dropped even if the writer forgot to bump
     // the enclosing version. Check every framed section before interpretation.
-    let mut sections_reader = Reader(&body[header..]);
+    let mut sections_reader = Reader(&body[HEADER..]);
     if sections as usize > sections_reader.0.len() / SECTION {
         return Err(corrupt("section count"));
     }
@@ -174,7 +155,7 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
         let len = sections_reader.u64()?;
         sections_reader.u64()?;
         let payload = sections_reader.take_usize(len)?;
-        if revision != 1 || !kinds.contains(&kind) {
+        if revision != 1 || !(1..=SECTIONS).contains(&kind) {
             return Err(Invalid::Section {
                 kind,
                 version: revision,
@@ -184,7 +165,7 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
             policy = Some(payload);
         }
     }
-    if sections as usize != kinds.len() || !sections_reader.0.is_empty() {
+    if sections != SECTIONS || !sections_reader.0.is_empty() {
         return Err(corrupt("section framing"));
     }
     if let Some(record) = policy {
@@ -197,17 +178,17 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
         }
     }
     Ok(Inspected {
-        version,
+        confirm_key,
         made_for,
-        sections: &body[header..],
+        sections: &body[HEADER..],
     })
 }
 
 /// A cache file's framing, checked.
 pub(super) struct Inspected<'a> {
-    pub version: u32,
-    /// What its checksum-derived records were made for (version 5 on).
-    pub made_for: Option<Owner>,
+    pub confirm_key: ConfirmKey,
+    /// What its checksum-derived records were made for.
+    pub made_for: Owner,
     pub sections: &'a [u8],
 }
 
@@ -242,12 +223,11 @@ impl Owner {
 
 pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
     let Inspected {
-        version,
+        confirm_key,
         made_for,
         sections,
     } = inspect(bytes, owner)?;
     let mut r = Reader(sections);
-    let confirm_key = ConfirmKey(bytes[OLD_HEADER - 32..OLD_HEADER].try_into().unwrap());
     let (mut files, count) = r.section(1, FINGERPRINT)?;
     let mut fingerprints = Vec::with_capacity(count);
     for _ in 0..count {
@@ -294,103 +274,88 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         check_rejection(&value)?;
         rejections.push(Seen { last_seen, value });
     }
-    // Version 1 had no policy section: none is pinned yet.
     let (mut sampling, mut superseded_policy) = (None, None);
-    if version >= 2 {
-        let (mut record, count) = r.section(3, SAMPLING)?;
-        match count {
-            0 => {}
-            1 => {
-                let policy_version = record.u32()?;
-                let modulus = record.u64()?;
-                let caps = [record.u32()?, record.u32()?, record.u32()?];
-                let policy =
-                    SamplingPolicy::new(modulus).map_err(|_| corrupt("sampling modulus"))?;
-                // Newer versions were refused by `inspect`.
-                if policy_version == SamplingPolicy::VERSION && caps == current_caps() {
-                    sampling = Some(policy);
-                } else {
-                    superseded_policy = Some(policy_version);
-                }
+    let (mut record, count) = r.section(3, SAMPLING)?;
+    match count {
+        0 => {}
+        1 => {
+            let policy_version = record.u32()?;
+            let modulus = record.u64()?;
+            let caps = [record.u32()?, record.u32()?, record.u32()?];
+            let policy = SamplingPolicy::new(modulus).map_err(|_| corrupt("sampling modulus"))?;
+            // Newer versions were refused by `inspect`.
+            if policy_version == SamplingPolicy::VERSION && caps == current_caps() {
+                sampling = Some(policy);
+            } else {
+                superseded_policy = Some(policy_version);
             }
-            _ => return Err(corrupt("sampling policy count")),
         }
+        _ => return Err(corrupt("sampling policy count")),
     }
-    // Versions 1 to 3 had no block hashes: read their entries now, their
-    // spans and csums after the range digests.
-    let mut entries = Vec::new();
-    if version >= 4 {
-        let (mut records, count) = r.section(4, HASHES)?;
-        entries.reserve_exact(count);
-        for _ in 0..count {
-            let last_seen = records.u64()?;
-            let identity = records.identity()?;
-            let marker = records.marker()?;
-            let nodatasum = match records.array::<1>()?[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(corrupt("nodatasum boolean")),
-            };
-            let width = records.array::<1>()?[0];
-            let spans = records.u64()?;
-            let blocks = records.u64()?;
-            if !valid_marker(marker) {
-                return Err(corrupt("block hashes marker"));
-            }
-            entries.push((last_seen, identity, marker, nodatasum, width, spans, blocks));
+    // The block hash entries; their spans and csums follow the range digests.
+    let (mut records, count) = r.section(4, HASHES)?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let last_seen = records.u64()?;
+        let identity = records.identity()?;
+        let marker = records.marker()?;
+        let nodatasum = match records.array::<1>()?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(corrupt("nodatasum boolean")),
+        };
+        let width = records.array::<1>()?[0];
+        let spans = records.u64()?;
+        let blocks = records.u64()?;
+        if !valid_marker(marker) {
+            return Err(corrupt("block hashes marker"));
         }
+        entries.push((last_seen, identity, marker, nodatasum, width, spans, blocks));
     }
-    // Versions 1 and 2 had no range digests.
-    let mut ranges = Vec::new();
-    if version >= 3 {
-        let (mut records, count) = r.section(5, RANGE)?;
-        ranges.reserve_exact(count);
-        for _ in 0..count {
-            let last_seen = records.u64()?;
-            let value = RangeDigest {
-                identity: records.identity()?,
-                marker: records.marker()?,
-                offset: records.u64()?,
-                len: records.u64()?,
-                digest: Digest(records.array()?),
-            };
-            check_range(&value)?;
-            ranges.push(Seen { last_seen, value });
-        }
+    let (mut records, count) = r.section(5, RANGE)?;
+    let mut ranges = Vec::with_capacity(count);
+    for _ in 0..count {
+        let last_seen = records.u64()?;
+        let value = RangeDigest {
+            identity: records.identity()?,
+            marker: records.marker()?,
+            offset: records.u64()?,
+            len: records.u64()?,
+            digest: Digest(records.array()?),
+        };
+        check_range(&value)?;
+        ranges.push(Seen { last_seen, value });
     }
-    let mut hashes = Vec::new();
-    if version >= 4 {
-        let (mut spans, span_count) = r.section(6, SPAN)?;
-        let (mut csums, csum_bytes) = r.section(7, 1)?;
-        let (mut spans_left, mut bytes_left) = (span_count as u64, csum_bytes as u64);
-        hashes.reserve_exact(entries.len());
-        for (last_seen, identity, marker, nodatasum, width, span_n, blocks) in entries {
-            let bytes = blocks
-                .checked_mul(u64::from(width))
-                .filter(|&b| b <= bytes_left && span_n <= spans_left)
-                .ok_or_else(|| corrupt("block hashes length"))?;
-            (spans_left, bytes_left) = (spans_left - span_n, bytes_left - bytes);
-            let mut list = Vec::with_capacity(span_n as usize);
-            for _ in 0..span_n {
-                list.push((spans.u64()?, spans.u64()?));
-            }
-            let blob = csums.take_usize(bytes)?.to_vec();
-            let value = BlockHashes::from_parts(list, blob, width)
-                .filter(|h| !h.is_empty())
-                .ok_or_else(|| corrupt("block hashes spans"))?;
-            hashes.push(Seen {
-                last_seen,
-                value: FileHashes {
-                    identity,
-                    marker,
-                    nodatasum,
-                    hashes: value,
-                },
-            });
+    let (mut spans, span_count) = r.section(6, SPAN)?;
+    let (mut csums, csum_bytes) = r.section(7, 1)?;
+    let (mut spans_left, mut bytes_left) = (span_count as u64, csum_bytes as u64);
+    let mut hashes = Vec::with_capacity(entries.len());
+    for (last_seen, identity, marker, nodatasum, width, span_n, blocks) in entries {
+        let bytes = blocks
+            .checked_mul(u64::from(width))
+            .filter(|&b| b <= bytes_left && span_n <= spans_left)
+            .ok_or_else(|| corrupt("block hashes length"))?;
+        (spans_left, bytes_left) = (spans_left - span_n, bytes_left - bytes);
+        let mut list = Vec::with_capacity(span_n as usize);
+        for _ in 0..span_n {
+            list.push((spans.u64()?, spans.u64()?));
         }
-        if spans_left != 0 || bytes_left != 0 {
-            return Err(corrupt("block hashes length"));
-        }
+        let blob = csums.take_usize(bytes)?.to_vec();
+        let value = BlockHashes::from_parts(list, blob, width)
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| corrupt("block hashes spans"))?;
+        hashes.push(Seen {
+            last_seen,
+            value: FileHashes {
+                identity,
+                marker,
+                nodatasum,
+                hashes: value,
+            },
+        });
+    }
+    if spans_left != 0 || bytes_left != 0 {
+        return Err(corrupt("block hashes length"));
     }
     if !r.0.is_empty() {
         return Err(corrupt("trailing data"));
@@ -398,12 +363,8 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
     // Checksum-derived records are kept only where the file says they are
     // in this filesystem's checksum algorithm and sector size; the rest
     // (rejections, the policy, the key) don't depend on them.
-    let dropped_derived = match made_for {
-        Some(made) if made == owner => None,
-        Some(_) => Some(Dropped::OtherChecksum),
-        None => Some(Dropped::OlderFormat),
-    };
-    if dropped_derived.is_some() {
+    let dropped_derived = made_for != owner;
+    if dropped_derived {
         fingerprints.clear();
         ranges.clear();
         hashes.clear();
@@ -526,7 +487,7 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(size));
     w.0.extend(MAGIC);
     w.u32(VERSION);
-    w.u32(7);
+    w.u32(SECTIONS);
     w.0.extend(owner.fsid);
     w.u64(size as u64);
     w.0.extend(data.confirm_key.0);

@@ -251,7 +251,7 @@ fn data() -> Data {
         superseded_policy: None,
         ranges: Vec::new(),
         hashes: Vec::new(),
-        dropped_derived: None,
+        dropped_derived: false,
         fingerprints: vec![Seen {
             last_seen: now,
             value: FileFingerprint {
@@ -456,10 +456,10 @@ fn preserve(info: &FsInfo) {
     let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
-    // Another format version, an unknown section, another section revision,
+    // A newer format version, an unknown section, another section revision,
     // and a pinned sampling policy of another algorithm version.
     for (offset, value) in [
-        (16, 6u32),
+        (16, 7u32),
         (88, 8),
         (92, 2),
         (422, clarified::extent::SamplingPolicy::VERSION + 1),
@@ -520,6 +520,21 @@ fn corruption(info: &FsInfo) {
         cache.load_status(),
         LoadStatus::Ignored(Invalid::Corrupt(_))
     ));
+    assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
+    cache.data = data();
+    let _ = cache.save().unwrap();
+    drop(cache);
+    assert_eq!(Cache::open(info).unwrap().data, data());
+    // An older format version is started over just the same.
+    let mut old = fs::read(&path).unwrap();
+    old[16..20].copy_from_slice(&5u32.to_le_bytes());
+    reseal(&mut old);
+    private_file(&path, &old);
+    let mut cache = Cache::open(info).unwrap();
+    assert_eq!(
+        cache.load_status(),
+        &LoadStatus::Ignored(Invalid::OldVersion(5))
+    );
     assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
     cache.data = data();
     let _ = cache.save().unwrap();

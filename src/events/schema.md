@@ -142,7 +142,7 @@ Fields in serialization order:
 * `cache`: one of
   - `status: disabled` (`--no-cache`);
   - `status: ready` with `location` (the cache file) and `entries` (records
-    loaded; 0 for a new or a corrupt one, which a warning names);
+    loaded; 0 for a new one, or one started over, which a warning names);
   - `status: unavailable` with nullable `location` and a `reason` (see
     Reason codes), detailed by a warning. The run neither uses nor writes it.
 * `sampling`: `status: disabled` exactly when `policies.whole_files`; or
@@ -469,7 +469,7 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `cache_derived_dropped` | notice | info | none | The cached content hashes were dropped (an older format, or another checksum algorithm or sector size), so files are read again to rebuild them. Expect more I/O this run. |
+| `cache_derived_dropped` | notice | info | none | The cached content hashes were dropped (the filesystem's checksum algorithm or sector size is no longer the one they were made for), so files are read again to rebuild them. Expect more I/O this run. |
 
 #### Apply
 
@@ -592,7 +592,7 @@ the same reason explains why.
 | `cache_untrusted` | The cache directory or file failed its ownership or permission trust check. |
 | `cache_locked` | Another clarified run holds the cache. |
 | `cache_foreign` | The file isn't a clarified cache, or belongs to another filesystem. It is left alone. |
-| `cache_version` | The cache is from another clarified version (format, section or policy). It is left alone; use that version, or delete the file. |
+| `cache_version` | The cache is from a newer clarified version (format, section or policy). It is left alone; use that version, or delete the file. |
 | `cache_too_large` | The cache file is over 1 GiB. It is left alone. |
 | `cache_location` | No cache location: `HOME` isn't an absolute path, and there is no usable `XDG_CACHE_HOME`. |
 | `io_error` | An I/O error opening the cache or its lock. |
@@ -612,7 +612,7 @@ coverage.
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt` | The cache file was corrupt and is being started over. `cache.status` is `ready` with `entries: 0`. |
-| `cache_version` | With `cache.status: unavailable`: as `run_started.cache.reason`. With `ready`: the cache's partial-matching policy is from an older clarified, so a new one is chosen. |
+| `cache_version` | With `cache.status: unavailable`: as `run_started.cache.reason`. With `ready`: the cache's format is from an older clarified, so it is started over (`entries: 0`), or only its partial-matching policy is, so a new one is chosen. |
 
 ### `run_finished`
 

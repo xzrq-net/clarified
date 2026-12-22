@@ -20,14 +20,9 @@
 //! when superseded. Refresh keys after save. The cache's
 //! filesystem can differ from the filesystem whose hints it holds.
 //!
-//! Format and upgrade policy are documented in `format.rs`. Version 2 added
-//! the pinned sampling policy ([`Data::sampling`]), version 3 range
-//! confirmation digests ([`Data::ranges`]), version 4 per-file block
-//! hashes ([`Data::hashes`]), version 5 the checksum algorithm and sector
-//! size those are made for; older versions are read as "none yet" (and
-//! their checksum-derived records dropped). Old readers refuse to save
-//! unknown versions/sections, so they cannot silently erase what a newer
-//! build wrote.
+//! Format and version policy are documented in `format.rs`: an older
+//! version is started over, an unknown one never replaced, so an old build
+//! cannot silently erase what a newer one wrote.
 
 mod format;
 mod merge;
@@ -66,9 +61,11 @@ pub struct Data {
     /// build replaces (an older algorithm's), so the run can say it chose
     /// again.
     pub superseded_policy: Option<u32>,
-    /// Not stored: why the file's checksum-derived records (fingerprints,
-    /// range digests, block hashes) were dropped on load, if they were.
-    pub dropped_derived: Option<Dropped>,
+    /// Not stored: the file's checksum-derived records (fingerprints, range
+    /// digests, block hashes) were dropped on load. They were made for
+    /// another checksum algorithm or sector size than the filesystem's now
+    /// (`btrfstune --csum` keeps the uuid and every file's marker).
+    pub dropped_derived: bool,
     pub fingerprints: Vec<Seen<FileFingerprint>>,
     pub rejections: Vec<Seen<Rejection>>,
     /// Confirmation digests of ranges partial matching read.
@@ -86,7 +83,7 @@ impl Data {
             confirm_key: ConfirmKey::random(),
             sampling: None,
             superseded_policy: None,
-            dropped_derived: None,
+            dropped_derived: false,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
             ranges: Vec::new(),
@@ -150,17 +147,6 @@ pub struct FileHashes {
     pub hashes: BlockHashes,
 }
 
-/// Why a cache file's checksum-derived records were not used: they could
-/// be in another checksum algorithm or sector size than the filesystem's
-/// now (`btrfstune --csum` keeps the uuid and every file's marker).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dropped {
-    /// Written by a version that didn't record them (formats 1 to 4).
-    OlderFormat,
-    /// Made for another checksum algorithm or sector size.
-    OtherChecksum,
-}
-
 /// A pinned inode of the cache infrastructure, on its *actual* filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheFile {
@@ -183,6 +169,9 @@ pub enum Invalid {
     WrongMagic,
     /// A newer/different format; never overwrite it with older semantics.
     Version(u32),
+    /// An older format, which this build doesn't read. Ignored and
+    /// replaceable on save.
+    OldVersion(u32),
     /// An unknown section or section revision; never overwrite it.
     Section { kind: u32, version: u32 },
     /// A pinned sampling policy of a newer algorithm version: a newer
@@ -192,8 +181,16 @@ pub enum Invalid {
     Filesystem,
     /// Too large to read or write; existing files are preserved.
     TooLarge,
-    /// Recognizable v1/v2 cache, but damaged. Ignored and replaceable on save.
+    /// Recognizable cache of this version, but damaged. Ignored and replaceable on save.
     Corrupt(&'static str),
+}
+
+impl Invalid {
+    /// Whether a save may replace the file: it is a cache of ours that this
+    /// build can't use and no other build would miss.
+    pub fn replaceable(&self) -> bool {
+        matches!(self, Self::OldVersion(_) | Self::Corrupt(_))
+    }
 }
 
 impl fmt::Display for Invalid {
@@ -201,6 +198,7 @@ impl fmt::Display for Invalid {
         match self {
             Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
             Self::Version(v) => write!(f, "cache format version {v}, from a newer clarified"),
+            Self::OldVersion(v) => write!(f, "cache format version {v}, from an older clarified"),
             Self::Section { kind, version } => {
                 write!(f, "unsupported cache section {kind} version {version}")
             }
