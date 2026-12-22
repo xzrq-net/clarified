@@ -244,17 +244,7 @@ impl Walk {
         );
         let mut pending: VecDeque<Diagnostic> = std::mem::take(&mut scope.skipped).into();
         let swapfiles = match swaps::active_swapfiles(scope.superblock) {
-            Ok(swapfiles) => {
-                for (path, errno) in swapfiles.unexamined {
-                    pending.push_back(Diagnostic {
-                        code: Code::Error,
-                        path,
-                        errno: Some(errno),
-                        owner: None,
-                    });
-                }
-                swapfiles.keys
-            }
+            Ok(swapfiles) => swapfiles,
             Err(errno) => {
                 pending.push_back(Diagnostic {
                     code: Code::Error,

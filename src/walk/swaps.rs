@@ -2,10 +2,11 @@
 //!
 //! Nothing on the inode tells a swapfile apart (`S_SWAPFILE` is internal), so
 //! the walk compares against the list the kernel publishes. A swapfile whose
-//! path doesn't resolve from here (another mount namespace, a chroot) is
-//! missed; FIDEDUPERANGE then refuses it with `ETXTBSY`, and since btrfs
-//! swapfiles must be NOCOW (`btrfs_swap_activate`), only `--include-nocow`
-//! runs get that far.
+//! path doesn't resolve from here (another mount namespace, a chroot, a
+//! directory closed to this user) is missed, silently because nothing is
+//! lost: btrfs swapfiles must be NOCOW (`btrfs_swap_activate`), so the walk
+//! leaves it out anyway, and under `--include-nocow` FIDEDUPERANGE refuses
+//! it with `ETXTBSY`.
 //!
 //! Resolving the listed paths follows no symlinks (the kernel prints
 //! canonical paths) but does cross mounts, so a path through an automount
@@ -19,34 +20,18 @@ use std::os::fd::AsFd;
 use rustix::fs::{CWD, OFlags, ResolveFlags};
 
 use super::InodeKey;
-use crate::sys::{self, Errno, Superblock};
+use crate::sys::{self, Superblock};
 
-pub struct Swapfiles {
-    /// `(subvol, ino)` of every active swapfile on the filesystem.
-    pub keys: HashSet<InodeKey>,
-    /// Listed paths that could not be examined, and why.
-    pub unexamined: Vec<(Vec<u8>, Errno)>,
-}
-
-/// The active swapfiles on the filesystem `superblock`.
-pub fn active_swapfiles(superblock: Superblock) -> sys::Result<Swapfiles> {
+/// `(subvol, ino)` of the active swapfiles on the filesystem `superblock`,
+/// but for those whose path doesn't resolve (see the module docs).
+pub fn active_swapfiles(superblock: Superblock) -> sys::Result<HashSet<InodeKey>> {
     let text = sys::read_procfs("/proc/swaps")?;
-    let mut found = Swapfiles {
-        keys: HashSet::new(),
-        unexamined: Vec::new(),
-    };
-    for path in swapfile_paths(&text) {
-        match swapfile_key(&path, superblock) {
-            Ok(Some(key)) => {
-                found.keys.insert(key);
-            }
-            Ok(None) => {} // on another filesystem
-            Err(errno) => found.unexamined.push((path, errno)),
-        }
-    }
-    Ok(found)
+    Ok((swapfile_paths(&text).iter())
+        .filter_map(|path| swapfile_key(path, superblock).ok().flatten())
+        .collect())
 }
 
+/// `None` if it is on another filesystem.
 fn swapfile_key(path: &[u8], superblock: Superblock) -> sys::Result<Option<InodeKey>> {
     let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
     let pin = sys::openat2(CWD, path, OFlags::PATH | OFlags::NOFOLLOW, resolve)?;

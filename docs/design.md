@@ -395,7 +395,8 @@ stream.
   subvolume was, ino 2, no `STATX_SUBVOL`) are skipped silently.
 - **Swapfiles** are found via `/proc/swaps`, because no inode flag marks
   them. A missed swapfile can only be NOCOW, so it needs `--include-nocow`,
-  and apply's `ETXTBSY` skip still catches it.
+  and apply's `ETXTBSY` skip still catches it. So a listed path that doesn't
+  resolve (a directory closed to an unprivileged user) is ignored.
 - `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
   to `FS_IOC_GETFLAGS`. It is detected from `GET_CSUMS` (one `NoDataSum` range)
   in both modes.

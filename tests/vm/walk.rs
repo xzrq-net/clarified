@@ -445,7 +445,9 @@ fn names_are_bytes() {
 #[test]
 fn swapfiles_are_neither() {
     let fs = Btrfs::new();
-    let swap = fs.path("swap");
+    let private = fs.mkdir("private");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let swap = fs.path("private/swap");
     run(
         "btrfs",
         &[
@@ -474,10 +476,16 @@ fn swapfiles_are_neither() {
         ..Policy::default()
     };
     let walked = walk_with(&fs, &["."], &[], policy, None);
-    let (role, why) = walked.role("swap");
+    let (role, why) = walked.role("private/swap");
     assert_eq!(role, Neither);
     assert!(why.contains(Reason::Swapfile), "{why:?}");
     assert_eq!(walked.role("nocow"), (Both, reasons(&[Reason::Nocow])));
+
+    // One listed in a directory closed to the user costs their walk nothing.
+    fs.mkdir("u");
+    fs.chown("u", USER, USER);
+    let walked = as_user(USER, USER, || walk(&fs, &["u"]));
+    assert_eq!(walked.diagnostics(), []);
 }
 
 /// `FS_IOC_ENABLE_VERITY` with SHA-256 and 4 KiB blocks.
