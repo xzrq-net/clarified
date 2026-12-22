@@ -127,3 +127,7 @@ The user found a run on a real home directory slow (9.1M files, 1 TiB). Cold,
 unprivileged: 11.5 minutes on one core. Half the files are inline and quick;
 for the other half the scan waited for one 4 KiB read each, of the last,
 partial block. The stored checksum is now trusted there too.
+As root, a whole report-only run went from 963 s to 633 s (scan 425 s to 117 s)
+with the same candidate bytes to within 0.02%, on a filesystem in use.
+Unprivileged, confirmation started after 276 s instead of 430 s. As root, half
+of what remains is confirmation, mostly 3.5M small ranges read one at a time.
