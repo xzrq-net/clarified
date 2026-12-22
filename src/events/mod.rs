@@ -480,9 +480,6 @@ pub enum SamplingSummary {
         bucket_dropped: u64,
         memory_dropped: u64,
         work_skipped: u64,
-        /// Classes planned as stars (too many distinct copies to plan
-        /// pairwise): a later run may find more in them (`class_size_limit`).
-        star_classes: u64,
         /// Files left out because their extents didn't fit the memory
         /// budget (`memory_limit`), and mirrors left out because their
         /// extents were no longer exactly their file's when read again.

@@ -526,7 +526,6 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         bucket_dropped: 0,
         memory_dropped: 0,
         work_skipped: 0,
-        star_classes: 0,
         layouts_dropped: 0,
         mirrors_dropped: 0,
         uncertain_bytes: 0,

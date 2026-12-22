@@ -23,3 +23,7 @@ max(pieces now, ceil(size / 128 KiB))).
 Any change here is a planner change: keep the property tests' oracles
 independent, keep `retirements_ignore_walk_order`, re-run at high case
 counts.
+
+## Log
+
+- 2026-12-21 clarified: Closed: Largest allocations first, one fragmentation bound per destination file (at most double the pieces, or one more per 128 KiB). The bound, not only the order, was what lost savings on sqlite layouts.

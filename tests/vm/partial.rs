@@ -1090,7 +1090,6 @@ fn classes_past_pairwise_planning_are_reported_as_a_limit() {
     assert_eq!(report.finished()["coverage"]["status"], "limited");
     let reasons = &report.finished()["coverage"]["reasons"];
     assert_eq!(reasons, &serde_json::json!(["class_size_limit"]));
-    assert_eq!(report.finished()["sampling"]["star_classes"], 1);
     assert_eq!(report.finished()["knowledge"]["status"], "complete");
     let human = run_on(&fs, &[]);
     assert_eq!(human.code(), 0);

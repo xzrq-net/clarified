@@ -8,16 +8,10 @@ use clarified::plan::{Action, Model, Plan, Role, plan};
 
 use crate::world::{Block, World, alloc_of, block_maps};
 
-/// What the 128 KiB compressed-extent allowance of the fragmentation bound
-/// allows for a footprint of `blocks` blocks.
-fn compressed_like(bs: u64, blocks: u64) -> u64 {
-    1 + ((blocks - 1) * bs).div_ceil(128 * 1024)
-}
-
-/// How many pieces a file may gain over a group's stretches totalling
-/// `blocks` blocks: one per 128 KiB.
-fn growth_allowed(bs: u64, blocks: u64) -> u64 {
-    (blocks * bs).div_ceil(128 * 1024)
+/// The fragmentation bound: `blocks` blocks of one file in `was` pieces may
+/// be left in `now`.
+fn bounded(bs: u64, blocks: u64, was: u64, now: u64) -> bool {
+    now <= 2 * was || now - was <= (blocks * bs).div_ceil(128 * 1024)
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -31,10 +25,10 @@ pub fn check(world: &World) -> Plan {
         replan.groups.is_empty(),
         "not a fixed point: {replan:#?}\nafter {p:#?}"
     );
-    // The brute-force oracle models all-pairs runs only.
-    let stars =
-        (world.model.equal.iter()).any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
-    if !stars && let Some(x) = retirable(&after_world, &after.maps).first() {
+    // The brute-force oracle considers every pair.
+    if p.sparse_runs == 0
+        && let Some(x) = retirable(&after_world, &after.maps).first()
+    {
         panic!("allocation {x} is still retirable after {p:#?}");
     }
     p
@@ -43,18 +37,11 @@ pub fn check(world: &World) -> Plan {
 /// Block pairings (file a, block, file b, block, blocks), each stated once.
 type Pairs = Vec<(usize, u64, usize, u64, u64)>;
 
-/// The equal runs as pairings: every pair of members, which is what a run
-/// means. With `as_planned`, a run of more than 16 members would be a star
-/// whose hub depends on planner heuristics; tests that check against the
-/// planned pairings don't build such runs.
-fn equal_pairs(model: &Model, as_planned: bool) -> Pairs {
+/// The equal runs as pairings: every pair of members.
+fn equal_pairs(model: &Model) -> Pairs {
     let bs = model.block_size;
     let mut out = Vec::new();
     for run in &model.equal {
-        assert!(
-            !as_planned || run.members.len() <= 16,
-            "star semantics not modeled"
-        );
         let n = run.len.div_ceil(bs);
         let m: Vec<(usize, u64)> = run
             .members
@@ -100,7 +87,7 @@ fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
 /// brute force. Empty at a fixed point.
 pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     let model = world.model();
-    let equal = equal_pairs(&model, true);
+    let equal = equal_pairs(&model);
     let rejected = rejected_pairs(&model);
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
@@ -136,21 +123,17 @@ fn alone_retirable(
                 _ => runs.push(vec![i]),
             }
         }
-        let mut growth = 0;
+        let (mut was, mut now) = (0, 0);
         for run in &runs {
             let blocks: Vec<u64> = run.iter().map(|&i| i as u64).collect();
-            let now = pieces(map, &blocks);
+            was += pieces(map, &blocks);
             match min_pieces(model, maps, equal, rejected, x, d, run) {
-                Some(after)
-                    if after as u64 <= now.max(compressed_like(bs, blocks.len() as u64)) =>
-                {
-                    growth += (after as u64).saturating_sub(now);
-                }
-                _ => return false,
+                Some(after) => now += after as u64,
+                None => return false,
             }
         }
         let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
-        if growth > growth_allowed(bs, footprint) {
+        if !bounded(bs, footprint, was, now) {
             return false;
         }
     }
@@ -183,12 +166,22 @@ fn min_pieces(
                 if let Block::Data(y, o) = b
                     && y != x
                     && covers(equal, s, j as u64, d, i)
-                    && !covers(rejected, s, j as u64, d, i)
                 {
                     v.push((y, o));
                 }
             }
         }
+        // Bytes found different through one file block are different through
+        // every other that references them.
+        let different = |bytes: (usize, u64)| {
+            maps.iter().enumerate().any(|(s, smap)| {
+                smap.iter().enumerate().any(|(j, &b)| {
+                    matches!(b, Block::Data(y, o) if (y, o) == bytes)
+                        && covers(rejected, s, j as u64, d, i)
+                })
+            })
+        };
+        v.retain(|&bytes| !different(bytes));
         v
     };
     let all: Vec<Vec<(usize, u64)>> = (0..run.len()).map(sources).collect();
@@ -228,7 +221,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
     let model = &world.model;
     let bs = model.block_size;
     let original = block_maps(model);
-    let equal = equal_pairs(model, false);
+    let equal = equal_pairs(model);
     let rejected = rejected_pairs(model);
     let mut cur = original.clone();
     let mut retired_ever = HashSet::new();
@@ -295,7 +288,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 ));
             }
             // Rule 3's bound on the real outcome: physical pieces of each
-            // stretch of adjacent destination blocks, before and after.
+            // file's destination blocks, before and after.
             let mut footprints: Vec<(usize, u64)> = g
                 .actions
                 .iter()
@@ -306,21 +299,15 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             footprints.sort();
             for file in footprints.chunk_by(|a, b| a.0 == b.0) {
                 let d = file[0].0;
-                let mut growth = 0;
+                let (mut was, mut now) = (0, 0);
                 for blocks in file.chunk_by(|a, b| b.1 == a.1 + 1) {
                     let blocks: Vec<u64> = blocks.iter().map(|b| b.1).collect();
-                    let (was, now) = (pieces(&before[d], &blocks), pieces(&cur[d], &blocks));
-                    if now > was.max(compressed_like(bs, blocks.len() as u64)) {
-                        return Err(format!(
-                            "round {}: retiring {x} fragments a stretch of file {d} from {was} to {now} pieces",
-                            g.round
-                        ));
-                    }
-                    growth += now.saturating_sub(was);
+                    was += pieces(&before[d], &blocks);
+                    now += pieces(&cur[d], &blocks);
                 }
-                if growth > growth_allowed(bs, file.len() as u64) {
+                if !bounded(bs, file.len() as u64, was, now) {
                     return Err(format!(
-                        "round {}: retiring {x} grows file {d} by {growth} pieces",
+                        "round {}: retiring {x} fragments file {d} from {was} to {now} pieces",
                         g.round
                     ));
                 }

@@ -14,17 +14,15 @@
 //!    pair compatible, written data (`round::piece_at`).
 //! 2. No allocation is both retired and a source within a round.
 //!    (`round::plan_round`, `round::piece_at`)
-//! 3. Retired bytes are maximized greedily. Allocations are tried least
-//!    efficient first, then larger first (`round::retirement_order`). Each
-//!    block prefers a source whose allocation stays anyway, then the one that
-//!    needs the fewest pieces. The `fragmentation` bound is checked per
-//!    stretch of adjacent destination blocks, counting physical pieces; if
-//!    the preferred sources exceed it, the fewest-pieces choice is tried. A
-//!    retirement that
-//!    would fragment a destination file is put off to the end of the round
-//!    when the allocations it would keep are at least as large, so those can
-//!    be retired instead (`round::worth_deferring`). Ties keep the lower
-//!    [`AllocId`]. (`round::try_retire`, `round::cover`)
+//! 3. Retired bytes are maximized greedily, trying the largest allocations
+//!    first (`round::retirement_order`). Each block prefers a source whose
+//!    allocation stays anyway, then the one that needs the fewest pieces; if
+//!    those sources exceed the bound on fragmentation (`fragmentation`), the
+//!    fewest-pieces choice is tried. A retirement that would fragment a
+//!    destination file is put off to the end of the round when the
+//!    allocations it would keep are at least as large, so those can be
+//!    retired instead (`round::worth_deferring`). (`round::try_retire`,
+//!    `round::cover`)
 //! 4. Runs only relate whole blocks, or the partial last blocks of files
 //!    with the same length, so actions are block aligned except for a range
 //!    ending at both EOFs. (`edges::check_shape`)
@@ -79,9 +77,9 @@ mod round;
 mod state;
 
 pub use model::{
-    ALL_PAIRS_MAX, Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun,
-    Extent, ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role,
-    Shortfall, Unretired,
+    Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun, Extent,
+    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role, Shortfall,
+    Unretired,
 };
 pub use state::ModelError;
 
@@ -100,11 +98,9 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
         }
         groups.extend(retirements.iter().map(|r| state.to_group(round, r)));
         state.apply(&retirements);
-        // Choose large runs' hubs again for the new layouts, as a fresh plan
-        // of the remapped model would: a hub retired onto another allocation
-        // would otherwise leave copies of that allocation without a source,
-        // and the next run would plan them (P5). Its diagnostics repeat the
-        // first build's.
+        // Runs are linked by what their members reference, which has changed:
+        // link them again, as a fresh plan of the remapped model would (P5).
+        // The diagnostics repeat the first build's.
         build::build_edges(model, &mut state, &mut Vec::new());
     }
     // At the fixed point: what still holds duplicated data, and why.
@@ -113,5 +109,6 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
         groups,
         unretired,
         diagnostics,
+        sparse_runs: state.sparse_runs,
     })
 }

@@ -881,21 +881,31 @@ fn each_obstacle_is_reported() {
         ]
     );
 
-    // Holes and prealloc are no source.
+    // Holes and prealloc are no source, nor copies worth reporting.
     let mut w = World::default();
     let x = w.plain(&[0]);
     let y = w.plain(&[0, 0]);
     let f = w.rw(2, &[prealloc(1, 1, x, 0)]);
     let g = w.rw(2, &[data(0, 2, y, 0)]);
     w.whole(f, g);
+    assert_eq!(unretired(&check(&w)), []);
+
+    // Only part of Y has a copy.
+    let mut w = World::default();
+    let x = w.alloc(&[1], Some(B), Kind::Outside);
+    let y = w.plain(&[1, 2]);
+    let f = w.rw(1, &[data(0, 1, x, 0)]);
+    let g = w.rw(2, &[data(0, 2, y, 0)]);
+    w.equal(f, 0, g, 0, 1);
     let p = check(&w);
     assert_eq!(
         unretired(&p),
         [
-            (x.0, Obstacle::Prealloc { file: f }),
+            (x.0, Obstacle::Census(Shortfall::Outside)),
             (y.0, Obstacle::NoSource)
         ]
     );
+    assert_eq!(p.unretired[1].duplicated_bytes, B);
 
     // Unknown census on both sides.
     let mut w = World::default();
@@ -1005,21 +1015,21 @@ fn immutable_copy_is_the_keeper_wherever_it_is_walked() {
 
 #[test]
 fn large_class_hub_is_a_usable_copy_that_stays() {
-    // More than 16 members: a star. The hub is the immutable copy wherever it
-    // is listed, unless it is too fragmented to serve as a source.
-    for at in [0, 9, 19] {
-        let (w, immutable) = identical_with_one_immutable(20, at);
+    // More than 32 layouts: a sparse run. The hub is the immutable copy
+    // wherever it is listed, unless it is too fragmented to be a source.
+    for at in [0, 9, 39] {
+        let (w, immutable) = identical_with_one_immutable(40, at);
         let p = plan(&w.model()).unwrap();
         crate::sim::simulate(&w, &p).unwrap();
-        assert_eq!(p.groups.len(), 19, "immutable at {at}");
+        assert_eq!(p.groups.len(), 39, "immutable at {at}");
         assert!(p.groups.iter().all(|g| g.actions[0].src_alloc == immutable));
     }
     // An immutable copy in 4 one-block pieces: as a hub it would serve no one
     // (a 4-block destination accepts 2 pieces), so a contiguous copy is the
     // hub, and everything but the immutable copy goes onto that one.
-    let (mut w, _) = identical_with_one_immutable(20, 19);
+    let (mut w, _) = identical_with_one_immutable(40, 39);
     let pieces: Vec<_> = [3, 1, 4, 1].iter().map(|&c| w.plain(&[c])).collect();
-    w.model.files[19].extents = (0..4)
+    w.model.files[39].extents = (0..4)
         .map(|i| clarified::plan::Extent {
             offset: i * B,
             len: B,
@@ -1030,7 +1040,7 @@ fn large_class_hub_is_a_usable_copy_that_stays() {
         .collect();
     let p = plan(&w.model()).unwrap();
     crate::sim::simulate(&w, &p).unwrap();
-    assert_eq!(p.groups.len(), 18, "{p:#?}");
+    assert_eq!(p.groups.len(), 38, "{p:#?}");
     let source = p.groups[0].actions[0].src_alloc;
     assert!(!pieces.contains(&source));
     assert!(
@@ -1068,9 +1078,8 @@ fn reflinks_of_the_hub_still_get_a_source() {
 fn rejections_against_twins_are_carried_once() {
     // F0 and F1 reference the same allocation (twins), the other 32 files
     // their own; one run per block over all 34. A rejection between F2 and
-    // F1 is carried over to F0, F1's twin and the star's representative, once
-    // per run: before, each run appended the windows already carried back
-    // onto themselves, doubling them.
+    // F1 is carried over to F0, F1's twin and representative, in every run:
+    // the work must stay linear in the runs.
     const RUNS: u64 = 28;
     let mut w = World::default();
     let content: Vec<u32> = (0..RUNS as u32).collect();
@@ -1092,6 +1101,29 @@ fn rejections_against_twins_are_carried_once() {
     let p = plan(&w.model()).unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
     crate::sim::simulate(&w, &p).unwrap();
+}
+
+#[test]
+fn a_carried_rejection_does_not_cancel_another_run() {
+    // T1 and T2 are twins. M was found different from T2, but another run
+    // relates it to T1 alone: that holds whichever twin is listed first.
+    for t1_first in [true, false] {
+        let mut w = World::default();
+        let shared = w.alloc(&[1], Some(B), Kind::Outside);
+        let own = w.plain(&[1]);
+        let twins = [0, 1].map(|_| w.rw(1, &[data(0, 1, shared, 0)]));
+        let m = w.rw(1, &[data(0, 1, own, 0)]);
+        let (t1, t2) = if t1_first {
+            (twins[0], twins[1])
+        } else {
+            (twins[1], twins[0])
+        };
+        w.class(&[t1, t2, m]);
+        w.reject(m, 0, t2, 0, 1);
+        assert_eq!(retired(&plan(&w.model()).unwrap()), []);
+        w.whole(t1, m);
+        assert_eq!(retired(&plan(&w.model()).unwrap()), [(0, own.0)]);
+    }
 }
 
 /// A and B share block 0 (allocation `s`); their block 1 holds 2 and 3. D's

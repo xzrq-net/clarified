@@ -142,9 +142,6 @@ pub struct SamplingReport {
     /// work limit, segment capacity or a failed file
     /// ([`extent::Coverage::bridge_stops`]; their counts are in `counts`).
     pub bridge_stops: Vec<BridgeStop>,
-    /// Confirmed classes too varied for pairwise runs, modelled as stars:
-    /// a second run may still find more in them (no P5 promise).
-    pub star_classes: u64,
     /// Members' layouts not read because their extents would exceed the
     /// memory budget: their files take no part, and coverage is incomplete.
     pub layouts_over_budget: u64,
@@ -447,9 +444,6 @@ pub struct Stats {
     /// Files whose confirmation was reused from an identically laid out
     /// member of their class.
     pub confirm_shortcuts: u64,
-    /// Class members left out unread at confirmation, because the planner
-    /// could neither retire their data nor use them as the class's source.
-    pub confirm_skipped: u64,
     /// Classes left unconfirmed (unread) because every allocation of theirs
     /// is pinned.
     pub unconfirmed_classes: u64,
@@ -949,10 +943,9 @@ fn triage(
         .enumerate()
         .map(|(i, &id)| (id, plan::FileId(i)))
         .collect();
-    // Whether every allocation referenced within `len` bytes from each
-    // member is pinned.
-    let all_pinned = |members: &[(walk::FileId, u64)], len: u64| {
-        members.iter().all(|&(id, offset)| {
+    // The allocations referenced within `len` bytes from each member.
+    let referenced = |members: &[(walk::FileId, u64)], len: u64| -> HashSet<plan::AllocId> {
+        let of_member = |&(id, offset): &(walk::FileId, u64)| {
             // The builder lists a file's extents in layout order: sorted and
             // disjoint, so the overlapping ones are a slice.
             let extents = &provisional.model.files[index[&id].0].extents;
@@ -960,37 +953,39 @@ fn triage(
             let end = offset.saturating_add(len);
             let first = extents.partition_point(|e| e.offset + e.len <= offset);
             (extents[first..].iter())
-                .take_while(|e| e.offset < end)
-                .all(|e| pinned.contains(&e.alloc))
-        })
+                .take_while(move |e| e.offset < end)
+                .map(|e| e.alloc)
+        };
+        members.iter().flat_map(of_member).collect()
+    };
+    let mut skipped_allocs: HashSet<plan::AllocId> = HashSet::new();
+    let mut skip = |members: &[(walk::FileId, u64)], len: u64| {
+        let allocs = referenced(members, len);
+        let skip = allocs.is_subset(&pinned);
+        if skip {
+            skipped_allocs.extend(allocs);
+        }
+        skip
     };
     let (skipped, viable): (Vec<_>, Vec<_>) = nominated.into_iter().partition(|class| {
         let len = class[0].fingerprint.marker.size;
         let members: Vec<(walk::FileId, u64)> = class.iter().map(|s| (s.id, 0)).collect();
-        all_pinned(&members, len)
+        skip(&members, len)
     });
-    let mut skipped_files: HashSet<walk::FileId> = skipped.iter().flatten().map(|s| s.id).collect();
-    let mut viable_files: HashSet<walk::FileId> = viable.iter().flatten().map(|s| s.id).collect();
     let mut count = skipped.len();
     if let Some(partial) = partial {
         let classes = std::mem::take(&mut partial.classes);
         for class in classes {
             let run = partial.provisional_run(&class);
-            let files = run.members.iter().map(|m| m.0);
-            if all_pinned(&run.members, run.len) {
+            if skip(&run.members, run.len) {
                 count += 1;
-                skipped_files.extend(files);
             } else {
-                viable_files.extend(files);
                 partial.classes.push(class);
             }
         }
     }
-    // Explained here only where no viable class models the same files:
-    // otherwise the final plan explains their allocations.
-    let left: HashSet<walk::FileId> = skipped_files.difference(&viable_files).copied().collect();
     let unretired = (plan.unretired.into_iter())
-        .filter(|u| (u.files.iter()).all(|f| left.contains(&provisional.files[f.0])))
+        .filter(|u| skipped_allocs.contains(&u.alloc))
         .collect();
     let unconfirmed = Unconfirmed {
         files: provisional.files,
@@ -1474,36 +1469,17 @@ impl Scanner<'_> {
         Ok((fingerprint, from))
     }
 
-    /// Splits a nominated class by its members' content. The planner treats
-    /// a class as a star around its *hub*, the member with the most written
-    /// data (first in walk order on ties): its destinations take data only
-    /// from the hub, and the hub, if it may be a destination, from any
-    /// member. So only the hub and the possible destinations are read, or
-    /// every member if the hub is a possible destination; the rest are left
-    /// out of the class unread.
+    /// Splits a nominated class by its members' content.
     fn confirm(&mut self, class: Vec<Scanned>) -> Vec<Vec<Scanned>> {
         let Some(key) = self.confirm_key else {
             return vec![class];
         };
-        let end = class[0]
-            .fingerprint
-            .marker
-            .size
-            .next_multiple_of(self.block());
-        let hub = (class.iter())
-            .max_by_key(|s| (s.layout.data_bytes(end), std::cmp::Reverse(s.id)))
-            .map(|s| (s.id, s.destination))
-            .expect("classes are not empty");
         let mut by_content: BTreeMap<Digest, Vec<Scanned>> = BTreeMap::new();
         // Members confirmed so far, by layout.
         let mut by_layout = ByLayout::new();
         for s in class {
             if self.cancel_now() {
                 break;
-            }
-            if !(hub.1 || s.id == hub.0 || s.destination) {
-                self.stats.confirm_skipped += 1;
-                continue;
             }
             let confirmed = self.confirm_one(&s, &key, &mut by_layout);
             self.observer.progress(Phase::Confirm, &self.stats);

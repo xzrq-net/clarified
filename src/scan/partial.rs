@@ -76,12 +76,6 @@ const WINDOWS: usize = 4096;
 const MEMO_BUDGET: usize = 256 << 20;
 /// Blocks hashed per step while streaming a file.
 const STREAM_CHUNK: u64 = 4096;
-/// Runs of up to this many members the planner plans all-pairs; larger ones
-/// as stars.
-const PLANNER_ALL_PAIRS: usize = crate::plan::ALL_PAIRS_MAX;
-/// Classes of up to this many groups of copies referencing distinct bytes
-/// get pairwise runs, beyond it one run, a star ([`runs_of`]).
-const PAIRWISE_GROUPS: usize = 32;
 /// Bytes accounted per extent of a member's layout: the layout's own entry,
 /// the model builder's index of it, the planner's model extent and segment.
 const LAYOUT_EXTENT_BYTES: usize = 256;
@@ -234,7 +228,6 @@ impl Scanner<'_> {
             bridge_stops: Vec::new(),
             classes: 0,
             runs: 0,
-            star_classes: 0,
             layouts_over_budget: 0,
             mirrors_dropped: 0,
         };
@@ -647,10 +640,7 @@ impl Scanner<'_> {
             if self.cancel_now() {
                 return Vec::new();
             }
-            let (confirmed, stars) =
-                self.confirm_class(partial, class, key.as_ref(), &rejected, &mut memo);
-            runs.extend(confirmed);
-            report.star_classes += stars;
+            runs.extend(self.confirm_class(partial, class, key.as_ref(), &rejected, &mut memo));
         }
         runs.retain_mut(|run| {
             run.members.retain(|(f, _)| !self.left.contains(f));
@@ -661,10 +651,9 @@ impl Scanner<'_> {
         runs
     }
 
-    /// One class, split by content, and how many of its parts the planner
-    /// will treat as stars. Members the kernel found different from every
-    /// other member, at these offsets and under the same markers (cached
-    /// rejections), are left out unread: no plan can pair them.
+    /// One class, split by content. Members the kernel found different from
+    /// every other member, at these offsets and under the same markers
+    /// (cached rejections), are left out unread: no plan can pair them.
     fn confirm_class(
         &mut self,
         partial: &Partial,
@@ -672,7 +661,7 @@ impl Scanner<'_> {
         key: Option<&ConfirmKey>,
         rejected: &Rejected,
         memo: &mut HashMap<[u8; 32], [u8; 32]>,
-    ) -> (Vec<Run>, u64) {
+    ) -> Vec<Run> {
         let len = class.len_bytes();
         // Each member's copies (it and its mirrors), as rejections name them.
         let copies = |m: FilePos| -> Vec<(Identity, ContentMarker, u64)> {
@@ -703,19 +692,23 @@ impl Scanner<'_> {
         for (&member, &digest) in &digests {
             by_content.entry(digest).or_default().insert(member);
         }
-        let (mut runs, mut stars) = (Vec::new(), 0);
+        let mut runs = Vec::new();
         for members in by_content.values().filter(|m| m.len() >= 2) {
             let Some(part) = class.retain(|m| members.contains(&m)) else {
                 continue;
             };
             let confirmed = extent::confirm(part, |m, _| Ok::<_, Cancelled>(digests[&m]));
             if let Ok(Some(confirmed)) = confirmed {
-                let (part_runs, star) = runs_of(partial, confirmed.into_equal_run());
-                runs.extend(part_runs);
-                stars += u64::from(star);
+                let run = confirmed.into_equal_run();
+                runs.push(Run {
+                    members: (run.members.iter())
+                        .flat_map(|&m| partial.expanded(m))
+                        .collect(),
+                    len: run.len,
+                });
             }
         }
-        (runs, stars)
+        runs
     }
 
     /// The confirmation digest of `len` bytes of `id` from `offset`: keyed
@@ -853,92 +846,6 @@ impl<'a> Rejected<'a> {
             .map(|i| (0..members.len()).any(|j| j != i && free(i, j)))
             .collect()
     }
-}
-
-/// The planner's runs for a confirmed class, and whether the planner will
-/// treat it as a star (no convergence promise: `class_size_limit`).
-///
-/// The class's copies are its members and their mirrors. The planner plans
-/// a run of up to [`PLANNER_ALL_PAIRS`] members all-pairs, a larger one as a
-/// star around a hub of its choosing, whose fixed edges can leave a copy
-/// without the source a later run would find once rounds (or other
-/// classes) have changed which copies share bytes (P5). So:
-///
-/// - up to `ALL_PAIRS` copies: one run of them all;
-/// - more, but at most [`PAIRWISE_GROUPS`] groups of copies referencing
-///   distinct bytes ([`physical_key`]: mirrors, ranges already shared, as a
-///   snapshot's unchanged files are): a two-member run between every two
-///   groups' first copies, and for every other copy, one with its own
-///   group's first and one with each other group's first. Every copy can
-///   take its data from every group, at most `PAIRWISE_GROUPS` runs per
-///   copy;
-/// - beyond that, one run of them all: the planner's star.
-///
-/// Every run is as equal as the confirmed class: a copy holds its group's
-/// bytes.
-fn runs_of(partial: &Partial, run: plan::EqualRun) -> (Vec<Run>, bool) {
-    let len = run.len;
-    let groups = copy_groups(partial, run.members.iter().copied(), len);
-    // All the same bytes already: nothing to retire.
-    if groups.len() < 2 {
-        return (Vec::new(), false);
-    }
-    let copies: Vec<(walk::FileId, u64)> = groups.iter().flatten().copied().collect();
-    if copies.len() <= PLANNER_ALL_PAIRS || groups.len() > PAIRWISE_GROUPS {
-        let star = copies.len() > PLANNER_ALL_PAIRS;
-        return (
-            vec![Run {
-                members: copies,
-                len,
-            }],
-            star,
-        );
-    }
-    let pair = |a, b| Run {
-        members: vec![a, b],
-        len,
-    };
-    let firsts: Vec<(walk::FileId, u64)> = groups.iter().map(|g| g[0]).collect();
-    let mut runs = Vec::new();
-    for (i, &a) in firsts.iter().enumerate() {
-        runs.extend(firsts[i + 1..].iter().map(|&b| pair(a, b)));
-    }
-    for (i, group) in groups.iter().enumerate() {
-        for &copy in &group[1..] {
-            runs.push(pair(copy, group[0]));
-            let others = firsts.iter().enumerate().filter(|&(j, _)| j != i);
-            runs.extend(others.map(|(_, &first)| pair(copy, first)));
-        }
-    }
-    (runs, false)
-}
-
-/// The copies of a class's `members` (they and their mirrors) in walk order,
-/// grouped by the bytes their `len` bytes reference; groups in order of
-/// their first copies.
-fn copy_groups(
-    partial: &Partial,
-    members: impl Iterator<Item = FilePos>,
-    len: u64,
-) -> Vec<Vec<(walk::FileId, u64)>> {
-    let mut copies: Vec<(walk::FileId, u64)> = members.flat_map(|m| partial.expanded(m)).collect();
-    copies.sort_unstable();
-    let mut groups: Vec<Vec<(walk::FileId, u64)>> = Vec::new();
-    let mut by_bytes: HashMap<[u8; 32], usize> = HashMap::new();
-    for (id, offset) in copies {
-        let file = &partial.files[&id];
-        let key = physical_key(&file.layout, file.compat.nodatasum, offset, len);
-        match key.and_then(|k| by_bytes.get(&k)) {
-            Some(&g) => groups[g].push((id, offset)),
-            None => {
-                if let Some(k) = key {
-                    by_bytes.insert(k, groups.len());
-                }
-                groups.push(vec![(id, offset)]);
-            }
-        }
-    }
-    groups
 }
 
 /// A key of a file's size and extents, equal for files laid out the same.

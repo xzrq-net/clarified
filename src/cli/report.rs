@@ -1,7 +1,7 @@
 //! Library values → events (docs/design.md "Output";
 //! `src/events/schema.md`). Pure mapping; the renderers check the result.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use clarified::apply::{
     ActionOutcome as Done, ActionResult, Applied, Cause, GroupResult, GroupState, Mismatch,
@@ -65,6 +65,18 @@ pub fn diagnostics<E>(
     }
     for d in &plan.diagnostics {
         emit(plan_diagnostic(scan, d))?;
+    }
+    if plan.sparse_runs != 0 {
+        emit(notice(
+            ReasonCode::ClassSizeLimit,
+            Severity::Info,
+            plan.sparse_runs as u128,
+            format!(
+                "{} sets of equal data are stored in too many different ways to compare each \
+                 with every other; a later run may find more to share among them",
+                plan.sparse_runs
+            ),
+        ))?;
     }
     Ok(())
 }
@@ -446,6 +458,18 @@ pub fn partial_unavailable(problem: &str) -> Diagnostic {
     }
 }
 
+fn notice(reason: ReasonCode, severity: Severity, count: u128, message: String) -> Diagnostic {
+    Diagnostic {
+        reason,
+        severity,
+        kind: DiagnosticKind::Notice,
+        count: u64::try_from(count).unwrap_or(u64::MAX).max(1),
+        file: None,
+        errno: None,
+        message,
+    }
+}
+
 /// Partial matching's coverage losses (warnings, so coverage is
 /// incomplete) and failure. Sampling itself is no loss: coverage is
 /// relative to the declared policy. Neither is the matcher's selection and
@@ -454,15 +478,6 @@ pub fn partial_unavailable(problem: &str) -> Diagnostic {
 /// random collisions of a weak checksum, trigger: that is an info notice
 /// with its loss bound, not silence (human output shows it if verbose).
 fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagnostic> {
-    let notice = |reason, severity, count: u128, message: String| Diagnostic {
-        reason,
-        severity,
-        kind: DiagnosticKind::Notice,
-        count: u64::try_from(count).unwrap_or(u64::MAX).max(1),
-        file: None,
-        errno: None,
-        message,
-    };
     let mut out = Vec::new();
     if let Some(problem) = &report.failed {
         out.push(notice(
@@ -571,18 +586,6 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             ),
         ));
     }
-    if report.star_classes != 0 {
-        out.push(notice(
-            ReasonCode::ClassSizeLimit,
-            Severity::Info,
-            u128::from(report.star_classes),
-            format!(
-                "partial matching: {} sets of equal ranges have too many copies to pair each \
-                 with every other; a later run may find more to share among them",
-                report.star_classes
-            ),
-        ));
-    }
     out
 }
 
@@ -610,7 +613,6 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         bucket_dropped: narrow(c.bucket_dropped_occurrences + c.file_dropped_occurrences),
         memory_dropped: narrow(c.capacity_dropped_occurrences),
         work_skipped: narrow(c.budget_skipped_seed_pairs),
-        star_classes: report.star_classes,
         layouts_dropped: report.layouts_over_budget,
         mirrors_dropped: report.mirrors_dropped,
         uncertain_bytes: narrow(report.uncertain_blocks.saturating_mul(block)),
@@ -670,8 +672,9 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
 }
 
 /// Equal data the plan leaves duplicated: the planner's unretired
-/// allocations, those of classes left unconfirmed as the provisional plan
-/// explained them, then the sets the scan left out of the model.
+/// allocations, those only classes left unconfirmed duplicate as the
+/// provisional plan explained them, then the sets the scan left out of the
+/// model.
 pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
     let planned = match scan.evidence {
         scan::Evidence::Csum => Equality::Csum,
@@ -687,8 +690,20 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
             planned,
         ));
     }
+    // Which data an allocation is, across the two plans' indices.
+    let key = |files: &[walk::FileId], a: AllocIdentity| match a {
+        AllocIdentity::Extent { disk_bytenr, .. } => (Some(disk_bytenr), None),
+        AllocIdentity::FileData { file } => (None, Some(files[file.0])),
+    };
+    let explained: HashSet<_> = (plan.unretired.iter())
+        .map(|u| key(&scan.files, scan.allocations[u.alloc.0]))
+        .collect();
     let unconfirmed = &scan.unconfirmed;
-    for u in &unconfirmed.unretired {
+    let unexplained = (unconfirmed.unretired.iter()).filter(|u| {
+        let alloc = unconfirmed.allocations[u.alloc.0];
+        !explained.contains(&key(&unconfirmed.files, alloc))
+    });
+    for u in unexplained {
         let (files, allocations) = (&unconfirmed.files, &unconfirmed.allocations);
         out.push(planned_unretired(
             scan,
@@ -1684,7 +1699,6 @@ mod tests {
             uncertain_blocks: 0,
             failed: None,
             bridge_stops: Vec::new(),
-            star_classes: 0,
             layouts_over_budget: 0,
             mirrors_dropped: 0,
             classes: 0,

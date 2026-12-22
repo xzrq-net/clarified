@@ -320,7 +320,6 @@ predicted allocation bytes.
   | `memory_dropped` | sampled blocks not indexed: over the memory budget | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
   | `work_skipped` | candidate matches not compared: work limit | `work_limit` (limit) |
-  | `star_classes` | sets with more than 32 groups of copies referencing distinct bytes, paired through two hub copies; a later run may find more | `class_size_limit` (limit) |
   | `uncertain_bytes` | written bytes of files whose matches may be incomplete for reasons other than sampling, or dropped because the file changed: a ceiling, not an estimate | `uncertain_matches` (info, no coverage effect) |
   | `mirrors_dropped` | files with another's extents that no longer matched when read again, left out | |
 

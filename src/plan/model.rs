@@ -146,24 +146,13 @@ pub struct FilePos {
 /// Offsets are block aligned. `len` is nonzero and block aligned, except that
 /// a run in which every member ends at its file's EOF may have any length.
 /// Every range lies within EOF. Members are distinct; ranges of one file may
-/// overlap. Every two members are planned as equal, except that a run with
-/// more than [`ALL_PAIRS_MAX`] members of one compat is planned as stars, so
-/// the planner's work stays linear in the run's size. Members referencing the
-/// same bytes (reflinks) are treated as one. The hubs are the copy most
-/// likely to stay (usable as a source, holding data no round can retire,
-/// then the most written data, then the most efficient allocation) and the
-/// copy differing from it in the most blocks, which serves copies of the
-/// first hub's own bytes. Every member takes both hubs as sources. The
-/// choices depend on the layouts only, not on member or file order.
+/// overlap. Every two members are planned as equal, unless the run's copies
+/// are too varied ([`Plan::sparse_runs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqualRun {
     pub members: Vec<FilePos>,
     pub len: u64,
 }
-
-/// Runs of at most this many members are planned all-pairs; larger ones as
-/// stars ([`EqualRun`]).
-pub const ALL_PAIRS_MAX: usize = 16;
 
 /// Two equally long file ranges `a` and `b` found different, with the same
 /// shape rules as [`EqualRun`].
@@ -184,6 +173,11 @@ pub struct Plan {
     pub groups: Vec<Group>,
     pub unretired: Vec<Unretired>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Runs whose copies, once the plan is done, still reference their data in
+    /// more than 32 different ways. To keep the work linear, their members
+    /// take only two of those as sources, so more might be retired. If this is
+    /// 0, every pairing was considered.
+    pub sparse_runs: usize,
 }
 
 /// An allocation that still holds data with an equal copy in another
@@ -217,8 +211,9 @@ pub enum Obstacle {
     Prealloc { file: FileId },
     /// The census doesn't show that the model's references are all of them.
     Census(Shortfall),
-    /// Some block has no usable source: its equal copies are holes,
-    /// preallocated, in incompatible files, or map this same allocation.
+    /// Some block has no usable source: it has no equal copies, or they are
+    /// holes, preallocated, in incompatible files, or map this same
+    /// allocation.
     NoSource,
     /// Every block has a source, but no choice of them keeps a destination
     /// file within the fragmentation bound.

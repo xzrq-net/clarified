@@ -10,7 +10,6 @@ use super::edges;
 use super::model::{
     AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model, Shortfall,
 };
-use super::round;
 use super::state::{AllocState, FileState, ModelError, Seg, State, normalize};
 
 /// Offsets and lengths beyond this are malformed (it's `MAX_LFS_FILESIZE`), so
@@ -50,34 +49,22 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         allocs,
         dropped,
         edges: Vec::new(),
+        sparse_runs: 0,
     };
     build_edges(model, &mut state, &mut diags);
     Ok((state, diags))
 }
 
-/// (Re)builds `st`'s edges from the model's runs for its current layouts:
-/// the hubs of large runs depend on them (`keep_rank`).
+/// (Re)builds `st`'s edges from the model's runs for its current layouts,
+/// which decide how the members of large runs are linked.
 pub(super) fn build_edges(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
-    let keep = keep_rank(st);
-    st.edges = edges::build(model, &st.files, &st.dropped, &keep, diags);
-}
-
-/// Per allocation, how strongly it is expected to stay, for choosing a
-/// star's hub: allocations no round can retire (incomplete census, or a
-/// reference that can't be redirected) rank above all others, which rank by
-/// how late the first round would try to retire them. Unreferenced ones rank
-/// lowest.
-fn keep_rank(st: &State) -> Vec<(bool, usize)> {
-    let refs = st.references();
-    let mut rank = vec![(false, 0); st.allocs.len()];
-    for (i, x) in round::retirement_order(st, &refs).into_iter().enumerate() {
-        let pinned = !st.allocs[x].complete()
-            || refs[x]
-                .iter()
-                .any(|&(d, s)| !st.files[d].redirectable(&st.files[d].segs[s]));
-        rank[x] = (pinned, i + 1);
+    let mut held: Vec<bool> = st.allocs.iter().map(|a| !a.complete()).collect();
+    for file in &st.files {
+        for seg in &file.segs {
+            held[seg.alloc] |= !file.redirectable(seg);
+        }
     }
-    rank
+    (st.edges, st.sparse_runs) = edges::build(model, &st.files, &st.dropped, &held, diags);
 }
 
 /// The file's extents as normalized segments, or the first problem (with the

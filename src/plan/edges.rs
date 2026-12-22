@@ -8,8 +8,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fragmentation;
-use super::model::{ALL_PAIRS_MAX, Compat, Diagnostic, ExtentKind, FilePos, Model};
+use super::model::{Compat, Diagnostic, ExtentKind, FilePos, Model};
 use super::state::{FileState, Seg};
+
+/// The members of a run are linked to one member of every layout (what they
+/// reference, [`Layout`]) if it has at most this many: as good as linking
+/// every pair, since members with one layout reference the same bytes.
+const LAYOUTS_MAX: usize = 32;
 
 /// Blocks `start..end` of the file this edge belongs to have the same content
 /// as blocks `src_start..` of file `src`.
@@ -92,18 +97,19 @@ impl EdgeIndex {
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
-/// Builds every file's edges. `dropped` files take part in nothing; malformed
-/// runs and rejections are reported in `diags`. `keep` ranks allocations for
-/// choosing a star's hub (see `build::keep_rank`).
+/// Every file's edges, and how many runs were too varied to give each member
+/// a source in every layout ([`LAYOUTS_MAX`]). `dropped` files take part in
+/// nothing; malformed runs and rejections are reported in `diags`. `held`
+/// allocations can't be retired by any round.
 pub(super) fn build(
     model: &Model,
     files: &[FileState],
     dropped: &[bool],
-    keep: &[(bool, usize)],
+    held: &[bool],
     diags: &mut Vec<Diagnostic>,
-) -> Vec<EdgeIndex> {
+) -> (Vec<EdgeIndex>, usize) {
     let bs = model.block_size;
-    // Rejections first: stars consult them (`link_to_class`).
+    // Rejections first: linking by layout consults them (`link_to_twins`).
     let mut rejected = EdgeSets::new();
     let mut widened = BTreeSet::new();
     for (index, p) in model.rejected.iter().enumerate() {
@@ -127,8 +133,7 @@ pub(super) fn build(
     }
 
     let mut equal = EdgeSets::new();
-    // Rejections carried over to stars' representatives (`link_to_class`).
-    let mut carried = EdgeSets::new();
+    let mut sparse_runs = 0;
     for (index, run) in model.equal.iter().enumerate() {
         if let Err(problem) = check_shape(model, &run.members, run.len) {
             diags.push(Diagnostic::EqualDropped { index, problem });
@@ -142,35 +147,16 @@ pub(super) fn build(
             .map(|m| (m.file.0, m.offset / bs))
             .collect();
         members.sort();
-        if members.len() <= ALL_PAIRS_MAX {
-            add_all_pairs(&mut equal, &members, n);
-            continue;
-        }
         // Only members with the same compat can be each other's sources.
         let mut by_compat: BTreeMap<Compat, Vec<(usize, u64)>> = BTreeMap::new();
         for &m in &members {
             by_compat.entry(files[m.0].compat).or_default().push(m);
         }
         for part in by_compat.values() {
-            if part.len() <= ALL_PAIRS_MAX {
-                add_all_pairs(&mut equal, part, n);
-            } else {
-                add_stars(
-                    &mut equal,
-                    &rejected,
-                    &mut carried,
-                    bs,
-                    files,
-                    keep,
-                    part,
-                    n,
-                );
-            }
+            let hubs = Hubs::choose(model.block_size, files, held, part, n);
+            sparse_runs += usize::from(hubs.sparse);
+            hubs.link(&mut equal, &rejected, n);
         }
-    }
-    // Added only now, so no rejection is carried twice.
-    for (key, windows) in carried {
-        rejected.entry(key).or_default().extend(windows);
     }
 
     let mut edges = vec![Vec::new(); files.len()];
@@ -190,7 +176,7 @@ pub(super) fn build(
             });
         }
     }
-    edges.into_iter().map(EdgeIndex::new).collect()
+    (edges.into_iter().map(EdgeIndex::new).collect(), sparse_runs)
 }
 
 /// The shape rules of [`super::model::EqualRun`], for runs and rejections.
@@ -237,97 +223,93 @@ fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n:
         .push((b.1, b.1 + n));
 }
 
-fn add_all_pairs(sets: &mut EdgeSets, members: &[(usize, u64)], n: u64) {
-    for (i, &a) in members.iter().enumerate() {
-        for &b in &members[i + 1..] {
-            add_both_directions(sets, a, b, n);
-        }
-    }
-}
-
 /// What a member's range references: (offset in the run, blocks,
 /// allocation, allocation offset) of each written piece. Members with equal
 /// layouts reference the very same bytes ("twins", such as reflinks).
 type Layout = Vec<(u64, u64, usize, u64)>;
 
-/// Edges for a run of more than [`ALL_PAIRS_MAX`] members of one compat, in
-/// linear number. Members are grouped by layout, so twins are treated alike
-/// whatever their order. Two hub layouts are chosen: the best ([`score`]),
-/// and the one that differs from it in the most written blocks (copies of
-/// the first hub's bytes need another source), then the best. Every member
-/// takes the hubs it isn't a twin of as sources, through one representative
-/// each: twins reference the same bytes, so any of them is as good a source.
-/// Edges go one way, from the hubs, so no twin gets sources another lacks.
-#[allow(clippy::too_many_arguments)]
-fn add_stars(
-    equal: &mut EdgeSets,
-    rejected: &EdgeSets,
-    carried: &mut EdgeSets,
-    bs: u64,
-    files: &[FileState],
-    keep: &[(bool, usize)],
-    members: &[(usize, u64)],
-    n: u64,
-) {
-    let mut classes: BTreeMap<Layout, Vec<(usize, u64)>> = BTreeMap::new();
-    for &m in members {
-        classes.entry(layout(files, m, n)).or_default().push(m);
+/// How the members of a run of one compat are linked: every member
+/// takes the *hub* layouts other than its own as sources, through one
+/// member each, so the edges are linear in the members. Members are grouped by
+/// layout, so twins are treated alike whatever their order.
+struct Hubs {
+    twins: BTreeMap<Layout, Vec<(usize, u64)>>,
+    layouts: Vec<Layout>,
+    /// There are more layouts than hubs.
+    sparse: bool,
+}
+
+impl Hubs {
+    /// All layouts are hubs if there are at most [`LAYOUTS_MAX`]. Else two
+    /// are: the best by [`score`], and the one that differs from it in the
+    /// most written blocks (copies of the first hub's bytes need another
+    /// source), then the best.
+    fn choose(
+        bs: u64,
+        files: &[FileState],
+        held: &[bool],
+        members: &[(usize, u64)],
+        n: u64,
+    ) -> Hubs {
+        let mut twins: BTreeMap<Layout, Vec<(usize, u64)>> = BTreeMap::new();
+        for &m in members {
+            twins.entry(layout(files, m, n)).or_default().push(m);
+        }
+        let sparse = twins.len() > LAYOUTS_MAX;
+        let layouts = if sparse {
+            let score = |l: &Layout| score(bs, held, l, n);
+            let first = twins.keys().max_by_key(|l| score(l)).expect("members");
+            let second = (twins.keys())
+                .map(|l| (differing_blocks(l, first), l))
+                .filter(|&(differ, _)| differ > 0)
+                .max_by_key(|&(differ, l)| (differ, score(l)))
+                .map(|(_, l)| l);
+            std::iter::once(first).chain(second).cloned().collect()
+        } else {
+            twins.keys().cloned().collect()
+        };
+        Hubs {
+            twins,
+            layouts,
+            sparse,
+        }
     }
-    let score = |l: &Layout| score(bs, keep, l, n);
-    let first = classes.keys().max_by_key(|l| score(l)).expect("members");
-    let second = (classes.keys())
-        .filter(|l| *l != first)
-        .map(|l| (differing_blocks(l, first), l))
-        .filter(|&(differ, _)| differ > 0)
-        .max_by_key(|&(differ, l)| (differ, score(l)))
-        .map(|(_, l)| l);
-    for hub in std::iter::once(first).chain(second) {
-        let twins = &classes[hub];
-        for (l, ms) in &classes {
-            if l != hub {
-                for &m in ms {
-                    link_to_class(equal, rejected, carried, m, twins, n);
-                }
+
+    fn link(&self, equal: &mut EdgeSets, rejected: &EdgeSets, n: u64) {
+        for hub in &self.layouts {
+            let sources = &self.twins[hub];
+            for &m in (self.twins.iter().filter(|(l, _)| *l != hub)).flat_map(|(_, ms)| ms) {
+                link_to_twins(equal, rejected, m, sources, n);
             }
         }
     }
 }
 
-/// Makes `m` take sources from the class `twins` through its first member,
-/// carrying over (into `carried`) rejections between `m` and the other
-/// twins: within this run's `n` blocks a twin references the same bytes as
-/// the representative, so content found different from one there is
-/// different from the other. Outside them, twins may differ.
-fn link_to_class(
+/// Makes `m` take sources from `twins` through the first of them, except
+/// where a rejection between `m` and any of them applies: within this run's
+/// `n` blocks they all reference the same bytes, so content found different
+/// from one there is different from all.
+fn link_to_twins(
     equal: &mut EdgeSets,
     rejected: &EdgeSets,
-    carried: &mut EdgeSets,
     m: (usize, u64),
     twins: &[(usize, u64)],
     n: u64,
 ) {
-    let rep = twins[0];
     let delta = |t: (usize, u64)| i128::from(t.1) - i128::from(m.1);
-    equal
-        .entry((m.0, rep.0, delta(rep)))
-        .or_default()
-        .push((m.1, m.1 + n));
     // `m`'s rejections against twins: few, found by `m`'s file.
     let range = (m.0, 0, i128::MIN)..=(m.0, usize::MAX, i128::MAX);
-    let (start, end) = (m.1, m.1 + n);
-    let holes: Vec<(u64, u64)> = (rejected.range(range))
+    let windows = (rejected.range(range))
         .filter(|&(&(_, src, d), _)| {
-            (src, d) != (rep.0, delta(rep))
-                && (twins.binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))).is_ok()
+            twins
+                .binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))
+                .is_ok()
         })
-        .flat_map(|(_, windows)| windows.iter())
-        .map(|&(s, e)| (s.max(start), e.min(end)))
-        .filter(|&(s, e)| s < e)
+        .flat_map(|(_, windows)| windows.iter().copied())
         .collect();
-    if !holes.is_empty() {
-        let windows = carried.entry((m.0, rep.0, delta(rep))).or_default();
-        windows.extend(holes);
-    }
+    let source = twins[0];
+    (equal.entry((m.0, source.0, delta(source))).or_default())
+        .extend(subtract(&[(m.1, m.1 + n)], &union(windows)));
 }
 
 fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
@@ -348,22 +330,14 @@ fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
 
 /// How good a hub a layout of an `n`-block run is, larger is better: first
 /// few enough pieces that the fragmentation bound accepts it as a source for
-/// a contiguous destination, then the most written blocks in allocations no
-/// round can retire (source-only, census-pinned), then the most written
-/// blocks (a hole or prealloc block can't be a source), then the keep rank
-/// (`build::keep_rank`) of its first written allocation, then the lowest
-/// layout. Distinct layouts never tie.
-fn score(
-    bs: u64,
-    keep: &[(bool, usize)],
-    l: &Layout,
-    n: u64,
-) -> (bool, u64, u64, usize, Reverse<Layout>) {
+/// a contiguous destination, then the most written blocks in `held`
+/// allocations, then the most written blocks (a hole or prealloc block can't
+/// be a source), then the lowest layout. Distinct layouts never tie.
+fn score(bs: u64, held: &[bool], l: &Layout, n: u64) -> (bool, u64, u64, Reverse<Layout>) {
     let usable = fragmentation::acceptable(bs, n, 1, l.len());
-    let pinned = (l.iter()).filter(|p| keep[p.2].0).map(|p| p.1).sum();
+    let in_held = l.iter().filter(|p| held[p.2]).map(|p| p.1).sum();
     let data = l.iter().map(|p| p.1).sum();
-    let rank = l.first().map_or(0, |p| keep[p.2].1);
-    (usable, pinned, data, rank, Reverse(l.clone()))
+    (usable, in_held, data, Reverse(l.clone()))
 }
 
 /// Blocks written in both layouts that reference different bytes.

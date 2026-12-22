@@ -1,7 +1,7 @@
 //! One plan round: choose allocations to retire and a source for every block
 //! of their references, without retiring any allocation the round reads from.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use super::edges::Edge;
@@ -89,11 +89,11 @@ pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
     out
 }
 
-/// Rule 3's tie-break: put off retiring `x` with `pieces` to the end of the
-/// round if it would make some destination file more fragmented, while the
-/// allocations it would newly keep as sources are together at least as
-/// large. Retiring those instead (typically onto `x`) frees as many bytes
-/// without the fragmentation. If they don't get retired, `x` is tried again.
+/// Puts off retiring `x` with `pieces` to the end of the round if it would
+/// make some destination file more fragmented, while the allocations it would
+/// newly keep as sources are together at least as large. Retiring those
+/// instead (typically onto `x`) frees as many bytes without the
+/// fragmentation. If they don't get retired, `x` is tried again.
 fn worth_deferring(
     st: &State,
     x: usize,
@@ -101,8 +101,7 @@ fn worth_deferring(
     pieces: &[Piece],
     kept: &[bool],
 ) -> bool {
-    let fragments =
-        (stretch_pieces(st, refs, pieces).into_iter()).any(|(_, _, now, after)| after > now);
+    let fragments = (footprints(st, refs, pieces).iter()).any(|f| f.after > f.now);
     let Some(x_bytes) = st.allocs[x].disk_bytes else {
         return false;
     };
@@ -134,49 +133,27 @@ fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
 }
 
 /// The order in which allocations are tried. Each retirement keeps its
-/// sources for the round, so earlier means more likely to be retired; the
-/// order is how the greedy round maximizes retired bytes (rule 3):
+/// sources for the round, so earlier means more likely to be retired:
 ///
-/// 1. least efficient first: fewest logical bytes served (summed over all
-///    references) per disk byte. Copies that are compressed, referenced many
-///    times, or not partly overwritten (bookended) are kept;
-/// 2. then the larger first;
-/// 3. then the higher index first, so ties keep the lower `disk_bytenr`;
-/// 4. allocations of unknown size after all others, by 3.
+/// 1. the larger first, so many small allocations can't keep a large one;
+/// 2. then the one serving fewer logical blocks (summed over all
+///    references), so copies referenced more, or not partly overwritten
+///    (bookended), are kept;
+/// 3. then the higher index first, so ties keep the lower `disk_bytenr`.
 ///
-/// This is a heuristic, not an optimum.
-pub(super) fn retirement_order(st: &State, refs: &Refs) -> Vec<usize> {
-    struct Key {
-        alloc: usize,
-        /// (logical blocks served, disk bytes), if the disk size is known.
-        /// Products of the two fit in u128.
-        size: Option<(u128, u128)>,
-    }
-    let mut keys: Vec<Key> = (0..st.allocs.len())
+/// Allocations of unknown size come last. Greedy, not optimal.
+fn retirement_order(st: &State, refs: &Refs) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..st.allocs.len())
         .filter(|&x| !refs[x].is_empty())
-        .map(|x| Key {
-            alloc: x,
-            size: st.allocs[x].disk_bytes.map(|disk| {
-                let served = refs[x]
-                    .iter()
-                    .map(|&(f, i)| st.files[f].segs[i].len)
-                    .fold(0u64, u64::saturating_add);
-                (u128::from(served), u128::from(disk))
-            }),
-        })
         .collect();
-    keys.sort_by(|a, b| {
-        let by_index = b.alloc.cmp(&a.alloc);
-        match (a.size, b.size) {
-            (Some((ra, da)), Some((rb, db))) => {
-                (ra * db).cmp(&(rb * da)).then(db.cmp(&da)).then(by_index)
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => by_index,
-        }
+    order.sort_by_cached_key(|&x| {
+        let served = (refs[x].iter())
+            .map(|&(f, i)| st.files[f].segs[i].len)
+            .fold(0u64, u64::saturating_add);
+        // `None` sorts below every size.
+        (Reverse(st.allocs[x].disk_bytes), served, Reverse(x))
     });
-    keys.into_iter().map(|k| k.alloc).collect()
+    order
 }
 
 /// How [`cover`] chooses among valid sources at a position.
@@ -250,51 +227,36 @@ fn stretches<'a>(
     })
 }
 
-/// Per stretch of `x`'s references (see [`stretches`]): its file, its
-/// blocks, the physical pieces it is in now (one per segment), and the
-/// physical pieces it would be in after `pieces`, which are in the same
-/// order.
-fn stretch_pieces(
-    st: &State,
-    refs: &[(usize, usize)],
-    pieces: &[Piece],
-) -> Vec<(usize, u64, usize, usize)> {
-    let mut rest = pieces;
-    let out = stretches(st, refs)
-        .map(|(d, segs)| {
-            let end = segs[segs.len() - 1].end();
-            let n = rest
-                .iter()
-                .take_while(|p| p.dst == d && p.dst_start < end)
-                .count();
-            let (mine, more) = rest.split_at(n);
-            rest = more;
-            let blocks = segs.iter().map(|s| s.len).sum();
-            (d, blocks, segs.len(), physical(mine))
-        })
-        .collect();
-    assert!(rest.is_empty(), "pieces follow the references");
-    out
+/// The blocks of one file that reference the allocation being retired.
+struct Footprint {
+    blocks: u64,
+    /// The physical pieces they are in, before and after the remap.
+    now: usize,
+    after: usize,
 }
 
-/// The fragmentation bound (see [`fragmentation`]): per stretch of the
-/// destination, and on each destination file's growth over all of them.
+/// Per file, what retiring the allocation referenced by `refs` with `pieces`
+/// does. Both are in file and offset order. (Normalized segments of one
+/// allocation never continue each other, so each is a piece.)
+fn footprints(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> Vec<Footprint> {
+    let mut by_file = pieces.chunk_by(|a, b| a.dst == b.dst);
+    refs.chunk_by(|a, b| a.0 == b.0)
+        .map(|refs| {
+            let pieces = by_file.next().expect("every reference is covered");
+            Footprint {
+                blocks: refs.iter().map(|&(f, i)| st.files[f].segs[i].len).sum(),
+                now: refs.len(),
+                after: pieces.iter().filter(|p| !p.continues).count(),
+            }
+        })
+        .collect()
+}
+
+/// The fragmentation bound ([`fragmentation::acceptable`]) on every
+/// destination file.
 fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
-    let bs = st.block_size;
-    let stretches = stretch_pieces(st, refs, pieces);
-    let per_stretch = (stretches.iter())
-        .all(|&(_, blocks, now, after)| fragmentation::acceptable(bs, blocks, now, after));
-    per_stretch
-        && stretches.chunk_by(|a, b| a.0 == b.0).all(|file| {
-            let blocks = file.iter().map(|s| s.1).sum();
-            let growth = file.iter().map(|s| s.3.saturating_sub(s.2) as u64).sum();
-            fragmentation::growth_acceptable(bs, blocks, growth)
-        })
-}
-
-/// Physical pieces among `pieces` (consecutive, of one stretch).
-fn physical(pieces: &[Piece]) -> usize {
-    pieces.iter().filter(|p| !p.continues).count()
+    (footprints(st, refs, pieces).iter())
+        .all(|f| fragmentation::acceptable(st.block_size, f.blocks, f.now, f.after))
 }
 
 /// Covers one stretch `segs` of file `d` with source pieces, choosing at
@@ -512,9 +474,9 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
         .collect()
 }
 
-/// How many blocks of allocation `x` (counted once, by allocation offset,
-/// however many references share them) have equal content (an edge from a
-/// reference) whose source maps another allocation. Without any, `x` holds
+/// How many written blocks of allocation `x` (counted once, by allocation
+/// offset, however many references share them) have an equal written block (an
+/// edge from a reference) in another allocation. Without any, `x` holds
 /// the only copy of its content: nothing is duplicated, so there is
 /// nothing to explain.
 fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
@@ -523,6 +485,9 @@ fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
     let mut copied: Vec<(u64, u64)> = Vec::new();
     for &(d, i) in refs {
         let seg = &st.files[d].segs[i];
+        if seg.kind != ExtentKind::Data {
+            continue;
+        }
         st.edges[d].overlapping(seg.start, seg.end(), &mut edges);
         for e in &edges {
             let (start, end) = (e.start.max(seg.start), e.end.min(seg.end()));
@@ -535,7 +500,7 @@ fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
             let segs = &st.files[e.src].segs;
             let first = segs.partition_point(|s| s.end() <= from);
             for s in segs[first..].iter().take_while(|s| s.start < to) {
-                if s.alloc == x {
+                if s.alloc == x || s.kind != ExtentKind::Data {
                     continue;
                 }
                 // Back to this reference's blocks, then to `x`'s.

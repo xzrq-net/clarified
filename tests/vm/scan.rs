@@ -505,15 +505,11 @@ fn unprivileged_asserts_unshared_only_without_shared_or_unwritten() {
 
     let s = as_user(USER, USER, || scan(&fs, &["u"]));
     assert!(!s.scan.inventory.scope().mode().is_root());
-    // Only b and c may be destinations. Confirmation reads them and the
-    // class's hub (the first walked: all have equal data); if the hub isn't
-    // b or c, the other two sources are left out unread.
+    // Only b and c may be destinations.
     let classes = s.classes();
     assert_eq!(classes.len(), 1);
     let class = &classes[0];
-    assert!(class.contains(&"u/b".into()) && class.contains(&"u/c".into()));
-    let skipped = s.scan.stats.confirm_skipped;
-    assert!(class.len() + skipped as usize == 5 && (skipped == 0 || skipped == 2));
+    assert_eq!(class.len(), 5);
     // FIEMAP can't tell an address from its reuse: no layout shortcuts.
     assert_eq!(s.scan.stats.layout_shortcuts, 0);
     assert_eq!(s.scan.stats.confirm_shortcuts, 0);
@@ -1345,9 +1341,7 @@ fn mirrors_of_periodic_files_keep_the_model_linear() {
 }
 
 /// One copy with many reflinks (one group of identical copies) and many
-/// files holding the same range among other data: the runs stay linear in
-/// the copies, whichever way the class is modelled (here, past pairwise:
-/// one run, which the planner plans as a star).
+/// files holding the same range among other data: one run of all the copies.
 #[test]
 fn many_copies_of_one_range_keep_the_model_linear() {
     let fs = Btrfs::new();
@@ -1366,14 +1360,7 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     fs.sync();
     let s = scan_with(&fs, &["."], with_extents(None));
     let members: usize = s.scan.model.equal.iter().map(|r| r.members.len()).sum();
-    // 33 reflinked copies and 72 others: pairwise among 73 groups would be
-    // thousands of runs; a star plus links is a few hundred members.
-    assert!(members < 1000, "{members} members");
-    // 73 groups of distinct copies: past pairwise runs, one run (the
-    // planner's star), reported as such.
-    let sampling = s.scan.sampling.as_ref().unwrap();
-    assert_eq!(sampling.star_classes, 1);
-    assert_eq!(s.scan.model.equal.len(), 1);
+    assert_eq!((s.scan.model.equal.len(), members), (1, 105));
     // The reflinked copies' allocation is retired onto one of the others.
     let mut reflinks: Vec<String> = (0..32).map(|i| format!("hub{i}")).collect();
     reflinks.push("hub".into());

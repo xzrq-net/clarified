@@ -102,6 +102,8 @@ pub(super) struct State {
     pub dropped: Vec<bool>,
     /// Per file.
     pub edges: Vec<EdgeIndex>,
+    /// [`Plan::sparse_runs`](super::Plan::sparse_runs), for this state.
+    pub sparse_runs: usize,
 }
 
 impl State {

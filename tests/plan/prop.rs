@@ -197,7 +197,7 @@ fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
     let base = nonempty[usize::from(crowd / 3) % nonempty.len()];
     let compat = w.model.files[base].compat;
     let mut members = vec![clarified::plan::FileId(base)];
-    for _ in 0..8 + crowd % 24 {
+    for _ in 0..8 + crowd % 48 {
         let (size, exts) = copy_layout(w, base, ch);
         let role = if ch.next().is_multiple_of(8) {
             Role::SourceOnly
@@ -514,11 +514,10 @@ fn split_runs(model: &Model, ch: &mut Choices) -> Model {
 /// `world` with allocations renumbered at random and unreferenced ones
 /// dropped, as a fresh scan after apply would list them.
 ///
-/// The order is random for worlds whose runs are all planned all-pairs: their
-/// fixed point doesn't depend on allocation order at all. A large run's hubs
-/// do depend on it (disk order is a tie-break), so for those the order is
-/// kept, as a fresh scan lists allocations by `disk_bytenr`.
-fn renumber(world: &World, ch: &mut Choices) -> World {
+/// The order is random unless `keep_order`. A fixed point doesn't depend on
+/// allocation order at all, except through a sparse run's hubs (disk order is
+/// a tie-break): a fresh scan lists allocations by `disk_bytenr`.
+fn renumber(world: &World, keep_order: bool, ch: &mut Choices) -> World {
     let n = world.model.allocations.len();
     let used: Vec<bool> = (0..n)
         .map(|a| {
@@ -526,11 +525,9 @@ fn renumber(world: &World, ch: &mut Choices) -> World {
             extents.any(|e| e.alloc.0 == a)
         })
         .collect();
-    let stars =
-        (world.model.equal.iter()).any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
     let mut keyed: Vec<(u64, usize)> = (0..n)
         .filter(|&a| used[a])
-        .map(|a| (if stars { 0 } else { ch.next() }, a))
+        .map(|a| (if keep_order { 0 } else { ch.next() }, a))
         .collect();
     keyed.sort();
     let order: Vec<usize> = keyed.into_iter().map(|(_, a)| a).collect();
@@ -612,7 +609,7 @@ proptest! {
         let p = check(&w);
         check_unretired(&w.model(), &p);
         let after = w.with_maps(&simulate(&w, &p).unwrap().maps);
-        let renumbered = renumber(&after, &mut Choices { v: &spec.choices, i: 7 });
+        let renumbered = renumber(&after, p.sparse_runs > 0, &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan(&renumbered.model()).unwrap();
         prop_assert!(replan.groups.is_empty(), "{replan:#?}");
     }
@@ -708,22 +705,21 @@ fn generator_exercises_the_planner() {
             "class run",
             w.model.equal.iter().any(|r| r.members.len() > 2),
         );
-        let star = w
-            .model
-            .equal
-            .iter()
-            .any(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX);
-        hit("star run, plan", star && !p.groups.is_empty());
-        let stars = (w.model.equal.iter())
-            .filter(|r| r.members.len() > clarified::plan::ALL_PAIRS_MAX)
+        let large = (w.model.equal.iter())
+            .filter(|r| r.members.len() > 32)
             .count();
+        hit("large run, plan", large > 0 && !p.groups.is_empty());
         hit(
-            "adjacent star runs, plan",
-            stars > 1 && !p.groups.is_empty(),
+            "sparse run, plan",
+            p.sparse_runs > 0 && !p.groups.is_empty(),
         );
         hit(
-            "star run, multi-round",
-            star && p.groups.iter().any(|g| g.round > 0),
+            "adjacent sparse runs, plan",
+            p.sparse_runs > 1 && !p.groups.is_empty(),
+        );
+        hit(
+            "sparse run, multi-round",
+            p.sparse_runs > 0 && p.groups.iter().any(|g| g.round > 0),
         );
         hit("big block, plan", bs > 4096 && !p.groups.is_empty());
         hit(
