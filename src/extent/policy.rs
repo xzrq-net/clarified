@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-
 use super::InvalidInput;
 use crate::csum::Checksum;
 
@@ -9,48 +7,13 @@ use crate::csum::Checksum;
 /// three times that for a moment, but not all at once.
 pub const BYTES_PER_ENTRY: usize = 256;
 
-/// Which block hashes are sampled. Persist it unchanged between runs (P5).
-/// The version covers all of `extent`'s rules, not only the sample: a policy
-/// of another version is refused, not reinterpreted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "PolicyValue", into = "PolicyValue")]
+/// Which block hashes are sampled. Kept unchanged between runs (P5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplingPolicy {
     modulus: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyValue {
-    version: u32,
-    modulus: u64,
-}
-
-impl TryFrom<PolicyValue> for SamplingPolicy {
-    type Error = InvalidInput;
-
-    fn try_from(value: PolicyValue) -> Result<Self, Self::Error> {
-        if value.version != SamplingPolicy::VERSION {
-            return Err(InvalidInput("unknown sampling policy version"));
-        }
-        Self::new(value.modulus)
-    }
-}
-
-impl From<SamplingPolicy> for PolicyValue {
-    fn from(value: SamplingPolicy) -> Self {
-        Self {
-            version: SamplingPolicy::VERSION,
-            modulus: value.modulus,
-        }
-    }
-}
-
 impl SamplingPolicy {
-    /// The algorithm version this build implements (the only one it accepts).
-    /// Persisted with the modulus; a pinned policy of another version is not
-    /// this algorithm, whatever its modulus.
-    pub const VERSION: u32 = 7;
-
     /// Powers of two give an exact 1/M selection fraction in the uniform
     /// sample-hash model, without modulo bias. M=1 selects every data hash.
     pub fn new(modulus: u64) -> Result<Self, InvalidInput> {
@@ -68,7 +31,7 @@ impl SamplingPolicy {
     /// length, visit order, platform HashMap seeds, and process randomness.
     /// The caller excludes zero/unwritten blocks before calling this.
     pub fn samples(self, hash: Checksum) -> bool {
-        let mut sample = blake3::Hasher::new_derive_key("clarified extent sample v4");
+        let mut sample = blake3::Hasher::new_derive_key("clarified extent sample");
         sample.update(hash.as_bytes());
         let digest = sample.finalize();
         let value = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());

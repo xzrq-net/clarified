@@ -1,4 +1,4 @@
-//! Wire format v6. All integers are little endian, with no implicit padding.
+//! Wire format v1. All integers are little endian, with no implicit padding.
 //!
 //! Header (88 bytes): magic[16], version:u32, section_count:u32, fsid[16],
 //! total_file_bytes:u64, confirm_key[32], csum_type:u32, sector_size:u32
@@ -36,8 +36,8 @@
 //! them: [`crate::scan::BlockHashes`], the native csums of the blocks scan
 //! could only hash by reading.
 //!
-//! Only this version is read. An older one ([`Invalid::OldVersion`]) is
-//! started over, like a corrupt file: it only held hints.
+//! Only this version is read, and a file of another is never replaced: a reader
+//! must not drop what another build wrote.
 //!
 //! The fsid survives `btrfstune --csum`, the checksum algorithm doesn't. So
 //! checksum-derived records are kept only if the header's csum_type and
@@ -49,39 +49,31 @@
 //! learn again), then fingerprints and range digests oldest first,
 //! rejections last (each saves a failed kernel compare).
 //! Changing a field/domain/expiry semantics, or changing scan's
-//! fingerprint, confirmation or block hash domain, requires a file-version
-//! bump.
-//!
-//! A pinned policy of an older algorithm version (or of this version with
-//! other caps, which a build that forgot to bump the version wrote) is read
-//! as superseded ([`Data::superseded_policy`]): the run chooses again and
-//! the save replaces it. One of a newer version, like unknown file or
-//! section versions, is ignored AND write-protected: no reader may silently
-//! drop or replace what a newer build wrote.
+//! fingerprint, confirmation or block hash domain, or the rules of the
+//! matcher ([`crate::extent`]) that a pinned sampling policy is for, requires a
+//! file-version bump.
 //!
 //! There are no on-disk Rust layouts, usize values or variable-sized records.
 //! Validate the byte budget and exact section lengths before allocating.
-
-use std::cmp::Ordering;
 
 use super::{
     Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, RangeDigest, SaveReport,
     Seen,
 };
 use crate::apply::Rejection;
-use crate::extent::{self, SamplingPolicy};
+use crate::extent::SamplingPolicy;
 use crate::scan::{BlockHashes, ConfirmKey, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 6;
+const VERSION: u32 = 1;
 const HEADER: usize = 88;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;
 const FINGERPRINT: usize = 126;
 const REJECTION: usize = 136;
-const SAMPLING: usize = 24;
+const SAMPLING: usize = 8;
 const RANGE: usize = 108;
 const HASHES: usize = 78;
 const SPAN: usize = 16;
@@ -89,23 +81,12 @@ const SPAN: usize = 16;
 const SECTIONS: u32 = 7;
 const OVERHEAD: usize = HEADER + SECTIONS as usize * SECTION + TRAILER;
 
-/// The caps a policy is pinned with: those of this build's matcher. Another
-/// set means another algorithm, whatever the policy version says.
-fn current_caps() -> [u32; 3] {
-    [
-        extent::BUCKET_CAP as u32,
-        extent::PER_FILE_CAP as u32,
-        extent::STEPS_PER_BLOCK as u32,
-    ]
-}
-
 fn corrupt(problem: &'static str) -> Invalid {
     Invalid::Corrupt(problem)
 }
 
 /// Validate the header/checksum and all section framing without allocating
-/// records, and that a pinned sampling policy is not a newer build's.
-/// Replacement only needs to distinguish what may be started over
+/// records. Replacement only needs to distinguish what may be started over
 /// ([`Invalid::replaceable`]) from what this writer does not own.
 pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Invalid> {
     if !bytes.starts_with(MAGIC) {
@@ -116,10 +97,8 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     }
     let mut r = Reader(&bytes[16..]);
     let version = r.u32()?;
-    match version.cmp(&VERSION) {
-        Ordering::Less => return Err(Invalid::OldVersion(version)),
-        Ordering::Equal => {}
-        Ordering::Greater => return Err(Invalid::Version(version)),
+    if version != VERSION {
+        return Err(Invalid::Version(version));
     }
     let sections = r.u32()?;
     let stored_fsid = r.array::<16>()?;
@@ -148,34 +127,21 @@ pub(super) fn inspect(bytes: &[u8], owner: Owner) -> Result<Inspected<'_>, Inval
     if sections as usize > sections_reader.0.len() / SECTION {
         return Err(corrupt("section count"));
     }
-    let mut policy = None;
     for _ in 0..sections {
         let kind = sections_reader.u32()?;
         let revision = sections_reader.u32()?;
         let len = sections_reader.u64()?;
         sections_reader.u64()?;
-        let payload = sections_reader.take_usize(len)?;
+        sections_reader.take_usize(len)?;
         if revision != 1 || !(1..=SECTIONS).contains(&kind) {
             return Err(Invalid::Section {
                 kind,
                 version: revision,
             });
         }
-        if kind == 3 && payload.len() == SAMPLING {
-            policy = Some(payload);
-        }
     }
     if sections != SECTIONS || !sections_reader.0.is_empty() {
         return Err(corrupt("section framing"));
-    }
-    if let Some(record) = policy {
-        let mut r = Reader(record);
-        let policy_version = r.u32()?;
-        if policy_version > SamplingPolicy::VERSION {
-            return Err(Invalid::Policy {
-                version: policy_version,
-            });
-        }
     }
     Ok(Inspected {
         confirm_key,
@@ -274,24 +240,12 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         check_rejection(&value)?;
         rejections.push(Seen { last_seen, value });
     }
-    let (mut sampling, mut superseded_policy) = (None, None);
     let (mut record, count) = r.section(3, SAMPLING)?;
-    match count {
-        0 => {}
-        1 => {
-            let policy_version = record.u32()?;
-            let modulus = record.u64()?;
-            let caps = [record.u32()?, record.u32()?, record.u32()?];
-            let policy = SamplingPolicy::new(modulus).map_err(|_| corrupt("sampling modulus"))?;
-            // Newer versions were refused by `inspect`.
-            if policy_version == SamplingPolicy::VERSION && caps == current_caps() {
-                sampling = Some(policy);
-            } else {
-                superseded_policy = Some(policy_version);
-            }
-        }
+    let sampling = match count {
+        0 => None,
+        1 => Some(SamplingPolicy::new(record.u64()?).map_err(|_| corrupt("sampling modulus"))?),
         _ => return Err(corrupt("sampling policy count")),
-    }
+    };
     // The block hash entries; their spans and csums follow the range digests.
     let (mut records, count) = r.section(4, HASHES)?;
     let mut entries = Vec::with_capacity(count);
@@ -372,7 +326,6 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
     Ok(Data {
         confirm_key,
         sampling,
-        superseded_policy,
         dropped_derived,
         fingerprints,
         rejections,
@@ -522,11 +475,7 @@ pub(super) fn encode(data: &Data, owner: Owner) -> Vec<u8> {
     }
     w.section(3, usize::from(data.sampling.is_some()), SAMPLING);
     if let Some(policy) = data.sampling {
-        w.u32(SamplingPolicy::VERSION);
         w.u64(policy.modulus());
-        for cap in current_caps() {
-            w.u32(cap);
-        }
     }
     w.section(4, data.hashes.len(), HASHES);
     for entry in &data.hashes {

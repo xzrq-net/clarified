@@ -201,7 +201,7 @@ pub fn walk_diagnostic(d: &walk::Diagnostic, other_owner: bool) -> Diagnostic {
             "subvolume not reached by the walk (not linked from the top level, or under \
              a directory not walked); its files were not examined",
         ),
-        Code::Error => (ReasonCode::Error, "walk error"),
+        Code::Error => (error_reason(d.errno), "walk error"),
     };
     let kind = match d.code {
         Code::Error | Code::ExcludeUnreached => DiagnosticKind::Notice,
@@ -403,7 +403,7 @@ pub fn left_out(
             ReasonCode::Amplified,
             "data spans far more than its disk footprint; not read",
         ),
-        Code::Error => (ReasonCode::Error, "scan error"),
+        Code::Error => (error_reason(errno), "scan error"),
     };
     Diagnostic {
         reason,
@@ -630,26 +630,30 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
             .fingerprint_cache_hits
             .saturating_add(stats.confirm_cache_hits)
             .saturating_add(stats.extent_cache_hits),
+        groups_done: 0,
     }
 }
 
 /// Equal data the plan leaves duplicated: the planner's unretired
-/// allocations, those only classes left unconfirmed duplicate, then the sets the scan left out of the
-/// model.
-pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
+/// allocations, those only classes left unconfirmed duplicate, then the sets the
+/// scan left out of the model. One at a time, as they can be many.
+pub fn unretired<E>(
+    scan: &Scan,
+    plan: &Plan,
+    mut emit: impl FnMut(Unretired) -> Result<(), E>,
+) -> Result<(), E> {
     let planned = match scan.evidence {
         scan::Evidence::Csum => Equality::Csum,
         scan::Evidence::Confirmed => Equality::Confirmed,
     };
-    let mut out = Vec::new();
     for u in &plan.unretired {
-        out.push(planned_unretired(
+        emit(planned_unretired(
             scan,
             &scan.files,
             &scan.allocations,
             u,
             planned,
-        ));
+        ))?;
     }
     // Which data an allocation is, across the two plans' indices.
     let key = |files: &[walk::FileId], a: AllocIdentity| match a {
@@ -666,13 +670,13 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
     });
     for u in unexplained {
         let (files, allocations) = (&unconfirmed.files, &unconfirmed.allocations);
-        out.push(planned_unretired(
+        emit(planned_unretired(
             scan,
             files,
             allocations,
             u,
             Equality::Unconfirmed,
-        ));
+        ))?;
     }
     for u in &scan.unmodelled {
         let equality = match u.compared {
@@ -693,7 +697,7 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
         };
         // The duplicate bytes (if equal): all but one copy.
         let copies = u.files.len() as u64 - 1;
-        out.push(Unretired {
+        emit(Unretired {
             reason,
             detail: None,
             equality,
@@ -706,9 +710,9 @@ pub fn unretired(scan: &Scan, plan: &Plan) -> Vec<Unretired> {
                 .then(|| u.size.saturating_mul(copies)),
             files: u.files.iter().map(|&f| walk_file(scan, f)).collect(),
             blocker: None,
-        });
+        })?;
     }
-    out
+    Ok(())
 }
 
 /// A planner's unretired allocation; `files` and `allocations` map the
@@ -783,71 +787,79 @@ pub fn group_id(g: usize) -> u64 {
     g as u64 + 1
 }
 
-pub fn candidates(scan: &Scan, plan: &Plan) -> Vec<Candidate> {
+/// One per plan group, each made when it is asked for: with its paths, a plan
+/// is much larger as events.
+pub fn candidates<'a>(scan: &'a Scan, plan: &'a Plan) -> impl Iterator<Item = Candidate> + 'a {
     let root = scan.inventory.scope().mode().is_root();
     let evidence = match scan.evidence {
         scan::Evidence::Csum => Evidence::Csum,
         scan::Evidence::Confirmed => Evidence::Confirmed,
     };
-    (plan.groups.iter().enumerate())
-        .map(|(g, group)| {
-            let actions = (group.actions.iter().enumerate())
-                .map(|(i, a)| Action {
-                    action_id: i as u64,
-                    source: FileRange {
-                        file: model_file(scan, a.src),
-                        offset: a.src_offset,
-                        length: a.len,
-                        size: scan.model.files[a.src.0].size,
-                    },
-                    destination: FileRange {
-                        file: model_file(scan, a.dst),
-                        offset: a.dst_offset,
-                        length: a.len,
-                        size: scan.model.files[a.dst.0].size,
-                    },
-                    evidence,
-                })
-                .collect();
-            let (allocations, predicted) = if root {
-                let AllocIdentity::Extent {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    generation: Some(generation),
-                } = scan.allocations[group.retires.0]
-                else {
-                    unreachable!("root mode retires identified extent allocations")
-                };
-                assert_eq!(group.retired_bytes, Some(disk_num_bytes));
-                let allocations = vec![Allocation {
-                    disk_bytenr,
-                    disk_num_bytes,
-                    generation,
-                }];
-                let estimate = Estimate {
-                    bytes: disk_num_bytes,
-                    basis: ByteBasis::Allocation,
-                };
-                (Allocations::Known { allocations }, estimate)
-            } else {
-                let unknown = Allocations::Unknown {
-                    reason: ReasonCode::Unprivileged,
-                };
-                let estimate = Estimate {
-                    bytes: group.logical_bytes(),
-                    basis: ByteBasis::Logical,
-                };
-                (unknown, estimate)
+    (plan.groups.iter().enumerate()).map(move |(g, group)| {
+        let actions = (group.actions.iter().enumerate())
+            .map(|(i, a)| Action {
+                action_id: i as u64,
+                source: FileRange {
+                    file: model_file(scan, a.src),
+                    offset: a.src_offset,
+                    length: a.len,
+                    size: scan.model.files[a.src.0].size,
+                },
+                destination: FileRange {
+                    file: model_file(scan, a.dst),
+                    offset: a.dst_offset,
+                    length: a.len,
+                    size: scan.model.files[a.dst.0].size,
+                },
+                evidence,
+            })
+            .collect();
+        let (allocations, predicted) = if root {
+            let AllocIdentity::Extent {
+                disk_bytenr,
+                disk_num_bytes,
+                generation: Some(generation),
+            } = scan.allocations[group.retires.0]
+            else {
+                unreachable!("root mode retires identified extent allocations")
             };
-            Candidate {
-                group_id: group_id(g),
-                round: u64::from(group.round),
-                actions,
-                allocations,
-                predicted_retired_bytes: predicted,
-            }
-        })
-        .collect()
+            assert_eq!(group.retired_bytes, Some(disk_num_bytes));
+            let allocations = vec![Allocation {
+                disk_bytenr,
+                disk_num_bytes,
+                generation,
+            }];
+            let estimate = Estimate {
+                bytes: disk_num_bytes,
+                basis: ByteBasis::Allocation,
+            };
+            (Allocations::Known { allocations }, estimate)
+        } else {
+            let unknown = Allocations::Unknown {
+                reason: ReasonCode::Unprivileged,
+            };
+            let estimate = Estimate {
+                bytes: group.logical_bytes(),
+                basis: ByteBasis::Logical,
+            };
+            (unknown, estimate)
+        };
+        Candidate {
+            group_id: group_id(g),
+            round: u64::from(group.round),
+            actions,
+            allocations,
+            predicted_retired_bytes: predicted,
+        }
+    })
+}
+
+/// The reason for an error of the walk or the scan.
+fn error_reason(errno: Option<Errno>) -> ReasonCode {
+    match errno {
+        Some(Errno::IO) => ReasonCode::IoError,
+        _ => ReasonCode::Error,
+    }
 }
 
 /// A failed call's errno as a stream reason.
@@ -1010,16 +1022,18 @@ fn retirement(observed: Observed, root: bool) -> Retirement {
 
 /// One terminal operation per plan group, including groups the run never
 /// reached (all actions skipped).
-pub fn operations(applied: &Applied, policy: walk::Policy, root: bool) -> Vec<Operation> {
-    (applied.groups.iter().enumerate())
-        .map(|(g, result): (usize, &GroupResult)| Operation {
-            group_id: group_id(g),
-            actions: (result.actions.iter().enumerate())
-                .map(|(i, a)| action_outcome(i as u64, a, result.state, applied.stopped, policy))
-                .collect(),
-            retirement: retirement(result.retirement, root),
-        })
-        .collect()
+pub fn operations(
+    applied: &Applied,
+    policy: walk::Policy,
+    root: bool,
+) -> impl Iterator<Item = Operation> {
+    (applied.groups.iter().enumerate()).map(move |(g, result): (usize, &GroupResult)| Operation {
+        group_id: group_id(g),
+        actions: (result.actions.iter().enumerate())
+            .map(|(i, a)| action_outcome(i as u64, a, result.state, applied.stopped, policy))
+            .collect(),
+        retirement: retirement(result.retirement, root),
+    })
 }
 
 /// A notice for an errno that stopped the run.
@@ -1260,7 +1274,7 @@ mod tests {
 
     use clarified::apply::{Failure, Tail};
     use clarified::events::{
-        Cache, Capabilities, Filesystem, Human, HumanOptions, Intent, Jsonl, Mode, Notice,
+        Cache, Capabilities, Checker, Filesystem, Human, HumanOptions, Intent, Mode, Notice,
         Policies, RunStarted, Sampling, ScopeKind,
     };
 
@@ -1378,7 +1392,9 @@ mod tests {
             commit_failed: None,
             rejections: Vec::new(),
         };
-        let operation = operations(&applied, walk::Policy::default(), root).remove(0);
+        let operation = operations(&applied, walk::Policy::default(), root)
+            .next()
+            .unwrap();
         let action = operation.actions[0].clone();
         let completion = match stop {
             None => Completion::Completed,
@@ -1391,11 +1407,11 @@ mod tests {
             Event::Operation(operation),
         ];
         let mut tally = Tally::default();
-        let mut jsonl = Jsonl::new(Vec::new());
+        let mut checker = Checker::default();
         for event in &events {
             tally.record(event);
-            jsonl
-                .emit(event)
+            checker
+                .accept(event)
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
         }
         let finished = tally.finish(
@@ -1405,7 +1421,7 @@ mod tests {
             CacheSave::Unused,
             SamplingSummary::Disabled,
         );
-        (jsonl.emit(&Event::RunFinished(finished.clone())))
+        (checker.accept(&Event::RunFinished(finished.clone())))
             .unwrap_or_else(|e| panic!("{e}: {finished:?}"));
         (action, finished)
     }
@@ -1806,11 +1822,11 @@ mod tests {
             Some(&1)
         );
         events.push(Event::RunFinished(finished));
-        let mut jsonl = Jsonl::new(Vec::new());
+        let mut checker = Checker::default();
         let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
         for event in &events {
-            jsonl
-                .emit(event)
+            checker
+                .accept(event)
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
             human
                 .emit(event)
@@ -1845,7 +1861,6 @@ mod tests {
         start.policies.whole_files = false;
         start.policies.min_size = 128 << 10;
         start.sampling = Sampling::Enabled {
-            policy: "extent-v1".into(),
             modulus: 1,
             bucket_limit: 1,
             per_file_limit: 1,
@@ -1892,10 +1907,10 @@ mod tests {
         );
         assert_eq!(finished.exit_code(), 1);
         events.push(Event::RunFinished(finished));
-        let mut jsonl = Jsonl::new(Vec::new());
+        let mut checker = Checker::default();
         for event in &events {
-            jsonl
-                .emit(event)
+            checker
+                .accept(event)
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
         }
     }

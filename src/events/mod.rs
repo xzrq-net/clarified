@@ -4,22 +4,24 @@
 //! and the human output, in [`rendering`].
 //! Producers supply observations; these records confer no filesystem authority.
 
+mod check;
 mod human;
 mod human_format;
+mod jsonl;
 mod path;
-mod render;
 
+pub use check::Checker;
 pub use human::{Human, HumanOptions};
 pub use human_format::bytes as iec_bytes;
+pub use jsonl::Jsonl;
 pub use path::{EventPath, escape};
-pub use render::Jsonl;
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 7;
+pub const SCHEMA_VERSION: u64 = 1;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -146,8 +148,7 @@ pub enum Cache {
 pub enum Sampling {
     Disabled,
     Enabled {
-        /// Identifies the hash selection algorithm, not a content hash or key.
-        policy: String,
+        /// One in this many block hashes is indexed.
         modulus: u64,
         bucket_limit: u64,
         /// Occurrences of one hash indexed per file.
@@ -214,6 +215,8 @@ pub struct Progress {
     /// confirmation digest (of a file, or of a range with partial matching)
     /// and a file's block hashes for partial matching count once each.
     pub cache_hits: u64,
+    /// Groups the apply phase is done with, whatever came of them.
+    pub groups_done: u64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]

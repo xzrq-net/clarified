@@ -5,7 +5,7 @@ use std::os::fd::AsFd;
 
 use super::{
     ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Rejection,
-    Stage, Stop, Tail,
+    Stage, Stop, Tail, stops_run,
 };
 use crate::plan::{Action, FileId, Group};
 use crate::sys::{self, DedupeDest, DedupeStatus};
@@ -158,8 +158,8 @@ pub(super) fn run(
         }
         // The group stops on the first cause, unless another one stops the
         // run.
-        let stops_run = |c: &&Cause| matches!(c, Cause::Failed(f) if f.stops_run());
-        if let Some(&cause) = causes.iter().find(stops_run).or(causes.first()) {
+        let worst = |c: &&Cause| matches!(c, Cause::Failed(f) if stops_run(f.errno));
+        if let Some(&cause) = causes.iter().find(worst).or(causes.first()) {
             return stopped(g, cause, rejections);
         }
     }
@@ -213,7 +213,7 @@ fn file_size_limit() -> u64 {
 
 fn stopped(g: usize, cause: Cause, rejections: Vec<Rejection>) -> Ran {
     let stop = match cause {
-        Cause::Failed(failure) if failure.stops_run() => Some(Stop::Fatal {
+        Cause::Failed(failure) if stops_run(failure.errno) => Some(Stop::Fatal {
             group: g,
             errno: failure.errno,
         }),
@@ -242,7 +242,6 @@ fn rejection(ctx: &Context<'_>, call: &Call, dest: &Dest) -> Rejection {
 mod tests {
     use super::*;
     use crate::plan::AllocId;
-    use crate::sys::Errno;
 
     fn action(src: usize, src_offset: u64, dst: usize, dst_offset: u64, len: u64) -> Action {
         Action {
@@ -322,32 +321,6 @@ mod tests {
                 }
             }
             assert_eq!(covered, a.len);
-        }
-    }
-
-    #[test]
-    fn failures_that_stop_the_run() {
-        let failure = |errno| Failure {
-            errno,
-            top_level: false,
-        };
-        for errno in [
-            Errno::AGAIN,
-            Errno::PERM,
-            Errno::TXTBSY,
-            Errno::INVAL,
-            Errno::DQUOT,
-        ] {
-            assert!(!failure(errno).stops_run(), "{errno:?}");
-        }
-        for errno in [
-            Errno::IO,
-            Errno::NOSPC,
-            Errno::ROFS,
-            Errno::NOMEM,
-            Errno::XDEV,
-        ] {
-            assert!(failure(errno).stops_run(), "{errno:?}");
         }
     }
 

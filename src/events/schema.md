@@ -1,9 +1,9 @@
-JSONL output contract, version 7
-================================
+JSONL output contract
+=====================
 
 `clarified --json` writes one JSON object per line to stdout, and nothing
 else goes there. This is the contract for consuming it. The schema version is
-in `run_started.schema_version`. Recipes:
+in `run_started.schema_version`, currently 1. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -50,9 +50,9 @@ Stream
 3. `diagnostic` records for the scan and plan;
 4. every `candidate` (a planned group) and `unretired` (duplicate data the
    plan leaves alone);
-5. apply only: an `apply` `progress` record, perhaps `run_stopped` and
-   `verification_incomplete` diagnostics, then one `operation` per candidate group, each complete with
-   its verified retirement. Operations are emitted after apply ends, not as
+5. apply only: `apply` `progress` records, perhaps `run_stopped` and
+   `verification_incomplete` diagnostics, then one `operation` per candidate
+   group, each complete with its verified retirement. Operations are emitted after apply ends, not as
    each group runs;
 6. `run_finished`, last.
 
@@ -60,8 +60,7 @@ Report-only runs emit no operations. A fatal or interrupted apply still
 emits one operation per group; groups it didn't reach have actions
 `skipped` with `run_stopped` or `interrupted` (`missing_operation` in
 knowledge is a consistency check). **A missing
-`run_finished` means the outcome is unknown**, whatever came before; the tool
-validates its own stream, and a violation ends it without a finish.
+`run_finished` means the outcome is unknown**, whatever came before.
 
 Outcome at a glance
 -------------------
@@ -106,7 +105,7 @@ Fields in serialization order:
 | type | fields (in addition to `type`) |
 |---|---|
 | `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
-| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `cache_hits` |
+| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `cache_hits`, `groups_done` |
 | `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
@@ -155,8 +154,8 @@ Fields in serialization order:
   only, because `cache` is not `ready`); `pinned` is `pin == cached`. A plan
   converges (a second run plans nothing) only under an unchanged rate, so
   `pin: new` on a later run means results may still change once more. The
-  other fields (`policy`, `modulus`, `bucket_limit`, `per_file_limit`,
-  `index_entries`) describe the sampling for diagnosis; see
+  other fields (`modulus`, `bucket_limit`, `per_file_limit`, `index_entries`)
+  describe the sampling for diagnosis; see
   `docs/design.md`.
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
   They never affect coverage, knowledge or `reason_counts`; when partial
@@ -167,7 +166,8 @@ Fields in serialization order:
 
 `phase` is `walk`, `scan`, `confirm` or `apply` (`plan`, `verify` and `cache`
 are reserved). Counters are cumulative for the run. `cache_hits` counts
-cached hints used instead of reading data.
+cached hints used instead of reading data; `groups_done` counts the groups
+apply is through with, whatever came of them.
 
 ### `subvolume`
 
@@ -447,7 +447,8 @@ its file.
 | `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
 | `amplified` | skip | warning | incomplete | The file's logical data spans far more than its disk footprint, so it wasn't read. |
-| `error` | notice | warning | incomplete | Per file: a scan error (`errno` set). With `file: null`: syncing the filesystem after the walk failed. |
+| `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
+| `error` | notice | warning | incomplete | Per file: another scan error (`errno` set). With `file: null`: syncing the filesystem after the walk failed. |
 | `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, recent uncommitted writes, reused, changed, or an errno), so it won't be retired. A later run may succeed. |
 
 #### Partial matching (root mode without `--whole-files`; aggregates with `file: null`, and a reason can repeat: sum `count` or use `reason_counts`)
@@ -535,11 +536,10 @@ apply).
 `partial` means some bytes were remapped before the action
 ended.
 
-Which errnos stop the whole run: a failed dedupe call stops it on every
-errno except EAGAIN, EPERM, ETXTBSY, EINVAL and EDQUOT (those skip the rest
-of the group only); a preflight error stops it on EIO, ENOMEM or EUCLEAN.
-A stopped run finishes with `completion: fatal_error` and exit 1; the
-remaining groups get `run_stopped`.
+Two errnos stop the whole run, because every later group would fail too:
+EROFS and ENOSPC, from a dedupe call or from preflight. The run then finishes
+with `completion: fatal_error` and exit 1; the remaining groups get
+`run_stopped`. Any other errno ends only its group.
 
 | code | outcome(s) | meaning |
 |---|---|---|
@@ -548,10 +548,10 @@ remaining groups get `run_stopped`.
 | `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `swapfile` | error, partial, skipped | ETXTBSY: the file is an active swapfile. |
-| `io_error` | error, partial, skipped | EIO. Stops the run. |
-| `no_space` | error, partial, skipped | ENOSPC. Stops the run when a call fails with it. |
-| `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only. Stops the run when a call fails with it; also a preflight skip (below). |
-| `error` | error, partial, skipped | Any other errno (`errno` set). From a call, stops the run unless the errno is EPERM or EINVAL; from preflight, only ENOMEM and EUCLEAN stop it. In preflight, EAGAIN means another process holds a write lease on a file of the group (retry later), and EMFILE that the group has more files than the fd budget. |
+| `io_error` | error, partial, skipped | EIO: data couldn't be read, so it couldn't be compared or remapped (a damaged block or failing disk). |
+| `no_space` | error, partial, skipped | ENOSPC. Stops the run. |
+| `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only, or the filesystem went read-only after an error. Stops the run. Without an `errno`, a preflight skip: the file is under a read-only mount. |
+| `error` | error, partial, skipped | Any other errno (`errno` set). In preflight, EAGAIN means another process holds a write lease on a file of the group (retry later), and EMFILE that the group has more files than the fd budget. |
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
 | `group_stopped` | skipped, partial | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
@@ -595,7 +595,7 @@ the same reason explains why.
 | `cache_untrusted` | The cache directory or file failed its ownership or permission trust check. |
 | `cache_locked` | Another clarified run holds the cache. |
 | `cache_foreign` | The file isn't a clarified cache, or belongs to another filesystem. It is left alone. |
-| `cache_version` | The cache is from a newer clarified version (format, section or policy). It is left alone; use that version, or delete the file. |
+| `cache_version` | The cache is from another version of clarified. It is left alone; use that version, or delete the file. |
 | `cache_too_large` | The cache file is over 1 GiB. It is left alone. |
 | `cache_location` | No cache location: `HOME` isn't an absolute path, and there is no usable `XDG_CACHE_HOME`. |
 | `io_error` | An I/O error opening the cache or its lock. |
@@ -613,9 +613,8 @@ coverage.
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `sampling_repinned` | The cache's pinned sampling rate needs more index memory than this run's budget, so a coarser one is used (and pinned if the cache is ready). Expect new matches on the next run, then results settle. |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
-| `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
+| `cache_untrusted`, `cache_locked`, `cache_foreign`, `cache_version`, `cache_too_large`, `cache_location`, `io_error`, `error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt` | The cache file was corrupt and is being started over. `cache.status` is `ready` with `entries: 0`. |
-| `cache_version` | With `cache.status: unavailable`: as `run_started.cache.reason`. With `ready`: the cache's format is from an older clarified, so it is started over (`entries: 0`), or only its partial-matching policy is, so a new one is chosen. |
 
 ### `run_finished`
 

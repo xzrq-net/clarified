@@ -12,12 +12,6 @@ use crate::scan::AllocIdentity;
 use crate::sys::{self, Errno, FiemapFlags, Stat};
 use crate::walk::{self, Reason, Reasons, Reopen, Role};
 
-/// Preflight errnos that stop the run rather than cancel the group: the
-/// filesystem (or memory) is failing, not the group's files.
-pub(super) fn stops_run(errno: Errno) -> bool {
-    matches!(errno, Errno::IO | Errno::NOMEM | Errno::UCLEAN)
-}
-
 /// Opens the group's files and checks them; see the module docs of
 /// [`super`] for what is checked. `None` if `options.cancel` was set
 /// meanwhile.

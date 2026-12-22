@@ -321,6 +321,28 @@ impl Btrfs {
         path
     }
 
+    /// Damages one copy on disk of `block` (a file's block, stored
+    /// uncompressed), so that reading it fails its checksum with `EIO`.
+    pub fn corrupt(&self, block: &[u8]) {
+        assert_eq!(block.len(), BLOCK_USIZE);
+        self.sync();
+        let image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.scratch.join("image"))
+            .unwrap();
+        let mut found = vec![0; BLOCK_USIZE];
+        let at = (0..image.metadata().unwrap().len())
+            .step_by(BLOCK_USIZE)
+            .find(|&at| {
+                image.read_exact_at(&mut found, at).unwrap();
+                found == block
+            });
+        let at = at.expect("the block is in the image");
+        image.write_all_at(&[0xbd; 16], at).unwrap();
+        fs::write("/proc/sys/vm/drop_caches", "1").unwrap();
+    }
+
     /// Remounts with `options` added, e.g. `"compress-force=zstd"`. Applies
     /// to data written afterwards.
     pub fn remount(&self, options: &str) {

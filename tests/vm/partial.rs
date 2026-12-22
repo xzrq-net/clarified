@@ -692,40 +692,6 @@ fn the_sampling_policy_is_pinned_in_the_cache() {
         "{warnings:?}"
     );
     assert_eq!(sampling(&run(&[], ample)), (m, true), "never refined");
-
-    // A policy an older clarified pinned (an older algorithm version) is
-    // superseded, with a notice, never a reason to stop using the cache.
-    let path = cache_path(&fs);
-    let mut bytes = fs::read(&path).unwrap();
-    // Past the fingerprint and rejection sections: section 3's record.
-    let mut at = 88;
-    for _ in 0..2 {
-        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
-        at += 24 + len as usize;
-    }
-    assert_eq!(&bytes[at..at + 4], &3u32.to_le_bytes());
-    let version = at + 24;
-    let current = clarified::extent::SamplingPolicy::VERSION;
-    assert_eq!(&bytes[version..version + 4], &current.to_le_bytes());
-    bytes[version..version + 4].copy_from_slice(&(current - 1).to_le_bytes());
-    let end = bytes.len() - 32;
-    let trailer = blake3::hash(&bytes[..end]);
-    bytes[end..].copy_from_slice(trailer.as_bytes());
-    let file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.write_all_at(&bytes, 0).unwrap();
-    let repinned = run(&[], ample);
-    assert_eq!(repinned.started()["cache"]["status"], "ready");
-    assert_eq!(repinned.started()["sampling"]["pin"], "new");
-    let warning = &repinned.started()["warnings"][0];
-    assert_eq!(warning["reason"], "cache_version", "{warning}");
-    assert!(
-        warning["message"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("policy v{} is from an older", current - 1)),
-        "{warning}"
-    );
-    assert_eq!(sampling(&run(&[], ample)), (1, true));
 }
 
 /// Census before confirm, for partial matches too: both copies of the
@@ -1073,7 +1039,7 @@ fn confirmation_digests_are_cached_and_large_converged_classes_read_nothing() {
         json(&fs, &["--no-cache"], 0).started()["sampling"]["pin"],
         "none"
     );
-    let human = run_on(&fs, &["--no-cache"]);
+    let human = run_on(&fs, &["--no-cache", "-v"]);
     let text = human.text();
     assert!(text.contains("for this run only (no cache)"), "{text}");
     assert!(!text.contains("kept in the cache"), "{text}");
@@ -1087,8 +1053,8 @@ fn matching_read(stream: &Stream) -> u64 {
 /// Compressed blocks have no stored csums, so partial matching hashes them
 /// by reading; the cache keeps those hashes per file and content marker.
 /// An unchanged rerun reads nothing; a changed file is read again, alone;
-/// a re-chosen sampling policy keeps them (they are csums of content,
-/// whatever the policy).
+/// another sampling policy keeps them (they are csums of content, whatever the
+/// policy).
 #[test]
 fn hashes_of_compressed_blocks_are_cached_per_file() {
     let fs = Btrfs::with(Config {
@@ -1124,8 +1090,7 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     );
     assert!(!changed.candidates().is_empty());
 
-    // Another sampling policy (an older one pinned, so re-chosen): the
-    // block hashes still hold.
+    // Another sampling policy: the block hashes still hold.
     let path = cache_path(&fs);
     let mut bytes = fs::read(&path).unwrap();
     let mut at = 88;
@@ -1133,8 +1098,9 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
         let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
         at += 24 + len as usize;
     }
-    let version = at + 24;
-    bytes[version..version + 4].copy_from_slice(&4u32.to_le_bytes());
+    let modulus = at + 24;
+    assert_eq!(&bytes[modulus..modulus + 8], &1u64.to_le_bytes());
+    bytes[modulus..modulus + 8].copy_from_slice(&2u64.to_le_bytes());
     let end = bytes.len() - 32;
     let trailer = blake3::hash(&bytes[..end]);
     bytes[end..].copy_from_slice(trailer.as_bytes());
@@ -1144,9 +1110,9 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
         .unwrap()
         .write_all_at(&bytes, 0)
         .unwrap();
-    let repinned = json(&fs, &[], 0);
-    assert_eq!(repinned.started()["sampling"]["pin"], "new");
-    assert_eq!(matching_read(&repinned), 0);
+    let resampled = json(&fs, &[], 0);
+    assert_eq!(resampled.started()["sampling"]["modulus"], 2);
+    assert_eq!(matching_read(&resampled), 0);
 }
 
 /// Whether a diverged clone rewrote `block`: about `per_mille` in 1000,

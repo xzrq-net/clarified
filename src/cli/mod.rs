@@ -9,6 +9,7 @@ mod signals;
 #[cfg(feature = "vm-tests")]
 mod test_hooks;
 
+use std::cell::RefCell;
 use std::io::{self, IsTerminal, Stderr, Stdout, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -308,7 +309,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         sampling: match sampling {
             None => Sampling::Disabled,
             Some(chosen) => Sampling::Enabled {
-                policy: format!("extent-v{}", extent::SamplingPolicy::VERSION),
                 modulus: chosen.policy.modulus(),
                 bucket_limit: extent::BUCKET_CAP as u64,
                 per_file_limit: extent::PER_FILE_CAP as u64,
@@ -327,6 +327,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mut stream = Stream {
         out: Output::new(args, tty),
         tally: report::Tally::default(),
+        #[cfg(debug_assertions)]
+        checker: events::Checker::default(),
     };
     stream.emit(Event::RunStarted(started))?;
     if let Some(dropped) = cache.dropped.take() {
@@ -412,16 +414,13 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         for candidate in report::candidates(&scan, &plan) {
             stream.emit(Event::Candidate(candidate))?;
         }
-        for unretired in report::unretired(&scan, &plan) {
-            stream.emit(Event::Unretired(unretired))?;
-        }
+        report::unretired(&scan, &plan, |u| stream.emit(Event::Unretired(u)))?;
         let coverage = stream.tally.coverage(interrupted_scan);
 
         let completion = match &lock {
             _ if interrupted_scan => Completion::Interrupted,
             None => Completion::Completed,
             Some(lock) => {
-                #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
                 let mut options = apply::Options::new(&signals::CANCEL);
                 #[cfg(feature = "vm-tests")]
                 let pause = test_hooks::Pause::from_env();
@@ -438,8 +437,24 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 }
                 // Ends the candidates; the human plan is printed before the work.
                 stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
+                // An output failure ends the run, but only after apply, which
+                // verifies what it did.
+                let output = RefCell::new((&mut stream, Ok(()), Instant::now()));
+                let progress = |groups_done| {
+                    let (stream, result, last) = &mut *output.borrow_mut();
+                    if result.is_ok() && last.elapsed() >= PROGRESS_INTERVAL {
+                        *last = Instant::now();
+                        *result = stream.emit(Event::Progress(events::Progress {
+                            groups_done,
+                            ..report::progress(Phase::Apply, &scan.stats)
+                        }));
+                    }
+                };
+                options.progress = &progress;
                 let mut applied = apply::apply(&scan, &plan, lock, &options);
                 *rejections = std::mem::take(&mut applied.rejections);
+                let (_, written, _) = output.into_inner();
+                written?;
                 if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
                     stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
                 }
@@ -745,10 +760,17 @@ fn lock_error(error: LockError) -> Fatal {
 struct Stream {
     out: Output,
     tally: report::Tally,
+    /// Debug builds, which the tests run, check the stream's contract.
+    #[cfg(debug_assertions)]
+    checker: events::Checker,
 }
 
 impl Stream {
     fn emit(&mut self, event: Event) -> Result<(), Fatal> {
+        #[cfg(debug_assertions)]
+        if let Err(problem) = self.checker.accept(&event) {
+            panic!("{problem}: {event:?}");
+        }
         self.tally.record(&event);
         self.out.emit(&event)
     }
@@ -773,22 +795,12 @@ impl Output {
         }
     }
 
-    /// Validation failures are bugs in the producer (this module); other
-    /// errors are output failures. Either way the stream can't continue.
     fn emit(&mut self, event: &Event) -> Result<(), Fatal> {
         let result = match self {
             Output::Human(human) => human.emit(event),
             Output::Jsonl(jsonl) => jsonl.emit(event),
         };
-        result.map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidInput {
-                Fatal::new(format!(
-                    "internal error: inconsistent event ({error}); this is a bug"
-                ))
-            } else {
-                Fatal::new(format!("writing output: {error}"))
-            }
-        })
+        result.map_err(|error| Fatal::new(format!("writing output: {error}")))
     }
 }
 

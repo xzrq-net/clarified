@@ -191,6 +191,7 @@ fn example() -> Vec<Event> {
             bytes_scanned: 262_144,
             bytes_read: 262_144,
             cache_hits: 0,
+            groups_done: 0,
         }),
         Event::Diagnostic(skip()),
         Event::Candidate(candidate()),
@@ -221,8 +222,18 @@ fn predicted(events: &[Event]) -> Vec<Event> {
     events
 }
 
-fn json_output(events: &[Event]) -> String {
+/// `events`, which must keep the contract as far as they go.
+fn checked(events: &[Event]) -> Vec<Event> {
     let events = predicted(events);
+    let mut checker = Checker::default();
+    for event in &events {
+        checker.accept(event).unwrap();
+    }
+    events
+}
+
+fn json_output(events: &[Event]) -> String {
+    let events = checked(events);
     let mut renderer = Jsonl::new(Vec::new());
     for event in &events {
         renderer.emit(event).unwrap();
@@ -241,7 +252,7 @@ fn human_output(events: &[Event], verbose: bool) -> (String, String) {
 }
 
 fn human_with_options(events: &[Event], options: HumanOptions) -> (String, String) {
-    let events = predicted(events);
+    let events = checked(events);
     let mut renderer = Human::new(Vec::new(), Vec::new(), options);
     for event in &events {
         renderer.emit(event).unwrap();
@@ -346,6 +357,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             bytes_scanned: 262_144,
             bytes_read: 524_288,
             cache_hits: 0,
+            groups_done: 0,
         }),
     );
     let (out, tty) = human_with_options(
@@ -440,6 +452,8 @@ fn multiple_ranges_share_one_retirement_estimate() {
         }
     }
     let (out, _) = human_output(&events, false);
+    assert!(out.contains(".img at 0 B and 1 more range   128 KiB, estimated retirement 64 KiB\n"));
+    let (out, _) = human_output(&events, true);
     assert!(out.contains("group 1: estimated retirement 64 KiB (2 ranges together)"));
     assert!(out.contains(".img at 0 B"));
     assert!(out.contains(".img at 64 KiB"));
@@ -450,7 +464,6 @@ fn multiple_ranges_share_one_retirement_estimate() {
 fn partial(start: &mut RunStarted) {
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        policy: "extent-v5".into(),
         modulus: 1,
         bucket_limit: 4096,
         per_file_limit: 8,
@@ -541,10 +554,8 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "matching    ranges where two files share 128 KiB or more, at any block-aligned offset\n\
-             sampling    every block indexed\n\
-             \x20           chosen to fit this run's 512 MiB memory budget (a quarter of \
-             physical memory); to be kept in the cache for later runs\n"
+"matching    ranges where two files share 128 KiB or more, at any block-aligned offset\n\
+             scope"
         ),
         "{out}"
     );
@@ -838,6 +849,7 @@ fn exact_u64_numbers_are_never_floats_or_strings() {
             bytes_scanned: n,
             bytes_read: n,
             cache_hits: n,
+            groups_done: 0,
         });
         let out = json_output(&[Event::RunStarted(started()), progress]);
         let value: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
@@ -993,7 +1005,6 @@ fn all_external_human_strings_are_escaped() {
     };
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        policy: hostile.into(),
         modulus: 16,
         bucket_limit: 64,
         per_file_limit: 8,
@@ -1032,24 +1043,12 @@ fn all_external_human_strings_are_escaped() {
 
 fn rejected(events: &[Event]) {
     let events = &predicted(events)[..];
-    let mut json = Jsonl::new(Vec::new());
-    let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
-    for event in &events[..events.len() - 1] {
-        json.emit(event).unwrap();
-        human.emit(event).unwrap();
+    let mut checker = Checker::default();
+    let (last, before) = events.split_last().unwrap();
+    for event in before {
+        checker.accept(event).unwrap();
     }
-    let last = events.last().unwrap();
-    assert_eq!(
-        json.emit(last).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(
-        human.emit(last).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    // Even validation errors poison the stream; no retry can repair history.
-    assert!(json.emit(&Event::RunStarted(started())).is_err());
-    assert!(human.emit(&Event::RunStarted(started())).is_err());
+    assert!(checker.accept(last).is_err());
 }
 
 #[test]
@@ -1118,6 +1117,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
         bytes_scanned: 262_144,
         bytes_read: 262_144,
         cache_hits: 0,
+        groups_done: 0,
     });
     let mut events = example();
     events.insert(6, apply.clone());
@@ -1140,7 +1140,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
     assert_eq!(out, include_str!("testdata/apply.stdout"));
     assert_eq!(
         err,
-        "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K\r\x1b[2Kapply…\r\x1b[2K"
+        "\r\x1b[2Kscan: 2 files, 256 KiB read\r\x1b[2K\r\x1b[2Kapply: 0 of 1 groups\r\x1b[2K"
     );
     // The plan is out once applying starts, before any operation.
     let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
@@ -1538,7 +1538,7 @@ fn write_and_flush_errors_poison_both_renderers() {
         );
         assert_eq!(
             json.emit(&Event::RunStarted(started())).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+            io::ErrorKind::Other
         );
         let mut human = Human::new(writer(), Vec::new(), HumanOptions::default());
         assert_eq!(
@@ -1553,7 +1553,7 @@ fn write_and_flush_errors_poison_both_renderers() {
                 .emit(&Event::RunStarted(started()))
                 .unwrap_err()
                 .kind(),
-            io::ErrorKind::InvalidInput
+            io::ErrorKind::Other
         );
     }
 }
@@ -1780,7 +1780,7 @@ fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
         location: path(b"fs:/@home"),
         access: Access::SourceAndDestination,
     });
-    let (out, _) = human_output(&[Event::RunStarted(start.clone()), subvolume], false);
+    let (out, _) = human_output(&[Event::RunStarted(start.clone()), subvolume], true);
     assert!(
         out.contains(
             "scope       entire filesystem of /, including unmounted subvolumes\n\
@@ -1816,7 +1816,7 @@ fn sampling_status_states_the_detection_chance_and_the_pin() {
         {
             (*m, *p, *pinned) = (modulus, pin, pin == Pin::Cached);
         }
-        let (out, _) = human_output(&[Event::RunStarted(start)], false);
+        let (out, _) = human_output(&[Event::RunStarted(start)], true);
         out
     };
     let ready = || Cache::Ready {
@@ -1829,7 +1829,7 @@ fn sampling_status_states_the_detection_chance_and_the_pin() {
     let out = line(4, Pin::Cached, ready());
     assert!(
         out.contains(
-            "1 in 4 blocks indexed: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"
+            "1 in 4 blocks indexed, to fit memory: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"
         ),
         "{out}"
     );
@@ -1981,15 +1981,12 @@ fn predicted_total_is_the_candidates_sum() {
         unreachable!()
     };
     finish.totals.predicted_retired_bytes.bytes += 1;
-    let mut json = Jsonl::new(Vec::new());
+    let mut checker = Checker::default();
     let (last, rest) = events.split_last().unwrap();
     for event in rest {
-        json.emit(event).unwrap();
+        checker.accept(event).unwrap();
     }
-    assert_eq!(
-        json.emit(last).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
+    assert!(checker.accept(last).is_err());
     assert!(json_output(&example()).contains(
         r#""predicted_retired_bytes":{"bytes":65536,"basis":"allocation"},"groups_failed":0"#
     ));
@@ -2167,4 +2164,125 @@ fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
     logical.bytes.basis = ByteBasis::Logical;
     logical.duplicated_bytes = Some(logical.bytes.bytes + 1);
     rejected(&with(logical));
+}
+
+/// A run that applies `n` of everything that grows with a filesystem, each
+/// group failing.
+fn large_run(n: u64) -> Vec<Event> {
+    let mut start = started();
+    partial(&mut start);
+    let mut events = vec![Event::RunStarted(start)];
+    for i in 0..n {
+        for (id, access) in [
+            (2 * i + 1000, Access::SourceAndDestination),
+            (
+                2 * i + 1001,
+                Access::SourceOnly {
+                    reasons: vec![ReasonCode::ReadonlySubvolume],
+                },
+            ),
+        ] {
+            events.push(Event::Subvolume(Subvolume {
+                id,
+                location: path(format!("/data/sub{id}").as_bytes()),
+                access,
+            }));
+        }
+        let mut unreadable = skip();
+        unreadable.reason = ReasonCode::IoError;
+        unreadable.severity = Severity::Warning;
+        unreadable.kind = DiagnosticKind::Notice;
+        unreadable.file.as_mut().unwrap().location = path(format!("/data/bad{i}").as_bytes());
+        events.extend([Event::Diagnostic(skip()), Event::Diagnostic(unreadable)]);
+    }
+    let mut operations = Vec::new();
+    // Groups within one pair of files, and groups of many files.
+    for i in 0..2 * n {
+        let mut group = candidate();
+        group.group_id = i;
+        let Allocations::Known { allocations } = &mut group.allocations else {
+            unreachable!()
+        };
+        allocations[0].disk_bytenr += i * 65536;
+        let action = group.actions[0].clone();
+        group.actions = (0..if i % 2 == 0 { 1 } else { n })
+            .map(|k| {
+                let mut action = action.clone();
+                action.action_id = k;
+                action.destination.file.location = path(format!("/data/dst{i}-{k}").as_bytes());
+                action
+            })
+            .collect();
+        let failed = |action_id| ActionOutcome {
+            action_id,
+            outcome: Outcome::Error,
+            reason: Some(ReasonCode::IoError),
+            errno: Some(5),
+            deduped_bytes: 0,
+            unknown_bytes: 0,
+        };
+        operations.push(Event::Operation(Operation {
+            group_id: i,
+            actions: (0..group.actions.len() as u64).map(failed).collect(),
+            retirement: Retirement {
+                retired_bytes: ObservedBytes::NotApplicable {
+                    reason: ReasonCode::NotAttempted,
+                },
+                pending_bytes: 0,
+            },
+        }));
+        events.push(Event::Candidate(group));
+        let mut left = unretired_example();
+        left.allocation.as_mut().unwrap().disk_bytenr = (1 << 40) + i * 65536;
+        events.push(Event::Unretired(left));
+    }
+    events.extend(operations);
+    events
+}
+
+/// However large the filesystem, the default output is a page or two; `-v`
+/// lists everything.
+#[test]
+fn the_default_output_does_not_grow_with_the_filesystem() {
+    let lines = |n, verbose| {
+        let events = large_run(n);
+        let mut human = Human::new(
+            Vec::new(),
+            Vec::new(),
+            HumanOptions {
+                verbose,
+                ..HumanOptions::default()
+            },
+        );
+        for event in &events {
+            human.emit(event).unwrap();
+        }
+        let mut finish = finished();
+        finish.totals.groups_failed = 2 * n;
+        human.emit(&Event::RunFinished(finish)).unwrap();
+        let (out, err) = human.into_inner();
+        let text = [out, err].map(|b| String::from_utf8(b).unwrap());
+        (text.concat().lines().count(), text)
+    };
+    let (small, _) = lines(20, false);
+    let (large, [out, err]) = lines(200, false);
+    assert_eq!(small, large, "{out}{err}");
+    assert!(large < 80, "{large} lines:\n{out}{err}");
+    for line in [
+        "subvolumes  200: /data/sub1000 … /data/sub1398 (-v lists them)",
+        "subvolumes  200 read-only, source only: /data/sub1001 … /data/sub1399 (-v lists them)",
+        "  … and 190 more pairs of files (-v for all)",
+        "  /data/dst1-0 at 0 B ← /data/.snapshots/base/disk.img at 0 B and 199 more ranges   \
+         25 MiB, estimated retirement 64 KiB",
+        "failed: 400 groups (io error)",
+        "  /data/dst0-0 ← /data/.snapshots/base/disk.img: io error",
+        "  … and 390 more (-v for all)",
+    ] {
+        assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+    }
+    assert!(
+        err.contains("190 more files: io error (-v lists them)"),
+        "{err}"
+    );
+    assert!(lines(200, true).0 > 200 * 200);
 }

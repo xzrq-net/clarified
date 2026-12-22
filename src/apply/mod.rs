@@ -22,9 +22,9 @@
 //!    destinations of actions with the same source range share calls. A call
 //!    that would reach past `RLIMIT_FSIZE` is not issued: the kernel would
 //!    silently shorten it, or signal `SIGXFSZ`. The group stops at the first
-//!    call with any destination not `Same`. `DIFFERS` yields a [`Rejection`]; `EAGAIN`,
-//!    `EPERM`, `ETXTBSY`, `EINVAL` and `EDQUOT` skip the group; any other
-//!    errno stops the run ([`Failure::stops_run`]).
+//!    call with any destination not `Same`; `DIFFERS` yields a [`Rejection`].
+//!    The run goes on with the next group, unless the errno (or one from
+//!    preflight) is `EROFS` or `ENOSPC`: the filesystem takes no more dedupes.
 //! 3. **Cancellation**: [`Options::cancel`] is checked before each group
 //!    and before each call, so a set flag lets the current call finish and
 //!    then stops the run.
@@ -59,6 +59,8 @@ pub struct Options<'a> {
     /// Checked before each group and each call; set it (from a SIGINT or
     /// SIGTERM handler, say) to stop after the call in progress.
     pub cancel: &'a AtomicBool,
+    /// Called before each group with the number of groups done.
+    pub progress: &'a dyn Fn(u64),
     /// Test hook: called at each stage boundary, before the stage.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
@@ -69,6 +71,7 @@ impl<'a> Options<'a> {
     pub fn new(cancel: &'a AtomicBool) -> Options<'a> {
         Options {
             cancel,
+            progress: &|_| {},
             #[cfg(feature = "vm-tests")]
             hook: None,
         }
@@ -121,7 +124,7 @@ pub enum Stop {
     /// [`Options::cancel`] was set; group `group` was not started, or not
     /// finished.
     Cancelled { group: usize },
-    /// Group `group` hit an errno that stops the run.
+    /// Group `group` hit an errno that stops the run: `EROFS` or `ENOSPC`.
     Fatal { group: usize, errno: Errno },
 }
 
@@ -178,20 +181,14 @@ pub struct Failure {
     pub top_level: bool,
 }
 
-impl Failure {
-    /// Whether this failure stops the run rather than only skipping the
-    /// group. Skipped: `EAGAIN` (a send is using the destination's
-    /// subvolume), `EPERM` (immutable, or not permitted), `ETXTBSY`
-    /// (swapfile), `EINVAL` (layout or `NODATASUM` mismatch, a range past
-    /// EOF), `EDQUOT` (qgroup limit). Everything else, including `EIO`,
-    /// `ENOSPC`, `EROFS` and `ENOMEM`, says the filesystem or system is in
-    /// no state to continue.
-    pub fn stops_run(&self) -> bool {
-        !matches!(
-            self.errno,
-            Errno::AGAIN | Errno::PERM | Errno::TXTBSY | Errno::INVAL | Errno::DQUOT
-        )
-    }
+/// Whether an errno, from preflight or a call, stops the run rather than only
+/// skipping the group: it says that the filesystem takes no more dedupes. It
+/// is read-only (which is also what btrfs becomes after a failed
+/// transaction), or out of metadata space. Any other errno may concern just
+/// the group's files (`EIO` or `EUCLEAN` for a damaged block, `EAGAIN` for a
+/// send in progress) or pass.
+fn stops_run(errno: Errno) -> bool {
+    matches!(errno, Errno::ROFS | Errno::NOSPC)
 }
 
 /// Why preflight cancelled a group. Files are model files of the scan.
@@ -349,6 +346,7 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
             stopped = Some(Stop::Cancelled { group: g });
             break;
         }
+        (options.progress)(g as u64);
         options.hook(Stage::Preflight { group: g });
         let files = match preflight::check(&ctx, group, options) {
             Ok(Some(files)) => files,
@@ -359,7 +357,7 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
             Err(mismatch) => {
                 groups[g].state = GroupState::Cancelled(mismatch);
                 if let Mismatch::Error { errno, .. } = mismatch
-                    && preflight::stops_run(errno)
+                    && stops_run(errno)
                 {
                     stopped = Some(Stop::Fatal { group: g, errno });
                     break;

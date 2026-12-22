@@ -248,7 +248,6 @@ fn data() -> Data {
     Data {
         confirm_key: ConfirmKey([3; 32]),
         sampling: Some(clarified::extent::SamplingPolicy::new(2).unwrap()),
-        superseded_policy: None,
         ranges: Vec::new(),
         hashes: Vec::new(),
         dropped_derived: false,
@@ -456,14 +455,8 @@ fn preserve(info: &FsInfo) {
     let _ = cache.save().unwrap();
     drop(cache);
     let valid = fs::read(&path).unwrap();
-    // A newer format version, an unknown section, another section revision,
-    // and a pinned sampling policy of another algorithm version.
-    for (offset, value) in [
-        (16, 7u32),
-        (88, 8),
-        (92, 2),
-        (422, clarified::extent::SamplingPolicy::VERSION + 1),
-    ] {
+    // Another format version, an unknown section, another section revision.
+    for (offset, value) in [(16, 7u32), (88, 8), (92, 2)] {
         let mut bytes = valid.clone();
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         reseal(&mut bytes);
@@ -471,9 +464,7 @@ fn preserve(info: &FsInfo) {
         let mut cache = Cache::open(info).unwrap();
         assert!(matches!(
             cache.load_status(),
-            LoadStatus::Ignored(
-                Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. }
-            )
+            LoadStatus::Ignored(Invalid::Version(_) | Invalid::Section { .. })
         ));
         assert!(matches!(cache.save(), Err(Error::Preserve { .. })));
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -520,21 +511,6 @@ fn corruption(info: &FsInfo) {
         cache.load_status(),
         LoadStatus::Ignored(Invalid::Corrupt(_))
     ));
-    assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
-    cache.data = data();
-    let _ = cache.save().unwrap();
-    drop(cache);
-    assert_eq!(Cache::open(info).unwrap().data, data());
-    // An older format version is started over just the same.
-    let mut old = fs::read(&path).unwrap();
-    old[16..20].copy_from_slice(&5u32.to_le_bytes());
-    reseal(&mut old);
-    private_file(&path, &old);
-    let mut cache = Cache::open(info).unwrap();
-    assert_eq!(
-        cache.load_status(),
-        &LoadStatus::Ignored(Invalid::OldVersion(5))
-    );
     assert!(cache.data.fingerprints.is_empty() && cache.data.rejections.is_empty());
     cache.data = data();
     let _ = cache.save().unwrap();

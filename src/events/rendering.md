@@ -14,12 +14,14 @@ Producers and validation
   memory, and emitted after the scan's other diagnostics, unless `-v`.
 * Producers buffer ioctl outcomes until verification can populate the
   independent retirement observation, so each `operation` arrives complete.
-* Both renderers check lifecycle, IDs, range arithmetic, aggregate byte totals,
-  estimate units, and complete-knowledge claims. They cannot check that a
-  producer actually observed the filesystem facts it asserts. A renderer error
-  is fatal: do not retry the event or emit a finish through that renderer.
-  Renderers flush every event and never synthesize a successful finish on
-  drop.
+* `Checker` checks a stream against the contract: lifecycle, IDs, range
+  arithmetic, aggregate byte totals, estimate units, and complete-knowledge
+  claims. Tests and debug builds of the binary run every event through it;
+  release builds don't, as it keeps every group. It cannot check that a
+  producer actually observed the filesystem facts it asserts.
+* A renderer error (failed output) is fatal: do not retry the event or emit a
+  finish through that renderer. Renderers flush every event and never
+  synthesize a successful finish on drop.
 * Root candidate estimates must equal the sum of their known allocation sizes;
   known retired plus pending bytes cannot exceed that sum. The same
   destination allocation (address and generation) cannot occur twice within a
@@ -35,9 +37,13 @@ Producers and validation
 Human output
 ------------
 
-* Status first, then a line per subvolume as it is entered (source-only ones
-  once the scan is done: one line each if verbose or if there are at most
-  three, else one summary line per reason), then a scan summary and plan
+* By default the output doesn't grow with the filesystem: whatever there is
+  one of per subvolume, file, range or group is capped, and what was left out
+  is counted in a line that names `-v`, which lists everything
+  (`the_default_output_does_not_grow_with_the_filesystem`).
+* Status first, then, once the scan is done, the subvolumes (one line each if
+  verbose or if at most five have the same access, else one summary line for
+  them), then a scan summary and plan
   before the first apply-phase progress, operation or finish, then results.
   Report-only has no apply results. Complete/zero/default status lines are
   omitted.
@@ -51,7 +57,9 @@ Human output
   where contiguous (four unless verbose; none when the pair is a whole file).
   Each range is shown in one IEC unit, the largest that still tells its ends
   apart; exact bytes if verbose. The ten pairs with the largest prediction
-  come first; groups spanning several pairs follow as groups.
+  come first; groups spanning several pairs follow as groups, one line each
+  unless verbose.
+* Warnings that name a file: ten per reason, then a count of the rest.
 * Predictions use allocation bytes in root mode and logical bytes in
   unprivileged mode; unprivileged physical savings are shown as unknown.
 * Unretired data is summarized by reason, largest first, leading with the
@@ -59,7 +67,7 @@ Human output
   allocations (172 MiB on disk)"); if verbose, each set of files and its
   blocker follows on one line, however many allocations it holds.
 * Results keep failed groups ("failed: N groups (reasons)") apart from those
-  the run stopped ("unfinished: N groups, the run stopped first"). A
+  the run stopped ("unfinished: N groups, the run stopped first"), and name the first ten of them. A
   retirement shortfall after successful requests is reported separately
   from action failures and does not cause exit 3. With no cause available,
   it says the allocations remain present and the cause is unknown; it does
@@ -68,7 +76,8 @@ Human output
   verbose: they are routine, tiny and can't be shared); general reason counts
   may also include notices and failures and are not all labelled as skips. A
   run whose scan was interrupted says so instead of "nothing to dedupe".
-* The sampling line shows M with the chance that a `min_size` match is
+* The sampling line, omitted when every block is indexed unless verbose, shows
+  M with the chance that a `min_size` match is
   found, `1 − (1 − 1/M)^(min_size / block_size)` for non-adversarial data,
   rounded down.
 * Byte quantities use IEC units with at most one decimal, calculated using

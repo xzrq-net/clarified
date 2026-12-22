@@ -57,10 +57,6 @@ pub struct Data {
     /// sampled (docs/design.md "Nominate", P5): later runs reuse it rather
     /// than choosing again from the memory available then. Never expires.
     pub sampling: Option<SamplingPolicy>,
-    /// Not stored: the version of a pinned policy the file held that this
-    /// build replaces (an older algorithm's), so the run can say it chose
-    /// again.
-    pub superseded_policy: Option<u32>,
     /// Not stored: the file's checksum-derived records (fingerprints, range
     /// digests, block hashes) were dropped on load. They were made for
     /// another checksum algorithm or sector size than the filesystem's now
@@ -82,7 +78,6 @@ impl Data {
         Data {
             confirm_key: ConfirmKey::random(),
             sampling: None,
-            superseded_policy: None,
             dropped_derived: false,
             fingerprints: Vec::new(),
             rejections: Vec::new(),
@@ -167,16 +162,10 @@ pub enum LoadStatus {
 pub enum Invalid {
     /// This is not ours; never replace it, including a truncated magic.
     WrongMagic,
-    /// A newer/different format; never overwrite it with older semantics.
+    /// Another format; never overwrite it with this one's semantics.
     Version(u32),
-    /// An older format, which this build doesn't read. Ignored and
-    /// replaceable on save.
-    OldVersion(u32),
     /// An unknown section or section revision; never overwrite it.
     Section { kind: u32, version: u32 },
-    /// A pinned sampling policy of a newer algorithm version: a newer
-    /// build's; never overwrite it.
-    Policy { version: u32 },
     /// The file belongs to another filesystem; never overwrite it.
     Filesystem,
     /// Too large to read or write; existing files are preserved.
@@ -189,7 +178,7 @@ impl Invalid {
     /// Whether a save may replace the file: it is a cache of ours that this
     /// build can't use and no other build would miss.
     pub fn replaceable(&self) -> bool {
-        matches!(self, Self::OldVersion(_) | Self::Corrupt(_))
+        matches!(self, Self::Corrupt(_))
     }
 }
 
@@ -197,15 +186,13 @@ impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongMagic => f.write_str("not a clarified cache (wrong magic)"),
-            Self::Version(v) => write!(f, "cache format version {v}, from a newer clarified"),
-            Self::OldVersion(v) => write!(f, "cache format version {v}, from an older clarified"),
+            Self::Version(v) => write!(
+                f,
+                "cache format version {v}, from another version of clarified"
+            ),
             Self::Section { kind, version } => {
                 write!(f, "unsupported cache section {kind} version {version}")
             }
-            Self::Policy { version } => write!(
-                f,
-                "cache holds partial-matching policy v{version}, from a newer clarified"
-            ),
             Self::Filesystem => f.write_str("cache belongs to another filesystem"),
             Self::TooLarge => f.write_str("cache exceeds 1 GiB"),
             Self::Corrupt(problem) => write!(f, "corrupt cache: {problem}"),

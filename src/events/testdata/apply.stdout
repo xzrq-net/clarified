@@ -1,7 +1,6 @@
 clarified 0.1.0 — APPLYING
 filesystem  11111111-2222-3333-4444-555555555555 (crc32c)
 mode        root: whole-file matching
-            counts every reference to the data (snapshots, reflinks) to predict the space freed
 scope       /data
             excluded /data/tmp
 cache       /var/cache/clarified/11111111-2222-3333-4444-555555555555 (12 entries)

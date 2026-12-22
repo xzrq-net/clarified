@@ -1,48 +1,16 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
-/// Writes one JSON object and LF per event, flushing each record. Producers
-/// rate-limit progress. Any error poisons the renderer: retrying after a short
-/// write could splice two records into one. Dropping it never invents a finish.
-pub struct Jsonl<W> {
-    writer: W,
-    session: Session,
-}
+/// What is wrong with an event.
+type Result<T = ()> = std::result::Result<T, &'static str>;
 
-impl<W: Write> Jsonl<W> {
-    pub fn new(writer: W) -> Self {
-        Self {
-            writer,
-            session: Session::default(),
-        }
-    }
-
-    pub fn emit(&mut self, event: &Event) -> io::Result<()> {
-        let result = (|| {
-            self.session.accept(event)?;
-            let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
-            line.push(b'\n');
-            self.writer.write_all(&line)?;
-            self.writer.flush()
-        })();
-        if result.is_err() {
-            self.session.poisoned = true;
-        }
-        result
-    }
-
-    pub fn into_inner(self) -> W {
-        self.writer
-    }
-}
-
+/// Checks a stream against the contract (schema.md): order of events, ids,
+/// ranges, and that every total is the sum of its parts. It keeps every group,
+/// so the binary runs it only in debug builds, as the tests do; it can't tell
+/// whether what a producer claims is true of the filesystem.
 #[derive(Default)]
-pub(super) struct Session {
-    pub poisoned: bool,
+pub struct Checker {
     start: Option<(Intent, Mode)>,
     /// `run_started` reported a usable cache.
     cache_ready: bool,
@@ -58,11 +26,8 @@ pub(super) struct Session {
     groups: BTreeMap<u64, Option<PendingGroup>>,
     destination_allocations: BTreeSet<(u64, u64)>,
     subvolumes: BTreeSet<u64>,
-    pub group_count: u64,
-    pub action_count: u64,
-    pub candidate_bytes: u64,
-    pub predicted_bytes: u64,
-    pub unconfirmed_actions: u64,
+    candidate_bytes: u64,
+    predicted_bytes: u64,
     deduped_bytes: u64,
     unknown_bytes: u64,
     retired_bytes: u64,
@@ -77,21 +42,14 @@ struct PendingGroup {
     allocation_bytes: Option<u64>,
 }
 
-fn require(condition: bool, message: &'static str) -> io::Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
-    }
+fn require(condition: bool, message: &'static str) -> Result {
+    if condition { Ok(()) } else { Err(message) }
 }
 
-fn add(total: &mut u64, value: u64) -> io::Result<()> {
-    *total = total.checked_add(value).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "event byte/count total overflows u64",
-        )
-    })?;
+fn add(total: &mut u64, value: u64) -> Result {
+    *total = total
+        .checked_add(value)
+        .ok_or("event byte/count total overflows u64")?;
     Ok(())
 }
 
@@ -103,9 +61,9 @@ fn observed(bytes: &ObservedBytes) -> u64 {
     }
 }
 
-impl Session {
-    pub fn accept(&mut self, event: &Event) -> io::Result<()> {
-        require(!self.poisoned, "renderer is poisoned by an earlier error")?;
+impl Checker {
+    /// Takes the next event, or says what is wrong with it.
+    pub fn accept(&mut self, event: &Event) -> Result {
         require(!self.finished, "event after run_finished")?;
         if let Event::RunStarted(start) = event {
             require(self.start.is_none(), "duplicate run_started")?;
@@ -169,9 +127,7 @@ impl Session {
             };
             return Ok(());
         }
-        let (intent, mode) = self.start.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "run_started must be first")
-        })?;
+        let (intent, mode) = self.start.ok_or("run_started must be first")?;
         match event {
             Event::RunStarted(_) => unreachable!(),
             Event::Progress(progress) => {
@@ -304,10 +260,7 @@ impl Session {
                         Mode::Unprivileged,
                     ) => None,
                     _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "allocation knowledge disagrees with mode",
-                        ));
+                        return Err("allocation knowledge disagrees with mode");
                     }
                 };
                 let mut actions = BTreeMap::new();
@@ -332,17 +285,12 @@ impl Session {
                         "duplicate action_id",
                     )?;
                     add(&mut self.candidate_bytes, length)?;
-                    add(&mut self.action_count, 1)?;
                     let strong = matches!(action.evidence, Evidence::Csum);
                     require(
                         self.strong_checksum == Some(strong),
                         "evidence disagrees with the checksum algorithm",
                     )?;
-                    if strong {
-                        add(&mut self.unconfirmed_actions, 1)?;
-                    }
                 }
-                add(&mut self.group_count, 1)?;
                 add(
                     &mut self.predicted_bytes,
                     candidate.predicted_retired_bytes.bytes,
@@ -361,24 +309,16 @@ impl Session {
                     .groups
                     .get_mut(&operation.group_id)
                     .and_then(Option::take)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "operation has unknown or completed group_id",
-                        )
-                    })?;
+                    .ok_or("operation has unknown or completed group_id")?;
                 require(
                     expected.actions.len() == operation.actions.len(),
                     "operation must account for every candidate action",
                 )?;
                 let mut remaining = expected.actions;
                 for action in &operation.actions {
-                    let length = remaining.remove(&action.action_id).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "operation has unknown or duplicate action_id",
-                        )
-                    })?;
+                    let length = remaining
+                        .remove(&action.action_id)
+                        .ok_or("operation has unknown or duplicate action_id")?;
                     require(
                         action
                             .deduped_bytes

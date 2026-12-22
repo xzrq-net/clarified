@@ -120,14 +120,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 location: location(&cache),
                 entries: entries(&cache.data),
             },
-            warning: cache.data.superseded_policy.map(|version| Notice {
-                reason: ReasonCode::CacheVersion,
-                message: format!(
-                    "cache {}: its partial-matching policy v{version} is from an older \
-                     clarified; choosing one again (to be kept in the cache for later runs)",
-                    shown(cache.path())
-                ),
-            }),
+            warning: None,
             dropped: dropped_notice(&cache),
             state: State::Ready(cache),
         },
@@ -149,7 +142,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
                 warning: Some(Notice {
                     reason,
                     message: match invalid {
-                        Invalid::Version(_) | Invalid::Section { .. } | Invalid::Policy { .. } => {
+                        Invalid::Version(_) | Invalid::Section { .. } => {
                             format!(
                                 "cache {}: {invalid}; left alone, running without it (use that \
                                  version of clarified, or delete the file to start over with \
@@ -177,10 +170,7 @@ pub fn open(disabled: bool, fs: &FsInfo) -> Opened {
 fn invalid_reason(invalid: &Invalid) -> ReasonCode {
     match invalid {
         Invalid::WrongMagic | Invalid::Filesystem => ReasonCode::CacheForeign,
-        Invalid::Version(_)
-        | Invalid::OldVersion(_)
-        | Invalid::Section { .. }
-        | Invalid::Policy { .. } => ReasonCode::CacheVersion,
+        Invalid::Version(_) | Invalid::Section { .. } => ReasonCode::CacheVersion,
         Invalid::TooLarge => ReasonCode::CacheTooLarge,
         Invalid::Corrupt(_) => ReasonCode::CacheCorrupt,
     }

@@ -1,7 +1,7 @@
 # Scripting with `--json`
 
 `--json` writes one JSON object per line to stdout, and nothing else goes to
-stdout. Each object has a `type`. The schema version (currently 6) is in
+stdout. Each object has a `type`. The schema version is in
 `run_started.schema_version`; the full contract is
 [src/events/schema.md](../src/events/schema.md).
 
@@ -129,7 +129,7 @@ jq -cn '[inputs] as $ev
 | `partial` | this action remapped some bytes, then stopped | |
 
 After the first call that fails or differs, the rest of its group is not attempted.
-Apply can also stop the whole run (see the contract's
+A full or read-only filesystem stops the whole run (see the contract's
 [errno rule](../src/events/schema.md#operationactionsreason)): you then
 get a `run_stopped` diagnostic and `completion: fatal_error`.
 

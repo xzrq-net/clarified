@@ -555,19 +555,11 @@ fn retain_and_slice_keep_the_equal_run_shape() {
 }
 
 #[test]
-fn a_policy_is_versioned_and_sized_to_half_the_budget() {
+fn a_policy_is_sized_to_half_the_budget() {
     let budget = IndexBudget::new(1000, 200 * BYTES_PER_ENTRY).unwrap();
     assert_eq!((budget.max_entries, budget.policy.modulus()), (200, 16));
-    let encoded = serde_json::to_string(&budget.policy).unwrap();
-    assert_eq!(encoded, r#"{"version":7,"modulus":16}"#);
-    let decoded = serde_json::from_str::<SamplingPolicy>(&encoded).unwrap();
-    assert_eq!(decoded, budget.policy);
-    for encoded in [
-        r#"{"version":6,"modulus":16}"#,
-        r#"{"version":7,"modulus":3}"#,
-        r#"{"version":7,"modulus":0}"#,
-    ] {
-        assert!(serde_json::from_str::<SamplingPolicy>(encoded).is_err());
+    for modulus in [0, 3] {
+        assert!(SamplingPolicy::new(modulus).is_err());
     }
     assert!(IndexBudget::new(1, 2 * BYTES_PER_ENTRY - 1).is_err());
     assert!(IndexBudget::new(u64::MAX, 2 * BYTES_PER_ENTRY).is_err());
@@ -576,13 +568,13 @@ fn a_policy_is_versioned_and_sized_to_half_the_budget() {
     assert!((policy.ideal_hit_probability(3) - (1.0 - 0.75f64.powi(3))).abs() < 1e-15);
 }
 
-/// Another sample would need another policy version.
+/// Another sample would need another cache format version.
 #[test]
 fn the_sample_is_pinned() {
     let policy = SamplingPolicy::new(8).unwrap();
     let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
     let sampled: Vec<u32> = (0..64).filter(sampled).collect();
-    assert_eq!(sampled, [4, 9, 22, 34, 36, 41, 45, 52]);
+    assert_eq!(sampled, [0, 14, 30]);
 }
 
 /// Peak resident memory per index entry, of two equal files, or with

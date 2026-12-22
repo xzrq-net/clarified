@@ -1381,8 +1381,6 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
         } else {
             assert!(so_far.starts_with("clarified "), "{so_far}");
             assert!(so_far.contains("APPLYING"), "{so_far}");
-            let vol = format!("subvolume   256    {}", fs.path("vol").display());
-            assert!(so_far.contains(&vol), "{so_far}");
         }
         assert!(!so_far.contains("run_finished") && !so_far.contains("plan:"));
 
@@ -1536,6 +1534,55 @@ fn unconfirmed_copies_do_not_list_a_file_that_only_might_have_joined() {
     let files: BTreeSet<_> = unretired.iter().map(|u| names(u)).collect();
     let copies = |name| BTreeSet::from(["vol", "snap"].map(|v| format!("{v}/{name}")));
     assert_eq!(files, BTreeSet::from([copies("start"), copies("whole")]));
+}
+
+/// A damaged block costs only what it is part of, and the rest is deduped.
+/// Where contents are compared before planning (crc32c), the damaged copy is
+/// left out by the scan; with a strong checksum (sha256) nothing is read until
+/// the kernel compares, so that group fails and the next ones go on.
+#[test]
+fn a_damaged_block_does_not_stop_the_run() {
+    for csum in ["crc32c", "sha256"] {
+        let fs = Btrfs::with(fixture::Config {
+            csum,
+            ..Default::default()
+        });
+        // The larger pair is planned first.
+        let (damaged, good) = (
+            random_bytes(124, 64 * BLOCK_USIZE),
+            random_bytes(125, 32 * BLOCK_USIZE),
+        );
+        for (name, data) in [
+            ("a1", &damaged),
+            ("a2", &damaged),
+            ("b1", &good),
+            ("b2", &good),
+        ] {
+            fs.write(name, data);
+        }
+        fs.corrupt(&damaged[5 * BLOCK_USIZE..6 * BLOCK_USIZE]);
+
+        let out = clarified(&["--json".as_ref(), "--apply".as_ref(), fs.root().as_os_str()]);
+        assert_eq!(out.code(), 3, "{csum}: {}", out.stderr);
+        let stream = Stream::parse(&out);
+        let finished = stream.finished();
+        assert_eq!(finished["completion"], "completed", "{csum}");
+        assert_eq!(
+            finished["totals"]["retired_bytes"]["bytes"],
+            32 * BLOCK,
+            "{csum}"
+        );
+        assert_eq!(
+            finished["reason_counts"]["io_error"], 1,
+            "{csum}: {finished}"
+        );
+        let planned = if csum == "crc32c" { 1 } else { 2 };
+        assert_eq!(stream.candidates().len(), planned, "{csum}");
+        assert_eq!(finished["totals"]["groups_failed"], planned - 1, "{csum}");
+        for name in ["b1", "b2"] {
+            assert_eq!(fs::read(fs.path(name)).unwrap(), good);
+        }
+    }
 }
 
 /// Routine per-file skips (symlinks here) come as one count per reason in

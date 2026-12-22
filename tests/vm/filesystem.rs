@@ -681,12 +681,8 @@ fn readonly_path_mount_makes_everything_source_only() {
     assert_eq!((physical(&fs, "a/x"), physical(&fs, "b/y")), before);
     let human = clarified(&[OsStr::new("--filesystem"), alt.0.as_os_str()]);
     let text = human.text();
-    // The warning, and the four subvolumes summarized on one line.
-    assert_eq!(text.matches("read-only mount").count(), 2, "{text}");
-    assert!(
-        text.contains("subvolumes  4 read-only mount, source only: fs:/ … fs:/c"),
-        "{text}"
-    );
+    // The warning, and the four subvolumes.
+    assert_eq!(text.matches("read-only mount").count(), 5, "{text}");
 }
 
 /// Owners hidden by an idmapped mount never pair files (P6). In path
