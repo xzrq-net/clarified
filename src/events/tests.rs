@@ -1482,6 +1482,21 @@ fn aggregate_skips_are_summarized_and_notices_are_visible_without_verbose() {
     assert_eq!(err, "warning: /data/latest: symlink not followed\n");
 }
 
+/// A skip about an allocation names no file; verbose output lists it too.
+#[test]
+fn verbose_lists_skips_without_a_file() {
+    let mut census = skip();
+    census.reason = ReasonCode::CensusUnknown;
+    census.file = None;
+    census.message = "allocation at 4096 (8 KiB): not retired".into();
+    let events = [Event::RunStarted(started()), Event::Diagnostic(census)];
+    assert_eq!(human_output(&events, false).1, "");
+    assert_eq!(
+        human_output(&events, true).1,
+        "skipped: allocation at 4096 (8 KiB): not retired\n"
+    );
+}
+
 struct FailingWriter {
     remaining: usize,
     bytes: Vec<u8>,

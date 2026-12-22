@@ -276,7 +276,7 @@ impl<O: Write, E: Write> Human<O, E> {
             *total = total.checked_add(diagnostic.count).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "skip count overflows u64")
             })?;
-            if !self.options.verbose || diagnostic.file.is_none() {
+            if !self.options.verbose {
                 return Ok(());
             }
         }
