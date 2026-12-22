@@ -881,6 +881,12 @@ fn mismatch_reason(m: Mismatch, policy: walk::Policy) -> (ReasonCode, Option<Err
         Mismatch::Allocation(_) => ReasonCode::AllocationChanged,
         Mismatch::Census => ReasonCode::CensusChanged,
         Mismatch::CensusUnknown => ReasonCode::CensusUnknown,
+        // Only the dedupe call says `EAGAIN` for a send. Reopening a file says
+        // it while another process holds a write lease on it.
+        Mismatch::Error {
+            errno: Errno::AGAIN,
+            ..
+        } => return (ReasonCode::Error, Some(Errno::AGAIN)),
         Mismatch::Error { errno, .. } => return (errno_reason(errno), Some(errno)),
     };
     (reason, None)
@@ -1546,6 +1552,14 @@ mod tests {
                     errno: Errno::IO,
                 },
                 ReasonCode::IoError,
+            ),
+            // A write lease, not a send: that is the dedupe call's EAGAIN.
+            (
+                Mismatch::Error {
+                    file: Some(file),
+                    errno: Errno::AGAIN,
+                },
+                ReasonCode::Error,
             ),
         ];
         for (mismatch, reason) in cases {

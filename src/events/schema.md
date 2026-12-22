@@ -542,13 +542,13 @@ remaining groups get `run_stopped`.
 |---|---|---|
 | `uncertain_tail` | ok | The action succeeded, but sharing of the file's last partial block couldn't be verified (`unknown_bytes` > 0). This makes knowledge incomplete. |
 | `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The run records it as a rejection. |
-| `send_in_progress` | error, partial, skipped | EAGAIN: a `btrfs send` is using the subvolume. Retry later. |
+| `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `swapfile` | error, partial, skipped | ETXTBSY: the file is an active swapfile. |
 | `io_error` | error, partial, skipped | EIO. Stops the run. |
 | `no_space` | error, partial, skipped | ENOSPC. Stops the run when a call fails with it. |
 | `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only. Stops the run when a call fails with it; also a preflight skip (below). |
-| `error` | error, partial, skipped | Any other errno (`errno` set). From a call, stops the run unless the errno is EPERM or EINVAL; from preflight, only ENOMEM and EUCLEAN stop it. For example, EMFILE in preflight skips a group with more files than the fd budget. |
+| `error` | error, partial, skipped | Any other errno (`errno` set). From a call, stops the run unless the errno is EPERM or EINVAL; from preflight, only ENOMEM and EUCLEAN stop it. In preflight, EAGAIN means another process holds a write lease on a file of the group (retry later), and EMFILE that the group has more files than the fd budget. |
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
 | `group_stopped` | skipped, partial | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
