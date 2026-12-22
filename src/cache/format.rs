@@ -1,4 +1,4 @@
-//! Wire format v1. All integers are little endian, with no implicit padding.
+//! Wire format v2. All integers are little endian, with no implicit padding.
 //!
 //! Header (88 bytes): magic[16], version:u32, section_count:u32, fsid[16],
 //! total_file_bytes:u64, confirm_key[32], csum_type:u32, sector_size:u32
@@ -65,7 +65,7 @@ use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 pub(super) const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 88;
 const SECTION: usize = 24;
 const TRAILER: usize = 32;

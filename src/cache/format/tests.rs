@@ -100,7 +100,7 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(bytes.len(), 558);
     assert_eq!(decode(&bytes, FSID), Ok(data));
     assert_eq!(&bytes[..16], b"CLARIFIED-CACHE\0");
-    assert_eq!(&bytes[16..24], &[1, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&bytes[16..24], &[2, 0, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&bytes[24..40], &FSID.fsid);
     assert_eq!(&bytes[40..48], &558u64.to_le_bytes());
     assert_eq!(&bytes[48..80], &[0x42; 32]);

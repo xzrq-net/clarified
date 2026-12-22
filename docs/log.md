@@ -122,3 +122,8 @@ Follow-up to the review, on the user's questions.
   GPT (first half) and agy (second half), about 40 corrections.
 - GPT reviews framed as "adversarial" or as attack reproduction have hit a
   server-side `cyberPolicy` stop; "correctness review" works.
+
+The user found a run on a real home directory slow (9.1M files, 1 TiB). Cold,
+unprivileged: 11.5 minutes on one core. Half the files are inline and quick;
+for the other half the scan waited for one 4 KiB read each, of the last,
+partial block. The stored checksum is now trusted there too.

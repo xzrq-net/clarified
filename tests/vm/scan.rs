@@ -542,19 +542,18 @@ fn unprivileged_asserts_unshared_only_without_shared_or_unwritten() {
 }
 
 #[test]
-fn stale_bytes_past_eof_dont_split_a_class() {
+fn a_shrunk_file_matches_only_files_shrunk_alike() {
     let fs = Btrfs::new();
     let original = random_bytes(13, 2 * BLOCK_USIZE);
-    fs.write("truncated", &original);
-    fs.sync();
     let len = BLOCK_USIZE + 100;
-    OpenOptions::new()
-        .write(true)
-        .open(fs.path("truncated"))
-        .unwrap()
-        .set_len(len as u64)
-        .unwrap();
+    for name in ["truncated", "truncated2"] {
+        fs.write(name, &original);
+        fs.sync();
+        let file = OpenOptions::new().write(true).open(fs.path(name)).unwrap();
+        file.set_len(len as u64).unwrap();
+    }
     fs.write("fresh", &original[..len]);
+    fs.write("fresh2", &original[..len]);
     fs.sync();
     // The stored EOF csums differ (tests/vm/csum.rs shows why).
     let eof_csum = |name| {
@@ -566,12 +565,13 @@ fn stale_bytes_past_eof_dont_split_a_class() {
     assert_ne!(eof_csum("truncated"), eof_csum("fresh"));
 
     let s = scan(&fs, &["."]);
-    assert_eq!(s.classes(), strings(&[&["fresh", "truncated"]]));
-    // Only the two partial EOF blocks were read.
-    assert_eq!(s.scan.stats.fingerprint_bytes_read, 2 * 100);
-    let plan = s.plan();
-    assert_eq!(plan.groups.len(), 1);
-    assert_eq!(plan.groups[0].logical_bytes(), len as u64);
+    assert_eq!(
+        s.classes(),
+        strings(&[&["fresh", "fresh2"], &["truncated", "truncated2"]])
+    );
+    // The price of not reading the last block of every file.
+    assert_eq!(s.scan.stats.fingerprint_bytes_read, 0);
+    assert_eq!(s.plan().groups.len(), 2);
 }
 
 fn crc32c(data: &[u8]) -> u32 {
@@ -811,9 +811,8 @@ fn huge_sparse_files_cost_only_their_data() {
             scan(&fs, &["u"])
         };
         assert_eq!(s.classes(), strings(&[&["u/a", "u/b"]]));
-        // The partial EOF blocks were read to fingerprint; the data, to
-        // confirm.
-        assert_eq!(s.scan.stats.fingerprint_bytes_read, 2 * 100);
+        // Data was only read to confirm.
+        assert_eq!(s.scan.stats.fingerprint_bytes_read, 0);
         assert_eq!(s.scan.stats.confirm_bytes_read, 2 * (BLOCK + 100));
         // Root mode retires one copy of each block; unprivileged mode, one
         // file onto the other.

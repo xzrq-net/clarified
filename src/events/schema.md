@@ -334,8 +334,8 @@ predicted allocation bytes.
   matcher), `mirrors` (files with exactly another's extents, matched through
   that one), `indexed` (sampled hashes indexed), `classes` (sets of equal
   ranges found), `confirmed` (runs confirmed into the plan), `bytes_read`
-  (read to hash blocks without a usable stored checksum: compressed or
-  `NODATASUM` data, the partial EOF block).
+  (read to hash blocks without a usable stored checksum: mostly compressed
+  or `NODATASUM` data).
 
 Coverage and knowledge
 ----------------------

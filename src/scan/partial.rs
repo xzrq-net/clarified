@@ -16,7 +16,7 @@
 //! 2. **Match.** The matcher streams each file's block hashes and looks up
 //!    neighbouring blocks on demand ([`Source`]). Hashes come from
 //!    `GET_CSUMS` where the kernel has stored csums, else from reading
-//!    (compressed, `NODATASUM`, zero csums, the partial EOF block). Those
+//!    (compressed, `NODATASUM`, zero csums). Those
 //!    read hashes are kept per file ([`BlockHashes`]): lookups use them
 //!    instead of reading again, and so does a later run, through the
 //!    cache, while the file's marker holds. Every
@@ -1059,7 +1059,7 @@ impl HashSource<'_> {
     /// EOF) to `out`: holes and prealloc are [`BlockHash::Unwritten`];
     /// written data is its native csum, from `GET_CSUMS` where stored, else
     /// computed from the bytes read (compressed or `NODATASUM` data, zero
-    /// csums, and the partial EOF block, over exactly its visible bytes);
+    /// csums; zeros past EOF);
     /// written zeros are [`BlockHash::Zero`] (a stored csum equal to the
     /// zero block's counts as zeros, consistently for a file that doesn't
     /// change). The caller brackets the call with the file's marker.
@@ -1089,8 +1089,8 @@ impl HashSource<'_> {
 
     /// The hash of the block at `offset`, which has no usable stored csum:
     /// known, or read (reading ahead up to `ahead`) and hashed. A csum equal
-    /// to that of zeros of the same length is [`BlockHash::Zero`], as for
-    /// stored csums, so known and read hashes classify alike.
+    /// to that of zeros is [`BlockHash::Zero`], as for stored csums, so known
+    /// and read hashes classify alike.
     fn unstored(
         &mut self,
         offset: u64,
@@ -1099,7 +1099,6 @@ impl HashSource<'_> {
     ) -> Result<BlockHash, Problem> {
         let block = u64::from(self.fs.sectorsize);
         let index = offset / block;
-        let len = block.min(self.size - offset);
         let sum = match self.known.and_then(|k| k.get(index)) {
             Some(sum) => {
                 self.known_used += 1;
@@ -1120,13 +1119,7 @@ impl HashSource<'_> {
         if let Some(learned) = self.learned.as_deref_mut() {
             learned.push(index, sum);
         }
-        let zero = if len == block {
-            self.zero
-        } else {
-            let zeros = vec![0; len as usize];
-            csum::compute(self.fs.csum_type, &zeros).expect("scan checks the csum type first")
-        };
-        Ok(if sum == zero {
+        Ok(if sum == self.zero {
             BlockHash::Zero
         } else {
             BlockHash::Data(sum)
@@ -1173,9 +1166,8 @@ impl HashSource<'_> {
             let mut stored = range.csums();
             let mut offset = range.offset;
             while offset < range_end {
-                let whole = offset + block <= self.size;
                 let hash = match stored.next() {
-                    Some(sum) if whole && sum.iter().any(|&b| b != 0) => {
+                    Some(sum) if sum.iter().any(|&b| b != 0) => {
                         let sum = Checksum::from_stored(sum);
                         if sum == self.zero {
                             BlockHash::Zero

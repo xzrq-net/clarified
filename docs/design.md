@@ -507,10 +507,13 @@ the walk's.
     them apart and also reveals prealloc past EOF.
   - All-zero data blocks are ordinary data. They are only left out of the
     sample index, where they would form a giant bucket.
-  - The EOF partial block is hashed by reading exactly the bytes before EOF.
-    Its stored csum covers the whole sector, and shrinking a file can leave old
-    bytes beyond EOF there, so identical files can have different stored csums
-    for it (`tests/vm/csum.rs` shows this for all four algorithms).
+  - The EOF partial block counts as padded with zeros, which is how btrfs
+    writes and checksums it. Shrinking a file can leave old bytes beyond EOF
+    under the stored csum (`tests/vm/csum.rs`), and such a file doesn't match
+    an equal one that wasn't shrunk. That saving is given up on purpose:
+    ruling it out takes a disk read for every file, which on millions of small
+    files is most of the scan. Equal csums still mean what they mean for any
+    block.
 - **Change bracketing.** The result is kept only if the content marker is
   unchanged since the survey. Multigrain timestamps make this sound for ordinary
   writes. The inode transid is deliberately not part of the marker: tree search
@@ -592,7 +595,7 @@ rewritten ones matters as much as a long run.
 2. Match only one file of each mirror set; the rest follow it.
 3. Stream only data spans; holes are recorded as block counts, never hashed.
    Lookups use cached 256-block windows (one `GET_CSUMS` call, or reads for
-   compressed, nodatasum, zero-csum and EOF blocks). Each stream and window
+   compressed, nodatasum and zero-csum blocks). Each stream and window
    fill is bracketed by the content marker.
 4. Post-process classes: drop those with no possible destination, drop those
    that restate a whole-file class, and cut sub-ranges where every member
@@ -899,7 +902,7 @@ skipped retry.
     confirm digest where one was taken.
   - **Range confirmation digests**, by offset and length.
   - **Block hashes**: the native csums of blocks that can only be hashed by
-    reading them (compressed, nodatasum, missing stored csum, partial EOF). They
+    reading them (compressed, nodatasum, missing stored csum). They
     replace reads only: each run still asks for the file's structure and
     brackets with the marker, so the matcher sees the same stream. Files past
     256 MiB of them in memory are read again.

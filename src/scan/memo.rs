@@ -1,6 +1,6 @@
 //! The hashes of a file's blocks that can only be hashed by reading them:
-//! compressed and `NODATASUM` data, blocks whose stored csum came back as
-//! zeros, and the partial EOF block. Kept per file so that, while its
+//! compressed and `NODATASUM` data, and blocks whose stored csum came back
+//! as zero bytes. Kept per file so that, while its
 //! content marker holds, neither extension lookups in the same run nor a
 //! later run (through the cache) read them again. Hints, like every cached
 //! value: a wrong one can only nominate a wrong class, which confirmation

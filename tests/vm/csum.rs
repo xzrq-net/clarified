@@ -87,8 +87,8 @@ fn cross_check(csum: &'static str, expected_type: CsumType) {
     );
     assert_eq!(assert_csums(&file, &original), before);
 
-    // Same readable bytes, different stored EOF checksum: the fingerprint
-    // must read the partial block instead of trusting GET_CSUMS for it.
+    // Same readable bytes, different stored EOF checksum: a file shrunk like
+    // this doesn't match an equal one that was not.
     fs.write("fresh", &original[..short_len]);
     let mut padded = original.clone();
     padded[short_len..].fill(0);

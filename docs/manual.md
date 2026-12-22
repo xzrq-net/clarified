@@ -163,6 +163,8 @@ worst.
 
 - **Partial matching is probabilistic** when it samples, and crafted content can
   evade it (costing savings, never safety).
+- **A file that was shrunk with `truncate`** may not match an equal one that
+  wasn't: btrfs can keep old bytes after its end and checksum them too.
 - **Snapshot-heavy trees** cost memory and time for every file in every
   snapshot. If snapshots are only there to be left alone, `--exclude` them:
   their references still protect the data they hold.

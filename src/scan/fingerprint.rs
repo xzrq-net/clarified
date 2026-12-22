@@ -21,9 +21,9 @@ pub(super) enum BlockHash {
     /// zeros are `Data`). Counted, not listed, so a huge sparse file costs
     /// no more than its data.
     Zeroed(u64),
-    /// The csum of one block's bytes. For a partial EOF block, of exactly
-    /// the bytes before EOF, so it only compares with partial blocks of the
-    /// same length.
+    /// The csum of one block's bytes. A partial EOF block counts as padded
+    /// with zeros, as btrfs writes it; it only compares with partial blocks
+    /// of the same length.
     Data(Checksum),
 }
 
@@ -44,7 +44,7 @@ pub(super) struct SequenceHasher {
 
 impl SequenceHasher {
     pub fn new() -> Self {
-        let context = "clarified 2026-10-01 block hash sequence v1";
+        let context = "clarified 2026-12-21 block hash sequence v1";
         SequenceHasher {
             hasher: blake3::Hasher::new_derive_key(context),
             zeroed: 0,
@@ -81,9 +81,16 @@ impl SequenceHasher {
 ///
 /// `layout` says which blocks are data. For those, stored csums come from
 /// GET_CSUMS; blocks are read and hashed instead when it has none
-/// (compressed or `NODATASUM` data), when a csum came back as zero bytes
-/// (also what a missing csum looks like), and for a partial EOF block, whose
-/// stored csum covers the whole sector. GET_CSUMS disagreeing with `layout`
+/// (compressed or `NODATASUM` data) and when a csum came back as zero bytes
+/// (also what a missing csum looks like).
+///
+/// The stored csum of a partial EOF block covers the whole sector. If the
+/// file was shrunk, that can include old bytes past EOF, and the file then
+/// doesn't match equal ones that were not: a missed saving, accepted because
+/// ruling it out takes a read of every file. Equal csums mean the same as
+/// for any block.
+///
+/// GET_CSUMS disagreeing with `layout`
 /// (a hole where it has data) or with `nodatasum` means a concurrent change.
 /// `size` must be nonzero and `fs`'s csum type supported.
 pub(super) fn block_hashes(
@@ -128,9 +135,8 @@ pub(super) fn block_hashes(
             let mut stored = range.csums();
             let mut offset = range.offset;
             while offset < range_end {
-                let whole = offset + block <= size;
                 let hash = match stored.next() {
-                    Some(sum) if whole && sum.iter().any(|&b| b != 0) => Checksum::from_stored(sum),
+                    Some(sum) if sum.iter().any(|&b| b != 0) => Checksum::from_stored(sum),
                     _ => {
                         // Read ahead only where no block has a csum.
                         let ahead = if range.kind == Csums {
@@ -196,7 +202,7 @@ impl<'fd, 'a> Reader<'fd, 'a> {
         }
     }
 
-    /// The bytes of the block at `offset`, short at EOF. On a miss, reads
+    /// The bytes of the block at `offset`, zeros past EOF. On a miss, reads
     /// ahead up to `ahead` (where blocks may stop needing reads).
     pub fn block(&mut self, offset: u64, block: u64, ahead: u64) -> Result<&[u8], Problem> {
         let end = (offset + block).min(self.size);
@@ -209,10 +215,12 @@ impl<'fd, 'a> Reader<'fd, 'a> {
             self.buf.resize((read_end - offset) as usize, 0);
             read_exact_at(self.fd, &mut self.buf, offset)?;
             *self.bytes_read += self.buf.len() as u64;
+            self.buf
+                .resize(self.buf.len().next_multiple_of(block as usize), 0);
             self.start = offset;
         }
         let at = (offset - self.start) as usize;
-        Ok(&self.buf[at..at + (end - offset) as usize])
+        Ok(&self.buf[at..at + block as usize])
     }
 }
 

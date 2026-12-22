@@ -12,10 +12,8 @@
 //!
 //! The kernel stores one csum per sector. To reproduce a stored csum, pass exactly one full
 //! sector ([`crate::sys::FsInfo::sectorsize`] bytes). Any other length hashes exactly the
-//! bytes given, with no padding: useful for fingerprinting a file's partial tail sector, but
-//! not comparable with stored csums. Fresh writes zero-pad the stored EOF sector; truncating
-//! a persisted extent can retain old nonzero bytes beyond EOF. Always read and hash only the
-//! visible bytes of a partial EOF block for fingerprinting, regardless of GET_CSUMS output.
+//! bytes given, with no padding. Fresh writes zero-pad the stored EOF sector; truncating a
+//! persisted extent can retain old nonzero bytes beyond EOF.
 
 use std::fmt;
 
