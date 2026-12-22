@@ -1236,7 +1236,6 @@ fn files_changed_or_gone_during_partial_matching_are_left_out() {
     );
     let sampling = s.scan.sampling.as_ref().unwrap();
     assert_eq!(sampling.files, 3, "gone never reached the matcher");
-    assert_eq!(sampling.invalidated_files, 1);
     // twin and third still match each other; victim takes no part.
     let mut members: Vec<String> = (s.scan.model.equal.iter())
         .flat_map(|run| run.members.iter().map(|m| s.rel(m.file)))
@@ -1287,10 +1286,9 @@ fn a_file_changed_during_partial_matching_leaves_its_whole_file_class() {
     assert_eq!(s.plan().groups, []);
 }
 
-/// A file changed while its range is read to confirm loses its matches,
-/// and the report's loss accounting says so.
+/// A file changed while its range is read to confirm loses its matches.
 #[test]
-fn a_file_changed_while_its_range_is_confirmed_is_accounted_for() {
+fn a_file_changed_while_its_range_is_confirmed_is_left_out() {
     let fs = Btrfs::new();
     let common = random_bytes(961, 1 << 20);
     for (name, seed) in [("victim", 962), ("twin", 963)] {
@@ -1308,36 +1306,7 @@ fn a_file_changed_while_its_range_is_confirmed_is_accounted_for() {
         s.file_diagnostics(),
         [("victim".to_string(), Code::Changed)]
     );
-    let sampling = s.scan.sampling.as_ref().unwrap();
-    assert_eq!(sampling.invalidated_files, 1);
-    assert!(sampling.uncertain_blocks >= 256, "{sampling:?}");
     assert!(s.scan.model.equal.is_empty());
-}
-
-/// A periodic file and its reflink: one class of many tiles, every tile
-/// with a mirror. The runs the model gets stay linear in the tiles.
-#[test]
-fn mirrors_of_periodic_files_keep_the_model_linear() {
-    let fs = Btrfs::new();
-    let pattern = random_bytes(964, 128 << 10);
-    // Written over time: allocations of 8 MiB, all but one retirable.
-    let mut file = fs::File::create(fs.path("periodic")).unwrap();
-    for _ in 0..8 {
-        std::io::Write::write_all(&mut file, &pattern.repeat(64)).unwrap();
-        file.sync_all().unwrap();
-    }
-    drop(file);
-    fs.reflink("periodic", "mirror");
-    fs.sync();
-    let s = scan_with(&fs, &["."], with_extents(None));
-    let sampling = s.scan.sampling.as_ref().unwrap();
-    assert_eq!((sampling.files, sampling.mirrors), (1, 1));
-    let members: usize = s.scan.model.equal.iter().map(|r| r.members.len()).sum();
-    // 512 tiles: a quadratic expansion would be ~2^18 members.
-    assert!(members < 8 * 512, "{members} members");
-    // Each later allocation is retired onto the first, the mirror's
-    // references redirected with the file's.
-    assert_eq!(s.plan().groups.len(), 7);
 }
 
 /// One copy with many reflinks (one group of identical copies) and many

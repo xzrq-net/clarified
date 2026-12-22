@@ -3,22 +3,15 @@ use serde::{Deserialize, Serialize};
 use super::InvalidInput;
 use crate::csum::Checksum;
 
-/// Planning estimate per key or occurrence, including seeds, tasks, proofs,
-/// buffered results and tree/allocator overhead. This is not a worst-case
-/// allocation/RSS limit. File metadata and caller-owned
-/// buffers/output are separate. `max_entries` is the enforced storage bound.
-/// Allows for two seeds and four extra bridge witnesses per occurrence.
-/// The identical-file measurement (`tests::bytes_per_entry_measurement`)
-/// does not exercise that bridge storage backstop.
-pub const BYTES_PER_ENTRY: usize = 512;
+/// Memory to plan for per entry: an estimate, not a limit (`max_entries` is
+/// enforced). An indexed block takes 32 bytes and its two links 24 each, a
+/// range kept about 100 while classes are closed; growing vectors take up to
+/// three times that for a moment, but not all at once.
+pub const BYTES_PER_ENTRY: usize = 256;
 
-/// Persist this value unchanged between runs for P5. Encoding, sample hash,
-/// and retention/extension rules are versioned. Version 4 uses predecessor-first
-/// search and fair per-file allowances; version 5 (the same sample hash)
-/// extends in slices of up to 256 steps per turn, which can change which
-/// classes are emitted. Version 6 adds bounded gap bridging after discovery
-/// (still using the v4 sample hash). Older policies are rejected, not
-/// reinterpreted.
+/// Which block hashes are sampled. Persist it unchanged between runs (P5).
+/// The version covers all of `extent`'s rules, not only the sample: a policy
+/// of another version is refused, not reinterpreted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PolicyValue", into = "PolicyValue")]
 pub struct SamplingPolicy {
@@ -56,7 +49,7 @@ impl SamplingPolicy {
     /// The algorithm version this build implements (the only one it accepts).
     /// Persisted with the modulus; a pinned policy of another version is not
     /// this algorithm, whatever its modulus.
-    pub const VERSION: u32 = 6;
+    pub const VERSION: u32 = 7;
 
     /// Powers of two give an exact 1/M selection fraction in the uniform
     /// sample-hash model, without modulo bias. M=1 selects every data hash.
@@ -84,10 +77,8 @@ impl SamplingPolicy {
 
     /// Ideal chance of a sampled hash: 1 - (1 - 1/M)^d, where d is the
     /// number of DISTINCT nonzero native checksums in a run, not its number
-    /// of blocks. Assumes independent uniform sample-hash decisions for
-    /// non-adversarial content. This models sampling only: retention losses,
-    /// star hub divergence, and the lookup backstop can prevent discovery.
-    /// It is not a guarantee for fixed data; crafted content has no guarantee.
+    /// of blocks. Assumes independent uniform sample-hash decisions; what
+    /// else can be missed is in the [module docs](super).
     pub fn ideal_hit_probability(self, distinct_hashes: u64) -> f64 {
         if distinct_hashes == 0 {
             return 0.0;
@@ -107,11 +98,9 @@ pub struct IndexBudget {
 }
 
 impl IndexBudget {
-    /// Choose the smallest power-of-two M whose expected selected block
-    /// count fits the estimated storage budget, allowing two entries per
-    /// sample (one key plus one occurrence). `blocks` may conservatively
-    /// include zeros/holes. Repetition correlates decisions; this expectation
-    /// is not a memory guarantee, which is why `find` also caps index entries.
+    /// The smallest power-of-two M with which a sample of `blocks` blocks is
+    /// expected to fill at most half the budget: M is pinned, and the
+    /// filesystem may grow.
     ///
     /// Use only when creating a policy. On later runs keep the cached policy
     /// and set `Options::max_entries` from the available budget instead.

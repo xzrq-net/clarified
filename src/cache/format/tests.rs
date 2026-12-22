@@ -129,7 +129,7 @@ fn cache_format_roundtrip_and_wire_layout() {
     assert_eq!(&bytes[426..434], &8u64.to_le_bytes());
     assert_eq!(&bytes[434..438], &4096u32.to_le_bytes());
     assert_eq!(&bytes[438..442], &8u32.to_le_bytes());
-    assert_eq!(&bytes[442..446], &16u32.to_le_bytes());
+    assert_eq!(&bytes[442..446], &32u32.to_le_bytes());
     // No range digests.
     for (at, kind) in [(446, 4u8), (470, 5), (494, 6), (518, 7)] {
         assert_eq!(&bytes[at..at + 8], &[kind, 0, 0, 0, 1, 0, 0, 0]);

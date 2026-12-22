@@ -51,8 +51,8 @@ use super::fingerprint::{self, READ_CHUNK, Reader, read_exact_at};
 use super::layout::{Layout, Place, Span};
 use super::model::Run;
 use super::{
-    BlockHashes, BridgeStop, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions,
-    FileHashes, ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
+    BlockHashes, Cached, Code, ConfirmKey, ContentMarker, Digest, ExtentOptions, FileHashes,
+    ObservedHashes, Phase, Problem, RangeDigest, SamplingReport, Scanner, Seen, Stage,
 };
 use crate::apply::Rejection;
 use crate::csum::{self, Checksum};
@@ -132,15 +132,6 @@ pub(super) struct Partial {
     mirrors: HashMap<walk::FileId, Vec<walk::FileId>>,
     /// Classes in matcher ids, ready to confirm.
     pub classes: Vec<Candidate>,
-    /// Each matched file's (and mirror's) written blocks, and the unobserved
-    /// rest of a failed stream: what its lost matches could retire at most.
-    written: HashMap<walk::FileId, u128>,
-    /// Files whose matches the matcher itself reports uncertain (selection,
-    /// closure or a stopped bridge), and mirrors dropped when read again:
-    /// their matches may be lost.
-    uncertain: HashSet<walk::FileId>,
-    /// Each mirror's matched file: a mirror loses its matches with it.
-    primary: HashMap<walk::FileId, walk::FileId>,
 }
 
 impl Partial {
@@ -150,26 +141,7 @@ impl Partial {
             files: BTreeMap::new(),
             mirrors: HashMap::new(),
             classes: Vec::new(),
-            written: HashMap::new(),
-            uncertain: HashSet::new(),
-            primary: HashMap::new(),
         }
-    }
-
-    /// The report's loss accounting, given the files `left` out so far: a
-    /// file left out after matching (changed while its layout or ranges
-    /// were read again) loses its matches as one invalidated while matched
-    /// does.
-    fn account(&self, left: &HashSet<walk::FileId>, report: &mut SamplingReport) {
-        let gone = |f: &walk::FileId| {
-            left.contains(f) || self.primary.get(f).is_some_and(|p| left.contains(p))
-        };
-        let lost = |f: &walk::FileId| gone(f) || self.uncertain.contains(f);
-        report.invalidated_files = self.written.keys().filter(|f| gone(f)).count() as u64;
-        report.uncertain_blocks = (self.written.iter())
-            .filter(|(f, _)| lost(f))
-            .map(|(_, &blocks)| blocks)
-            .sum();
     }
 
     fn walk_id(&self, member: FilePos) -> walk::FileId {
@@ -220,12 +192,8 @@ impl Scanner<'_> {
             options,
             files: 0,
             mirrors: 0,
-            counts: None,
-            invalidated_files: 0,
-            uncertain_files: 0,
-            uncertain_blocks: 0,
+            coverage: None,
             failed: None,
-            bridge_stops: Vec::new(),
             classes: 0,
             runs: 0,
             layouts_over_budget: 0,
@@ -281,42 +249,14 @@ impl Scanner<'_> {
                 return (Partial::empty(), report);
             }
         };
-        let uncertain_of = |f: &extent::FileCoverage| {
-            f.selection_uncertain || f.closure_uncertain || f.bridge_uncertain
-        };
-        report.uncertain_files = coverage.files.iter().filter(|f| uncertain_of(f)).count() as u64;
         report.classes = found.len() as u64;
-        // Coverage lists files in id order: entry order.
-        let mut written = HashMap::new();
-        let mut uncertain = HashSet::new();
-        let mut primary = HashMap::new();
-        for (entry, f) in entries.iter().zip(&coverage.files) {
-            let blocks = f.written_blocks + f.unobserved_blocks;
-            let mirrored = mirror_entries.get(&entry.id).map_or(&[][..], Vec::as_slice);
-            primary.extend(mirrored.iter().map(|m| (m.id, entry.id)));
-            for id in std::iter::once(entry.id).chain(mirrored.iter().map(|m| m.id)) {
-                written.insert(id, blocks);
-                if uncertain_of(f) {
-                    uncertain.insert(id);
-                }
-            }
-        }
-        report.counts = Some(coverage.counts);
-        report.bridge_stops = (coverage.bridge_stops.into_iter())
-            .map(|stop| BridgeStop {
-                files: stop.anchor.map(|p| entries[p.file.0].id),
-                stop,
-            })
-            .collect();
+        report.coverage = Some(coverage);
 
         let mut partial = Partial {
             ids: entries.iter().map(|e| e.id).collect(),
             files: BTreeMap::new(),
             mirrors,
             classes: Vec::new(),
-            written,
-            uncertain,
-            primary,
         };
         // A class can only retire something with a possible destination.
         let roles: HashMap<walk::FileId, Role> = (entries.iter())
@@ -350,7 +290,6 @@ impl Scanner<'_> {
                 .classes
                 .extend(unshared(&partial, class, self.block()));
         }
-        partial.account(&self.left, &mut report);
         (partial, report)
     }
 
@@ -547,8 +486,12 @@ impl Scanner<'_> {
             .collect();
         let mut extents: usize = 0;
         let mut fits = |layout: &Layout| {
-            extents = extents.saturating_add(layout.extents.len());
-            extents.saturating_mul(LAYOUT_EXTENT_BYTES) <= budget
+            let with = extents.saturating_add(layout.extents.len());
+            let fits = with.saturating_mul(LAYOUT_EXTENT_BYTES) <= budget;
+            if fits {
+                extents = with;
+            }
+            fits
         };
         for i in members {
             if self.cancel_now() {
@@ -564,7 +507,6 @@ impl Scanner<'_> {
             };
             if !fits(&layout) {
                 report.layouts_over_budget += 1;
-                partial.uncertain.insert(entry.id);
                 continue;
             }
             let mut kept = Vec::new();
@@ -576,7 +518,6 @@ impl Scanner<'_> {
                     {
                         if !fits(&theirs) {
                             report.layouts_over_budget += 1;
-                            partial.uncertain.insert(mirror.id);
                             continue;
                         }
                         kept.push(mirror.id);
@@ -594,7 +535,6 @@ impl Scanner<'_> {
                         // Its extents moved (relocation, say): it was
                         // matched as its file, so it can't stand alone.
                         report.mirrors_dropped += 1;
-                        partial.uncertain.insert(mirror.id);
                         self.leave_out(mirror.id, Code::Changed.into());
                     }
                     Err(problem) => self.leave_out(mirror.id, problem),
@@ -647,7 +587,6 @@ impl Scanner<'_> {
             run.members.len() >= 2
         });
         report.runs = runs.len() as u64;
-        partial.account(&self.left, report);
         runs
     }
 

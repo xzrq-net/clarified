@@ -109,7 +109,7 @@ fn current_caps() -> [u32; 3] {
     [
         extent::BUCKET_CAP as u32,
         extent::PER_FILE_CAP as u32,
-        extent::LOOKUPS_PER_BLOCK as u32,
+        extent::STEPS_PER_BLOCK as u32,
     ]
 }
 

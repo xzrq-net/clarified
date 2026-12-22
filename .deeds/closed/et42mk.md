@@ -19,3 +19,7 @@ anchoring on shorter equal runs when sampled seeds agree along a diagonal,
 a smaller default `--min-size` (memory and time cost), or at least
 reporting equal-but-unmatched data. This touches the matcher (`src/extent`):
 keep its invariants and property-test oracles independent.
+
+## Log
+
+- 2026-12-21 clarified: Closed: The matcher walks each nominated diagonal across differing blocks and applies --min-size to the total equal there, not to one run: a copy with 30% of its blocks rewritten retires in full at the default size.

@@ -280,11 +280,6 @@ impl<O: Write, E: Write> Human<O, E> {
                 return Ok(());
             }
         }
-        // The matcher's conservative uncertainty: random weak-checksum
-        // collisions alone raise it on large trees. Detail, not news.
-        if diagnostic.reason == ReasonCode::UncertainMatches && !self.options.verbose {
-            return Ok(());
-        }
         self.clear_progress()?;
         let label = if diagnostic.kind == DiagnosticKind::Skip {
             "skipped"

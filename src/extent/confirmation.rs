@@ -19,8 +19,8 @@ impl Confirmed {
     /// Expands compact periodic members into the planner's owned output.
     pub fn into_equal_run(self) -> EqualRun {
         EqualRun {
-            members: self.candidate.members().collect(),
             len: self.candidate.len_bytes(),
+            members: self.candidate.members,
         }
     }
 }

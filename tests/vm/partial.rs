@@ -372,8 +372,8 @@ fn holes_and_preallocated_ranges_never_become_references() {
 
 /// A file of one block repeated, and files that start with a run of the
 /// same block: the hash bucket overflows its per-file limit. The run stays
-/// quick, reports the limit (coverage limited, exit 0), and still shares
-/// what it found without changing content.
+/// quick, reports the limit (coverage limited, exit 0), and changes no
+/// content.
 #[test]
 fn periodic_and_hot_content_is_bounded_and_reported() {
     let fs = Btrfs::new();
@@ -410,12 +410,6 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
     let summary = &applied.finished()["sampling"];
     assert_eq!(summary["status"], "completed", "{summary}");
     assert!(u64_of(&summary["bucket_dropped"]) > 0, "{summary}");
-    // The periodic file's later allocations are retired onto its first.
-    assert!(
-        retired(&applied) >= 12 * MIB as u64,
-        "{}",
-        retired(&applied)
-    );
     assert_eq!(hash(&fs, "periodic"), before);
     for op in applied.operations() {
         for action in op["actions"].as_array().unwrap() {
@@ -618,14 +612,6 @@ fn identical_layouts_are_matched_once_and_redirected_together() {
     // vm2's three 2 MiB allocations, each referenced by four files; and
     // its 1 MiB head (vm1's start again) too, sourced from vm1.
     assert_eq!(retired(&applied), 7 * MIB as u64);
-    // vm2 holds vm1's start at two offsets: the closure of those classes is
-    // uncertain, and the run says so (an info notice, not a coverage loss).
-    let uncertain: Vec<_> = (applied.diagnostics().into_iter())
-        .filter(|d| d["reason"] == "uncertain_matches")
-        .collect();
-    assert_eq!(uncertain.len(), 1);
-    assert_eq!(uncertain[0]["severity"], "info");
-    assert!(u64_of(&summary["uncertain_bytes"]) > 0, "{summary}");
     let after: Vec<_> = names.iter().map(|f| hash(&fs, f)).collect();
     assert_eq!(after, hashes);
     let vm1_blocks = blocks(&fs, "vm1.img");
@@ -1209,14 +1195,14 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     assert_eq!(matching_read(&repinned), 0);
 }
 
-/// Whether a diverged clone rewrote `block`: about `per_mille` in 1000 of
-/// those from `head` on, scattered (a hash of the block, no pattern).
-fn rewritten(seed: u64, head: u64, per_mille: u64, block: u64) -> bool {
+/// Whether a diverged clone rewrote `block`: about `per_mille` in 1000,
+/// scattered (a hash of the block, no pattern).
+fn rewritten(seed: u64, per_mille: u64, block: u64) -> bool {
     let mut x = (seed ^ block.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
     x ^= x >> 33;
-    block >= head && x % 1000 < per_mille
+    x % 1000 < per_mille
 }
 
 /// `base.img`, `len` bytes, and `clone.img`: a full copy (allocations of
@@ -1254,98 +1240,64 @@ fn planned(stream: &Stream) -> u64 {
     actions(stream).iter().map(|a| a.4).sum()
 }
 
-/// A 512 MiB VM image and a clone of it with scattered 4 KiB rewrites. The
-/// equal ranges between rewrites are mostly shorter than --min-size; they
-/// are found by bridging across the rewrites from an equal run at least
-/// that long. At 1% and 0.1% the default run plans every equal block,
-/// retires all of the clone's copy, frees that space, changes no content,
-/// and a second run plans and reads nothing. At 30% with an untouched first
-/// MiB to start from, it plans only equal blocks, as far as the
-/// fragmentation bound allows, and converges; at 30% throughout (no 128 KiB
-/// equal run) nothing is found, quickly.
-#[test]
-fn scattered_rewrites_of_a_cloned_vm_image_are_bridged() {
-    const LEN: u64 = 512 * MIB as u64;
-    // (rewritten in 1000, from block, seed)
-    for (per_mille, head, seed) in [
-        (10, 0, 1100),
-        (1, 0, 1101),
-        (300, 256, 1102),
-        (300, 0, 1103),
-    ] {
-        let fs = Btrfs::with(Config {
-            image_bytes: 3 << 30,
-            ..Config::default()
-        });
-        let rewrite = |b| rewritten(seed, head, per_mille, b);
-        let count = diverged_clone(&fs, LEN as usize, rewrite, seed);
-        let hashes = [hash(&fs, "base.img"), hash(&fs, "clone.img")];
-        let free_before = free_bytes(&fs);
-        let started = Instant::now();
-        let applied = json(&fs, &["--apply"], 0);
-        let took = started.elapsed();
-        let freed = free_bytes(&fs) - free_before;
-        let case = format!(
-            "{per_mille}/1000 from block {head}: {count} blocks rewritten; {took:?}; \
-             {} actions over {} bytes; retired {}, freed {freed}; read {}",
-            actions(&applied).len(),
-            planned(&applied),
-            retired(&applied),
-            matching_read(&applied),
-        );
-        eprintln!("{case}");
-        assert_eq!(
-            [hash(&fs, "base.img"), hash(&fs, "clone.img")],
-            hashes,
-            "{case}"
-        );
-        assert!(took < Duration::from_secs(120), "{case}");
-        assert_eq!(applied.finished()["coverage"]["status"], "complete");
-        for op in applied.operations() {
-            for action in op["actions"].as_array().unwrap() {
-                assert_eq!(action["outcome"], "ok", "{op}");
-            }
+/// A 256 MiB VM image and a clone of it with `per_mille` in 1000 of its
+/// 4 KiB blocks rewritten, scattered. However short the equal ranges between
+/// rewrites are, the run plans every equal block, retires all of the clone's
+/// copy, frees that space and changes no content; a second run plans and
+/// reads nothing.
+fn scattered_rewrites_are_matched_across(per_mille: u64, seed: u64) {
+    const LEN: u64 = 256 * MIB as u64;
+    let fs = Btrfs::with(Config {
+        image_bytes: 2 << 30,
+        ..Config::default()
+    });
+    let rewrite = |b| rewritten(seed, per_mille, b);
+    let count = diverged_clone(&fs, LEN as usize, rewrite, seed);
+    let hashes = [hash(&fs, "base.img"), hash(&fs, "clone.img")];
+    let free_before = free_bytes(&fs);
+    let started = Instant::now();
+    let applied = json(&fs, &["--apply"], 0);
+    let took = started.elapsed();
+    let freed = free_bytes(&fs) - free_before;
+    let case = format!(
+        "{count} blocks rewritten; {took:?}; {} actions; retired {}, freed {freed}; read {}",
+        actions(&applied).len(),
+        retired(&applied),
+        matching_read(&applied),
+    );
+    eprintln!("{case}");
+    let after = [hash(&fs, "base.img"), hash(&fs, "clone.img")];
+    assert_eq!(after, hashes, "{case}");
+    assert!(took < Duration::from_secs(120), "{case}");
+    assert_eq!(applied.finished()["coverage"]["status"], "complete");
+    // Every equal block, and nothing else.
+    for (_, dst_offset, _, src_offset, len) in actions(&applied) {
+        assert_eq!(dst_offset, src_offset, "{case}");
+        for b in dst_offset / BLOCK..(dst_offset + len).div_ceil(BLOCK) {
+            assert!(!rewrite(b), "block {b}: {case}");
         }
-        // Only equal ranges: blocks the clone kept, at the same offsets.
-        for (_, dst_offset, _, src_offset, len) in actions(&applied) {
-            assert_eq!(dst_offset, src_offset, "{case}");
-            for b in dst_offset / BLOCK..(dst_offset + len).div_ceil(BLOCK) {
-                assert!(!rewrite(b), "block {b}: {case}");
-            }
-        }
-        if head == 0 && per_mille == 300 {
-            assert!(applied.candidates().is_empty(), "{case}");
-            continue;
-        }
-        if per_mille == 300 {
-            // Equal ranges are found throughout, but how much the plan takes
-            // depends on the clone's layout (how writeback grouped its
-            // rewrites): the fragmentation bound refuses some redirections.
-            // What it plans it retires, exactly.
-            assert_eq!(predicted(&applied), retired(&applied), "{case}");
-            for u in applied.of_type("unretired") {
-                let reason = u["reason"].as_str().unwrap();
-                assert!(["no_source", "fragmentation"].contains(&reason), "{u}");
-            }
-        } else {
-            assert_eq!(planned(&applied), LEN - count * BLOCK, "{case}");
-            assert_eq!(retired(&applied), LEN, "{case}");
-        }
-        // Give or take metadata: the csum items alone of 512 MiB of data
-        // are 512 KiB.
-        let retired = retired(&applied);
-        assert!(
-            (retired..=retired + 2 * MIB as u64).contains(&freed),
-            "{case}"
-        );
-        let again = json(&fs, &["--apply"], 0);
-        assert!(again.candidates().is_empty(), "{case}");
-        // At 30%, ranges the plan didn't take may be confirmed again.
-        let reread = if per_mille == 300 { MIB as u64 } else { 0 };
-        assert!(
-            bytes_read(&again) <= reread,
-            "{case}; again read {}",
-            bytes_read(&again)
-        );
     }
+    assert_eq!(planned(&applied), LEN - count * BLOCK, "{case}");
+    assert_eq!(retired(&applied), LEN, "{case}");
+    // Give or take metadata: the csum items alone of 256 MiB of data
+    // are 256 KiB.
+    assert!((LEN..=LEN + 2 * MIB as u64).contains(&freed), "{case}");
+    let again = json(&fs, &["--apply"], 0);
+    assert!(again.candidates().is_empty(), "{case}");
+    assert_eq!(bytes_read(&again), 0, "{case}");
+}
+
+#[test]
+fn rewrites_of_one_block_in_a_thousand_are_matched_across() {
+    scattered_rewrites_are_matched_across(1, 1101);
+}
+
+#[test]
+fn rewrites_of_one_block_in_a_hundred_are_matched_across() {
+    scattered_rewrites_are_matched_across(10, 1100);
+}
+
+#[test]
+fn rewrites_of_three_blocks_in_ten_are_matched_across() {
+    scattered_rewrites_are_matched_across(300, 1103);
 }

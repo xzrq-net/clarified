@@ -528,7 +528,6 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         work_skipped: 0,
         layouts_dropped: 0,
         mirrors_dropped: 0,
-        uncertain_bytes: 0,
         bytes_read: 0,
     };
     let events = [
@@ -1782,38 +1781,6 @@ fn filesystem_scope_names_one_path_and_explains_the_fs_prefix() {
     rejected(&[Event::RunStarted(two)]);
     start.mode = Mode::Unprivileged;
     rejected(&[Event::RunStarted(start)]);
-}
-
-#[test]
-fn uncertain_matches_notice_is_verbose_only() {
-    let mut events = report_example();
-    let notice = Diagnostic {
-        reason: ReasonCode::UncertainMatches,
-        severity: Severity::Info,
-        kind: DiagnosticKind::Notice,
-        count: 2,
-        file: None,
-        errno: None,
-        message: "partial matching: matches among 2 files may be incomplete".into(),
-    };
-    for event in &mut events {
-        match event {
-            Event::RunStarted(start) => partial(start),
-            Event::RunFinished(finish) => {
-                finish.sampling = SamplingSummary::Stopped;
-                finish.reason_counts.insert(ReasonCode::UncertainMatches, 2);
-            }
-            _ => {}
-        }
-    }
-    events.insert(1, Event::Diagnostic(notice));
-    let (_, quiet) = human_output(&events, false);
-    assert!(!quiet.contains("may be incomplete"), "{quiet}");
-    let (_, verbose) = human_output(&events, true);
-    assert!(
-        verbose.contains("info: partial matching: matches among 2 files"),
-        "{verbose}"
-    );
 }
 
 /// The sampling line says how likely a --min-size match is found, rounded

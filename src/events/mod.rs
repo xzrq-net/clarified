@@ -475,8 +475,8 @@ pub enum SamplingSummary {
         confirmed: u64,
         /// Sampled blocks not indexed: over a hot bucket's or a file's
         /// limit (`bucket_capped`, info), and over the memory budget
-        /// (`memory_limit`, warning). Seed pairs not compared: over the work
-        /// limit (`work_limit`, info).
+        /// (`memory_limit`, warning). Pairs of files sharing a block but not
+        /// compared further: over the work limit (`work_limit`, info).
         bucket_dropped: u64,
         memory_dropped: u64,
         work_skipped: u64,
@@ -485,10 +485,6 @@ pub enum SamplingSummary {
         /// extents were no longer exactly their file's when read again.
         layouts_dropped: u64,
         mirrors_dropped: u64,
-        /// Written bytes of files whose matches may be incomplete beyond
-        /// sampling (candidates diverged, alignments conflicted) or whose
-        /// matches were dropped (changed or unreadable meanwhile).
-        uncertain_bytes: u64,
         /// Bytes read to hash blocks without a usable stored checksum.
         bytes_read: u64,
     },
@@ -681,7 +677,7 @@ reason_codes! {
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
     UnknownOwner => "unknown_owner", ReadonlyMountElsewhere => "readonly_mount_elsewhere", WorkLimit => "work_limit",
-    UncertainMatches => "uncertain_matches", ClassSizeLimit => "class_size_limit",
+    ClassSizeLimit => "class_size_limit",
     Busy => "busy", OtherOwnerDenied => "other_owner_denied",
     SamplingRepinned => "sampling_repinned", CacheDerivedDropped => "cache_derived_dropped",
 }

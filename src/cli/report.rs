@@ -58,8 +58,7 @@ pub fn diagnostics<E>(
         emit(partial_unavailable(problem))?;
     }
     if let Some(report) = &scan.sampling {
-        let block = scan.inventory.scope().fs_info().sectorsize;
-        for d in sampling_diagnostics(report, block) {
+        for d in sampling_diagnostics(report) {
             emit(d)?;
         }
     }
@@ -70,7 +69,7 @@ pub fn diagnostics<E>(
         emit(notice(
             ReasonCode::ClassSizeLimit,
             Severity::Info,
-            plan.sparse_runs as u128,
+            plan.sparse_runs as u64,
             format!(
                 "{} sets of equal data are stored in too many different ways to compare each \
                  with every other; a later run may find more to share among them",
@@ -458,12 +457,12 @@ pub fn partial_unavailable(problem: &str) -> Diagnostic {
     }
 }
 
-fn notice(reason: ReasonCode, severity: Severity, count: u128, message: String) -> Diagnostic {
+fn notice(reason: ReasonCode, severity: Severity, count: u64, message: String) -> Diagnostic {
     Diagnostic {
         reason,
         severity,
         kind: DiagnosticKind::Notice,
-        count: u64::try_from(count).unwrap_or(u64::MAX).max(1),
+        count: count.max(1),
         file: None,
         errno: None,
         message,
@@ -471,13 +470,9 @@ fn notice(reason: ReasonCode, severity: Severity, count: u128, message: String) 
 }
 
 /// Partial matching's coverage losses (warnings, so coverage is
-/// incomplete) and failure. Sampling itself is no loss: coverage is
-/// relative to the declared policy. Neither is the matcher's selection and
-/// closure uncertainty, a property of the declared algorithm (which seeds
-/// it extends, which classes it closes) that ordinary repeated content, and
-/// random collisions of a weak checksum, trigger: that is an info notice
-/// with its loss bound, not silence (human output shows it if verbose).
-fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagnostic> {
+/// incomplete), limits and failure. Sampling itself is no loss: coverage is
+/// relative to the declared policy.
+fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     if let Some(problem) = &report.failed {
         out.push(notice(
@@ -487,20 +482,20 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             format!("partial matching failed (a bug): {problem}; only whole files were matched"),
         ));
     }
-    let Some(c) = &report.counts else {
+    let Some(c) = &report.coverage else {
         return out;
     };
     let missed = "partial matches only they would have found are missed";
-    if c.capacity_dropped_occurrences != 0 {
+    if c.memory_blocks_dropped != 0 {
         out.push(notice(
             ReasonCode::MemoryLimit,
             Severity::Warning,
-            c.capacity_dropped_occurrences,
+            c.memory_blocks_dropped,
             format!(
                 "partial matching: {} sampled blocks not indexed: the index is full \
                  (this run's memory budget holds {} entries, at 1 in {}); {missed}. \
                  A larger memory budget would index them",
-                c.capacity_dropped_occurrences,
+                c.memory_blocks_dropped,
                 report.options.max_entries,
                 report.options.policy.modulus()
             ),
@@ -510,7 +505,7 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
         out.push(notice(
             ReasonCode::MemoryLimit,
             Severity::Warning,
-            u128::from(report.layouts_over_budget),
+            report.layouts_over_budget,
             format!(
                 "partial matching: {} files' extents did not fit this run's memory \
                  budget; their partial matches were left out",
@@ -520,7 +515,7 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
     }
     // Policy limits (coverage `limited`, exit 0): what every run with this
     // policy leaves, not something to fix.
-    let hot = c.bucket_dropped_occurrences + c.file_dropped_occurrences;
+    let hot = c.common_blocks_dropped;
     if hot != 0 {
         out.push(notice(
             ReasonCode::BucketCapped,
@@ -534,55 +529,27 @@ fn sampling_diagnostics(report: &scan::SamplingReport, block: u32) -> Vec<Diagno
             ),
         ));
     }
-    if report.uncertain_files != 0 {
-        let bound = report.uncertain_blocks.saturating_mul(u128::from(block));
-        out.push(notice(
-            ReasonCode::UncertainMatches,
-            Severity::Info,
-            u128::from(report.uncertain_files),
-            format!(
-                "partial matching: matches among {} files may be incomplete (candidate \
-                 matches diverged, the same data recurs at conflicting offsets, or extending a \
-                 match past differing blocks stopped); at most {} of their data are affected",
-                report.uncertain_files,
-                events::iec_bytes(u64::try_from(bound).unwrap_or(u64::MAX))
-            ),
-        ));
-    }
-    if c.budget_skipped_seed_pairs != 0 {
+    if c.diagonals_skipped != 0 {
         out.push(notice(
             ReasonCode::WorkLimit,
             Severity::Info,
-            c.budget_skipped_seed_pairs,
+            c.diagonals_skipped,
             format!(
-                "partial matching: {} candidate matches not compared: the work limit \
-                 on block lookups was reached",
-                c.budget_skipped_seed_pairs,
+                "partial matching: {} pairs of files that share a block not compared further: \
+                 the work limit was reached",
+                c.diagonals_skipped,
             ),
         ));
     }
-    if c.bridge_budget_stops != 0 {
-        out.push(notice(
-            ReasonCode::WorkLimit,
-            Severity::Info,
-            c.bridge_budget_stops,
-            format!(
-                "partial matching: {} attempts to extend a match past differing blocks stopped \
-                 at the work limit; equal ranges beyond them may be missed",
-                c.bridge_budget_stops,
-            ),
-        ));
-    }
-    if c.bridge_capacity_stops != 0 {
+    if c.matches_dropped != 0 {
         out.push(notice(
             ReasonCode::MemoryLimit,
             Severity::Warning,
-            c.bridge_capacity_stops,
+            c.matches_dropped,
             format!(
-                "partial matching: {} attempts to extend a match past differing blocks stopped: \
-                 what they found didn't fit this run's memory budget; equal ranges beyond \
-                 them may be missed. A larger memory budget would follow them",
-                c.bridge_capacity_stops,
+                "partial matching: {} matches between two files left out: they didn't fit this \
+                 run's memory budget",
+                c.matches_dropped,
             ),
         ));
     }
@@ -599,23 +566,20 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
             SamplingSummary::Disabled
         };
     };
-    let Some(c) = report.counts.as_ref().filter(|_| !scan.cancelled) else {
+    let Some(c) = report.coverage.as_ref().filter(|_| !scan.cancelled) else {
         return SamplingSummary::Stopped;
     };
-    let block = u128::from(scan.inventory.scope().fs_info().sectorsize);
-    let narrow = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
     SamplingSummary::Completed {
         files: report.files,
         mirrors: report.mirrors,
-        indexed: narrow(c.indexed_occurrences),
+        indexed: c.indexed_blocks,
         classes: report.classes,
         confirmed: report.runs,
-        bucket_dropped: narrow(c.bucket_dropped_occurrences + c.file_dropped_occurrences),
-        memory_dropped: narrow(c.capacity_dropped_occurrences),
-        work_skipped: narrow(c.budget_skipped_seed_pairs),
+        bucket_dropped: c.common_blocks_dropped,
+        memory_dropped: c.memory_blocks_dropped,
+        work_skipped: c.diagonals_skipped,
         layouts_dropped: report.layouts_over_budget,
         mirrors_dropped: report.mirrors_dropped,
-        uncertain_bytes: narrow(report.uncertain_blocks.saturating_mul(block)),
         bytes_read: scan.stats.extent_bytes_read,
     }
 }
@@ -1680,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_bridges_are_limits_or_memory_losses() {
+    fn unfinished_matching_is_a_limit_or_memory_loss() {
         let report = scan::SamplingReport {
             options: scan::ExtentOptions {
                 min_size: 128 << 10,
@@ -1689,22 +1653,18 @@ mod tests {
             },
             files: 2,
             mirrors: 0,
-            counts: Some(clarified::extent::Counts {
-                bridge_budget_stops: 3,
-                bridge_capacity_stops: 2,
+            coverage: Some(clarified::extent::Coverage {
+                diagonals_skipped: 3,
+                matches_dropped: 2,
                 ..Default::default()
             }),
-            invalidated_files: 0,
-            uncertain_files: 0,
-            uncertain_blocks: 0,
             failed: None,
-            bridge_stops: Vec::new(),
             layouts_over_budget: 0,
             mirrors_dropped: 0,
             classes: 0,
             runs: 0,
         };
-        let found: Vec<(ReasonCode, Severity, u64)> = sampling_diagnostics(&report, 4096)
+        let found: Vec<(ReasonCode, Severity, u64)> = sampling_diagnostics(&report)
             .into_iter()
             .map(|d| (d.reason, d.severity, d.count))
             .collect();
@@ -1862,7 +1822,6 @@ mod tests {
         for event in [
             notice(ReasonCode::MemoryLimit, Severity::Warning),
             notice(ReasonCode::WorkLimit, Severity::Info),
-            notice(ReasonCode::UncertainMatches, Severity::Info),
         ] {
             tally.record(&event);
             events.push(event);

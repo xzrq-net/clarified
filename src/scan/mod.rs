@@ -121,27 +121,10 @@ pub struct SamplingReport {
     pub mirrors: u64,
     /// The matcher's accounting; `None` if it didn't finish (cancelled, or
     /// `failed`).
-    pub counts: Option<extent::Counts>,
-    /// Files matched (or mirrors) that were left out later, while matched,
-    /// read again or confirmed (changed, vanished, unreadable; each has a
-    /// diagnostic): their matches were dropped.
-    pub invalidated_files: u64,
-    /// Files whose matches may be incomplete beyond sampling: a bucket's
-    /// members diverged, equality at conflicting alignments wasn't closed,
-    /// or a bridge across mismatches stopped (the matcher's selection,
-    /// closure and bridge uncertainty).
-    pub uncertain_files: u64,
-    /// The written blocks of the invalidated and uncertain files (and the
-    /// unobserved rest of a failed stream): a ceiling on what their missed
-    /// or dropped matches could retire, beyond what sampling misses.
-    pub uncertain_blocks: u128,
+    pub coverage: Option<extent::Coverage>,
     /// The matcher refused its input, which is a bug: no extent-level
     /// classes this run.
     pub failed: Option<String>,
-    /// Where bridges across mismatches stopped short: the gap limit, the
-    /// work limit, segment capacity or a failed file
-    /// ([`extent::Coverage::bridge_stops`]; their counts are in `counts`).
-    pub bridge_stops: Vec<BridgeStop>,
     /// Members' layouts not read because their extents would exceed the
     /// memory budget: their files take no part, and coverage is incomplete.
     pub layouts_over_budget: u64,
@@ -151,14 +134,6 @@ pub struct SamplingReport {
     /// Classes the matcher found, and runs confirmed into the model.
     pub classes: u64,
     pub runs: u64,
-}
-
-/// One of [`SamplingReport::bridge_stops`].
-#[derive(Clone, Debug)]
-pub struct BridgeStop {
-    /// The anchor's two files (`stop`'s own file ids are the matcher's).
-    pub files: [walk::FileId; 2],
-    pub stop: extent::BridgeStop,
 }
 
 /// Where the test hook is called.
