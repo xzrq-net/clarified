@@ -1,6 +1,5 @@
-//! `statmount(2)` and `listmount(2)`: the mounts of this mount namespace and
-//! the filesystem instances they show; `open_tree_attr(2)`: a private copy
-//! of a mount.
+//! `statmount(2)`: which filesystem instance a mount shows;
+//! `open_tree_attr(2)`: a private copy of a mount.
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
@@ -19,16 +18,26 @@ pub struct Superblock {
     pub magic: u64,
 }
 
-/// The superblock of mount `mnt_id` (a unique mount id, as from statx).
+/// A mount, as `statmount` describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountInfo {
+    pub superblock: Superblock,
+    /// It has an ID mapping (`MOUNT_ATTR_IDMAP`): owners seen through it
+    /// are not the filesystem's own.
+    pub idmapped: bool,
+}
+
+/// Describes mount `mnt_id` (a unique mount id, as from statx).
 /// Unprivileged for mounts in the caller's mount namespace that are
 /// reachable from its root (`EPERM` otherwise, fs/namespace.c:5766);
 /// `ENOENT` if no such mount.
-pub fn superblock(mnt_id: u64) -> Result<Superblock> {
+pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
+    let wanted = uapi::STATMOUNT_SB_BASIC | uapi::STATMOUNT_MNT_BASIC;
     let req = MntIdReq {
         size: uapi::MNT_ID_REQ_SIZE_VER0,
         mnt_fd: 0,
         mnt_id,
-        param: uapi::STATMOUNT_SB_BASIC,
+        param: wanted,
     };
     // 8-aligned, the size of the fixed part; no strings are requested.
     let mut buf = [0u64; uapi::STATMOUNT_SIZE / 8];
@@ -50,125 +59,16 @@ pub fn superblock(mnt_id: u64) -> Result<Superblock> {
     // SAFETY: buf is 8-aligned and larger than StatmountHead, which is Pod
     // (any bytes are a valid value).
     let head = unsafe { buf.as_ptr().cast::<StatmountHead>().read() };
-    if head.mask & uapi::STATMOUNT_SB_BASIC == 0 {
+    if head.mask & wanted != wanted {
         return Err(Errno::OPNOTSUPP);
     }
-    Ok(Superblock {
-        dev: rustix::fs::makedev(head.sb_dev_major, head.sb_dev_minor),
-        magic: head.sb_magic,
-    })
-}
-
-/// A mount, as `statmount` describes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountInfo {
-    pub superblock: Superblock,
-    /// The mount itself is read-only (`MOUNT_ATTR_RDONLY`).
-    pub readonly: bool,
-    /// It has an ID mapping (`MOUNT_ATTR_IDMAP`): owners seen through it
-    /// are not the filesystem's own.
-    pub idmapped: bool,
-    /// Where it is mounted, as a path from the caller's root; `None` if it
-    /// is not reachable from there.
-    pub mount_point: Option<Vec<u8>>,
-}
-
-/// Describes mount `mnt_id`. Permissions and errors as for [`superblock`].
-pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
-    let want = uapi::STATMOUNT_SB_BASIC | uapi::STATMOUNT_MNT_BASIC | uapi::STATMOUNT_MNT_POINT;
-    let req = MntIdReq {
-        size: uapi::MNT_ID_REQ_SIZE_VER0,
-        mnt_fd: 0,
-        mnt_id,
-        param: want,
-    };
-    // The fixed part plus room for the mount point, grown on EOVERFLOW.
-    let mut words = (uapi::STATMOUNT_SIZE + 4096) / 8;
-    let buf = loop {
-        let mut buf = vec![0u64; words];
-        // SAFETY: req is a complete mnt_id_req of the size it states; buf
-        // is 8-aligned and as long as the size passed. Integers are widened
-        // to long.
-        let ret = unsafe {
-            libc::syscall(
-                uapi::SYS_STATMOUNT,
-                &raw const req,
-                buf.as_mut_ptr(),
-                (words * 8) as libc::c_long,
-                0 as libc::c_long,
-            )
-        };
-        match ret {
-            0.. => break buf,
-            _ => match last_errno() {
-                Errno::OVERFLOW if words < (1 << 20) => words *= 4,
-                errno => return Err(errno),
-            },
-        }
-    };
-    // SAFETY: buf is 8-aligned and larger than StatmountHead, which is Pod
-    // (any bytes are a valid value).
-    let head = unsafe { buf.as_ptr().cast::<StatmountHead>().read() };
-    let basic = uapi::STATMOUNT_SB_BASIC | uapi::STATMOUNT_MNT_BASIC;
-    if head.mask & basic != basic {
-        return Err(Errno::OPNOTSUPP);
-    }
-    // SAFETY: the whole buffer is initialized u64s, viewed as bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), words * 8) };
-    // An unreachable mount point emits no string, and no mask bit
-    // (`statmount_mnt_point`, fs/namespace.c:5361).
-    let mount_point = (head.mask & uapi::STATMOUNT_MNT_POINT != 0).then(|| {
-        let strings = &bytes[uapi::STATMOUNT_SIZE..];
-        let start = &strings[head.mnt_point as usize..];
-        let len = start.iter().position(|&b| b == 0);
-        start[..len.expect("statmount strings are NUL-terminated")].to_vec()
-    });
     Ok(MountInfo {
         superblock: Superblock {
             dev: rustix::fs::makedev(head.sb_dev_major, head.sb_dev_minor),
             magic: head.sb_magic,
         },
-        readonly: head.mnt_attr & uapi::MOUNT_ATTR_RDONLY != 0,
         idmapped: head.mnt_attr & uapi::MOUNT_ATTR_IDMAP != 0,
-        mount_point,
     })
-}
-
-/// The unique ids of the mounts in the caller's mount namespace that are
-/// reachable from its root (`do_listmount` skips others), in id order.
-/// Unprivileged.
-pub fn list_mounts() -> Result<Vec<u64>> {
-    let mut ids = Vec::new();
-    let mut batch = [0u64; 512];
-    loop {
-        let req = MntIdReq {
-            size: uapi::MNT_ID_REQ_SIZE_VER0,
-            mnt_fd: 0,
-            mnt_id: uapi::LSMT_ROOT,
-            // The last id listed: the next call continues after it.
-            param: ids.last().copied().unwrap_or(0),
-        };
-        // SAFETY: req is a complete mnt_id_req of the size it states; batch
-        // has room for the count passed. Integers are widened to long.
-        let ret = unsafe {
-            libc::syscall(
-                uapi::SYS_LISTMOUNT,
-                &raw const req,
-                batch.as_mut_ptr(),
-                batch.len() as libc::c_long,
-                0 as libc::c_long,
-            )
-        };
-        if ret < 0 {
-            return Err(last_errno());
-        }
-        let n = usize::try_from(ret).expect("listmount returns a count");
-        assert!(n <= batch.len(), "listmount returned more than asked");
-        ids.extend_from_slice(&batch[..n]);
-        if n < batch.len() {
-            return Ok(ids);
-        }
-    }
 }
 
 /// `open_tree_attr(fd, "", AT_EMPTY_PATH | OPEN_TREE_CLONE |

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::Advice;
 
-use super::files::{Files, LeftOut, amplified};
+use super::files::{Files, amplified};
 use super::layout::{self, Layout};
 use super::partial::LongSurvey;
 use super::{
@@ -134,7 +134,7 @@ pub(super) struct Found {
     /// The files of `fingerprints` whose fingerprint was cached.
     pub hinted: Vec<walk::FileId>,
     pub long_surveys: Vec<(walk::FileId, LongSurvey)>,
-    pub left_out: Vec<LeftOut>,
+    pub left_out: Vec<(walk::FileId, Problem)>,
 }
 
 /// One candidate set on its way through the passes.
@@ -188,8 +188,7 @@ impl SetScan<'_> {
     }
 
     fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
-        let left_out = self.files.left_out(file, problem);
-        self.found.left_out.push(left_out);
+        self.found.left_out.push((file, problem));
     }
 
     fn leave_set(
@@ -313,7 +312,7 @@ impl SetScan<'_> {
         if amplified(&layout, stat.size, block) {
             return Err(Code::Amplified.into());
         }
-        let nodatasum = fingerprint::is_nodatasum(fd, block)?;
+        let nodatasum = fingerprint::is_nodatasum(fd, &self.files.fs)?;
         // Unchanged after, too: the layout and flag are the file's as of
         // this marker (a fingerprint that needs no reading rests on that).
         if ContentMarker::of(&sys::statx(fd)?) != marker {

@@ -38,11 +38,6 @@ pub enum Reason {
     ReadonlySubvolume,
     /// Reached through a read-only mount (FIDEDUPERANGE fails with `EROFS`).
     ReadonlyMount,
-    /// At or under the root of a read-only mount of this filesystem
-    /// elsewhere in this mount namespace (see `walk::ReadonlyMounts`), or
-    /// anywhere if one couldn't be located. FIDEDUPERANGE would not refuse
-    /// it through the walk's writable mount. `--modify-readonly` waives it.
-    ReadonlyMountElsewhere,
     /// Unprivileged mode: neither owned by nor writable for the user
     /// (`may_dedupe_file`, fs/remap_range.c:416).
     NotWritable,
@@ -56,7 +51,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Reason; 14] = [
+    const ALL: [Reason; 13] = [
         Reason::Excluded,
         Reason::Swapfile,
         Reason::Cache,
@@ -68,7 +63,6 @@ impl Reason {
         Reason::Verity,
         Reason::ReadonlySubvolume,
         Reason::ReadonlyMount,
-        Reason::ReadonlyMountElsewhere,
         Reason::NotWritable,
         Reason::UnknownOwner,
     ];
@@ -86,7 +80,6 @@ impl Reason {
             Reason::Verity => "verity",
             Reason::ReadonlySubvolume => "readonly_subvolume",
             Reason::ReadonlyMount => "readonly_mount",
-            Reason::ReadonlyMountElsewhere => "readonly_mount_elsewhere",
             Reason::NotWritable => "not_writable",
             Reason::UnknownOwner => "unknown_owner",
         }
@@ -97,11 +90,7 @@ impl Reason {
     pub fn limit(self, policy: Policy) -> Role {
         match self {
             Reason::Nocow if policy.include_nocow => Role::SourceAndDestination,
-            Reason::ReadonlySubvolume | Reason::ReadonlyMountElsewhere
-                if policy.modify_readonly =>
-            {
-                Role::SourceAndDestination
-            }
+            Reason::ReadonlySubvolume if policy.modify_readonly => Role::SourceAndDestination,
             Reason::Excluded
             | Reason::Swapfile
             | Reason::Cache
@@ -114,7 +103,6 @@ impl Reason {
             | Reason::Verity
             | Reason::ReadonlySubvolume
             | Reason::ReadonlyMount
-            | Reason::ReadonlyMountElsewhere
             | Reason::NotWritable => Role::SourceOnly,
         }
     }

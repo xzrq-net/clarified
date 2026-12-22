@@ -239,7 +239,6 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
         Reason::ReadonlySubvolume => ReasonCode::ReadonlySubvolume,
         Reason::ReadonlyMount => ReasonCode::ReadonlyMount,
         Reason::NotWritable => ReasonCode::NotWritable,
-        Reason::ReadonlyMountElsewhere => ReasonCode::ReadonlyMountElsewhere,
         Reason::UnknownOwner => ReasonCode::UnknownOwner,
     }
 }
@@ -385,14 +384,9 @@ pub fn left_out(
     use scan::Code;
     let (reason, text) = match code {
         Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
-        Code::Busy => (
-            ReasonCode::Busy,
-            "being written: changed during the scan and still changing at its end; \
-             left out",
-        ),
         Code::Changed => (
             ReasonCode::Changed,
-            "changed during the scan, then settled; a rerun may include it",
+            "changed during the scan: in use, so left out",
         ),
         Code::Inline => (
             ReasonCode::Inline,
@@ -591,14 +585,10 @@ pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
         Some(true) => Some(ReasonCode::ReadonlySubvolume),
         None => Some(ReasonCode::Error),
     };
-    let elsewhere = (s.readonly_mount_elsewhere && !s.readonly_mount)
-        .then_some(ReasonCode::ReadonlyMountElsewhere);
-    // Both are waived by --modify-readonly.
-    let waivable = subvolume.into_iter().chain(elsewhere);
     let mut reasons: Vec<ReasonCode> = if policy.modify_readonly {
         Vec::new()
     } else {
-        waivable.collect()
+        subvolume.into_iter().collect()
     };
     if s.readonly_mount {
         reasons.insert(0, ReasonCode::ReadonlyMount);
@@ -1056,6 +1046,7 @@ pub struct Tally {
     retirement_unknown_reasons: BTreeSet<ReasonCode>,
     pending_bytes: u64,
     groups_failed: u64,
+    groups_skipped: u64,
     groups_stopped: u64,
     predicted_bytes: u64,
     operations: u64,
@@ -1092,6 +1083,7 @@ impl Tally {
                 }
                 match op.outcome() {
                     GroupOutcome::Ok => {}
+                    GroupOutcome::Skipped => self.groups_skipped += 1,
                     GroupOutcome::Stopped => self.groups_stopped += 1,
                     GroupOutcome::Failed => self.groups_failed += 1,
                 }
@@ -1204,6 +1196,7 @@ impl Tally {
                     },
                 },
                 groups_failed: self.groups_failed,
+                groups_skipped: self.groups_skipped,
                 groups_stopped: self.groups_stopped,
             },
             reason_counts: self.reason_counts.clone(),
@@ -1571,7 +1564,10 @@ mod tests {
                 None,
                 (Outcome::Skipped, Some(reason), 0, 0),
             );
-            assert_eq!(finished.exit_code(), 3);
+            // Someone else's change is no failure.
+            let concurrent = reason.is_concurrent();
+            assert_eq!(finished.totals.groups_skipped, u64::from(concurrent));
+            assert_eq!(finished.exit_code(), if concurrent { 0 } else { 3 });
         }
     }
 

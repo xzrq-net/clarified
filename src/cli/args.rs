@@ -55,9 +55,8 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub exclude: Vec<PathBuf>,
 
-    /// Allow files in read-only subvolumes (snapshots), and under read-only
-    /// mounts of the filesystem elsewhere, as destinations: their contents
-    /// stay, but their extents and inode items change.
+    /// Allow files in read-only subvolumes (snapshots) as destinations: their
+    /// contents stay, but their extents and inode items change.
     #[arg(long)]
     pub modify_readonly: bool,
 

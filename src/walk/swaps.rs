@@ -36,7 +36,7 @@ fn swapfile_key(path: &[u8], superblock: Superblock) -> sys::Result<Option<Inode
     let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
     let pin = sys::openat2(CWD, path, OFlags::PATH | OFlags::NOFOLLOW, resolve)?;
     let st = sys::statx(pin.as_fd())?;
-    let same_fs = sys::superblock(st.mnt_id)? == superblock;
+    let same_fs = sys::mount_info(st.mnt_id)?.superblock == superblock;
     Ok(st.subvol.filter(|_| same_fs).map(|subvol| (subvol, st.ino)))
 }
 

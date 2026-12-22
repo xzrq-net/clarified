@@ -149,6 +149,7 @@ fn finished() -> RunFinished {
                 basis: ByteBasis::Allocation,
             },
             groups_failed: 0,
+            groups_skipped: 0,
             groups_stopped: 0,
         },
         reason_counts: BTreeMap::from([(ReasonCode::Symlink, 1)]),
@@ -1188,7 +1189,7 @@ fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
     let mut finish = finished();
     finish.totals.deduped_bytes = 0;
     finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
-    finish.totals.groups_failed = 1;
+    finish.totals.groups_skipped = 1;
     for mode in [Mode::Root, Mode::Unprivileged] {
         let mut start = started();
         start.mode = mode;
@@ -1219,7 +1220,9 @@ fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
             ],
             false,
         );
-        assert!(out.contains("failed: 1 group (files changed during the run)"));
+        assert!(out.contains(
+            "skipped: 1 group, overtaken by changes since the scan (files changed during the run)"
+        ));
     }
     // Remapped bytes need an observation (or an explicit unknown).
     let mut partial = operation();
@@ -1637,6 +1640,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             basis: ByteBasis::Allocation,
         },
         groups_failed: 0,
+        groups_skipped: 0,
         groups_stopped: 0,
     };
     finish.cache = CacheSave::Saved {

@@ -1,9 +1,10 @@
 //! Opening and identifying files: statx, openat2, file handles, inode flags.
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::sync::OnceLock;
 
 use rustix::fs::{
-    AtFlags, FileType, IFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags,
+    AtFlags, CWD, FileType, IFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags,
 };
 
 use super::uapi::{self, Pod};
@@ -173,10 +174,8 @@ pub fn reopen(pin: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd> {
         "reopen of a {:?}: only regular files and directories are opened",
         pinned.file_type
     );
-    let dir = thread_fd_dir()?;
-    let name = pin.as_raw_fd().to_string();
-    let empty = ResolveFlags::empty();
-    let fd = rustix::fs::openat2(&dir, name.as_str(), flags, Mode::empty(), empty)?;
+    let link = thread_fd_link(pin)?;
+    let fd = rustix::fs::openat2(CWD, &link, flags, Mode::empty(), ResolveFlags::empty())?;
     let opened = statx(fd.as_fd())?;
     let same = |st: &Stat| (st.mnt_id, st.dev, st.ino);
     assert_eq!(same(&opened), same(&pinned), "reopen reached another file");
@@ -187,9 +186,8 @@ pub fn reopen(pin: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd> {
 /// from this process's root, for display. It may be unreachable (another
 /// mount namespace) or end in `" (deleted)"`.
 pub fn fd_path(fd: BorrowedFd<'_>) -> Result<Vec<u8>> {
-    let dir = thread_fd_dir()?;
-    let name = fd.as_raw_fd().to_string();
-    Ok(rustix::fs::readlinkat(&dir, name.as_str(), Vec::new())?.into_bytes())
+    let link = thread_fd_link(fd)?;
+    Ok(rustix::fs::readlink(link, Vec::new())?.into_bytes())
 }
 
 /// Reads a whole file under `/proc`, after checking it is on procfs.
@@ -211,13 +209,16 @@ fn open_procfs(path: &str, flags: OFlags) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-/// The calling thread's fd directory, opened afresh for each use: a cached
-/// one could go stale after a fork (thread ids are per pid namespace, so a
-/// child can reuse its parent's) or be replaced in the fd table.
-/// `thread-self` resolves in the procfs instance's own pid namespace, which
-/// sees the caller, and names this thread's fd table even if unshared.
-fn thread_fd_dir() -> Result<OwnedFd> {
-    open_procfs("/proc/thread-self/fd", OFlags::PATH | OFlags::DIRECTORY)
+/// The magic link to the file `fd` refers to. `thread-self` resolves in the
+/// procfs instance's own pid namespace, which sees the caller, and names this
+/// thread's fd table even if unshared. That `/proc` is procfs is checked once.
+fn thread_fd_link(fd: BorrowedFd<'_>) -> Result<String> {
+    static CHECKED: OnceLock<()> = OnceLock::new();
+    if CHECKED.get().is_none() {
+        open_procfs("/proc/thread-self/fd", OFlags::PATH | OFlags::DIRECTORY)?;
+        CHECKED.get_or_init(|| ());
+    }
+    Ok(format!("/proc/thread-self/fd/{}", fd.as_raw_fd()))
 }
 
 /// `faccessat2(fd, "", W_OK, AT_EACCESS | AT_EMPTY_PATH)`: `Ok` if the

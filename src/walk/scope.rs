@@ -9,7 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
 use super::filesystem::{self, Listing};
-use super::readonly::{self, ReadonlyMounts};
 use super::{Code, Diagnostic, InodeKey, PIN, STRICT, open_dir, open_file};
 use crate::mode::Mode;
 use crate::sys::uapi::{BTRFS_FIRST_FREE_OBJECTID, BTRFS_FS_TREE_OBJECTID, BTRFS_SUPER_MAGIC};
@@ -27,9 +26,6 @@ pub struct Root {
     /// For display: the resolved PATH, or `fs:/`.
     path: Vec<u8>,
     readonly_mount: bool,
-    /// It, or a directory above it on its mount, is the root of a
-    /// read-only mount elsewhere ([`ReadonlyMounts`]).
-    pub(super) readonly_elsewhere: bool,
 }
 
 impl Root {
@@ -67,9 +63,7 @@ impl Root {
 /// mount propagates into. Every pin is resolved with `RESOLVE_NO_XDEV` from
 /// a directory on the copy (asserted), so no other mount is crossed and
 /// nothing outside the filesystem is reachable. Directories that other
-/// mounts hide are walked: they are part of the filesystem. Files at or
-/// under the root of a read-only mount of the filesystem in this mount
-/// namespace are source only all the same ([`ReadonlyMounts`]). The copy's
+/// mounts hide are walked: they are part of the filesystem. The copy's
 /// mount flags are the PATH mount's when the scope was resolved; a later
 /// `remount,bind,ro` of that mount reaches neither the walk nor apply.
 ///
@@ -174,7 +168,6 @@ pub struct Scope {
     /// What resolving left out (subvolumes deleted), for the walk to
     /// report.
     pub(super) skipped: Vec<Diagnostic>,
-    pub(super) readonly_mounts: ReadonlyMounts,
 }
 
 impl Scope {
@@ -213,13 +206,9 @@ impl Scope {
             .iter()
             .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
             .collect::<Result<Vec<_>, _>>()?;
-        let readonly_mounts = find_readonly_mounts(superblock)?;
-        for (root, parent) in roots.iter_mut().zip(&parents) {
+        for (root, parent) in roots.iter().zip(&parents) {
             let ancestors = ancestors(root, parent.as_ref())?;
             check_not_excluded(&root.path, &ancestors, &excludes)?;
-            let via = root.mnt_id();
-            root.readonly_elsewhere =
-                (ancestors.iter()).any(|&key| readonly_mounts.root_elsewhere(key, via));
         }
         let first = roots[0].fd.as_fd();
         let fs = sys::fs_info(first).map_err(path_error(&roots[0].path))?;
@@ -232,7 +221,6 @@ impl Scope {
             mode,
             filesystem: None,
             skipped: Vec::new(),
-            readonly_mounts,
         })
     }
 
@@ -275,7 +263,6 @@ impl Scope {
             .collect();
         let live = listing.live.clone();
         drop(listing);
-        let readonly_mounts = find_readonly_mounts(superblock)?;
         let stat = sys::statx(top.as_fd()).map_err(&err)?;
         // The walk sees everything below; nothing is above.
         check_not_excluded(
@@ -284,7 +271,6 @@ impl Scope {
             &excludes,
         )?;
         let root = Root {
-            readonly_elsewhere: readonly_mounts.root_elsewhere(inode_key(&stat), stat.mnt_id),
             stat,
             fd: top,
             path: filesystem::top_level_path(),
@@ -303,19 +289,12 @@ impl Scope {
                 live,
             }),
             skipped,
-            readonly_mounts,
         })
     }
 
     /// `Some` in `--filesystem` scope.
     pub fn filesystem(&self) -> Option<&Filesystem> {
         self.filesystem.as_ref()
-    }
-
-    /// The read-only mounts of this filesystem in this mount namespace,
-    /// whose files are source only.
-    pub fn readonly_mounts(&self) -> &ReadonlyMounts {
-        &self.readonly_mounts
     }
 
     pub fn roots(&self) -> &[Root] {
@@ -373,13 +352,6 @@ fn statmount_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
     }
 }
 
-/// [`readonly::find`], its failures being [`ScopeError::Unsupported`]:
-/// listing mounts reachable from one's root has no other way to fail.
-fn find_readonly_mounts(superblock: Superblock) -> Result<ReadonlyMounts, ScopeError> {
-    readonly::find(superblock)
-        .map_err(|(syscall, errno)| ScopeError::Unsupported { syscall, errno })
-}
-
 fn path_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
     move |errno| ScopeError::Path {
         path: path.into(),
@@ -400,7 +372,9 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     if magic as u64 != BTRFS_SUPER_MAGIC || stat.subvol.is_none() {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
-    let superblock = sys::superblock(stat.mnt_id).map_err(statmount_error(path))?;
+    let superblock = sys::mount_info(stat.mnt_id)
+        .map_err(statmount_error(path))?
+        .superblock;
     if superblock.magic != BTRFS_SUPER_MAGIC {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
@@ -416,7 +390,6 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let root = Root {
         path: sys::fd_path(fd.as_fd()).map_err(&err)?,
         readonly_mount: mount_readonly(fd.as_fd()).map_err(&err)?,
-        readonly_elsewhere: false, // known once the mounts are listed
         fd,
         stat,
     };
@@ -510,7 +483,10 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
     let pin = sys::openat2(CWD, path, OFlags::PATH, ResolveFlags::empty()).map_err(&err)?;
     let stat = sys::statx(pin.as_fd()).map_err(&err)?;
     let same_fs = stat.subvol.is_some()
-        && sys::superblock(stat.mnt_id).map_err(statmount_error(path))? == superblock;
+        && sys::mount_info(stat.mnt_id)
+            .map_err(statmount_error(path))?
+            .superblock
+            == superblock;
     Ok(Exclude {
         path: sys::fd_path(pin.as_fd()).map_err(&err)?,
         _pin: pin,

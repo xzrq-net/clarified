@@ -571,20 +571,10 @@ fn readonly_mounts_are_source_only() {
         walked.role("view/f"),
         (SourceOnly, reasons(&[Reason::ReadonlyMount]))
     );
-    // The same files through the writable mount: `data` is the root of a
-    // read-only mount elsewhere (`view`), which --modify-readonly waives.
+    // Through the writable mount they are ordinary files.
     assert_eq!(
         walk(&fs, &["data"]).role("data/f"),
-        (SourceOnly, reasons(&[Reason::ReadonlyMountElsewhere]))
-    );
-    let opted_in = Policy {
-        modify_readonly: true,
-        ..Policy::default()
-    };
-    let walked = walk_with(&fs, &["data"], &[], opted_in, None);
-    assert_eq!(
-        walked.role("data/f"),
-        (Both, reasons(&[Reason::ReadonlyMountElsewhere]))
+        (Both, Reasons::default())
     );
 }
 

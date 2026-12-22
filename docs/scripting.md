@@ -91,7 +91,7 @@ to find.
 jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 ```
 ```json
-{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"predicted_retired_bytes":{"bytes":786432,"basis":"allocation"},"groups_failed":3,"groups_stopped":0}
+{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"predicted_retired_bytes":{"bytes":786432,"basis":"allocation"},"groups_failed":3,"groups_skipped":0,"groups_stopped":0}
 ```
 
 - `retired_bytes.status` is `known`; `unknown` (unprivileged, or verification
@@ -101,7 +101,8 @@ jq -c 'select(.type == "run_finished") | .totals' run.jsonl
   have remapped part of its range.
 - `pending_retired_bytes` is freed once the btrfs cleaner finishes dropping
   deleted subvolumes.
-- `groups_failed` counts groups that went wrong; `groups_stopped` those an
+- `groups_failed` counts groups that went wrong; `groups_skipped` those whose
+  files changed after the scan (not failures); `groups_stopped` those an
   interrupted or stopped run didn't finish (not failures).
 
 **What failed, and why?**
@@ -166,7 +167,7 @@ warning-level diagnostic. The `reason_counts` lines are one per run.
 counts failed actions, `already_shared` and `source_only` count `unretired`
 records.
 
-Limits (`bucket_capped`, `work_limit`, `class_size_limit`, `busy`,
+Limits (`bucket_capped`, `work_limit`, `class_size_limit`,
 `other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
 they show up in `reason_counts` and `coverage.reasons`. Routine info-level
 skips (symlinks, inline files, …) come as one diagnostic per reason (with a

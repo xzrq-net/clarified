@@ -2,7 +2,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::process::{Command, Stdio};
 
-use clarified::sys::{CsumRangeKind, Errno, get_csums, get_csums_with_buffer};
+use clarified::sys::{CsumRangeKind, Errno, fs_info, get_csums, get_csums_with_buffer};
 
 use crate::fixture::{
     self, BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, random_bytes,
@@ -18,7 +18,8 @@ struct Range {
 }
 
 fn ranges_with_buffer(fd: BorrowedFd<'_>, offset: u64, length: u64, buffer: usize) -> Vec<Range> {
-    let mut iter = get_csums_with_buffer(fd, offset, length, buffer).unwrap();
+    let mut iter =
+        get_csums_with_buffer(fd, &fs_info(fd).unwrap(), offset, length, buffer).unwrap();
     let mut out = Vec::new();
     while let Some(r) = iter.next().unwrap() {
         let csums = r.csums().map(<[u8]>::to_vec).collect();

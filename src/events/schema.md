@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing
 else goes there. This is the contract for consuming it. The schema version is
-in `run_started.schema_version`, currently 2. Recipes:
+in `run_started.schema_version`, currently 3. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -72,7 +72,7 @@ Read `run_finished` in this order:
 | (record missing) | | 1 or 2; none if killed or crashed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
 | `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done (committing it can fail); an interrupted scan plans nothing. Wins over everything below |
 | `coverage.status` | `incomplete` | 3 | something in scope wasn't examined and a rerun or a fix may help; `coverage.reasons` say what |
-| `totals.groups_failed` | > 0 | 3 | some planned groups failed or were skipped; see the `operation` records. Preflight skips (`changed`, `vanished`, `remapped`, …) usually mean the tree changed under the run, and a rerun will likely succeed |
+| `totals.groups_failed` | > 0 | 3 | some planned groups failed; see the `operation` records. Groups overtaken by changes to the files are in `totals.groups_skipped` instead |
 | `coverage.status` | `limited` | 0 | known, expected gaps (see Coverage) |
 | otherwise | | 0 | success, including nothing to do |
 
@@ -292,7 +292,8 @@ predicted allocation bytes.
   | `pending_retired_bytes` | the sum of the operations' `pending_bytes` |
   | `predicted_retired_bytes` | an estimate: the candidates' predictions summed |
   | `groups_stopped` | groups the run's stop left unfinished: every non-ok action has reason `interrupted` or `run_stopped` (some may have remapped part first); only an interrupted or fatal run has them |
-  | `groups_failed` | the other groups with any non-ok action, including skipped ones |
+  | `groups_skipped` | groups left alone because something they rest on changed after the scan: every action is `skipped`, without an `errno`, for a preflight reason other than `census_unknown`. Not a failure |
+  | `groups_failed` | the other groups with any non-ok action |
 
   Rounds can count a logical range again. Never add or subtract candidate,
   deduped and retired bytes to infer savings. A retirement shortfall after
@@ -345,7 +346,7 @@ it doesn't claim to find every possible duplicate. Sampling itself is not a
 coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
-  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`), a file still being written (`busy`), and in
+  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`), and in
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
@@ -354,8 +355,7 @@ coverage loss. The rule:
   except `exclude_unreached`. Its reasons include at least one
   that is not a limit, and may list limits too. An interrupted scan makes it
   `incomplete`, adding `interrupted` to the reasons of the diagnostics
-  emitted. A file still being written when the scan was interrupted stays
-  `changed` (a finished scan would report it as `busy`);
+  emitted;
 * info-level diagnostics that aren't limits, `run_started.warnings`, and
   apply-phase diagnostics don't affect it.
 
@@ -441,8 +441,7 @@ its file.
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
 | `vanished` | skip | info | none | The file was deleted before it could be read. |
-| `busy` | skip | info | **limited** | The file changed during the scan and was still changing at the end (it is being written); left out. Nothing to fix. |
-| `changed` | skip | warning | incomplete | The file changed during the scan, then settled; left out. A rerun may include it. |
+| `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. |
 | `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
 | `amplified` | skip | warning | incomplete | The file's logical data spans far more than its disk footprint, so it wasn't read. |
@@ -486,7 +485,6 @@ its file.
 |---|---|
 | `readonly_mount` | The walk entered the subvolume through a read-only mount (its PATH's), so the kernel would refuse with EROFS. Always listed first. `--modify-readonly` does not waive it. |
 | `readonly_subvolume` | The subvolume is read-only (a `-r` snapshot, say). `--modify-readonly` waives it. |
-| `readonly_mount_elsewhere` | The place where the walk entered the subvolume is also visible through a read-only mount elsewhere in this mount namespace (or may be, if such a mount's root couldn't be identified), and clarified respects that. `--modify-readonly` waives it. Not listed with `readonly_mount`. |
 | `error` | The subvolume's read-only flag couldn't be read, so it is treated as source-only. `--modify-readonly` waives it, like `readonly_subvolume`. |
 
 ### `unretired.reason`
@@ -526,7 +524,6 @@ apply).
 | `verity` | The file has fs-verity enabled. |
 | `readonly_subvolume` | The file is in a read-only subvolume (`--modify-readonly` waives this). |
 | `readonly_mount` | The file was reached through a read-only mount. |
-| `readonly_mount_elsewhere` | The file is under a read-only mount of this filesystem elsewhere (`--modify-readonly` waives this). |
 | `not_writable` | Unprivileged: the file is neither owned by nor writable for you. |
 
 ### `operation.actions[].reason`
@@ -608,7 +605,6 @@ coverage.
 | code | meaning |
 |---|---|
 | `readonly_mount` | A PATH (or the `--filesystem` path) is on a read-only mount, so files under it are source-only. |
-| `readonly_mount_elsewhere` | This filesystem is mounted read-only elsewhere (at a located root, or at one that couldn't be identified, in which case every file is source-only). The message says whether `--modify-readonly` waives it. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `sampling_repinned` | The cache's pinned sampling rate needs more index memory than this run's budget, so a coarser one is used (and pinned if the cache is ready). Expect new matches on the next run, then results settle. |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |

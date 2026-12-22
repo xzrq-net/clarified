@@ -60,6 +60,8 @@ pub struct Human<O, E> {
     applied_groups: u64,
     retirement_shortfall: u64,
     failed_reasons: BTreeSet<ReasonCode>,
+    /// Groups skipped because something changed after the scan, and what.
+    skipped_reasons: BTreeSet<ReasonCode>,
     uncertain_reasons: BTreeSet<ReasonCode>,
     skips: BTreeMap<ReasonCode, u64>,
     /// Diagnostics naming a file, by reason: how many were shown, and how many
@@ -146,6 +148,7 @@ impl<O: Write, E: Write> Human<O, E> {
             applied_groups: 0,
             retirement_shortfall: 0,
             failed_reasons: BTreeSet::new(),
+            skipped_reasons: BTreeSet::new(),
             uncertain_reasons: BTreeSet::new(),
             skips: BTreeMap::new(),
             about_files: BTreeMap::new(),
@@ -668,6 +671,10 @@ impl<O: Write, E: Write> Human<O, E> {
                     .any(|a| a.deduped_bytes != 0 || a.unknown_bytes != 0);
                 self.partly_applied += u64::from(remapped);
             }
+            GroupOutcome::Skipped => {
+                let reasons = operation.actions.iter().filter_map(|a| a.reason);
+                self.skipped_reasons.extend(reasons);
+            }
             GroupOutcome::Failed => {
                 self.failed_groups += 1;
                 let failed = (operation.actions.iter().zip(&group.files))
@@ -790,6 +797,14 @@ impl<O: Write, E: Write> Human<O, E> {
                 if more != 0 {
                     writeln!(self.stdout, "  … and {more} more (-v for all)")?;
                 }
+            }
+            if finish.totals.groups_skipped != 0 {
+                writeln!(
+                    self.stdout,
+                    "skipped: {}, overtaken by changes since the scan ({})",
+                    count(finish.totals.groups_skipped, "group", "groups"),
+                    reasons(&self.skipped_reasons)
+                )?;
             }
             if self.stopped_groups != 0 {
                 write!(

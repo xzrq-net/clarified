@@ -3,7 +3,7 @@
 use std::os::fd::BorrowedFd;
 
 use super::uapi::{self, BtrfsIoctlGetCsumsArgs, BtrfsIoctlGetCsumsEntry};
-use super::{Errno, HeaderBuf, Result, fs_info, ioctl};
+use super::{Errno, FsInfo, HeaderBuf, Result, fs_info, ioctl};
 
 /// What GET_CSUMS says about one range (`fs/btrfs/ioctl.c:5363-5423`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,19 +87,20 @@ const DEFAULT_BUFFER_LEN: usize = 256 << 10;
 /// If `offset` or `length` is not a multiple of the sector size, or the range
 /// overflows.
 pub fn get_csums(fd: BorrowedFd<'_>, offset: u64, length: u64) -> Result<GetCsums<'_>> {
-    get_csums_with_buffer(fd, offset, length, DEFAULT_BUFFER_LEN)
+    get_csums_with_buffer(fd, &fs_info(fd)?, offset, length, DEFAULT_BUFFER_LEN)
 }
 
-/// [`get_csums`] with a chosen output buffer size. Any size works: it is
+/// [`get_csums`] on filesystem `info`, with a chosen output buffer size. Any
+/// size works: it is
 /// raised to the minimum that makes progress, and each call's range is
 /// shortened so that one entry always fits. Smaller buffers mean more calls.
-pub fn get_csums_with_buffer(
-    fd: BorrowedFd<'_>,
+pub fn get_csums_with_buffer<'fd>(
+    fd: BorrowedFd<'fd>,
+    info: &FsInfo,
     offset: u64,
     length: u64,
     buffer_len: usize,
-) -> Result<GetCsums<'_>> {
-    let info = fs_info(fd)?;
+) -> Result<GetCsums<'fd>> {
     let sectorsize = u64::from(info.sectorsize);
     let csum_size = usize::from(info.csum_size);
     assert!(

@@ -57,7 +57,6 @@ mod sets;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 pub use census::CensusGap;
 pub use fingerprint::Digest;
@@ -69,8 +68,8 @@ use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
 use crate::plan::{self, Role};
 use crate::sys::{CsumType, Errno, Stat, Timestamp};
-use crate::walk::{self, Event, Identity, Inventory, Reopen, Scope, Walk};
-use files::{Files, LeftOut};
+use crate::walk::{self, Event, Identity, Inventory, Scope, Walk};
+use files::Files;
 use sets::Scanned;
 
 /// The user's opt-ins.
@@ -135,9 +134,6 @@ pub enum Stage {
     /// After its hashes are read (not for a fingerprint taken from the
     /// cache or a file laid out the same way), before the closing marker.
     Fingerprint,
-    /// At the end of the scan, before a file left out as changed is looked
-    /// at again ([`Scanner::settle_changed`]).
-    Settle,
 }
 
 /// What a cache supplies to a scan. Hints only: each is used where this
@@ -255,9 +251,7 @@ pub trait Observer {
         Some(diagnostic)
     }
     /// A file left out ([`Diagnostic::File`]), as it happens: `true` to keep
-    /// it in [`Scan::diagnostics`], `false` if the observer dealt with it. A
-    /// file left out as [`Code::Changed`] may still turn into
-    /// [`Code::Busy`] at the end of the scan, so keep those.
+    /// it in [`Scan::diagnostics`], `false` if the observer dealt with it.
     fn left_out(
         &mut self,
         _inventory: &Inventory,
@@ -436,12 +430,8 @@ pub enum Code {
     /// Deleted since the walk, or (unprivileged) no longer at the path it
     /// was admitted by.
     Vanished,
-    /// Its content marker changed during the run (and had settled when
-    /// looked at again at the end of the scan: a rerun may include it).
+    /// Its content marker changed during the run: it is in use.
     Changed,
-    /// It changed during the run and was still changing at the end of the
-    /// scan: being written. Left out; rerunning won't help while it is.
-    Busy,
     /// It has an inline extent: dedupe would copy it, not share it, so it
     /// takes neither role.
     Inline,
@@ -460,7 +450,6 @@ impl Code {
         match self {
             Code::Vanished => "vanished",
             Code::Changed => "changed",
-            Code::Busy => "busy",
             Code::Inline => "inline",
             Code::Unsupported => "unsupported",
             Code::Amplified => "amplified",
@@ -470,10 +459,8 @@ impl Code {
 
     pub fn severity(self) -> walk::Severity {
         match self {
-            Code::Vanished | Code::Inline | Code::Busy => walk::Severity::Info,
-            Code::Changed | Code::Unsupported | Code::Amplified | Code::Error => {
-                walk::Severity::Warning
-            }
+            Code::Vanished | Code::Changed | Code::Inline => walk::Severity::Info,
+            Code::Unsupported | Code::Amplified | Code::Error => walk::Severity::Warning,
         }
     }
 }
@@ -515,10 +502,6 @@ impl From<Errno> for Problem {
 /// Fds the scan may hold besides the scope's, once the walk is over: each
 /// thread reopens files the way the walk opens them.
 pub const TRANSIENT_FDS: usize = pool::THREADS * walk::TRANSIENT_FDS;
-
-/// A file left out as changed whose last change is this recent at the end
-/// of the scan is still being written ([`Scanner::settle_changed`]).
-const SETTLE: Duration = Duration::from_secs(1);
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
 /// fingerprints and nominates classes of equal content (whole
@@ -646,7 +629,6 @@ pub fn scan_with(
         diagnostics,
         unmodelled: Vec::new(),
         left: HashSet::new(),
-        changed: HashMap::new(),
         long_surveys: HashMap::new(),
         stats,
     };
@@ -680,7 +662,6 @@ pub fn scan_with(
 
     // Pass 5.
     let block = files.block();
-    scanner.settle_changed();
     let Scanner {
         fingerprints,
         hinted,
@@ -796,9 +777,6 @@ struct Scanner<'a> {
     /// Files left out with a diagnostic: each is reported once, and takes
     /// no further part.
     left: HashSet<walk::FileId>,
-    /// Files left out as changed, with their marker just after (`None` if
-    /// they couldn't be reopened).
-    changed: HashMap<walk::FileId, Option<ContentMarker>>,
     /// Files at least `--min-size` long that a whole-file survey has looked
     /// at already: extent-level matching takes them from here.
     long_surveys: HashMap<walk::FileId, partial::LongSurvey>,
@@ -812,63 +790,10 @@ impl Scanner<'_> {
         self.cancelled
     }
 
-    /// Looks again, at the end of the scan, at the files left out as
-    /// changed. One that changed again since it was left out, and last
-    /// within [`SETTLE`] of now, is still being written (`Busy`). The others
-    /// stay `Changed` (a rerun may include them): those that changed only
-    /// once, that have been quiet since, or that can't be looked at again
-    /// (their diagnostic stands). ctime is the system clock's (multigrain),
-    /// and no user can set it, so no wait is needed.
-    fn settle_changed(&mut self) {
-        if self.cancelled {
-            return;
-        }
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-            return;
-        };
-        let recent = now.saturating_sub(SETTLE);
-        let recent = Timestamp {
-            sec: i64::try_from(recent.as_secs()).unwrap_or(i64::MAX),
-            nsec: recent.subsec_nanos(),
-        };
-        for i in 0..self.diagnostics.len() {
-            let Diagnostic::File {
-                file,
-                code: Code::Changed,
-                ..
-            } = self.diagnostics[i]
-            else {
-                continue;
-            };
-            self.files.hook(Stage::Settle, file);
-            if let Some(Some(then)) = self.changed.get(&file)
-                && let Ok(Reopen::Opened { stat, .. }) = self.files.inventory.reopen(file)
-                && ContentMarker::of(&stat) != *then
-                && stat.ctime >= recent
-                && let Diagnostic::File { code, .. } = &mut self.diagnostics[i]
-            {
-                *code = Code::Busy;
-            }
-        }
-    }
-
-    fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
-        self.record_left_out(self.files.left_out(file, problem));
-    }
-
-    fn record_left_out(&mut self, left_out: LeftOut) {
-        let LeftOut {
-            file,
-            problem: Problem { code, errno },
-            then,
-        } = left_out;
-        if !self.left.insert(file) {
-            return;
-        }
-        if code == Code::Changed {
-            self.changed.insert(file, then);
-        }
-        if (self.observer).left_out(self.files.inventory, file, code, errno) {
+    fn leave_out(&mut self, file: walk::FileId, Problem { code, errno }: Problem) {
+        if self.left.insert(file)
+            && (self.observer).left_out(self.files.inventory, file, code, errno)
+        {
             self.diagnostics
                 .push(Diagnostic::File { file, code, errno });
         }
@@ -900,8 +825,8 @@ impl Scanner<'_> {
                 self.fingerprints.extend(found.fingerprints);
                 self.hinted.extend(found.hinted);
                 self.long_surveys.extend(found.long_surveys);
-                for left_out in found.left_out {
-                    self.record_left_out(left_out);
+                for (file, problem) in found.left_out {
+                    self.leave_out(file, problem);
                 }
             }
             self.stats = *stats.lock().unwrap();

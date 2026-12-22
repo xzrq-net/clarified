@@ -56,8 +56,7 @@ pub struct FiemapExtent {
 /// dedupes into this file for the whole walk. Direct-IO overwrites inside EOF
 /// take the lock shared too and mmap writeback takes none, so neither is kept
 /// out; callers bracket to know whether the file changed. To get there without a
-/// fixed cap, the extents are first counted, then fetched with room to spare;
-/// if the file gained extents in between, the fetch is retried with more room.
+/// fixed cap, a call that fills its buffer is made again with a larger one.
 ///
 /// btrfs reports extents with properties that are easy to misread:
 /// - entries contiguous both logically and physically and with the same
@@ -65,13 +64,9 @@ pub struct FiemapExtent {
 /// - the first extent may start before `start` (it is not clipped);
 /// - `SHARED` is computed per allocation (`btrfs_is_data_extent_shared`).
 pub fn fiemap(fd: BorrowedFd<'_>, start: u64, len: u64) -> Result<Vec<FiemapExtent>> {
-    // Counting mode (fm_extent_count == 0) skips the SHARED check, so it is
-    // cheap, but entries merge differently without SHARED: the count is a
-    // starting point, not a bound.
-    let (counted, _) = fiemap_call(fd, start, len, 0)?;
-    let mut capacity = counted.saturating_add(counted / 4).saturating_add(16);
+    // Most files have few extents.
+    let mut capacity = 16;
     loop {
-        capacity = capacity.min(uapi::FIEMAP_MAX_EXTENTS);
         let (mapped, extents) = fiemap_call(fd, start, len, capacity)?;
         // The kernel only stops before the end of the range when the buffer
         // is full (fiemap_fill_next_extent, fs/ioctl.c:111-152), or after the
@@ -86,7 +81,7 @@ pub fn fiemap(fd: BorrowedFd<'_>, start: u64, len: u64) -> Result<Vec<FiemapExte
             // ~76M extents: more than one call can return.
             return Err(Errno::OVERFLOW);
         }
-        capacity = capacity.saturating_mul(2);
+        capacity = capacity.saturating_mul(8).min(uapi::FIEMAP_MAX_EXTENTS);
     }
 }
 

@@ -36,7 +36,7 @@ data elsewhere. A *source* is only read.
 | file | role | override |
 |---|---|---|
 | reached by walking your PATHs | source and destination | |
-| in a read-only subvolume (snapshot), or under a read-only mount of this filesystem elsewhere | source only | `--modify-readonly` |
+| in a read-only subvolume (snapshot) | source only | `--modify-readonly` |
 | immutable, append-only or fs-verity | source only | |
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
@@ -120,8 +120,11 @@ It is safe to run clarified on files in use, such as the image of a running VM:
 one that changes between scan and dedupe is skipped, and a write during a dedupe
 call waits for it.
 
-Trouble with one file or group doesn't stop the run. A file that can't be read or
-changes during the scan is left out; a group that fails, because a
+Files in use are left alone: one that changes during the scan is left out, and a
+group whose files changed after it is skipped. That is normal and not a failure.
+
+Trouble with one file or group doesn't stop the run. A file that can't be read is
+left out; a group that fails, because a
 `btrfs send` is running, a quota is full or a block can't be read, say, is
 reported, and the run goes on and exits 3. What was temporary is picked up by
 the next run. A permanently damaged file can fail the same groups on every run;
@@ -132,11 +135,9 @@ for metadata ends an apply early (exit 1), since every later group would fail.
 it is:
 
 - `limited` (exit 0): expected gaps that a rerun won't change, e.g. very common
-  content not indexed, a file still being written when the scan ended (an active
-  log), another user's unreadable directory without root;
-- `incomplete` (exit 3): a warning from the scan or plan, e.g. a file that
-  changed during the scan and then settled, permission denied, the memory budget
-  exceeded. A rerun may fix it.
+  content not indexed, another user's unreadable directory without root;
+- `incomplete` (exit 3): a warning from the scan or plan, e.g. permission
+  denied, the memory budget exceeded.
 
 The output names the reasons. SIGINT or SIGTERM finishes the current call,
 verifies, saves the cache and exits 1; a second signal exits at once.
@@ -173,11 +174,13 @@ worst.
   can still be deduped, and one moved in, even from an excluded directory, can
   be included.
 - **Owners and roles are checked just before each group, not atomically with the
-  kernel call**, and read-only mounts elsewhere are taken as they were at
-  startup, in this mount namespace. A file made immutable or a subvolume made
+  kernel call.** A file made immutable or a subvolume made
   read-only in between can still be a destination.
-- **`--exclude` and read-only mounts elsewhere are only looked for between a PATH
-  and the root of the mount it is on.** If a subtree of an excluded or read-only
-  tree is bind-mounted writable elsewhere and you give that mount as PATH, its
-  files can be destinations.
+- **`--exclude` is only looked for between a PATH and the root of the mount it is
+  on.** If a subtree of an excluded tree is bind-mounted elsewhere and you give
+  that mount as PATH, its files can be destinations.
+- **A read-only mount protects only files reached through it**, as in the kernel.
+  `/nix/store` is often a read-only bind mount over a writable directory:
+  `--filesystem`, which walks the filesystem itself, can dedupe files in it.
+  `--exclude` it to prevent that.
 - One filesystem per run; no daemon or scheduler.

@@ -46,7 +46,6 @@ pub(super) fn reason(code: ReasonCode) -> String {
     let text = match code {
         ReadonlySubvolume => "read-only subvolume",
         ReadonlyMount => "read-only mount",
-        ReadonlyMountElsewhere => "under a read-only mount elsewhere",
         Unprivileged => "unprivileged mode",
         UncertainTail => "sharing of a file's last partial block could not be verified",
         VerificationIncomplete => "verification incomplete",
@@ -80,7 +79,6 @@ pub(super) fn reason(code: ReasonCode) -> String {
         FileSizeLimit => "RLIMIT_FSIZE reached",
         NotAttempted => "nothing remapped",
         Nocow => "NOCOW",
-        Busy => "files being written were left out",
         OtherOwnerDenied => "other users' entries closed to you (expected without root)",
         SourceOnly => "also referenced by source-only files",
         Preallocated => "also referenced as preallocated space",
@@ -119,7 +117,7 @@ pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
         MountPoint => count(n, "mount point", "mount points"),
         Excluded => count(n, "excluded path", "excluded paths"),
         Vanished => count(n, "vanished path", "vanished paths"),
-        Busy => count(n, "file being written", "files being written"),
+        Changed => count(n, "file in use", "files in use"),
         OtherOwnerDenied => count(
             n,
             "entry closed to you (another user's)",

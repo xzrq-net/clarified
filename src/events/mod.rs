@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 3;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -564,9 +564,12 @@ pub struct Totals {
     pub pending_retired_bytes: u64,
     /// The candidates' predictions summed (an estimate, as each is).
     pub predicted_retired_bytes: Estimate,
-    /// Operation groups with a non-`ok` action other than one the run's
-    /// stop left unfinished.
+    /// Operation groups with a non-`ok` action, other than those of the next
+    /// two.
     pub groups_failed: u64,
+    /// Operation groups not attempted because files or extents changed after
+    /// the scan.
+    pub groups_skipped: u64,
     /// Operation groups the run stopped before finishing: every non-`ok`
     /// action is `interrupted` or `run_stopped`, some perhaps after a
     /// partial remap.
@@ -586,12 +589,23 @@ pub enum GroupOutcome {
     /// The run stopped before finishing it: every non-`ok` action is
     /// `interrupted` or `run_stopped` (the group may have remapped part).
     Stopped,
+    /// Not attempted, since something it rests on changed after the scan
+    /// ([`ReasonCode::is_concurrent`]): the next run looks again.
+    Skipped,
     /// Anything else: a different, failed or skipped action.
     Failed,
 }
 
 impl Operation {
     pub fn outcome(&self) -> GroupOutcome {
+        let overtaken = |a: &ActionOutcome| {
+            a.outcome == Outcome::Skipped
+                && a.errno.is_none()
+                && a.reason.is_some_and(ReasonCode::is_concurrent)
+        };
+        if !self.actions.is_empty() && self.actions.iter().all(overtaken) {
+            return GroupOutcome::Skipped;
+        }
         let mut failed = (self.actions.iter()).filter(|a| a.outcome != Outcome::Ok);
         let stopped_by_run = |a: &ActionOutcome| {
             matches!(
@@ -673,9 +687,9 @@ reason_codes! {
     CacheFile => "cache_file", CacheLocked => "cache_locked",
     CacheForeign => "cache_foreign", CacheTooLarge => "cache_too_large",
     CacheLocation => "cache_location", UnreachedSubvolume => "unreached_subvolume",
-    UnknownOwner => "unknown_owner", ReadonlyMountElsewhere => "readonly_mount_elsewhere", WorkLimit => "work_limit",
+    UnknownOwner => "unknown_owner", WorkLimit => "work_limit",
     ClassSizeLimit => "class_size_limit",
-    Busy => "busy", OtherOwnerDenied => "other_owner_denied",
+    OtherOwnerDenied => "other_owner_denied",
     SamplingRepinned => "sampling_repinned", CacheDerivedDropped => "cache_derived_dropped",
 }
 
@@ -690,8 +704,32 @@ impl ReasonCode {
             ReasonCode::BucketCapped
                 | ReasonCode::WorkLimit
                 | ReasonCode::ClassSizeLimit
-                | ReasonCode::Busy
                 | ReasonCode::OtherOwnerDenied
+        )
+    }
+
+    /// Why preflight (without an errno) leaves a group alone when someone else
+    /// changed what it rests on. That is normal on a filesystem in use, not a
+    /// failure.
+    pub fn is_concurrent(self) -> bool {
+        matches!(
+            self,
+            ReasonCode::Vanished
+                | ReasonCode::Replaced
+                | ReasonCode::Changed
+                | ReasonCode::OwnerChanged
+                | ReasonCode::Remapped
+                | ReasonCode::Shared
+                | ReasonCode::AllocationChanged
+                | ReasonCode::CensusChanged
+                // The file can no longer take its role.
+                | ReasonCode::Nocow
+                | ReasonCode::Immutable
+                | ReasonCode::AppendOnly
+                | ReasonCode::Verity
+                | ReasonCode::ReadonlySubvolume
+                | ReasonCode::ReadonlyMount
+                | ReasonCode::NotWritable
         )
     }
 }

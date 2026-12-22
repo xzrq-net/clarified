@@ -38,15 +38,6 @@ pub(super) struct Files<'a> {
     pub synced: bool,
 }
 
-/// A file to leave out of the run.
-pub(super) struct LeftOut {
-    pub file: walk::FileId,
-    pub problem: Problem,
-    /// If it changed: its marker just after (`None` if it couldn't be
-    /// reopened).
-    pub then: Option<ContentMarker>,
-}
-
 impl Files<'_> {
     pub fn block(&self) -> u64 {
         u64::from(self.fs.sectorsize)
@@ -80,19 +71,6 @@ impl Files<'_> {
             .files
             .get(&self.inventory.file(id).identity)
             .copied()
-    }
-
-    /// Leaves out `file` for `problem`.
-    pub fn left_out(&self, file: walk::FileId, problem: Problem) -> LeftOut {
-        let then = match problem.code {
-            Code::Changed => self.reopen(file).ok(),
-            _ => None,
-        };
-        LeftOut {
-            file,
-            problem,
-            then: then.map(|(_, stat)| ContentMarker::of(&stat)),
-        }
     }
 
     /// Opens admitted file `id` again, if its content marker is still

@@ -60,10 +60,7 @@ impl Pause {
 /// - `CLARIFIED_TEST_SCAN_PAUSE_DIR`: before the scan surveys its first
 ///   file, create `DIR/paused` and wait for a signal (the cancel flag);
 /// - `CLARIFIED_TEST_WRITE_DURING_SCAN=PATH`: append a block to the file at
-///   PATH (as admitted) when the scan surveys it, and again when it is
-///   looked at again at the end of the scan: a file being written (only
-///   the first time if `CLARIFIED_TEST_WRITE_ONCE` is set: a file that
-///   changed, then settled).
+///   PATH (as admitted) when the scan surveys it.
 ///
 /// The hook is a plain `fn`, so it reads the environment each time.
 pub fn scan_hook()
@@ -76,10 +73,7 @@ pub fn scan_hook()
     Some(|stage, inventory, id| {
         use clarified::scan::Stage;
         if let Some(path) = std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN")
-            && match std::env::var_os("CLARIFIED_TEST_WRITE_ONCE") {
-                None => matches!(stage, Stage::Survey | Stage::Settle),
-                Some(_) => stage == Stage::Survey,
-            }
+            && stage == Stage::Survey
             && inventory.path(id) == path.as_encoded_bytes()
         {
             use std::io::Write;

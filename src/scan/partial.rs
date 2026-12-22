@@ -412,7 +412,7 @@ impl Scanner<'_> {
         if super::files::amplified(&layout, marker.size, block) {
             return Err(Code::Amplified.into());
         }
-        let nodatasum = fingerprint::is_nodatasum(fd, block)?;
+        let nodatasum = fingerprint::is_nodatasum(fd, &self.files.fs)?;
         let entry = Entry {
             id: seen.id,
             role: seen.role,
@@ -792,7 +792,7 @@ impl HashSource<'_> {
             pieces: 1,
         };
         let buffer = fingerprint::buffer_len(&span, self.fs);
-        let mut ranges = sys::get_csums_with_buffer(self.fd, start, end - start, buffer)?;
+        let mut ranges = sys::get_csums_with_buffer(self.fd, self.fs, start, end - start, buffer)?;
         while let Some(range) = ranges.next()? {
             match range.kind {
                 Zeroed => {

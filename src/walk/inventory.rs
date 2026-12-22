@@ -89,9 +89,6 @@ pub struct Subvolume {
     /// It was entered through a read-only mount
     /// ([`super::Reason::ReadonlyMount`]).
     pub readonly_mount: bool,
-    /// Where it was entered is at or under the root of a read-only mount
-    /// elsewhere ([`super::Reason::ReadonlyMountElsewhere`]).
-    pub readonly_mount_elsewhere: bool,
 }
 
 /// Reopening an admitted file for apply.
@@ -341,9 +338,9 @@ impl Inventory {
     ///
     /// - Root mode: by handle, through the root's mount. Admission
     ///   authorized the inode, so where it lives now doesn't matter.
-    /// - Unprivileged: by re-walking the admission path from the root one
-    ///   component at a time, under the walk's rules (no symlinks, no mount
-    ///   crossing, directories only on the way), then checking the identity.
+    /// - Unprivileged: by looking up the admission path from the root under
+    ///   the walk's rules (no symlinks, no mount crossing), then checking the
+    ///   identity.
     ///
     /// Errors are failures other than the inode being gone or replaced, such
     /// as `EACCES` after a permission change or `EAGAIN` from a write lease.
@@ -359,21 +356,15 @@ impl Inventory {
     }
 
     fn reopen_by_path(&self, record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
-        let components = self.components(record);
         let mut pin = rustix::io::dup(&root.fd)?;
-        for (i, name) in components.iter().enumerate() {
-            let dir = pin.as_fd();
-            pin = match sys::openat2(dir, *name, PIN, STRICT) {
+        for path in lookups(&self.components(record)) {
+            pin = match sys::openat2(pin.as_fd(), path, PIN, STRICT) {
                 // Missing, or reachable only through a symlink or mount now.
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
                     return Ok(Reopen::Gone);
                 }
                 next => next?,
             };
-            let last = i + 1 == components.len();
-            if !last && sys::statx(pin.as_fd())?.file_type != FileType::Directory {
-                return Ok(Reopen::Gone);
-            }
         }
         let stat = sys::statx(pin.as_fd())?;
         assert_eq!(stat.mnt_id, root.mnt_id(), "RESOLVE_NO_XDEV left the mount");
@@ -391,6 +382,23 @@ impl Inventory {
         let fd = open_file(pin.as_fd())?;
         Ok(Reopen::Opened { fd, stat })
     }
+}
+
+/// `components` joined into as few paths as `PATH_MAX` allows, each to be
+/// looked up from where the last one led.
+fn lookups(components: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for name in components {
+        match paths.last_mut() {
+            // One byte is for the terminating NUL.
+            Some(path) if path.len() + 1 + name.len() < libc::PATH_MAX as usize => {
+                path.push(b'/');
+                path.extend_from_slice(name);
+            }
+            _ => paths.push(name.to_vec()),
+        }
+    }
+    paths
 }
 
 fn reopen_by_handle(record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
@@ -428,4 +436,21 @@ pub(super) fn btrfs_fid(handle: &FileHandle) -> BtrfsFid {
     handle
         .btrfs_fid()
         .expect("files on btrfs have btrfs handles")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_paths_are_looked_up_in_pieces() {
+        let name = [b'n'; 255];
+        for (names, pieces) in [(0, 0), (1, 1), (15, 1), (16, 1), (17, 2), (40, 3)] {
+            let components = vec![&name[..]; names];
+            let paths = lookups(&components);
+            assert_eq!(paths.len(), pieces, "{names} names");
+            assert!(paths.iter().all(|p| p.len() < libc::PATH_MAX as usize));
+            assert_eq!(paths.join(&b'/'), components.join(&b'/'));
+        }
+    }
 }

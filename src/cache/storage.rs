@@ -517,7 +517,7 @@ fn same_optional(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> Result<bool, Error
 fn file_key(fd: BorrowedFd<'_>) -> Result<CacheFile, Errno> {
     let stat = sys::statx(fd)?;
     Ok(CacheFile {
-        superblock: sys::superblock(stat.mnt_id)?,
+        superblock: sys::mount_info(stat.mnt_id)?.superblock,
         subvol: stat.subvol,
         ino: stat.ino,
     })

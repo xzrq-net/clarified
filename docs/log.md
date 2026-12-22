@@ -156,3 +156,16 @@ full. An index entry was budgeted at 256 B; it takes 80 (measured: 83 at worst
 shapes). Now 1 in 8 there, 98.6%. Report-only as root on that home directory, 1 in 32 against
 1 in 8: 7.6M and 30.5M blocks indexed, 776k and 1,134k classes, 138.37 and
 138.43 GB to dedupe, 4.6 and 4.7 GB peak memory, 210 s and 207 s.
+
+A second review round (GPT, agy, a fresh Claude) asked where the program does
+more than a systems tool should. The user agreed that policing other programs
+is out of scope:
+- Files that change or vanish during a run are ordinary skips, and no longer
+  make it exit 3. The rule telling a file being written from one that had
+  settled (`busy`) is gone. Groups overtaken by changes count in
+  `groups_skipped` (schema 3).
+- Read-only mounts of the filesystem elsewhere no longer make files source
+  only. The kernel refuses only what is reached through such a mount. One hidden
+  mount had made every file source only.
+- Half the system calls of a scan repeated checks already made: 4.74M to 2.49M
+  on a Linux source tree, 0.61 s to 0.49 s with cached metadata, same output.

@@ -136,44 +136,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             (ScopeKind::Paths, paths)
         }
     };
-    // The scope's own mount is read-only (every root's, or the
-    // filesystem's): every file is source only, which the warning above
-    // says, so read-only mounts elsewhere add nothing.
-    let readonly_scope = match scope.filesystem() {
-        Some(filesystem) => filesystem.readonly_mount(),
-        None => scope.roots().iter().all(|r| r.readonly_mount()),
-    };
-    let elsewhere = scope.readonly_mounts();
-    let (located, unlocated): (&[Vec<u8>], &[Vec<u8>]) = if readonly_scope {
-        (&[], &[])
-    } else {
-        (elsewhere.located(), elsewhere.unlocated())
-    };
-    let waived = if args.modify_readonly {
-        " (waived by --modify-readonly)"
-    } else {
-        ""
-    };
-    for point in located {
-        warnings.push(Notice {
-            reason: ReasonCode::ReadonlyMountElsewhere,
-            message: format!(
-                "this filesystem is mounted read-only at {}: files under that mount's root \
-                 are source only{waived}",
-                events::escape(point)
-            ),
-        });
-    }
-    for point in unlocated {
-        warnings.push(Notice {
-            reason: ReasonCode::ReadonlyMountElsewhere,
-            message: format!(
-                "this filesystem is mounted read-only at {}, whose root could not be \
-                 identified (hidden or unreachable): every file is source only{waived}",
-                events::escape(point)
-            ),
-        });
-    }
     if qgroups_enabled(&fs) {
         warnings.push(Notice {
             reason: ReasonCode::QgroupsEnabled,
@@ -707,9 +669,9 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
             strerror(errno)
         )),
         ScopeError::Unsupported { syscall, errno } => Fatal::new(format!(
-            "{syscall}(2) is unavailable here ({}): clarified needs statmount(2) and \
-             listmount(2) (Linux 6.8 and later) to tell filesystems and mounts apart; a \
-             seccomp filter (as some container runtimes install) may be refusing it",
+            "{syscall}(2) is unavailable here ({}): clarified needs it \
+             (Linux 6.8 and later) to tell filesystems apart; a seccomp filter (as some \
+             container runtimes install) may be refusing it",
             strerror(errno)
         )),
         ScopeError::FilesystemNeedsRoot => Fatal::usage(

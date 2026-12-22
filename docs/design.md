@@ -126,12 +126,11 @@ In priority order. Each is a promise the tests check.
     Admission authorizes the inode, so a later rename out of scope does not
     revoke it (see Walk, Scope is evaluated when an entry is reached).
   - Excluded paths and files on a read-only walked mount are never
-    destinations. Read-only subvolumes and read-only mounts elsewhere are not
-    either, unless `--modify-readonly` is given. Two limits: excludes and
-    read-only mounts elsewhere are looked for between a file and the root of
-    the mount it was reached through, so a writable bind mount of a subtree
-    stands on its own; and roles are checked once per group just before its
-    calls, not atomically with them.
+    destinations. Read-only subvolumes are not either, unless
+    `--modify-readonly` is given. Two limits: excludes are looked for between a
+    file and the root of the mount it was reached through, so a bind mount of a
+    subtree stands on its own; and roles are checked once per group just before
+    its calls, not atomically with them.
   - We never open FIFOs, devices or sockets, and the walk below a PATH never
     follows symlinks, crosses mounts or triggers automounts. (Resolving the
     PATH arguments, the entries of `/proc/swaps` and the roots of read-only
@@ -437,21 +436,12 @@ runs on the main thread.
   resolve (a directory closed to an unprivileged user) is ignored.
 - `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
   to `FS_IOC_GETFLAGS`. The survey detects it from `GET_CSUMS`.
-- **Read-only mounts elsewhere.** Mounts are listed once, when the scope is
-  resolved (`listmount` + `statmount`), and the read-only ones on this
-  superblock are kept. A file at or under the root of such a mount is
-  source-only (`readonly_mount_elsewhere`) unless `--modify-readonly` is
-  given; a bind-mounted file counts too.
-  - A read-only mount whose root can't be identified (hidden by another mount,
-    mount point unreachable) makes *every* file source-only, with a warning
-    naming the mount. We can't tell which files it shows, so protecting all of
-    them is the only safe answer.
-  - Limits: mounts in other mount namespaces are invisible, mounts and
-    remounts after resolution are missed, and apply doesn't re-check.
-  - `statmount` and `listmount` (Linux 6.8+) are hard requirements. If they are
-    unavailable (for example refused by a seccomp filter), the run exits 1
-    naming the syscall. A non-btrfs PATH is detected with `fstatfs` first, so
-    it still exits 2.
+- **Read-only mounts** restrict only what is reached through them, as in the
+  kernel. The same files may be deduped through a writable mount, though a
+  read-only bind mount shows them too (`/nix/store`, say).
+- `statmount` (Linux 6.8+) is a hard requirement. If it is unavailable (for
+  example refused by a seccomp filter), the run exits 1 naming the syscall. A
+  non-btrfs PATH is detected with `fstatfs` first, so it still exits 2.
 
 **Classification.** The walk settles most of it; what needs the file's layout
 is settled by the survey (marked †), so a file that drops out earlier never gets
@@ -470,8 +460,7 @@ that far.
   - immutable, append-only and fs-verity files;
   - files reached through a read-only walked mount (no override: the kernel
     refuses with `EROFS`);
-  - files in read-only subvolumes or under a read-only mount elsewhere
-    (unless `--modify-readonly`);
+  - files in read-only subvolumes (unless `--modify-readonly`);
   - unprivileged mode: files not owned by and not writable by the user, and
     files with shared or preallocated data †.
 - **Pair compatibility:** source and destination must agree on `NODATASUM` †,
@@ -825,9 +814,8 @@ policy: the options, so partial matching in root mode unless `--whole-files`,
 even when the memory budget left it off. The rule: a limit reason makes it
 `limited`; any warning-level diagnostic emitted before apply (walk, scan, plan,
 or the startup choice of sampling) makes it `incomplete`, except
-`exclude_unreached`; an interrupted scan adds `interrupted` to those reasons (a
-file still being written then stays `changed`: the settle step that would call
-it `busy` is skipped). Info-level diagnostics that aren't limits, startup
+`exclude_unreached`; an interrupted scan adds `interrupted` to those reasons.
+Info-level diagnostics that aren't limits, startup
 warnings (`run_started.warnings`) and apply outcomes don't affect it; when
 partial matching can't start, a `memory_limit` diagnostic reports that loss
 alongside the startup warning. A reason code names one cause wherever it
@@ -839,15 +827,18 @@ coverage, some or all of it.
   - `bucket_capped` and `work_limit` (partial matching) and
     `class_size_limit`. A later run may still find more after these (see P5,
     which also excepts `memory_limit`);
-  - files being written during the run (`busy`): a file dropped as changed
-    that changed again within 1 s of the scan's end;
   - in unprivileged mode, other users' entries closed to the user
     (`other_owner_denied`).
 - **incomplete** (exit 3 if nothing worse happened): transient or actionable
   causes, where a rerun or a fix can help. Examples: an interruption, the user's
   own unreadable entries, root-mode permission errors, `too_deep`, an unreached
-  subvolume, an unknown census, a one-off change during the scan (`changed`), or
-  `memory_limit` (including no index fitting at all).
+  subvolume, an unknown census, or `memory_limit` (including no index fitting at all).
+
+Files in use don't affect it. Policing other programs is out of scope: a file
+that changes or vanishes during the scan is left out and counted (`changed`,
+`vanished`), and a group whose files or extents changed after the scan is
+skipped (`totals.groups_skipped`). Neither is a failure, and the next run looks
+again.
 
 ## Cache
 

@@ -314,7 +314,9 @@ fn roundtrip(info: &FsInfo, fs: &Btrfs) {
     let lock_inode = fs::metadata(cache.lock_path()).unwrap().ino();
     cache.data = data();
     let _ = cache.save().unwrap();
-    let sb = sys::superblock(sys::statx(fs.root_fd()).unwrap().mnt_id).unwrap();
+    let sb = sys::mount_info(sys::statx(fs.root_fd()).unwrap().mnt_id)
+        .unwrap()
+        .superblock;
     let own: Vec<_> = cache.files().collect();
     assert_eq!(own.len(), 2);
     assert!(

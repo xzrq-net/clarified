@@ -110,7 +110,8 @@ pub(super) fn block_hashes(
     for span in layout.data_spans(end) {
         each(BlockHash::Zeroed((span.start - hashed_to) / block));
         let len = span.end - span.start;
-        let mut ranges = sys::get_csums_with_buffer(fd, span.start, len, buffer_len(&span, fs))?;
+        let mut ranges =
+            sys::get_csums_with_buffer(fd, fs, span.start, len, buffer_len(&span, fs))?;
         while let Some(range) = ranges.next()? {
             match range.kind {
                 Csums
@@ -175,8 +176,8 @@ const MAX_CSUMS_BUFFER: usize = 256 << 10;
 
 /// Whether the file is `NODATASUM`: GET_CSUMS reports any range of such a
 /// file as `NoDataSum`.
-pub(super) fn is_nodatasum(fd: BorrowedFd<'_>, block: u64) -> Result<bool, Problem> {
-    let mut ranges = sys::get_csums_with_buffer(fd, 0, block, 0)?;
+pub(super) fn is_nodatasum(fd: BorrowedFd<'_>, fs: &FsInfo) -> Result<bool, Problem> {
+    let mut ranges = sys::get_csums_with_buffer(fd, fs, 0, u64::from(fs.sectorsize), 0)?;
     let first = ranges.next()?.expect("a nonempty request yields a range");
     Ok(first.kind == CsumRangeKind::NoDataSum)
 }

@@ -386,15 +386,6 @@ pub const FILEID_BTRFS_WITHOUT_PARENT: i32 = 0x4d;
 pub const SYS_STATMOUNT: libc::c_long = 457;
 pub const STATMOUNT_SB_BASIC: u64 = 0x1;
 pub const STATMOUNT_MNT_BASIC: u64 = 0x2;
-pub const STATMOUNT_MNT_POINT: u64 = 0x10;
-/// `__NR_listmount` (syscall_64.tbl:458; the same on every architecture
-/// but alpha).
-pub const SYS_LISTMOUNT: libc::c_long = 458;
-/// listmount's "list from the caller's root" parent id
-/// (include/uapi/linux/mount.h:237).
-pub const LSMT_ROOT: u64 = u64::MAX;
-/// `mount_attr` flag: a read-only mount (include/uapi/linux/mount.h:118).
-pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
 /// `open_tree(2)` flag (include/uapi/linux/mount.h:64): a detached copy of

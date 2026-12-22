@@ -31,6 +31,7 @@ pub struct Checker {
     pending_bytes: u64,
     retirement_unknown: bool,
     groups_failed: u64,
+    groups_skipped: u64,
     groups_stopped: u64,
 }
 
@@ -378,6 +379,7 @@ impl Checker {
                 }
                 match operation.outcome() {
                     GroupOutcome::Ok => {}
+                    GroupOutcome::Skipped => add(&mut self.groups_skipped, 1)?,
                     GroupOutcome::Stopped => add(&mut self.groups_stopped, 1)?,
                     GroupOutcome::Failed => add(&mut self.groups_failed, 1)?,
                 }
@@ -396,8 +398,9 @@ impl Checker {
                 let totals = &finish.totals;
                 require(
                     totals.groups_failed == self.groups_failed
+                        && totals.groups_skipped == self.groups_skipped
                         && totals.groups_stopped == self.groups_stopped,
-                    "failed or stopped group total disagrees with operations",
+                    "failed, skipped or stopped group total disagrees with operations",
                 )?;
                 require(
                     totals.groups_stopped == 0 || finish.completion != Completion::Completed,

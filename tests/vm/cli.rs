@@ -141,20 +141,29 @@ impl Stream {
         assert_eq!(u64_of(&totals["deduped_bytes"]), field("deduped_bytes"));
         assert_eq!(u64_of(&totals["unknown_bytes"]), field("unknown_bytes"));
         // A group with a non-ok action failed, unless every such action is
-        // one the run's stop left unfinished: then it was stopped.
-        let (mut failed, mut stopped) = (0, 0);
+        // one the run's stop left unfinished (then it was stopped), or the
+        // group was left alone because something changed after the scan.
+        let (mut failed, mut skipped, mut stopped) = (0, 0, 0);
         for op in stream.operations() {
             let not_ok: Vec<&Value> = (op["actions"].as_array().unwrap().iter())
                 .filter(|a| a["outcome"] != "ok")
                 .collect();
             let by_stop = |a: &&Value| a["reason"] == "interrupted" || a["reason"] == "run_stopped";
+            let overtaken = |a: &&Value| {
+                let failures = ["census_unknown", "group_stopped", "file_size_limit"];
+                a["outcome"] == "skipped"
+                    && a["errno"].is_null()
+                    && !failures.contains(&a["reason"].as_str().unwrap())
+            };
             match not_ok.is_empty() {
                 true => {}
                 false if not_ok.iter().all(by_stop) => stopped += 1,
+                false if not_ok.iter().all(overtaken) => skipped += 1,
                 false => failed += 1,
             }
         }
         assert_eq!(u64_of(&totals["groups_failed"]), failed);
+        assert_eq!(u64_of(&totals["groups_skipped"]), skipped);
         assert_eq!(u64_of(&totals["groups_stopped"]), stopped);
         let predicted = sum(stream
             .candidates()
@@ -1444,13 +1453,11 @@ fn every_subvolume_entered_is_reported() {
     assert_eq!(ids, [5, 256]);
 }
 
-/// A file written when the scan surveys it and again when the scan looks
-/// at it at its end is being written: left out as `busy`, and since
-/// rerunning wouldn't help, coverage is `limited` (exit 0). Written only
-/// once, it settled: `changed`, coverage `incomplete` (exit 3), since a
-/// rerun would include it. The test hook does the writing, at those stages.
+/// A file that changes while the scan looks at it is in use: it is left out and
+/// counted, the rest goes on, and nothing about the run is incomplete. The test
+/// hook does the writing.
 #[test]
-fn a_file_being_written_is_busy_not_incomplete() {
+fn a_file_in_use_is_left_out() {
     let fs = Btrfs::new();
     let data = random_bytes(119, 64 * BLOCK_USIZE);
     fs.write("a", &data);
@@ -1460,38 +1467,22 @@ fn a_file_being_written_is_busy_not_incomplete() {
     fs.write("twin", &random_bytes(121, 8 * BLOCK_USIZE));
     fs.sync();
     let live = fs.path("live.log");
-    let run = |once: bool| {
-        let mut command = command(&[OsStr::new("--json"), fs.root().as_os_str()]);
-        command.env("CLARIFIED_TEST_WRITE_DURING_SCAN", &live);
-        if once {
-            command.env("CLARIFIED_TEST_WRITE_ONCE", "1");
-        }
-        output(command)
-    };
-    let out = run(false);
+    let mut command = command(&[
+        OsStr::new("--json"),
+        OsStr::new("-v"),
+        fs.root().as_os_str(),
+    ]);
+    command.env("CLARIFIED_TEST_WRITE_DURING_SCAN", &live);
+    let out = output(command);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
     assert_eq!(
         stream.finished()["coverage"],
-        serde_json::json!({"status": "limited", "reasons": ["busy"]})
+        serde_json::json!({"status": "complete"})
     );
-    assert!(stream.reasons().contains(&("busy".into(), bytes_of(&live))));
+    let left_out = ("changed".into(), bytes_of(&live));
+    assert!(stream.reasons().contains(&left_out));
     assert_eq!(stream.candidates().len(), 1, "a and b still planned");
-
-    // Sizes equal again (the writes grew it), so it is surveyed again.
-    fs.write("live.log", &random_bytes(122, 8 * BLOCK_USIZE));
-    let out = run(true);
-    assert_eq!(out.code(), 3, "{}", out.stderr);
-    let stream = Stream::parse(&out);
-    assert_eq!(
-        stream.finished()["coverage"],
-        serde_json::json!({"status": "incomplete", "reasons": ["changed"]})
-    );
-    assert!(
-        stream
-            .reasons()
-            .contains(&("changed".into(), bytes_of(&live)))
-    );
 }
 
 /// A damaged block costs only what it is part of, and the rest is deduped.
