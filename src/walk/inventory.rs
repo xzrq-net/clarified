@@ -86,6 +86,9 @@ pub struct Subvolume {
     /// Whether it is read-only (`None`: `GET_SUBVOL_INFO` failed, and the walk
     /// treated it as read-only).
     pub readonly: Option<bool>,
+    /// It was entered through a read-only mount
+    /// ([`super::Reason::ReadonlyMount`]).
+    pub readonly_mount: bool,
     /// Where it was entered is at or under the root of a read-only mount
     /// elsewhere ([`super::Reason::ReadonlyMountElsewhere`]).
     pub readonly_mount_elsewhere: bool,

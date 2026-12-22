@@ -696,6 +696,7 @@ impl Walk {
             id: subvol,
             path: self.path.clone(),
             readonly,
+            readonly_mount: self.inventory.scope().roots()[self.root].readonly_mount(),
             readonly_mount_elsewhere: readonly_elsewhere,
         });
         // Fail closed: unknown counts as read-only.

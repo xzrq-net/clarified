@@ -352,7 +352,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let mut observer = ScanObserver {
         stream: &mut stream,
         policy,
-        readonly_scope,
         root,
         verbose: args.verbose,
         routine: report::Routine::default(),
@@ -490,8 +489,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
 struct ScanObserver<'a> {
     stream: &'a mut Stream,
     policy: walk::Policy,
-    /// The scope's own mount is read-only: every subvolume is source only.
-    readonly_scope: bool,
     root: bool,
     /// Routine skips are reported per file (as they happen), else counted.
     verbose: bool,
@@ -530,11 +527,7 @@ impl ScanObserver<'_> {
 
 impl scan::Observer for ScanObserver<'_> {
     fn subvolume(&mut self, subvolume: &walk::Subvolume) {
-        let event = Event::Subvolume(report::subvolume(
-            subvolume,
-            self.policy,
-            self.readonly_scope,
-        ));
+        let event = Event::Subvolume(report::subvolume(subvolume, self.policy));
         self.emit(event);
     }
 

@@ -584,17 +584,15 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
     }
 }
 
-/// A subvolume as the walk entered it. Read-only mounts are per PATH, not
-/// per subvolume, so they are notices in `run_started` instead.
-/// `readonly_scope`: the scope's own mount is read-only, which no flag
-/// waives (the kernel refuses with `EROFS`).
-pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy, readonly_scope: bool) -> Subvolume {
+/// A subvolume as the walk entered it. If that was through a read-only
+/// mount, no flag waives it (the kernel refuses with `EROFS`).
+pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
     let subvolume = match s.readonly {
         Some(false) => None,
         Some(true) => Some(ReasonCode::ReadonlySubvolume),
         None => Some(ReasonCode::Error),
     };
-    let elsewhere = (s.readonly_mount_elsewhere && !readonly_scope)
+    let elsewhere = (s.readonly_mount_elsewhere && !s.readonly_mount)
         .then_some(ReasonCode::ReadonlyMountElsewhere);
     // Both are waived by --modify-readonly.
     let waivable = subvolume.into_iter().chain(elsewhere);
@@ -603,7 +601,7 @@ pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy, readonly_scope: bool
     } else {
         waivable.collect()
     };
-    if readonly_scope {
+    if s.readonly_mount {
         reasons.insert(0, ReasonCode::ReadonlyMount);
     }
     let access = if reasons.is_empty() {

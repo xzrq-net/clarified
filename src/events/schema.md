@@ -172,7 +172,8 @@ cached hints used instead of reading data.
 
 One per subvolume the walk entered, as it is entered (ids are unique within
 a run): `id`, `location` (a path object: where the walk entered it),
-`access`. Access has `role: source_and_destination`, or `role: source_only`
+`access`, as of there (another PATH on another mount can reach the same
+subvolume later). Access has `role: source_and_destination`, or `role: source_only`
 plus a nonempty `reasons` list.
 
 ### `diagnostic`
@@ -485,9 +486,9 @@ its file.
 
 | code | meaning |
 |---|---|
-| `readonly_mount` | The scope's own mount is read-only, so the kernel would refuse with EROFS. Always listed first. `--modify-readonly` does not waive it. |
+| `readonly_mount` | The walk entered the subvolume through a read-only mount (its PATH's), so the kernel would refuse with EROFS. Always listed first. `--modify-readonly` does not waive it. |
 | `readonly_subvolume` | The subvolume is read-only (a `-r` snapshot, say). `--modify-readonly` waives it. |
-| `readonly_mount_elsewhere` | The subvolume is also mounted read-only elsewhere in this mount namespace, and clarified respects that. `--modify-readonly` waives it. Not listed when the scope's own mount is read-only. |
+| `readonly_mount_elsewhere` | The place where the walk entered the subvolume is also visible through a read-only mount elsewhere in this mount namespace (or may be, if such a mount's root couldn't be identified), and clarified respects that. `--modify-readonly` waives it. Not listed with `readonly_mount`. |
 | `error` | The subvolume's read-only flag couldn't be read, so it is treated as source-only. `--modify-readonly` waives it, like `readonly_subvolume`. |
 
 ### `unretired.reason`

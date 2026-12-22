@@ -938,3 +938,28 @@ fn refuse_syscall(nr: u32) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// PATHs on a writable and a read-only mount: each subvolume's access is
+/// that of the mount it was entered through.
+#[test]
+fn subvolumes_report_the_mount_they_were_entered_through() {
+    let fs = Btrfs::new();
+    fs.subvolume("rw");
+    fs.subvolume("ro");
+    fs.write("rw/f", b"f");
+    fs.write("ro/f", b"f");
+    fs.sync();
+    let ro = Mount::subvol_with(&fs, "ro", ",ro");
+    let rw = fs.path("rw");
+    let out = clarified(&[OsStr::new("--json"), rw.as_os_str(), ro.0.as_os_str()]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let found = subvolumes(&Stream::parse(&out));
+    assert_eq!(
+        found[&subvol_id(&rw)].1,
+        serde_json::json!({"role": "source_and_destination"})
+    );
+    assert_eq!(
+        found[&subvol_id(&ro.0)].1,
+        serde_json::json!({"role": "source_only", "reasons": ["readonly_mount"]})
+    );
+}
