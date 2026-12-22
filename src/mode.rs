@@ -32,15 +32,6 @@ impl Mode {
         c.tree_search && c.logical_ino && c.open_by_handle
     }
 
-    /// `"root"` or `"unprivileged"`, for display.
-    pub fn name(self) -> &'static str {
-        if self.is_root() {
-            "root"
-        } else {
-            "unprivileged"
-        }
-    }
-
     pub fn capabilities(self) -> Capabilities {
         self.capabilities
     }

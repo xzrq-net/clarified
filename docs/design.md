@@ -169,10 +169,11 @@ In priority order. Each is a promise the tests check.
 
   Estimates are labelled as such, and anything unknown is reported as unknown.
 - **P5 Convergence.** After an apply that completed every group, a run with the
-  same options and sampling policy (reported in `run_finished`) over the otherwise unchanged tree plans nothing. Planning
-  iterates to a fixed point within a run (Plan, rule 7), and range pairings the
-  kernel rejected are remembered (see Cache). A failed or skipped group can
-  be planned again. Exceptions, each reported but the last two:
+  same options and sampling policy (reported in `run_finished`) over the
+  otherwise unchanged tree plans nothing. Planning iterates to a fixed point
+  within a run (Plan, rule 7), and range pairings the kernel rejected are
+  remembered (see Cache). A failed or skipped group can be planned again.
+  Exceptions, each reported but the last two:
   - partial matching's losses: `memory_limit` (including partial matching
     not running at all) and `work_limit`;
   - sets of copies stored in too many different ways (`class_size_limit`);
@@ -192,10 +193,11 @@ In priority order. Each is a promise the tests check.
   is observable to each owner (FIEMAP `SHARED`, physical address changes), which
   would confirm that someone else holds identical content. `--cross-owner` opts
   in.
-  - A file whose owner reads as the overflow uid (an idmapped mount or user
-    namespace with no mapping for its owner) takes no part in dedupe, even
-    with `--cross-owner` (`unknown_owner`). If the overflow uid can't be read, a
-    warning says so and 65534 is assumed.
+  - On an ID-mapped mount, or in a user namespace that doesn't map every uid,
+    all owners without a mapping read as the overflow uid. A file that reads so
+    takes no part in dedupe, even with `--cross-owner` (`unknown_owner`). If the
+    overflow uid can't be read, a warning says so and 65534 is assumed.
+    Elsewhere that uid, `nobody`, is an owner like any other.
   - statx reports owners as the mount maps them, so two owners can read as
     the same uid through differently ID-mapped mounts. PATHs on more than one
     mount are a usage error if any of those mounts is ID-mapped.
@@ -805,9 +807,9 @@ coverage, some or all of it.
 
 Files in use don't affect it. Policing other programs is out of scope: a file
 that changes or vanishes during the scan is left out and counted (`changed`,
-`vanished`), an allocation that does is not retired (`allocation_changed`), and a group whose files or extents changed after the scan is
-skipped (`totals.groups_skipped`). None is a failure, and the next run looks
-again.
+`vanished`), an allocation that does is not retired (`allocation_changed`), and
+a group whose files or extents changed after the scan is skipped
+(`totals.groups_skipped`). None is a failure, and the next run looks again.
 
 ## Cache
 

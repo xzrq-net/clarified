@@ -50,19 +50,4 @@ impl SamplingPolicy {
         let value = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());
         value & (self.modulus - 1) == 0
     }
-
-    /// Ideal chance of a sampled hash: 1 - (1 - 1/M)^d, where d is the
-    /// number of DISTINCT nonzero native checksums in a run, not its number
-    /// of blocks. Assumes independent uniform sample-hash decisions; what
-    /// else can be missed is in the [module docs](super).
-    pub fn ideal_hit_probability(self, distinct_hashes: u64) -> f64 {
-        if distinct_hashes == 0 {
-            return 0.0;
-        }
-        if self.modulus == 1 {
-            return 1.0;
-        }
-        let log_miss = (-1.0 / self.modulus as f64).ln_1p();
-        (-(log_miss * distinct_hashes as f64).exp_m1()).clamp(0.0, 1.0)
-    }
 }

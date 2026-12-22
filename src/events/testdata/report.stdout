@@ -10,5 +10,5 @@ subvolume   257    /data/.snapshots/base  read-only: source only
 
 scanned 2 files, 256 KiB (256 KiB read)
 plan: 1 group would retire an estimated 64 KiB (128 KiB of file data)
-  $'/data/vm/disk-\xff.img' ← /data/.snapshots/base/disk.img   128 KiB, estimated retirement 64 KiB
+  $'/data/vm/disk-\xff.img' ← /data/.snapshots/base/disk.img   128 KiB, estimated retirement 64 KiB (whole file)
 skipped: 1 symlink (-v for details)

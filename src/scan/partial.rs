@@ -1082,7 +1082,7 @@ mod tests {
         assert!(rate < 0.05, "{rate} fills per lookup");
     }
 
-    /// The reviewer's setup: 2048 and 4096 pairs sharing 2 MiB.
+    /// 2048 and 4096 pairs sharing 2 MiB.
     #[test]
     #[ignore = "measurement; run with --ignored --nocapture"]
     fn window_fills_measurement() {

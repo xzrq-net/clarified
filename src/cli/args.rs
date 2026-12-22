@@ -19,14 +19,14 @@ Exit status:
   0  success, including nothing to do
   1  fatal error, or interrupted (SIGINT/SIGTERM; a second signal kills at once)
   2  usage error
-  3  completed, but some groups failed or coverage was incomplete
-     (limits of partial matching on very common content, work and class
-     size are reported as `coverage limited` and exit 0)"
+  3  done, but some groups failed, or something in scope couldn't be examined
+     (gaps that a rerun won't change are `coverage limited`, and exit 0)"
 )]
 pub struct Args {
     /// Files and directory trees to deduplicate, all on one btrfs filesystem.
-    /// Subvolumes are crossed; mounts and symlinks are not: give what is
-    /// mounted below a PATH as a PATH of its own.
+    ///
+    /// Subvolumes below a PATH are crossed. Mounts and symlinks below it are
+    /// not: give what is mounted there as a PATH of its own.
     #[arg(required = true, value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
@@ -38,50 +38,59 @@ pub struct Args {
     #[arg(long)]
     pub json: bool,
 
-    /// List every group and every skipped file with its reason; in JSONL,
-    /// routine skips (symlinks, inline files, …) per file instead of one
-    /// count per reason.
+    /// List everything, not just the largest items.
+    ///
+    /// That is every pair of files or group, and every skipped file with its
+    /// reason. In JSONL, routine skips (symlinks, inline files, …) come per
+    /// file instead of as one count per reason.
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// Leave a file or subtree out entirely: neither read nor modified
-    /// (repeatable).
+    /// Leave a file or subtree out: neither read nor modified (repeatable).
     #[arg(long, value_name = "PATH")]
     pub exclude: Vec<PathBuf>,
 
-    /// Allow files in read-only subvolumes (snapshots) as destinations: their
-    /// contents stay, but their extents and inode items change.
+    /// Also modify files in read-only subvolumes (snapshots).
+    ///
+    /// Their contents stay, but their extents and inode items change.
     #[arg(long)]
     pub modify_readonly: bool,
 
-    /// Allow sharing data between files of different owners, which lets each
-    /// owner observe that someone else holds identical content.
+    /// Also share data between files of different owners.
+    ///
+    /// Each owner can then observe that someone else has identical content.
     #[arg(long)]
     pub cross_owner: bool,
 
-    /// Include NOCOW files; shared data makes their later in-place writes
-    /// copy-on-write (fragmenting them), defeating NOCOW.
+    /// Also dedupe NOCOW files.
+    ///
+    /// Shared data makes later in-place writes copy-on-write, which fragments
+    /// the files and defeats NOCOW.
     #[arg(long)]
     pub include_nocow: bool,
 
-    /// Neither read nor write the cache of fingerprints and kernel verdicts
-    /// from earlier runs (its path is shown at the start; to start it over,
-    /// delete that file).
+    /// Neither read nor write the cache.
+    ///
+    /// It holds what earlier runs learned, so that unchanged files needn't be
+    /// read again. Its path is shown at the start; to reset it, delete that
+    /// file.
     #[arg(long)]
     pub no_cache: bool,
 
-    /// Only deduplicate files that are identical as a whole. By default (as
-    /// root) clarified also finds equal ranges inside files of any size, at
+    /// Match only files that are identical as a whole.
+    ///
+    /// By default (as root) clarified also finds equal ranges inside files, at
     /// any block-aligned offset: VM images and containers that share most of
     /// their blocks, appended logs, data repeated within one file.
     #[arg(long)]
     pub whole_files: bool,
 
-    /// Partial matching ignores two files that share less than this at one
-    /// offset (default 128K; K, M and G mean KiB, MiB and GiB). What they
-    /// share need not be in one piece: rewritten blocks may lie between. Must
-    /// be a multiple of the filesystem's block size. Smaller finds more and
-    /// takes more time.
+    /// The least two files must share to match partially (default 128K).
+    ///
+    /// K, M and G mean KiB, MiB and GiB; it must be a multiple of the
+    /// filesystem's block size. What two files share is counted at one offset
+    /// between them and need not be in one piece: rewritten blocks may lie
+    /// between. Smaller finds more and takes more time.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "whole_files")]
     pub min_size: Option<u64>,
 }

@@ -65,26 +65,6 @@ pub enum Code {
 }
 
 impl Code {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Code::Symlink => "symlink",
-            Code::Fifo => "fifo",
-            Code::CharDevice => "char_device",
-            Code::BlockDevice => "block_device",
-            Code::Socket => "socket",
-            Code::UnknownType => "unknown_type",
-            Code::MountPoint => "mount_point",
-            Code::Excluded => "excluded",
-            Code::NestedRoot => "nested_root",
-            Code::TooDeep => "too_deep",
-            Code::Revisited => "revisited",
-            Code::Vanished => "vanished",
-            Code::PermissionDenied => "permission_denied",
-            Code::ExcludeUnreached => "exclude_unreached",
-            Code::Error => "error",
-        }
-    }
-
     pub fn severity(self) -> Severity {
         match self {
             Code::Symlink

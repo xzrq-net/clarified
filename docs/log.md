@@ -206,3 +206,22 @@ a listing of the root tree. Whoever wants unmounted subvolumes mounts the top
 level. Mounts below a PATH are still skipped and counted. A hint naming those on the
 same filesystem was considered and dropped as excessive. `scope.kind`,
 `pending_deletion` and `unreached_subvolume` left schema 3 with it.
+
+## 2026-12-22 review before publishing
+
+Three independent reviews (GPT, agy, a fresh Claude) found nothing that threatens
+file contents. What changed:
+
+- `nobody` is an owner like any other, except on ID-mapped mounts and in user
+  namespaces that don't map every uid. Before, its files were always left out.
+- Kernels before 7.2 get one message that names the requirement. 6.8 said "not on
+  btrfs".
+- By default the output names the files that make a run exit 3. With
+  `--whole-files` it lists pairs of files, as it does otherwise.
+- Saving the cache no longer writes through a leftover temporary file, which
+  could have been a hard link to another file.
+- The samples in scripting.md had fallen behind the README's twice. Both now come
+  from the same run.
+
+Considered and not done: telling two mounts of one directory apart when both are
+given as PATHs, and a comparison of our own when the kernel says that data differs.

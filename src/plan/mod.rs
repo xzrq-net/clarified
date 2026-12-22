@@ -7,7 +7,7 @@
 //! # Rules, and where they are enforced
 //!
 //! 1. An allocation is planned only if its census accounts for exactly the
-//!    model's references to it (`build::census_matches`), every reference is
+//!    model's references to it (`build::census_shortfall`), every reference is
 //!    in a [`Role::Both`] file, is written data and lies within EOF
 //!    (`round::redirectable`), and every block of every reference gets a
 //!    source: equal content (per [`Model::equal`] minus [`Model::rejected`]),

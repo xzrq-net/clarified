@@ -92,7 +92,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         .map_err(|errno| Fatal::new(format!("probing BTRFS_IOC_GET_CSUMS: {}", strerror(errno))))?;
     if !supported {
         return Err(Fatal::new(
-            "this kernel lacks BTRFS_IOC_GET_CSUMS, which clarified requires",
+            "this kernel lacks BTRFS_IOC_GET_CSUMS: clarified needs Linux 7.2 or later",
         ));
     }
     let mode = scope.mode();
@@ -591,10 +591,13 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
         ScopeError::Probe(errno) => {
             Fatal::new(format!("probing privileges failed: {}", strerror(errno)))
         }
+        ScopeError::KernelTooOld => {
+            Fatal::new("this kernel is too old: clarified needs Linux 7.2 or later")
+        }
         ScopeError::Unsupported { syscall, errno } => Fatal::new(format!(
-            "{syscall}(2) is unavailable here ({}): clarified needs it \
-             (Linux 6.8 and later) to tell filesystems apart; a seccomp filter (as some \
-             container runtimes install) may be refusing it",
+            "{syscall}(2) is unavailable here ({}): clarified needs it to tell filesystems \
+             apart. Linux 7.2, which clarified requires, has it, but a seccomp filter (as \
+             some container runtimes install) may be refusing it",
             strerror(errno)
         )),
     }

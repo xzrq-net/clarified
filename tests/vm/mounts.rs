@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
-use crate::cli::{Stream, clarified, command, output, physical, u64_of};
+use crate::cli::{Output, Stream, clarified, command, output, physical, u64_of};
 use crate::fixture::{self, BLOCK_USIZE, Btrfs, random_bytes, run};
 
 /// A mount made by a test, unmounted (and its mount point removed) on drop.
@@ -238,6 +238,38 @@ fn idmapped_mounts_never_pair_different_owners() {
     assert_eq!(both.code(), 2, "{}", both.stderr);
     let refused = format!("{} is on an ID-mapped mount", to_str(&idmapped.0));
     assert!(both.stderr.contains(&refused), "{}", both.stderr);
+}
+
+/// `nobody` is an owner like any other where every uid is mapped. In a user
+/// namespace that maps only some, its uid stands for every other owner.
+#[test]
+fn nobody_is_an_owner_unless_it_stands_for_unmapped_ones() {
+    let fs = Btrfs::new();
+    let data = random_bytes(973, 16 * BLOCK_USIZE);
+    for (rel, uid) in [("a", 65534), ("b", 65534), ("c", 1000)] {
+        fs.write(rel, &data);
+        fs.chown(rel, uid, uid);
+    }
+    fs.sync();
+    let args = ["--json", "-v", "--no-cache", to_str(fs.root())];
+    let parsed = |out: Output| {
+        assert_eq!(out.code(), 0, "{}", out.stderr);
+        Stream::parse(&out)
+    };
+    let plain = parsed(clarified(&args));
+    assert_eq!(plain.candidates().len(), 1, "{:?}", plain.pairs());
+    assert!(!plain.reasons().iter().any(|(r, _)| r == "unknown_owner"));
+
+    let mut unshare = Command::new("unshare");
+    unshare.args(["--user", "--map-root-user"]);
+    unshare.arg(command(&args).get_program()).args(args);
+    let mapped = parsed(output(unshare));
+    assert!(mapped.candidates().is_empty(), "{:?}", mapped.pairs());
+    let unknown = mapped.reasons();
+    assert_eq!(
+        unknown.iter().filter(|(r, _)| r == "unknown_owner").count(),
+        3
+    );
 }
 
 /// Only a read-only mount that the files are reached through restricts them, as

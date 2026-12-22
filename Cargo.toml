@@ -2,6 +2,10 @@
 name = "clarified"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+description = "A btrfs deduper that acts only where it frees space"
+license = "Apache-2.0"
+repository = "https://github.com/xzrq-net/clarified"
 
 [dependencies]
 base64 = "0.23.1"
@@ -21,8 +25,10 @@ proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "thread", "process"] }
 
 [features]
-# Builds the `vm` integration tests, which need root and a btrfs-capable
-# kernel. Run them through scripts/check, which boots a VM for them.
+# Never enable this in a build for use: it adds hooks to the binary with which
+# the environment can make it write to files or shut a filesystem down. It also
+# builds the `vm` integration tests, which need root and a btrfs-capable kernel.
+# Run them through scripts/check, which boots a VM for them.
 vm-tests = []
 
 [[test]]

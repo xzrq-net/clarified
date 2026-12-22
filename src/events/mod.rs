@@ -12,7 +12,7 @@ mod path;
 
 pub use check::Checker;
 pub use human::{Human, HumanOptions};
-pub use human_format::bytes as iec_bytes;
+pub use human_format::{bytes as iec_bytes, skipped};
 pub use jsonl::Jsonl;
 pub use path::{EventPath, escape};
 

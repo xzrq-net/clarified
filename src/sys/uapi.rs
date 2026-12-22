@@ -339,23 +339,6 @@ pub const BTRFS_IOC_GET_SUBVOL_INFO: Opcode =
     opcode::read::<BtrfsIoctlGetSubvolInfoArgs>(BTRFS_IOCTL_MAGIC, 60);
 
 // ---------------------------------------------------------------------------
-// BTRFS_IOC_INO_LOOKUP (include/uapi/linux/btrfs.h:492-497, :1180)
-
-pub const BTRFS_INO_LOOKUP_PATH_MAX: usize = 4080;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct BtrfsIoctlInoLookupArgs {
-    pub treeid: u64,
-    pub objectid: u64,
-    pub name: [u8; BTRFS_INO_LOOKUP_PATH_MAX],
-}
-layout!(BtrfsIoctlInoLookupArgs, size 4096, treeid @ 0, objectid @ 8, name @ 16);
-
-pub const BTRFS_IOC_INO_LOOKUP: Opcode =
-    opcode::read_write::<BtrfsIoctlInoLookupArgs>(BTRFS_IOCTL_MAGIC, 18);
-
-// ---------------------------------------------------------------------------
 // name_to_handle_at / open_by_handle_at (include/linux/fs.h:1298,
 // include/linux/exportfs.h:15, include/uapi/linux/fcntl.h:186)
 
@@ -489,6 +472,5 @@ mod tests {
         assert_eq!(BTRFS_IOC_TREE_SEARCH_V2, 0xC070_9411);
         assert_eq!(BTRFS_IOC_LOGICAL_INO_V2, 0xC038_943B);
         assert_eq!(BTRFS_IOC_GET_SUBVOL_INFO, 0x81F8_943C);
-        assert_eq!(BTRFS_IOC_INO_LOOKUP, 0xD000_9412);
     }
 }

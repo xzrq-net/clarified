@@ -76,7 +76,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         SourceOnly => "also referenced by source-only files",
         Preallocated => "also referenced as preallocated space",
         ReferencedElsewhere => "also referenced outside the candidates",
-        NoSource => "no usable copy to share from",
+        NoSource => "part of each has no usable copy elsewhere",
         Fragmentation => "sharing would fragment a file too much",
         AlreadyShared => "already shared",
         Shared => {
@@ -98,7 +98,8 @@ pub(super) fn reasons<'a>(codes: impl IntoIterator<Item = &'a ReasonCode>) -> St
         .join("; ")
 }
 
-pub(super) fn skipped(code: ReasonCode, n: u64) -> String {
+/// `n` skips for one reason, in words: "2 symlinks".
+pub fn skipped(code: ReasonCode, n: u64) -> String {
     use ReasonCode::*;
     match code {
         Symlink => count(n, "symlink", "symlinks"),

@@ -44,9 +44,8 @@ pub(super) struct Scanned {
     pub layout: Layout,
 }
 
-/// Digests by layout ([`Layout::reuse_key`]), for files laid out the same
-/// way, and whether each came from a cached hint.
-type ByLayout = HashMap<Vec<layout::Extent>, (Digest, bool)>;
+/// Digests by layout ([`Layout::reuse_key`]), for files laid out the same way.
+type ByLayout = HashMap<Vec<layout::Extent>, Digest>;
 
 /// Where a file's fingerprint came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,12 +387,12 @@ impl SetScan<'_> {
         let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
         let hit = (self.files.cached(s.id).map(|c| c.fingerprint))
             .filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum));
-        let (digest, hinted, from) = if let Some(hit) = hit {
+        let (digest, from) = if let Some(hit) = hit {
             self.count(|stats| stats.fingerprint_cache_hits += 1);
-            (hit.digest, true, Source::Cache)
-        } else if let Some(&(digest, hinted)) = reuse_key.and_then(|key| by_layout.get(key)) {
+            (hit.digest, Source::Cache)
+        } else if let Some(&digest) = reuse_key.and_then(|key| by_layout.get(key)) {
             self.count(|stats| stats.layout_shortcuts += 1);
-            (digest, hinted, Source::Layout)
+            (digest, Source::Layout)
         } else {
             let files = self.files;
             let fd = files.reopen_unchanged(s.id, s.marker)?;
@@ -422,10 +421,10 @@ impl SetScan<'_> {
             if let Some(read) = blocks.learned().and_then(|h| files.hash_room.keep(h)) {
                 self.found.read_hashes.push((s.id, read));
             }
-            (sequence.finish(), false, Source::Read)
+            (sequence.finish(), Source::Read)
         };
         if let Some(key) = reuse_key {
-            by_layout.entry(key.to_vec()).or_insert((digest, hinted));
+            by_layout.entry(key.to_vec()).or_insert(digest);
         }
         let fingerprint = Fingerprint {
             marker: s.marker,

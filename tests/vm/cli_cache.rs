@@ -368,14 +368,21 @@ fn an_unusable_cache_is_started_over() {
         (&older, "cache_version"),
     ] {
         fs::write(&path, bytes).unwrap();
-        fs::write(path.with_extension("cache.tmp"), &good[..100]).unwrap();
+        // Left by a run that was killed, and since linked elsewhere.
+        let (temp, link) = (
+            path.with_extension("cache.tmp"),
+            path.with_extension("link"),
+        );
+        fs::write(&link, &good[..100]).unwrap();
+        fs::hard_link(&link, &temp).unwrap();
         let stream = json(&fs, &[], 0);
         let started = stream.started();
         assert_eq!(started["cache"]["status"], "ready", "{started}");
         assert_eq!(started["cache"]["entries"], 0);
         assert_eq!(started["warnings"][0]["reason"], reason, "{started}");
         assert_eq!(json(&fs, &[], 0).started()["cache"]["entries"], 2);
-        assert!(!path.with_extension("cache.tmp").exists());
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&link).unwrap(), &good[..100]);
     }
 }
 

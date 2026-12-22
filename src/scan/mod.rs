@@ -448,17 +448,6 @@ pub enum Code {
 }
 
 impl Code {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Code::Vanished => "vanished",
-            Code::Changed => "changed",
-            Code::Inline => "inline",
-            Code::Unsupported => "unsupported",
-            Code::Amplified => "amplified",
-            Code::Error => "error",
-        }
-    }
-
     pub fn severity(self) -> walk::Severity {
         match self {
             Code::Vanished | Code::Changed | Code::Inline => walk::Severity::Info,

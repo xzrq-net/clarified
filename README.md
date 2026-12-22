@@ -18,7 +18,8 @@ it only matches whole files and can't tell how much space is freed
 ([details](docs/manual.md#root-and-unprivileged-modes)).
 
 ```
-cargo build --release     # target/release/clarified; or nix build: result/bin/clarified
+cargo build --release     # Rust 1.95 or later; makes target/release/clarified
+nix build                 # or this; makes result/bin/clarified
 clarified /data           # report
 clarified --apply /data   # scan again, and dedupe
 ```
@@ -48,16 +49,17 @@ plan: 2 file pairs in 3 groups would retire an estimated 168 MiB (168 MiB of fil
   /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
 not retired, though equal data exists:
   192 MiB in 6 allocations: also referenced by source-only files (read-only subvolume)
-  184 MiB duplicated, in 2 allocations (256 MiB on disk): no usable copy to share from
+  184 MiB duplicated, in 2 allocations (256 MiB on disk): part of each has no usable copy elsewhere
 ```
 
 `A ← B` means that A will use B's copy of the data, and to *retire* is to free
-an extent on disk. An extent is freed whole, with any part of it that files no
-longer use, so more can be freed than is remapped. The 192 MiB are duplicates
+an extent on disk. A *group* is the work that retires one extent. An extent is
+freed whole, with any part of it that files no longer use, so more can be freed
+than is remapped. The 192 MiB are duplicates
 that the snapshot holds on to: redirecting the other references would free
 nothing. So with rotating snapshots, dedupe new data before the next snapshot
-captures it. The 184 MiB are parts of two extents of the images that also hold
-data found nowhere else, so they can't be freed.
+captures it. The 184 MiB are in two extents of the images that also hold data
+found nowhere else, so they can't be freed.
 
 After `--apply`, clarified checks what was really freed:
 
@@ -82,8 +84,8 @@ effects.
 |---|---|
 | `--apply` | perform the dedupe (default: report only) |
 | `--exclude PATH` | leave a file or subtree out; repeatable; must exist |
-| `--whole-files` | identical files only, no ranges: for files where fragmentation matters |
-| `--min-size SIZE` | the least two files must share to match partially (default `128K`) |
+| `--whole-files` | identical files only, no ranges |
+| `--min-size SIZE` | the least two files must share to match partially (default `128K`; `K`, `M` and `G` are binary) |
 | `--modify-readonly`, `--cross-owner`, `--include-nocow` | lift [a default restriction](docs/manual.md#options-that-lift-a-restriction) |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |

@@ -15,9 +15,10 @@ Producers and validation
 * Producers buffer ioctl outcomes until verification can populate the
   independent retirement observation, so each `operation` arrives complete.
 * `Checker` checks a stream against the contract: lifecycle, IDs, range
-  arithmetic, aggregate byte totals and estimate units. Tests and debug builds of the binary run every event through it;
-  release builds don't, as it keeps every group. It cannot check that a
-  producer actually observed the filesystem facts it asserts.
+  arithmetic, aggregate byte totals and estimate units. Tests and debug builds
+  of the binary run every event through it; release builds don't, as it keeps
+  every group. It cannot check that a producer actually observed the filesystem
+  facts it asserts.
 * A renderer error (failed output) is fatal: do not retry the event or emit a
   finish through that renderer. Renderers flush every event and never
   synthesize a successful finish on drop.
@@ -42,24 +43,26 @@ Human output
   (`the_default_output_does_not_grow_with_the_filesystem`).
 * Status first, then, once the scan is done, the subvolumes (one line each if
   verbose or if at most five have the same access, else one summary line for
-  them), then a scan summary and plan
-  before the first apply-phase progress, operation or finish, then results.
+  them), then a scan summary and plan before the first apply-phase progress, operation or finish, then results.
   Report-only has no apply results. Complete/zero/default status lines are
   omitted.
 * The plan line counts file pairs as well as groups where the two differ
   ("21 file pairs in 173 groups"). The default plan lists the ten groups with
   the largest prediction, descending, with group ID breaking ties; verbose
   lists all groups, and every skip.
-* With partial matching, groups whose actions all redirect one destination
-  file to one source file are listed by that pair instead: its data and
+* Groups whose actions all redirect one destination file to one source file
+  are listed by that pair instead: its data and
   predicted retirement, then its destination ranges and their sources, merged
   where contiguous (four unless verbose; none when the pair is a whole file).
   Each range is shown in one IEC unit, the largest that still tells its ends
   apart; exact bytes if verbose. The ten pairs with the largest prediction
   come first; groups spanning several pairs follow as groups, one line each
   unless verbose.
-* Notices that name a file: ten per reason, then a count of the rest. Skips are
-  only counted, by reason.
+* Diagnostics that name a file: ten per reason, then a count of the rest. Skips
+  at info level are only counted, by reason; others are what the run exits 3
+  for, so they are named too.
+* A message that stands for several things says how many itself: the renderer
+  doesn't add `count`.
 * Predictions use allocation bytes in root mode and logical bytes in
   unprivileged mode; unprivileged physical savings are shown as unknown.
 * Unretired data is summarized by reason, largest first, leading with the
@@ -68,8 +71,9 @@ Human output
   blocker follows on one line, however many allocations it holds, naming the
   first four files of the set.
 * Results keep failed groups ("failed: N groups (reasons)") apart from those
-  the run stopped ("unfinished: N groups, the run stopped first"), and name the first ten of them by the first range
-  that failed, with the number of others that failed for the same reason. A
+  the run stopped ("unfinished: N groups, the run stopped first"), and name the
+  first ten of them by the first range that failed, with the number of others
+  that failed for the same reason. A
   retirement shortfall after successful requests is reported separately
   from action failures and does not cause exit 3. With no cause available,
   it says the allocations remain present and the cause is unknown; it does

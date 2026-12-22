@@ -302,7 +302,7 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
             || target == Path::new("/etc/ld.so.cache")
             || target == Path::new("/proc/self/maps")
             || target == Path::new("/proc/swaps")
-            || target == Path::new("/proc/sys/kernel/overflowuid")
+            || target == Path::new("/proc/self/uid_map")
             || target == Path::new("/proc/self/mountinfo")
             || target == Path::new("/proc/filesystems")
             // The partial-matching memory budget: this process's cgroup

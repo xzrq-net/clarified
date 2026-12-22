@@ -9,7 +9,7 @@ use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
 use super::{InodeKey, PIN, STRICT, open_dir, open_file};
 use crate::mode::Mode;
-use crate::sys::uapi::BTRFS_SUPER_MAGIC;
+use crate::sys::uapi::{BTRFS_EMPTY_SUBVOL_DIR_OBJECTID, BTRFS_SUPER_MAGIC};
 use crate::sys::{self, Errno, FsInfo, Stat, Superblock};
 
 /// Where the walk starts: a PATH argument.
@@ -23,6 +23,8 @@ pub struct Root {
     /// For display: the resolved PATH.
     path: Vec<u8>,
     readonly_mount: bool,
+    /// Its mount is ID-mapped: owners are not the filesystem's own.
+    pub(super) idmapped: bool,
 }
 
 impl Root {
@@ -95,6 +97,8 @@ pub enum ScopeError {
     },
     /// Probing the mode failed (not with `EPERM`, which means unprivileged).
     Probe(Errno),
+    /// The kernel's statx lacks fields the tool requires.
+    KernelTooOld,
     /// A syscall the tool requires failed in a way that means it is
     /// unavailable here (missing, or refused by a seccomp filter).
     Unsupported {
@@ -231,18 +235,27 @@ fn path_error(path: &[u8]) -> impl Fn(Errno) -> ScopeError + '_ {
 fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), ScopeError> {
     let err = path_error(path);
     let pin = sys::openat2(CWD, path, OFlags::PATH, ResolveFlags::empty()).map_err(&err)?;
-    let stat = sys::statx(pin.as_fd()).map_err(&err)?;
     // Checked on the pin, before any open or ioctl; first with fstatfs,
-    // which every kernel has, so that a missing statmount isn't reported
+    // which every kernel has, so that what an old kernel lacks isn't reported
     // for a path that isn't on btrfs anyway.
     let magic = rustix::fs::fstatfs(&pin).map_err(&err)?.f_type;
-    if magic as u64 != BTRFS_SUPER_MAGIC || stat.subvol.is_none() {
+    if magic as u64 != BTRFS_SUPER_MAGIC {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
-    let superblock = sys::mount_info(stat.mnt_id)
-        .map_err(statmount_error(path))?
-        .superblock;
-    if superblock.magic != BTRFS_SUPER_MAGIC {
+    let stat = sys::statx(pin.as_fd()).map_err(|errno| match errno {
+        Errno::OPNOTSUPP => ScopeError::KernelTooOld,
+        errno => err(errno),
+    })?;
+    if stat.subvol.is_none() {
+        // The stand-in for a subvolume that a snapshot left out has none.
+        return Err(if stat.ino == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID {
+            ScopeError::NotBtrfs { path: path.into() }
+        } else {
+            ScopeError::KernelTooOld
+        });
+    }
+    let mount = sys::mount_info(stat.mnt_id).map_err(statmount_error(path))?;
+    if mount.superblock.magic != BTRFS_SUPER_MAGIC {
         return Err(ScopeError::NotBtrfs { path: path.into() });
     }
     let (fd, parent) = match stat.file_type {
@@ -257,10 +270,11 @@ fn resolve_root(path: &[u8]) -> Result<(Root, Option<OwnedFd>, Superblock), Scop
     let root = Root {
         path: sys::fd_path(fd.as_fd()).map_err(&err)?,
         readonly_mount: mount_readonly(fd.as_fd()).map_err(&err)?,
+        idmapped: mount.idmapped,
         fd,
         stat,
     };
-    Ok((root, parent, superblock))
+    Ok((root, parent, mount.superblock))
 }
 
 fn mount_readonly(fd: BorrowedFd<'_>) -> sys::Result<bool> {
@@ -339,18 +353,12 @@ fn resolve_exclude(path: &[u8], superblock: Superblock) -> Result<Exclude, Scope
 /// compared, so any on one of several mounts is refused.
 fn check_owners_comparable(roots: &[Root]) -> Result<(), ScopeError> {
     let one_mount = roots.iter().all(|r| r.mnt_id() == roots[0].mnt_id());
-    if one_mount {
-        return Ok(());
+    match roots.iter().find(|r| r.idmapped) {
+        Some(root) if !one_mount => Err(ScopeError::MixedIdMappings {
+            path: root.path.clone(),
+        }),
+        _ => Ok(()),
     }
-    for root in roots {
-        let mount = sys::mount_info(root.mnt_id()).map_err(statmount_error(&root.path))?;
-        if mount.idmapped {
-            return Err(ScopeError::MixedIdMappings {
-                path: root.path.clone(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Refuses a root that is, or lies under, an exclude: `ancestors` are the

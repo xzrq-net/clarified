@@ -39,12 +39,12 @@ pub enum Reason {
     /// Unprivileged mode: neither owned by nor writable for the user
     /// (`may_dedupe_file`, fs/remap_range.c:416).
     NotWritable,
-    /// Owned by the overflow uid (`/proc/sys/kernel/overflowuid`), which is
-    /// what statx reports for an owner the mount's idmapping or the
-    /// caller's user namespace doesn't map (`from_kuid_munged`). Files of
-    /// different real owners would look alike, so the file takes no part
-    /// (P6), even under `--cross-owner`. Files really owned by that uid
-    /// (`nobody`) are left out too.
+    /// On an ID-mapped mount, or in a user namespace that doesn't map every
+    /// uid: owned by the overflow uid (`/proc/sys/kernel/overflowuid`), which
+    /// is what statx reports for an owner that isn't mapped
+    /// (`from_kuid_munged`). Files of different real owners would look alike,
+    /// so the file takes no part (P6), even under `--cross-owner`. Elsewhere
+    /// that uid is an owner like any other (`nobody`).
     UnknownOwner,
 }
 

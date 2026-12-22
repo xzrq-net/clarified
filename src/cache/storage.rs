@@ -63,9 +63,10 @@ impl Cache {
     pub fn save(&mut self) -> Result<SaveReport, LockError> {
         let report = format::prepare(&mut self.data, now(), MAX_FILE_BYTES);
         let bytes = format::encode(&self.data, self.owner);
-        // One name is enough under the lock; a run that was killed may have
-        // left the file.
+        // One name is enough under the lock. A run that was killed may have
+        // left the file: removed, as writing to it would reach any other link.
         let temp = self.path.with_extension("cache.tmp");
+        let _ = fs::remove_file(&temp);
         let replaced = write(&temp, &bytes).and_then(|()| fs::rename(&temp, &self.path));
         replaced.map_err(|e| {
             let _ = fs::remove_file(&temp);
@@ -95,7 +96,7 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
+    options.write(true).create_new(true).mode(0o600);
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
     // So that a crash leaves the old file or the new one.

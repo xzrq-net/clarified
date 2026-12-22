@@ -18,9 +18,7 @@ impl FiemapFlags {
     pub const DATA_ENCRYPTED: u32 = 0x80;
     pub const NOT_ALIGNED: u32 = 0x100;
     pub const DATA_INLINE: u32 = 0x200;
-    pub const DATA_TAIL: u32 = 0x400;
     pub const UNWRITTEN: u32 = 0x800;
-    pub const MERGED: u32 = 0x1000;
     pub const SHARED: u32 = 0x2000;
 
     pub fn contains(self, flag: u32) -> bool {

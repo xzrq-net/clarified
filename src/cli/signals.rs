@@ -56,7 +56,7 @@ fn set(signal: libc::c_int, handler: libc::sighandler_t) -> libc::c_int {
 ///   and a JSONL consumer sees no `run_finished`, which means the
 ///   outcome is unknown.
 /// - `SA_RESTART`: a handled signal must not turn a dedupe call or a probe
-///   into `EINTR`, which apply would treat as a failure that stops the run.
+///   into `EINTR`, which apply would treat as a failure of the group.
 pub fn install() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     // Blocked while installing, or a SIGINT handled between the two calls

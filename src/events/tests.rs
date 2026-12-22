@@ -32,7 +32,7 @@ fn started() -> RunStarted {
         },
         policies: Policies {
             whole_files: true,
-            min_size: 131_072,
+            min_size: 0,
             modify_readonly: false,
             cross_owner: false,
             include_nocow: false,
@@ -426,7 +426,7 @@ fn plan_keeps_the_ten_largest_groups_and_verbose_lists_every_group() {
     for (row, id) in rows.iter().zip((3..=12).rev()) {
         assert!(row.starts_with(&format!("  /data/group-{id} ←")), "{row}");
     }
-    assert!(out.contains("… and 2 more (-v for all)"));
+    assert!(out.contains("… and 2 more pairs of files (-v for all)"));
     let (verbose, err) = human_output(&events, true);
     assert_eq!(
         verbose.lines().filter(|line| line.contains('←')).count(),
@@ -469,6 +469,7 @@ fn multiple_ranges_share_one_retirement_estimate() {
 /// Partial matching on, as a root run would start it.
 fn partial(start: &mut RunStarted) {
     start.policies.whole_files = false;
+    start.policies.min_size = 131_072;
     start.sampling = Sampling::Enabled {
         bucket_limit: 4096,
         per_file_limit: 8,
@@ -2066,7 +2067,7 @@ fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): no usable copy to share from\n"
+            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): part of each has no usable copy elsewhere\n"
         ),
         "{out}"
     );
@@ -2089,6 +2090,26 @@ fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
     logical.bytes.basis = ByteBasis::Logical;
     logical.duplicated_bytes = Some(logical.bytes.bytes + 1);
     rejected(&with(logical));
+}
+
+/// By default a routine skip is only counted; one that makes the run exit 3
+/// names its file.
+#[test]
+fn a_skip_to_look_at_names_its_file() {
+    let mut unreadable = skip();
+    unreadable.reason = ReasonCode::Unreadable;
+    unreadable.severity = Severity::Warning;
+    unreadable.file.as_mut().unwrap().location = path(b"/data/closed");
+    unreadable.message = "not readable".into();
+    let mut events = report_example();
+    let end = events.len() - 1;
+    events.insert(end, Event::Diagnostic(unreadable));
+    let (out, err) = human_output(&events, false);
+    assert_eq!(err, "skipped: /data/closed: not readable\n");
+    assert!(
+        out.contains("skipped: 1 symlink, 1 entry (unreadable)"),
+        "{out}"
+    );
 }
 
 /// A run that applies `n` of everything that grows with a filesystem, each

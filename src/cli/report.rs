@@ -80,9 +80,10 @@ pub fn diagnostics<E>(
     Ok(())
 }
 
-/// Routine skips: info level (symlinks, inline files, excluded entries, …), nothing to act on. Unless verbose, they are counted per
-/// reason in constant memory: a reason seen once is reported as that one
-/// event, a reason seen more often as one aggregate.
+/// Routine skips: info level (symlinks, inline files, excluded entries, …),
+/// nothing to act on. Unless verbose, they are counted per reason in constant
+/// memory: a reason seen once is reported as that one event, a reason seen
+/// more often as one aggregate.
 #[derive(Default)]
 pub struct Routine {
     /// Per reason: occurrences, and the first one.
@@ -110,7 +111,7 @@ impl Routine {
                 count,
                 file: None,
                 errno: None,
-                message: format!("{} ({count} entries; -v lists them)", first.message),
+                message: format!("{}; -v lists them", events::skipped(first.reason, count)),
                 ..first
             }
         })
@@ -537,8 +538,8 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             Severity::Info,
             c.diagonals_cut_short,
             format!(
-                "partial matching: {} pairs of files that share a block not compared further: \
-                 the work limit was reached",
+                "partial matching: {} comparisons of two files at one offset cut short: the \
+                 work limit was reached",
                 c.diagonals_cut_short,
             ),
         ));
@@ -1023,11 +1024,11 @@ pub fn unverified(applied: &Applied) -> Vec<Diagnostic> {
             *groups.entry(errno.raw_os_error()).or_default() += 1;
         }
     }
-    let text = "observing whether an allocation was freed failed";
     (groups.into_iter())
         .map(|(errno, count)| {
             let errno = Errno::from_raw_os_error(errno);
-            notice(Severity::Warning, count, errno, text)
+            let text = format!("observing whether allocations were freed failed ({count} of them)");
+            notice(Severity::Warning, count, errno, &text)
         })
         .collect()
 }
@@ -1050,8 +1051,6 @@ pub struct Tally {
     groups_skipped: u64,
     groups_stopped: u64,
     predicted_bytes: u64,
-    operations: u64,
-    candidates: u64,
 }
 
 impl Tally {
@@ -1064,14 +1063,12 @@ impl Tally {
                 }
             }
             Event::Candidate(c) => {
-                self.candidates += 1;
                 self.predicted_bytes += c.predicted_retired_bytes.bytes;
                 for a in &c.actions {
                     self.candidate_bytes += a.destination.length;
                 }
             }
             Event::Operation(op) => {
-                self.operations += 1;
                 for a in &op.actions {
                     if let Some(reason) = a.reason {
                         *self.reason_counts.entry(reason).or_default() += 1;
@@ -1698,7 +1695,7 @@ mod tests {
                 (ReasonCode::Inline, 3, false)
             ]
         );
-        assert_eq!(out[1].message, "inline data (3 entries; -v lists them)");
+        assert_eq!(out[1].message, "3 entries (inline data); -v lists them");
     }
 
     /// Partial matching declared but unable to start (no index fits the

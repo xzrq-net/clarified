@@ -304,7 +304,7 @@ predicted allocation bytes.
   | `memory_dropped` | sampled blocks not indexed: over the memory budget | `memory_limit` |
   | `classes_dropped` | sets of equal ranges that, with every file sharing their extents, didn't fit the memory budget | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
-  | `work_skipped` | pairs of files that share a block, not compared further: work limit | `work_limit` (limit) |
+  | `work_skipped` | comparisons of two files at one relative offset cut short: work limit | `work_limit` (limit) |
   | `mirrors_dropped` | files with another's extents that no longer matched when read again, left out | |
 
   The rest describe the work done: `files` (files streamed through the
@@ -391,7 +391,7 @@ its file.
 | `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. |
 | `unreadable` | skip | warning | incomplete | A file you own (or, as root, any file) couldn't be opened for reading. Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
 | `unclassified` | skip | warning | incomplete | A check needed to classify the file failed (reading its inode flags). A separate `error` diagnostic for the same path gives the errno. |
-| `unknown_owner` | skip | info | none | The owner isn't mapped by the mount's idmapping or the user namespace (the overflow uid), so the file takes no part. This holds even under `--cross-owner`. |
+| `unknown_owner` | skip | info | none | The mount is ID-mapped, or the user namespace doesn't map every uid, and the owner reads as the overflow uid: it isn't mapped, so the file takes no part. This holds even under `--cross-owner`. |
 
 #### Scan (per file, per allocation, filesystem)
 
@@ -413,7 +413,7 @@ its file.
 |---|---|---|---|---|
 | `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index, files' extents or the matches found didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
 | `bucket_capped` | notice | info | **limited** | Sampled blocks of very common content weren't indexed (over the bucket or per-file cap). This is a fixed policy cap. |
-| `work_limit` | notice | info | **limited** | Pairs of files that share a block weren't compared further: one of them had already been compared with others for 32 times its data. This is a fixed policy cap. |
+| `work_limit` | notice | info | **limited** | `count` comparisons of two files at one relative offset were cut short: one of the files had already been compared for 32 times its data. This is a fixed policy cap. |
 | `error` | notice | warning | incomplete | Partial matching failed (a bug); only whole files were matched. `run_finished.sampling.status` is `stopped`. |
 
 #### Planner
@@ -422,11 +422,6 @@ its file.
 |---|---|---|---|---|
 | `class_size_limit` | notice | info | **limited** | `count` sets of equal data are stored in more than 32 different ways, too many to compare each with every other; each copy was compared with two of them. A later run may find more to retire. |
 | `error` | notice | warning | incomplete | The planner left out malformed input (a bug; `file` may be set). |
-
-#### Cache (emitted right after `run_started`)
-
-| code | kind | severity | coverage | meaning |
-|---|---|---|---|---|
 
 #### Apply
 
@@ -496,7 +491,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 
 | code | outcome(s) | meaning |
 |---|---|---|
-| `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The run records it as a rejection. |
+| `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The cache remembers the pairing, so that later runs don't try it again. |
 | `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `swapfile` | error, partial, skipped | ETXTBSY: the file is an active swapfile. |

@@ -555,9 +555,6 @@ fn a_policy_is_sized_to_half_the_budget() {
     for modulus in [0, 3] {
         assert!(SamplingPolicy::new(modulus).is_err());
     }
-    let policy = SamplingPolicy::new(4).unwrap();
-    assert_eq!(policy.ideal_hit_probability(0), 0.0);
-    assert!((policy.ideal_hit_probability(3) - (1.0 - 0.75f64.powi(3))).abs() < 1e-15);
 }
 
 /// Another sample would need another cache format version.

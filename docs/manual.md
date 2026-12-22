@@ -41,7 +41,8 @@ data elsewhere. A *source* is only read.
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
 | NOCOW (`chattr +C`) | skipped | `--include-nocow` |
-| swapfile, inline data, owner unmapped (idmapped mount, user namespace) | skipped | |
+| swapfile, inline data | skipped | |
+| owner not mapped by an ID-mapped mount or the user namespace | skipped | |
 | `--exclude`d | never read | |
 
 - If PATH itself is on a read-only mount, every file is source only.
@@ -62,11 +63,12 @@ data elsewhere. A *source* is only read.
 
 - **`--include-nocow`**: sharing NOCOW data makes later in-place writes
   copy-on-write, which defeats the point of NOCOW.
-- **`--modify-readonly`** leaves snapshot contents intact but rewrites their
-  extents and inode items, so incremental sends from them change. A dedupe into
-  a subvolume and a `btrfs send` of it exclude each other: whichever comes
-  second fails. clarified then skips the rest of the group; a failed send has
-  to be started again.
+- **`--modify-readonly`**: the kernel allows deduping into a read-only
+  subvolume, so clarified doesn't make it writable. Contents stay intact, but
+  extents and inode items are rewritten, so incremental sends from it change. A
+  dedupe into a subvolume and a `btrfs send` of it exclude each other: whichever
+  comes second fails. clarified then skips the rest of the group; a failed send
+  has to be started again.
 - **`--cross-owner`**: an owner can see that a file's data is shared, so that
   someone else has the same.
 
@@ -109,30 +111,30 @@ long-diverged copy still match.
 
 It indexes the block checksums of the files it matches, or a sample of them if
 they don't fit its memory budget (a quarter of RAM, or of the cgroup's
-`memory.max` if lower). When it samples, the output ends with a `sampled` line
-that gives the chance that a `--min-size` match is found; longer matches are
-likelier.
+`memory.max` if lower; the rest of the program needs memory besides). When it
+samples, the output ends with a `sampled` line that gives the chance that a
+`--min-size` match is found; longer matches are likelier.
 
 A retirement may at most double the number of pieces that part of a file is in,
-or add one per 128 KiB, whichever is more. Where any fragmentation matters, such
-as for databases or VM images rewritten in place, use `--whole-files`.
+or add one per 128 KiB, whichever is more. `--whole-files` avoids most of that,
+but not all: a file takes on the layout of the copy it shares, which can be in
+more pieces. `--exclude` files whose layout must not change, such as databases or
+VM images rewritten in place.
 
 ## Failures and coverage
 
-It is safe to run clarified on files in use, such as the image of a running VM:
-one that changes between scan and dedupe is skipped, and a write during a dedupe
+It is safe to run clarified on files in use, such as the image of a running VM. A
+file that changes during the scan is left out, and a group is skipped if its
+files changed since. That is normal and not a failure. A write during a dedupe
 call waits for it.
 
-Files in use are left alone: one that changes during the scan is left out, and a
-group whose files changed after it is skipped. That is normal and not a failure.
-
-Trouble with one file or group doesn't stop the run. A file that can't be read is
-left out; a group that fails, because a
-`btrfs send` is running, a quota is full or a block can't be read, say, is
-reported, and the run goes on and exits 3. What was temporary is picked up by
-the next run. A permanently damaged file can fail the same groups on every run;
-`--exclude` it. Only a filesystem that has become read-only or has no space left
-for metadata ends an apply early (exit 1), since every later group would fail.
+Trouble with one file or group doesn't stop the run. A file that can't be read
+is left out; a group can fail because a `btrfs send` is running, a quota is full
+or a block can't be read, say. Either is reported, and the run goes on and exits
+3. What was temporary is picked up by the next run. A permanently damaged file
+can fail the same groups on every run; `--exclude` it. Only a filesystem that
+has become read-only or has no space left for metadata ends an apply early (exit
+1), since every later group would fail.
 
 **Coverage** says whether everything in scope was examined. Short of `complete`,
 it is:

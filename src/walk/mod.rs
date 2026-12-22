@@ -181,8 +181,8 @@ pub struct Walk {
     /// Directory fds the stack may hold.
     max_depth: usize,
     euid: u32,
-    /// What statx reports for an owner it can't map ([`Reason::UnknownOwner`]).
-    overflow_uid: u32,
+    /// The uid of [`Reason::UnknownOwner`], if there can be unmapped owners.
+    unmapped_uid: Option<u32>,
     swapfiles: HashSet<InodeKey>,
     /// Directory roots, which are walked once, as roots.
     root_dirs: HashSet<InodeKey>,
@@ -231,14 +231,17 @@ impl Walk {
                 HashSet::new()
             }
         };
-        let overflow_uid = overflow_uid().unwrap_or_else(|errno| {
-            pending.push_back(Diagnostic {
-                code: Code::Error,
-                path: OVERFLOW_UID.as_bytes().to_vec(),
-                errno: Some(errno),
-                owner: None,
-            });
-            DEFAULT_OVERFLOW_UID
+        let owners_mapped = all_uids_mapped() && !scope.roots().iter().any(|r| r.idmapped);
+        let unmapped_uid = (!owners_mapped).then(|| {
+            overflow_uid().unwrap_or_else(|errno| {
+                pending.push_back(Diagnostic {
+                    code: Code::Error,
+                    path: OVERFLOW_UID.as_bytes().to_vec(),
+                    errno: Some(errno),
+                    owner: None,
+                });
+                DEFAULT_OVERFLOW_UID
+            })
         });
         let root_dirs = scope
             .roots()
@@ -251,7 +254,7 @@ impl Walk {
             policy,
             max_depth: fd_budget - reserved,
             euid: geteuid(),
-            overflow_uid,
+            unmapped_uid,
             swapfiles,
             root_dirs,
             visited: HashSet::new(),
@@ -613,7 +616,7 @@ impl Walk {
         if self.swapfiles.contains(&key) {
             reasons.insert(Reason::Swapfile);
         }
-        if stat.uid == self.overflow_uid {
+        if self.unmapped_uid == Some(stat.uid) {
             reasons.insert(Reason::UnknownOwner);
         }
         let attribute_reasons = [
@@ -694,6 +697,15 @@ fn overflow_uid() -> sys::Result<u32> {
     let text = sys::read_procfs(OVERFLOW_UID)?;
     let text = std::str::from_utf8(&text).map_err(|_| Errno::INVAL)?;
     text.trim().parse().map_err(|_| Errno::INVAL)
+}
+
+/// Whether this process's user namespace maps every uid to itself, as the
+/// initial one does.
+fn all_uids_mapped() -> bool {
+    sys::read_procfs("/proc/self/uid_map").is_ok_and(|map| {
+        let fields = map.split(u8::is_ascii_whitespace).filter(|f| !f.is_empty());
+        fields.eq([&b"0"[..], b"0", b"4294967295"])
+    })
 }
 
 fn geteuid() -> u32 {

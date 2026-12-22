@@ -1,9 +1,9 @@
-//! `BTRFS_IOC_GET_SUBVOL_INFO` and `BTRFS_IOC_INO_LOOKUP`: subvolume facts.
+//! `BTRFS_IOC_GET_SUBVOL_INFO`: subvolume facts.
 
 use std::os::fd::BorrowedFd;
 
-use super::uapi::{self, BtrfsIoctlGetSubvolInfoArgs, BtrfsIoctlInoLookupArgs, Pod};
-use super::{Result, Tree, ioctl};
+use super::uapi::{self, BtrfsIoctlGetSubvolInfoArgs, Pod};
+use super::{Result, ioctl};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubvolInfo {
@@ -55,35 +55,6 @@ pub fn subvol_info(fd: BorrowedFd<'_>) -> Result<SubvolInfo> {
         otransid: args.otransid,
         stransid: args.stransid,
         rtransid: args.rtransid,
-    })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InoLookup {
-    /// The tree searched; resolves [`Tree::OfFd`] to an id.
-    pub tree_id: u64,
-    /// Path of the directory from the tree's root, with a trailing `/`
-    /// (`"a/b/"`), or empty for the root directory itself.
-    pub path: Vec<u8>,
-}
-
-/// Resolves directory inode `dir` of `tree` to its path from the tree's root.
-/// At each step it follows the `INODE_REF` with the highest parent inode
-/// number (`btrfs_search_backwards` in `btrfs_search_path_in_tree`,
-/// ioctl.c:1670-1744); directories have only one.
-///
-/// Unprivileged only for the root directory (inode 256), which serves to
-/// learn the subvolume id of `fd` (ioctl.c:1894-1909); otherwise needs
-/// `CAP_SYS_ADMIN` (`EPERM`). `ENAMETOOLONG` above 4079 bytes.
-pub fn ino_lookup(fd: BorrowedFd<'_>, tree: Tree, dir: u64) -> Result<InoLookup> {
-    let mut args = BtrfsIoctlInoLookupArgs::zeroed();
-    args.treeid = tree.raw();
-    args.objectid = dir;
-    // SAFETY: args is the struct INO_LOOKUP reads and writes.
-    unsafe { ioctl(fd, uapi::BTRFS_IOC_INO_LOOKUP, (&raw mut args).cast())? };
-    Ok(InoLookup {
-        tree_id: args.treeid,
-        path: until_nul(&args.name, "INO_LOOKUP path").to_vec(),
     })
 }
 

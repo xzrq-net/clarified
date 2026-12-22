@@ -292,9 +292,9 @@ impl<O: Write, E: Write> Human<O, E> {
             self.file_pairs.insert(pair.clone());
             files.push(pair);
         }
-        // With partial matching, a group within one pair of files is listed
-        // under the pair; others stay groups.
-        if !self.whole_files && files.windows(2).all(|w| w[0] == w[1]) {
+        // A group within one pair of files is listed under the pair; others
+        // stay groups.
+        if files.windows(2).all(|w| w[0] == w[1]) {
             let pair = self.pairs.entry(files[0].clone()).or_default();
             pair.groups += 1;
             pair.estimate = pair.estimate.saturating_add(predicted);
@@ -339,7 +339,8 @@ impl<O: Write, E: Write> Human<O, E> {
             *total = total.checked_add(diagnostic.count).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "skip count overflows u64")
             })?;
-            if !self.options.verbose {
+            let to_look_at = diagnostic.severity != Severity::Info && diagnostic.file.is_some();
+            if !self.options.verbose && !to_look_at {
                 return Ok(());
             }
         }
@@ -371,9 +372,6 @@ impl<O: Write, E: Write> Human<O, E> {
             escape_text(&diagnostic.message)
         };
         write!(self.stderr, "{message}")?;
-        if diagnostic.count > 1 {
-            write!(self.stderr, " ({} occurrences)", diagnostic.count)?;
-        }
         if let Some(errno) = diagnostic.errno {
             write!(self.stderr, " (errno {errno})")?;
         }
@@ -520,7 +518,12 @@ impl<O: Write, E: Write> Human<O, E> {
                 SHOWN
             };
             for ((destination, source), pair) in pairs.iter().take(shown) {
-                pair.render(&mut self.stdout, destination, source, self.options.verbose)?;
+                let retirement = match self.mode {
+                    Mode::Root => format!("estimated retirement {}", bytes(pair.estimate)),
+                    Mode::Unprivileged => "retirement unknown".to_owned(),
+                };
+                write!(self.stdout, "  {destination} ← {source}   ")?;
+                pair.render(&mut self.stdout, &retirement, self.options.verbose)?;
             }
             if pairs.len() > shown {
                 let hidden = pairs.len() - shown;
@@ -1066,15 +1069,9 @@ impl Pair {
         self.ranges.insert((delta, start), end);
     }
 
-    /// One line for the pair, then (unless it is one whole file) its
+    /// The rest of the pair's line, then (unless it is one whole file) its
     /// ranges in destination order, at most four unless `verbose`.
-    fn render(
-        &self,
-        out: &mut impl Write,
-        destination: &str,
-        source: &str,
-        verbose: bool,
-    ) -> io::Result<()> {
+    fn render(&self, out: &mut impl Write, retirement: &str, verbose: bool) -> io::Result<()> {
         let mut ranges: Vec<(u64, u64, i128)> = (self.ranges.iter())
             .map(|(&(d, s), &e)| (s, e, d))
             .collect();
@@ -1086,12 +1083,7 @@ impl Pair {
             data += end.saturating_sub(start.max(reach));
             reach = reach.max(end);
         }
-        write!(
-            out,
-            "  {destination} ← {source}   {}, estimated retirement {}",
-            bytes(data),
-            bytes(self.estimate)
-        )?;
+        write!(out, "{}, {retirement}", bytes(data))?;
         let whole = ranges.len() == 1
             && ranges[0].0 == 0
             && ranges[0].2 == 0

@@ -46,8 +46,8 @@ clarified --json /data > run.jsonl; echo $?
 The sample outputs are real, from three runs on `/data`, in this order:
 
 - the report in the [README example](../README.md#example);
-- an apply on a filesystem with three 256 KiB copies of a file in subvolume
-  `q`, whose qgroup limit refuses every dedupe;
+- an apply on a filesystem with a 256 KiB file and three copies of it in
+  subvolume `q`, whose qgroup limit refuses every dedupe;
 - a report on a single 256 MiB file of 0xFF bytes, which runs into partial
   matching's fixed limits.
 
@@ -62,7 +62,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 ```
 ```json
 {"completion":"completed","coverage":"complete","why":[],"failed":0}
-{"completion":"completed","coverage":"complete","why":[],"failed":1}
+{"completion":"completed","coverage":"complete","why":[],"failed":3}
 {"completion":"completed","coverage":"limited","why":["bucket_capped"],"failed":0}
 ```
 
@@ -77,7 +77,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 jq -c 'select(.type == "run_finished") | .totals.predicted_retired_bytes' run.jsonl
 ```
 ```json
-{"bytes":276824064,"basis":"allocation"}
+{"bytes":176160768,"basis":"allocation"}
 ```
 
 If coverage is limited or incomplete, this is a lower bound on what is there
@@ -154,7 +154,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 ```
 ```json
 {"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
-{"already_shared":1,"source_only":4}
+{"source_only":6,"no_source":2}
 {"quota":3}
 {"bucket_capped":65528}
 ```
@@ -162,8 +162,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 The first line is from the qgroup run; none of the three runs has a
 warning-level diagnostic. The `reason_counts` lines are one per run.
 `reason_counts` also counts reasons that are not diagnostics: `quota` here
-counts failed actions, `already_shared` and `source_only` count `unretired`
-records.
+counts failed actions, `source_only` and `no_source` count `unretired` records.
 
 Limits (`bucket_capped`, `work_limit`, `class_size_limit`,
 `other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
@@ -178,10 +177,10 @@ jq -r 'select(.type == "candidate") | .actions[]
   | "\(.destination.file | .path // .path_b64) \(.destination.offset)+\(.destination.length) <- \(.source.file | .path // .path_b64) \(.source.offset)"' run.jsonl
 ```
 ```
-/data/images/vm2.img 33554432+71303168 <- /data/images/vm1.img 0
-/data/images/vm2.img 109051904+58720256 <- /data/images/vm1.img 75497472
-/data/images/vm2.img 167772160+134217728 <- /data/images/vm1.img 134217728
+/data/images/vm2.img 268435456+33554432 <- /data/images/vm1.img 234881024
 /data/home/alice/notes-backup.bin 0+8388608 <- /data/home/alice/notes.bin 0
+/data/images/vm2.img 134217728+33554432 <- /data/images/vm1.img 100663296
+/data/images/vm2.img 167772160+100663296 <- /data/images/vm1.img 134217728
 ```
 
 **Why is duplicate data left alone?**
@@ -192,7 +191,7 @@ jq -cn '[inputs | select(.type == "unretired")] | group_by(.reason)
          duplicated: (map(.duplicated_bytes // 0) | add)})' run.jsonl
 ```
 ```json
-[{"reason":"already_shared","records":1,"bytes":41943040,"duplicated":41943040},{"reason":"source_only","records":4,"bytes":134217728,"duplicated":134217728}]
+[{"reason":"no_source","records":2,"bytes":268435456,"duplicated":192937984},{"reason":"source_only","records":6,"bytes":201326592,"duplicated":201326592}]
 ```
 
 `bytes` is the allocations' size on disk (root mode), or file data;
