@@ -184,13 +184,15 @@ impl Cache {
             .map_err(|_| Error::Clock)?
             .as_secs();
         self.check_trust()?;
-        let existing = self.replaceable()?;
+        let existing = self.current()?;
         let report = format::prepare(&mut self.data, now, MAX_FILE_BYTES);
         let bytes = format::encode(&self.data, self.owner);
         let mut temp = Temp::create(self.dir.as_fd(), &self.dir_path, &self.temp_prefix)?;
         let mut file = File::from(temp.file);
         file.write_all(&bytes)
             .map_err(|e| io(&self.path, errno(e)))?;
+        // Not held while the existing file is read below: each can be 1 GiB.
+        drop(bytes);
         file.sync_all().map_err(|e| io(&self.path, errno(e)))?;
         let new_pin = sys::reopen(file.as_fd(), OFlags::PATH).map_err(|e| io(&self.path, e))?;
         let new_key = file_key(new_pin.as_fd()).map_err(|e| io(&self.path, e))?;
@@ -283,11 +285,20 @@ impl Cache {
         Ok(())
     }
 
+    /// Pins the cache file, if there is one, and checks its type, owner, mode
+    /// and link count.
+    fn current(&self) -> Result<Option<OwnedFd>, Error> {
+        let pin = pin(self.dir.as_fd(), &self.path)?;
+        if let Some(pin) = &pin {
+            check_file(pin.as_fd(), &self.path, self.euid)?;
+        }
+        Ok(pin)
+    }
+
     fn read(&self) -> Result<Option<Loaded>, Error> {
-        let Some(pin) = pin(self.dir.as_fd(), &self.path)? else {
+        let Some(pin) = self.current()? else {
             return Ok(None);
         };
-        check_file(pin.as_fd(), &self.path, self.euid)?;
         // Only a checked regular inode reaches an I/O open. NONBLOCK avoids
         // waiting for a lease; NOATIME is permitted because we own it.
         let fd = sys::reopen(
@@ -300,6 +311,8 @@ impl Cache {
         Ok(Some(Loaded { file: pin, bytes }))
     }
 
+    /// [`Cache::current`], refusing a file whose contents a save must not
+    /// replace. Reads all of it, so call it once, right before replacing.
     fn replaceable(&self) -> Result<Option<OwnedFd>, Error> {
         let Some(loaded) = self.read()? else {
             return Ok(None);

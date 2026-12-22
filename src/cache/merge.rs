@@ -7,7 +7,7 @@
 //! contradicts (one that keeps equal files apart) is gone within 30 days,
 //! and a pair the kernel rejected is tried again once that long after.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Cache, Data, FileFingerprint, FileHashes, MAX_AGE, RangeDigest, Seen};
@@ -146,6 +146,7 @@ impl Data {
             files.insert(o.identity, entry);
         }
 
+        let mut new_rejections: HashSet<Rejection> = rejections.iter().copied().collect();
         let mut kept_rejections = Vec::with_capacity(self.rejections.len() + rejections.len());
         for entry in std::mem::take(&mut self.rejections) {
             let r = entry.value;
@@ -153,14 +154,15 @@ impl Data {
             if changed(r.src, r.src_marker) || changed(r.dst, r.dst_marker) {
                 continue;
             }
-            if !rejections.contains(&r) {
+            if !new_rejections.contains(&r) {
                 kept_rejections.push(entry);
             }
         }
         for &r in rejections {
             files.remove(&r.src);
             files.remove(&r.dst);
-            if !kept_rejections.iter().any(|e| e.value == r) {
+            // Once each, should `rejections` repeat one.
+            if new_rejections.remove(&r) {
                 kept_rejections.push(Seen {
                     last_seen: now,
                     value: r,
@@ -175,7 +177,8 @@ impl Data {
         // Range digests: those a run derived replace their range's entry,
         // dated now; an entry of a file now seen with another marker, or in
         // a new rejection, goes, as its fingerprint does.
-        let rejected: Vec<Identity> = (rejections.iter()).flat_map(|r| [r.src, r.dst]).collect();
+        let rejected: HashSet<Identity> =
+            (rejections.iter()).flat_map(|r| [r.src, r.dst]).collect();
         let mut kept: HashMap<(Identity, u64, u64), Seen<RangeDigest>> = HashMap::new();
         for entry in std::mem::take(&mut self.ranges) {
             let v = entry.value;

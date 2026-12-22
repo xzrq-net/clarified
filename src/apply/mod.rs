@@ -298,7 +298,7 @@ pub enum Retirement {
 /// The kernel found `len` bytes at `src_offset` of `src` and at
 /// `dst_offset` of `dst` different, while both files had these content
 /// markers (verified at preflight; taken at the scan).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rejection {
     pub src: Identity,
     pub src_marker: ContentMarker,
