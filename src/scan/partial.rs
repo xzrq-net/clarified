@@ -88,7 +88,7 @@ pub(super) struct LongSurvey {
 
 impl LongSurvey {
     /// From a survey, which reads identified layouts.
-    pub(super) fn of(s: &super::Surveyed) -> LongSurvey {
+    pub(super) fn of(s: &super::sets::Surveyed) -> LongSurvey {
         let nodatasum = s.compat.nodatasum;
         let identified = s.layout.reuse_key(nodatasum);
         LongSurvey {
@@ -208,7 +208,7 @@ impl Scanner<'_> {
             })
             .collect();
         let matcher = extent::Options {
-            block_size: self.block(),
+            block_size: self.files.block(),
             min_size: options.min_size,
             policy: options.policy,
             max_entries: options.max_entries,
@@ -280,7 +280,7 @@ impl Scanner<'_> {
             }
             partial
                 .classes
-                .extend(unshared(&partial, class, self.block()));
+                .extend(unshared(&partial, class, self.files.block()));
         }
         (partial, report)
     }
@@ -308,7 +308,7 @@ impl Scanner<'_> {
                     id: s.id,
                     role: s.role,
                     compat: Compat {
-                        owner: (!self.options.cross_owner).then_some(s.uid),
+                        owner: (!self.files.options.cross_owner).then_some(s.uid),
                         nodatasum: l.nodatasum,
                     },
                     marker: s.marker,
@@ -323,7 +323,7 @@ impl Scanner<'_> {
                 Ok(entry) => surveyed.push(entry),
                 Err(problem) => self.leave_out(s.id, problem),
             }
-            self.done(s.marker.size);
+            self.stats.done(s.marker.size);
             self.observer.progress(Phase::Fingerprint, &self.stats);
         }
         drop(long_surveys);
@@ -397,19 +397,19 @@ impl Scanner<'_> {
     /// equal for files with the same unidentified extent items (none for
     /// `NODATASUM` files, whose data may change in place).
     fn survey_extent(&mut self, seen: &Seen) -> Result<(Entry, Option<[u8; 32]>), Problem> {
-        self.hook(Stage::Survey, seen.id);
-        let (fd, stat) = self.reopen(seen.id)?;
+        self.files.hook(Stage::Survey, seen.id);
+        let (fd, stat) = self.files.reopen(seen.id)?;
         let fd = fd.as_fd();
         let marker = ContentMarker::of(&stat);
         if (marker, stat.uid) != (seen.marker, seen.uid) {
             return Err(Code::Changed.into());
         }
-        let identity = self.inventory.file(seen.id).identity;
-        let block = self.block();
-        let wait = self.waits_for_writes(seen.id);
+        let identity = self.files.inventory.file(seen.id).identity;
+        let block = self.files.block();
+        let wait = self.files.waits_for_writes(seen.id);
         let layout =
             Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block, wait)?;
-        if super::amplified(&layout, marker.size, block) {
+        if super::files::amplified(&layout, marker.size, block) {
             return Err(Code::Amplified.into());
         }
         let nodatasum = fingerprint::is_nodatasum(fd, block)?;
@@ -417,7 +417,7 @@ impl Scanner<'_> {
             id: seen.id,
             role: seen.role,
             compat: Compat {
-                owner: (!self.options.cross_owner).then_some(stat.uid),
+                owner: (!self.files.options.cross_owner).then_some(stat.uid),
                 nodatasum,
             },
             marker,
@@ -442,14 +442,14 @@ impl Scanner<'_> {
         id: walk::FileId,
         marker: ContentMarker,
     ) -> Result<Layout, Problem> {
-        let fd = self.reopen_unchanged(id, marker)?;
-        let identity = self.inventory.file(id).identity;
-        let wait = self.waits_for_writes(id);
+        let fd = self.files.reopen_unchanged(id, marker)?;
+        let identity = self.files.inventory.file(id).identity;
+        let wait = self.files.waits_for_writes(id);
         let layout = Layout::from_items(
             fd.as_fd(),
             identity.subvol,
             identity.ino,
-            self.block(),
+            self.files.block(),
             wait,
         )?;
         if ContentMarker::of(&sys::statx(fd.as_fd())?) != marker {
@@ -553,8 +553,8 @@ impl Scanner<'_> {
 
     /// The native csum of an all-zero block.
     fn zero_csum(&self) -> Checksum {
-        let zeros = vec![0; self.block() as usize];
-        csum::compute(self.fs.csum_type, &zeros).expect("scan checks the csum type first")
+        let zeros = vec![0; self.files.block() as usize];
+        csum::compute(self.files.fs.csum_type, &zeros).expect("scan checks the csum type first")
     }
 }
 
@@ -1020,7 +1020,7 @@ impl<'a> Source<'_, 'a> {
             fd,
             size: entry.marker.size,
             nodatasum: entry.compat.nodatasum,
-            fs: &self.scanner.fs,
+            fs: &self.scanner.files.fs,
             zero: self.zero,
             known,
             learned,
@@ -1032,12 +1032,12 @@ impl<'a> Source<'_, 'a> {
     /// The cache's hashes for `entry`, if they are for its content: the
     /// same marker and `NODATASUM` flag.
     fn cached_hashes(&self, entry: Entry) -> Option<&'a BlockHashes> {
-        let cached: &'a Cached<'a> = self.scanner.cached;
-        let identity = self.scanner.inventory.file(entry.id).identity;
+        let cached: &'a Cached<'a> = self.scanner.files.cached;
+        let identity = self.scanner.files.inventory.file(entry.id).identity;
         let hashes = cached.hashes.get(&identity)?;
         // The same content; and csums of this filesystem's width (the cache
         // file says which algorithm it holds, this is belt and braces).
-        let width = u8::try_from(self.scanner.fs.csum_size).ok();
+        let width = u8::try_from(self.scanner.files.fs.csum_size).ok();
         let usable = (hashes.marker, hashes.nodatasum) == (entry.marker, entry.compat.nodatasum)
             && (hashes.hashes.is_empty() || Some(hashes.hashes.width()) == width);
         usable.then_some(&hashes.hashes)
@@ -1059,7 +1059,7 @@ impl<'a> Source<'_, 'a> {
                 Memo::Learned(hashes, reused) if !hashes.is_empty() => {
                     let entry = entries[i];
                     let value = FileHashes {
-                        identity: scanner.inventory.file(entry.id).identity,
+                        identity: scanner.files.inventory.file(entry.id).identity,
                         marker: entry.marker,
                         nodatasum: entry.compat.nodatasum,
                         hashes,
@@ -1091,13 +1091,16 @@ impl<'a> Source<'_, 'a> {
     /// extents, not its size.
     fn stream(&mut self, i: usize, each: &mut dyn FnMut(HashSpan)) -> Result<(), Stop> {
         let entry = self.entries[i];
-        let fd = self.scanner.reopen_unchanged(entry.id, entry.marker)?;
+        let fd = self
+            .scanner
+            .files
+            .reopen_unchanged(entry.id, entry.marker)?;
         let fd = fd.as_fd();
         // Discovery reads shouldn't push useful pages out of the cache.
         rustix::fs::fadvise(fd, 0, None, Advice::NoReuse).map_err(Problem::from)?;
-        let block = u64::from(self.scanner.fs.sectorsize);
-        let identity = self.scanner.inventory.file(entry.id).identity;
-        let wait = self.scanner.waits_for_writes(entry.id);
+        let block = u64::from(self.scanner.files.fs.sectorsize);
+        let identity = self.scanner.files.inventory.file(entry.id).identity;
+        let wait = self.scanner.files.waits_for_writes(entry.id);
         let layout =
             Layout::from_items_unidentified(fd, identity.subvol, identity.ino, block, wait)?;
         let end = entry.marker.size.next_multiple_of(block);
@@ -1138,7 +1141,7 @@ impl<'a> Source<'_, 'a> {
         }
         spans.push(BlockHash::Unwritten, (end - at) / block);
         spans.finish();
-        self.scanner.hook(Stage::Fingerprint, entry.id);
+        self.scanner.files.hook(Stage::Fingerprint, entry.id);
         if ContentMarker::of(&sys::statx(fd).map_err(Problem::from)?) != entry.marker {
             return Err(Code::Changed.into());
         }
@@ -1158,13 +1161,16 @@ impl<'a> Source<'_, 'a> {
 
     fn fill(&mut self, i: usize, window: u64) -> Result<Vec<BlockHash>, Problem> {
         let entry = self.entries[i];
-        let fd = self.scanner.reopen_unchanged(entry.id, entry.marker)?;
+        let fd = self
+            .scanner
+            .files
+            .reopen_unchanged(entry.id, entry.marker)?;
         let fd = fd.as_fd();
         rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
         let blocks = entry
             .marker
             .size
-            .div_ceil(u64::from(self.scanner.fs.sectorsize));
+            .div_ceil(u64::from(self.scanner.files.fs.sectorsize));
         let first = window * WINDOW;
         let count = WINDOW.min(blocks - first);
         let mut out = Vec::with_capacity(count as usize);
@@ -1195,7 +1201,7 @@ impl BlockSource for Source<'_, '_> {
         }
         let streamed = self.stream(i, each);
         self.scanner.stats.extent_files += 1;
-        self.scanner.done(self.entries[i].marker.size);
+        self.scanner.stats.done(self.entries[i].marker.size);
         self.scanner
             .observer
             .progress(Phase::Match, &self.scanner.stats);

@@ -9,12 +9,18 @@ pub static CANCEL: AtomicBool = AtomicBool::new(false);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_signal(signal: libc::c_int) {
-    // Only lock-free atomics and sigaction: async-signal-safe.
-    let _ = SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+    // Only lock-free atomics, sigaction and raise: async-signal-safe.
+    let first = SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     CANCEL.store(true, Ordering::SeqCst);
     // Either signal again, of either kind, now takes the default action.
     for signal in SIGNALS {
         let _ = set(signal, libc::SIG_DFL);
+    }
+    // The second one, handled by another thread before the first one's handler
+    // got to the reset. Delivered once this handler returns, to the default.
+    if first.is_err() {
+        // SAFETY: no preconditions.
+        unsafe { libc::raise(signal) };
     }
 }
 
@@ -24,8 +30,9 @@ const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 fn set(signal: libc::c_int, handler: libc::sighandler_t) -> libc::c_int {
     // SAFETY: a zeroed sigaction is a valid starting point, and sa_mask is
     // initialized by sigaddset; the handler only does async-signal-safe
-    // things. Both signals are blocked while it runs, so the other one can't
-    // interrupt it before the reset (it is delivered after, to the default).
+    // things. Both signals are blocked in its thread while it runs, so the
+    // other one can't interrupt it before the reset (it is delivered after, to
+    // the default, or to another thread: see the end of `on_signal`).
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handler;

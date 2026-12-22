@@ -2,7 +2,8 @@
 //! extent-level dedupe (docs/design.md "Fingerprint", "Nominate",
 //! "Cache", and "Plan": census input).
 //!
-//! [`scan`] runs in passes, opening one file at a time:
+//! [`scan`] runs in passes. The whole-file ones (2 to 4) work on several
+//! candidate sets at a time (`pool.rs`), the others on one file at a time:
 //!
 //! 1. **Walk.** Each admitted file that may take part is noted with its size
 //!    and owner. Nothing is read: a whole-file class needs two files of one
@@ -14,10 +15,11 @@
 //!    inventory, its content marker ([`ContentMarker`]), extent layout and
 //!    `NODATASUM` flag, with the marker unchanged after them. (In a
 //!    read-only subvolume, the layout is read without waiting for writes:
-//!    `Scanner::waits_for_writes`.) A group of one compatibility ([`Compat`]) goes on
-//!    only if it has two members, one a possible destination, and they
-//!    don't all reference the same bytes already. Sets and groups that stop
-//!    here unread are reported ([`Unmodelled`], compared by size only).
+//!    `Files::waits_for_writes`.) A group of one compatibility
+//!    ([`Compat`](plan::Compat)) goes on only if it has two members, one a
+//!    possible destination, and they don't all reference the same bytes
+//!    already. Sets and groups that stop here unread are reported
+//!    ([`Unmodelled`], compared by size only).
 //! 3. **Fingerprint** the survivors' block hashes, ending with the content
 //!    marker again: a file whose marker changed since the survey (or since
 //!    the walk) is left out of this run, with a diagnostic. A cached
@@ -43,17 +45,19 @@
 //! it remaps, so a wrong class costs a failed dedupe, never data.
 
 mod census;
+mod files;
 mod fingerprint;
 mod layout;
 mod memo;
 mod model;
 mod partial;
+mod pool;
+mod sets;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use rustix::fs::Advice;
 
 pub use census::CensusGap;
 pub use fingerprint::Digest;
@@ -63,10 +67,11 @@ use crate::apply::Rejection;
 use crate::cache::{CacheFile, FileFingerprint, FileHashes, ObservedHashes};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
-use crate::plan::{self, Compat, Role};
-use crate::sys::{self, CsumType, Errno, FsInfo, Stat, Timestamp};
+use crate::plan::{self, Role};
+use crate::sys::{CsumType, Errno, Stat, Timestamp};
 use crate::walk::{self, Event, Identity, Inventory, Reopen, Scope, Walk};
-use layout::Layout;
+use files::{Files, LeftOut};
+use sets::Scanned;
 
 /// The user's opt-ins.
 #[derive(Clone, Copy, Debug, Default)]
@@ -230,14 +235,15 @@ pub enum Compared {
 }
 
 /// What a scan reports while it runs, and how it is stopped. Called on the
-/// scanning thread.
+/// thread that called [`scan_with`].
 pub trait Observer {
     /// The walk entered a subvolume (each once, in walk order).
     fn subvolume(&mut self, _subvolume: &walk::Subvolume) {}
-    /// After each file handled in `phase`, with the totals so far. Often:
+    /// As files are handled in `phase`, with the totals so far. Often:
     /// rate-limit what you do with it.
     fn progress(&mut self, _phase: Phase, _stats: &Stats) {}
-    /// Polled before each file; `true` ends the scan (see [`Scan::cancelled`]).
+    /// Polled often; `true` ends the scan (see [`Scan::cancelled`]), once the
+    /// files being read are done.
     fn cancelled(&mut self) -> bool {
         false
     }
@@ -394,6 +400,17 @@ pub struct Stats {
     pub extent_cache_hits: u64,
 }
 
+impl Stats {
+    /// Counts a file of `size` as done in the current pass.
+    fn done(&mut self, size: u64) {
+        if let Some(pass) = &mut self.pass {
+            pass.files += 1;
+            pass.bytes = pass.bytes.saturating_add(size);
+            debug_assert!(pass.files <= pass.files_total && pass.bytes <= pass.bytes_total);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Diagnostic {
     /// A file left out of this run's candidates.
@@ -462,13 +479,15 @@ impl Code {
 }
 
 /// Why a scan couldn't run at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ScanError {
     /// The filesystem's data csum algorithm isn't one this tool computes.
     UnsupportedCsum(UnsupportedCsumType),
     /// [`ExtentOptions::min_size`] isn't a positive multiple of the sector
     /// size.
     MinSize { min_size: u64, sector_size: u32 },
+    /// No thread could be started to scan files.
+    Thread(std::io::Error),
 }
 
 /// Why one file was left out: a [`Diagnostic::File`] without the file.
@@ -493,26 +512,13 @@ impl From<Errno> for Problem {
     }
 }
 
+/// Fds the scan may hold besides the scope's, once the walk is over: each
+/// thread reopens files the way the walk opens them.
+pub const TRANSIENT_FDS: usize = pool::THREADS * walk::TRANSIENT_FDS;
+
 /// A file left out as changed whose last change is this recent at the end
 /// of the scan is still being written ([`Scanner::settle_changed`]).
 const SETTLE: Duration = Duration::from_secs(1);
-
-/// A file's data may cost this many times its disk bytes to read, plus
-/// [`AMPLIFICATION_SLACK`]. Compression alone stays under it (at most 128
-/// KiB of data per 4 KiB block), and so do bookends.
-const AMPLIFICATION_LIMIT: u64 = 64;
-const AMPLIFICATION_SLACK: u64 = 64 << 20;
-
-/// Whether reading the data of a file of `size` bytes laid out as `layout`
-/// would cost out of proportion to its disk footprint ([`Code::Amplified`]).
-fn amplified(layout: &Layout, size: u64, block: u64) -> bool {
-    let end = size.next_multiple_of(block);
-    let data = layout.data_bytes(end);
-    let disk = layout.data_disk_bytes(end);
-    data > disk
-        .saturating_mul(AMPLIFICATION_LIMIT)
-        .saturating_add(AMPLIFICATION_SLACK)
-}
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
 /// fingerprints and nominates classes of equal content (whole
@@ -622,14 +628,18 @@ pub fn scan_with(
             Err(errno) => diagnostics.push(Diagnostic::Sync { errno }),
         }
     }
-    let mut scanner = Scanner {
+    let files = Files {
         inventory: &inventory,
         fs,
         root,
         options,
+        cached,
+        synced,
+    };
+    let mut scanner = Scanner {
+        files: &files,
         observer,
         cancelled,
-        cached,
         fingerprints: Vec::new(),
         hinted: HashSet::new(),
         block_hashes: Vec::new(),
@@ -637,37 +647,18 @@ pub fn scan_with(
         unmodelled: Vec::new(),
         left: HashSet::new(),
         changed: HashMap::new(),
-        synced,
         long_surveys: HashMap::new(),
         stats,
     };
     // Passes 2 to 4, a candidate set at a time.
-    let compared = |set: &[Seen]| set.len() >= 2 && set.iter().any(|s| s.role == Role::Both);
     let scanned = (sets.values())
         .filter(|set| {
             // Of the other sets, partial matching surveys the long files.
-            compared(set) || extent_options.is_some_and(|x| set[0].marker.size >= x.min_size)
+            sets::compared(set) || extent_options.is_some_and(|x| set[0].marker.size >= x.min_size)
         })
         .flat_map(|set| set.iter().map(|s| s.marker.size));
     scanner.stats.pass = Some(Pass::over(scanned));
-    let mut nominated = Vec::new();
-    for set in sets.into_values() {
-        if scanner.cancelled {
-            break;
-        }
-        if set.len() < 2 {
-            continue;
-        }
-        if !compared(&set) {
-            let (size, files) = (set[0].marker.size, set.iter().map(|s| s.id).collect());
-            scanner.leave_set(files, size, NotModelled::NoDestination, Compared::Size);
-            continue;
-        }
-        for group in scanner.survey(set) {
-            let scanned = scanner.fingerprint(group);
-            nominated.extend(scanner.nominate(scanned));
-        }
-    }
+    let mut nominated = scanner.whole_files(sets.into_values())?;
     // Extent-level nomination, given what whole files already cover.
     let mut partial = None;
     let mut sampling = None;
@@ -688,7 +679,7 @@ pub fn scan_with(
     drop(long_files);
 
     // Pass 5.
-    let block = scanner.block();
+    let block = files.block();
     scanner.settle_changed();
     let Scanner {
         fingerprints,
@@ -716,8 +707,8 @@ pub fn scan_with(
     nominated.retain(|class| class.len() >= 2);
     let mut runs = whole_runs(&nominated);
     runs.extend(partial.iter().flat_map(|p| p.runs(&left)));
-    let files = model_files(&nominated, partial.as_ref());
-    let built = model::build(&inventory, block, &files, &runs, &cached.rejections);
+    let members = model_files(&nominated, partial.as_ref());
+    let built = model::build(&inventory, block, &members, &runs, &cached.rejections);
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
@@ -792,119 +783,11 @@ struct Seen {
     marker: ContentMarker,
 }
 
-/// A file surveyed: its marker, layout and compatibility.
-struct Surveyed {
-    id: walk::FileId,
-    role: Role,
-    compat: Compat,
-    marker: ContentMarker,
-    layout: Layout,
-    /// The planner could retire this file's data: it may be a destination,
-    /// and (unprivileged) FIEMAP showed nothing shared and no prealloc, so
-    /// its census is asserted complete.
-    destination: bool,
-}
-
-/// A fingerprinted file.
-struct Scanned {
-    id: walk::FileId,
-    role: Role,
-    compat: Compat,
-    destination: bool,
-    fingerprint: Fingerprint,
-    layout: Layout,
-}
-
-/// Digests by layout ([`Layout::reuse_key`]), for files laid out the same
-/// way, and whether each came from a cached hint.
-type ByLayout = HashMap<Vec<layout::Extent>, (Digest, bool)>;
-
-/// Where a file's fingerprint came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    /// Its cached fingerprint, for its marker.
-    Cache,
-    /// A file laid out the same way, fingerprinted before it this run.
-    Layout,
-    /// Its block hashes, read this run.
-    Read,
-}
-
-/// What [`Scanner::keep`] looks at in a member of a group or class.
-struct Member<'a> {
-    id: walk::FileId,
-    role: Role,
-    destination: bool,
-    layout: &'a Layout,
-}
-
-impl Surveyed {
-    fn member(&self) -> Member<'_> {
-        Member {
-            id: self.id,
-            role: self.role,
-            destination: self.destination,
-            layout: &self.layout,
-        }
-    }
-}
-
-impl Scanned {
-    fn member(&self) -> Member<'_> {
-        Member {
-            id: self.id,
-            role: self.role,
-            destination: self.destination,
-            layout: &self.layout,
-        }
-    }
-}
-
-/// What a group or class of one size and compatibility can lead to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    /// A retirement may come of it: two members, one a possible
-    /// destination, and not all of them referencing the same bytes.
-    Worth,
-    /// Fewer than two members: nothing to share.
-    Single,
-    /// Every member references the same bytes already
-    /// ([`Layout::sharing_key`]; unprivileged, only shared files qualify,
-    /// and none of them is a destination).
-    AlreadyShared,
-    /// No member may be a destination.
-    NoDestination,
-}
-
-fn verdict<'a>(members: impl IntoIterator<Item = Member<'a>>, nodatasum: bool) -> Verdict {
-    let mut count = 0;
-    let mut destination = false;
-    let mut keys = Vec::new();
-    for m in members {
-        count += 1;
-        destination |= m.destination;
-        keys.push(m.layout.sharing_key(nodatasum));
-    }
-    if count < 2 {
-        Verdict::Single
-    } else if keys[0].is_some() && keys.windows(2).all(|w| w[0] == w[1]) {
-        Verdict::AlreadyShared
-    } else if !destination {
-        Verdict::NoDestination
-    } else {
-        Verdict::Worth
-    }
-}
-
 struct Scanner<'a> {
-    inventory: &'a Inventory,
-    fs: FsInfo,
-    root: bool,
-    options: Options,
+    files: &'a Files<'a>,
     observer: &'a mut dyn Observer,
     /// Set once the observer cancels; every pass then stops.
     cancelled: bool,
-    cached: &'a Cached<'a>,
     unmodelled: Vec<Unmodelled>,
     fingerprints: Vec<(walk::FileId, Fingerprint)>,
     hinted: HashSet<walk::FileId>,
@@ -916,9 +799,6 @@ struct Scanner<'a> {
     /// Files left out as changed, with their marker just after (`None` if
     /// they couldn't be reopened).
     changed: HashMap<walk::FileId, Option<ContentMarker>>,
-    /// Root mode: the filesystem was synced after the walk (see
-    /// [`Scanner::waits_for_writes`]).
-    synced: bool,
     /// Files at least `--min-size` long that a whole-file survey has looked
     /// at already: extent-level matching takes them from here.
     long_surveys: HashMap<walk::FileId, partial::LongSurvey>,
@@ -926,119 +806,10 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    fn block(&self) -> u64 {
-        u64::from(self.fs.sectorsize)
-    }
-
-    #[cfg_attr(not(feature = "vm-tests"), allow(unused_variables))]
-    fn hook(&self, stage: Stage, id: walk::FileId) {
-        #[cfg(feature = "vm-tests")]
-        if let Some(hook) = self.options.hook {
-            hook(stage, self.inventory, id);
-        }
-    }
-
-    /// Whether reading file `id`'s extent items should first wait for its
-    /// writes to reach them. Not for a file of a read-only subvolume (as
-    /// the walk found it) once the filesystem was synced after the walk:
-    /// the sync waited for every write made before it, and a write after it
-    /// changes the file's marker, which every use of its layout checks.
-    /// btrfs stamps mtime and ctime as a write starts (`btrfs_write_check`,
-    /// fs/btrfs/file.c:1062), even through a descriptor opened before the
-    /// subvolume became read-only, and refuses mmap writes while it is
-    /// (`btrfs_update_time`). Snapshots make most files such files.
-    fn waits_for_writes(&self, id: walk::FileId) -> bool {
-        let readonly = (self.inventory.file(id).reasons).contains(walk::Reason::ReadonlySubvolume);
-        !(self.synced && readonly)
-    }
-
-    /// Counts a file of `size` as done in the current pass.
-    fn done(&mut self, size: u64) {
-        if let Some(pass) = &mut self.stats.pass {
-            pass.files += 1;
-            pass.bytes = pass.bytes.saturating_add(size);
-            debug_assert!(pass.files <= pass.files_total && pass.bytes <= pass.bytes_total);
-        }
-    }
-
     /// Polls the observer before a file; once cancelled, stays cancelled.
     fn cancel_now(&mut self) -> bool {
         self.cancelled = self.cancelled || self.observer.cancelled();
         self.cancelled
-    }
-
-    /// The cached fingerprint of admitted file `id`, if any.
-    fn cached(&self, id: walk::FileId) -> Option<&FileFingerprint> {
-        self.cached
-            .files
-            .get(&self.inventory.file(id).identity)
-            .copied()
-    }
-
-    fn leave_set(
-        &mut self,
-        files: Vec<walk::FileId>,
-        size: u64,
-        why: NotModelled,
-        compared: Compared,
-    ) {
-        self.unmodelled.push(Unmodelled {
-            files,
-            size,
-            why,
-            compared,
-        });
-    }
-
-    /// Keeps the members of `group` worth going on with, recording the
-    /// others with what they are known to have in common: `compared`, or
-    /// [`Compared::Extents`] if they all reference the same extents.
-    fn keep<T>(
-        &mut self,
-        group: Vec<T>,
-        compared: Compared,
-        member: impl Fn(&T) -> Member<'_>,
-        size: u64,
-        nodatasum: bool,
-    ) -> Option<Vec<T>> {
-        let (why, compared) = match verdict(group.iter().map(&member), nodatasum) {
-            Verdict::Worth => return Some(group),
-            Verdict::Single => return None,
-            Verdict::AlreadyShared => (NotModelled::AlreadyShared, Compared::Extents),
-            Verdict::NoDestination => {
-                // Unprivileged, a file that may be a destination by its role
-                // may still not be one: its data shows as shared (or
-                // preallocated). Shared is the cause only if it is every
-                // such file's.
-                let mut eligible = (group.iter().map(&member)).filter(|m| m.role == Role::Both);
-                let shared = eligible.next().is_some_and(|first| first.layout.shared)
-                    && eligible.all(|m| m.layout.shared);
-                let why = if shared {
-                    NotModelled::Shared
-                } else {
-                    NotModelled::NoDestination
-                };
-                (why, compared)
-            }
-        };
-        let files = group.iter().map(|m| member(m).id).collect();
-        self.leave_set(files, size, why, compared);
-        None
-    }
-
-    /// Whole-file classes of a fingerprinted group: equal block hash digest.
-    fn nominate(&mut self, scanned: Vec<Scanned>) -> Vec<Vec<Scanned>> {
-        let mut classes: BTreeMap<(Compat, Digest), Vec<Scanned>> = BTreeMap::new();
-        for s in scanned {
-            let key = (s.compat, s.fingerprint.digest);
-            classes.entry(key).or_default().push(s);
-        }
-        (classes.into_values())
-            .filter_map(|c| {
-                let (size, nodatasum) = (c[0].fingerprint.marker.size, c[0].compat.nodatasum);
-                self.keep(c, Compared::Csum, Scanned::member, size, nodatasum)
-            })
-            .collect()
     }
 
     /// Looks again, at the end of the scan, at the files left out as
@@ -1069,9 +840,9 @@ impl Scanner<'_> {
             else {
                 continue;
             };
-            self.hook(Stage::Settle, file);
+            self.files.hook(Stage::Settle, file);
             if let Some(Some(then)) = self.changed.get(&file)
-                && let Ok(Reopen::Opened { stat, .. }) = self.inventory.reopen(file)
+                && let Ok(Reopen::Opened { stat, .. }) = self.files.inventory.reopen(file)
                 && ContentMarker::of(&stat) != *then
                 && stat.ctime >= recent
                 && let Diagnostic::File { code, .. } = &mut self.diagnostics[i]
@@ -1082,208 +853,62 @@ impl Scanner<'_> {
     }
 
     fn leave_out(&mut self, file: walk::FileId, problem: Problem) {
+        self.record_left_out(self.files.left_out(file, problem));
+    }
+
+    fn record_left_out(&mut self, left_out: LeftOut) {
+        let LeftOut {
+            file,
+            problem: Problem { code, errno },
+            then,
+        } = left_out;
         if !self.left.insert(file) {
             return;
         }
-        let Problem { code, errno } = problem;
         if code == Code::Changed {
-            let then = match self.inventory.reopen(file) {
-                Ok(Reopen::Opened { stat, .. }) => Some(ContentMarker::of(&stat)),
-                _ => None,
-            };
             self.changed.insert(file, then);
         }
-        if (self.observer).left_out(self.inventory, file, code, errno) {
+        if (self.observer).left_out(self.files.inventory, file, code, errno) {
             self.diagnostics
                 .push(Diagnostic::File { file, code, errno });
         }
     }
 
-    /// Surveys a candidate set and groups it by compatibility, keeping the
-    /// groups worth fingerprinting.
-    fn survey(&mut self, set: Vec<Seen>) -> Vec<Vec<Surveyed>> {
-        let mut groups: BTreeMap<Compat, Vec<Surveyed>> = BTreeMap::new();
-        for seen in set {
-            if self.cancel_now() {
-                return Vec::new();
-            }
-            match self.survey_one(&seen) {
-                Ok(s) => {
-                    if (self.options.extent)
-                        .is_some_and(|x| self.root && s.marker.size >= x.min_size)
-                    {
-                        self.long_surveys.insert(s.id, partial::LongSurvey::of(&s));
-                    }
-                    groups.entry(s.compat).or_default().push(s)
-                }
-                Err(problem) => {
-                    self.leave_out(seen.id, problem);
-                    self.done(seen.marker.size);
-                }
-            }
-            self.observer.progress(Phase::Fingerprint, &self.stats);
-        }
-        (groups.into_values())
-            .filter_map(|g| {
-                let (size, nodatasum) = (g[0].marker.size, g[0].compat.nodatasum);
-                let files = g.len();
-                let kept = self.keep(g, Compared::Size, Surveyed::member, size, nodatasum);
-                if kept.is_none() {
-                    (0..files).for_each(|_| self.done(size));
-                }
-                kept
-            })
-            .collect()
-    }
-
-    fn survey_one(&mut self, seen: &Seen) -> Result<Surveyed, Problem> {
-        self.hook(Stage::Survey, seen.id);
-        let (fd, stat) = self.reopen(seen.id)?;
-        let fd = fd.as_fd();
-        let marker = ContentMarker::of(&stat);
-        if (marker, stat.uid) != (seen.marker, seen.uid) {
-            return Err(Code::Changed.into());
-        }
-        let block = self.block();
-        let layout = if self.root {
-            let identity = self.inventory.file(seen.id).identity;
-            let wait = self.waits_for_writes(seen.id);
-            Layout::from_items(fd, identity.subvol, identity.ino, block, wait)?
-        } else {
-            Layout::from_fiemap(fd, block)?
-        };
-        if amplified(&layout, stat.size, block) {
-            return Err(Code::Amplified.into());
-        }
-        let nodatasum = fingerprint::is_nodatasum(fd, block)?;
-        // Unchanged after, too: the layout and flag are the file's as of
-        // this marker (a fingerprint that needs no reading rests on that).
-        if ContentMarker::of(&sys::statx(fd)?) != marker {
-            return Err(Code::Changed.into());
-        }
-        let unshared = self.root || !(layout.shared || layout.has_prealloc());
-        Ok(Surveyed {
-            id: seen.id,
-            role: seen.role,
-            compat: Compat {
-                owner: (!self.options.cross_owner).then_some(stat.uid),
-                nodatasum,
-            },
-            marker,
-            destination: seen.role == Role::Both && unshared,
-            layout,
-        })
-    }
-
-    /// Fingerprints a surveyed group.
-    fn fingerprint(&mut self, group: Vec<Surveyed>) -> Vec<Scanned> {
-        let mut by_layout = ByLayout::new();
-        let mut scanned = Vec::with_capacity(group.len());
-        for s in group {
-            if self.cancel_now() {
-                return Vec::new();
-            }
-            let fingerprinted = self.fingerprint_one(&s, &mut by_layout);
-            self.done(s.marker.size);
-            self.observer.progress(Phase::Fingerprint, &self.stats);
-            match fingerprinted {
-                Ok((fingerprint, from)) => {
-                    self.stats.fingerprinted += 1;
-                    // A copy laid out like another derives its fingerprint
-                    // from that one's every run: not worth a cache record
-                    // (snapshots make most files such copies).
-                    if from != Source::Layout {
-                        self.fingerprints.push((s.id, fingerprint));
-                    }
-                    if from == Source::Cache {
-                        self.hinted.insert(s.id);
-                    }
-                    scanned.push(Scanned {
-                        id: s.id,
-                        role: s.role,
-                        compat: s.compat,
-                        destination: s.destination,
-                        fingerprint,
-                        layout: s.layout,
-                    });
-                }
-                Err(problem) => self.leave_out(s.id, problem),
-            }
-        }
-        scanned
-    }
-
-    /// The fingerprint of `s` and where it came from. The survey read its
-    /// layout and `NODATASUM` flag with its marker unchanged before and
-    /// after, so a cached fingerprint for this marker, or the digest of a
-    /// file laid out the same way, is its fingerprint as of the same content
-    /// without opening it again. Otherwise its hashes are read, with its
-    /// marker still the survey's until after.
-    fn fingerprint_one(
+    /// Passes 2 to 4 for the whole files of each set of the same size and
+    /// owner: classes of equal files. Several threads work on a set each; what
+    /// they find is taken in the order of `sets`, so it doesn't depend on
+    /// their timing.
+    fn whole_files(
         &mut self,
-        s: &Surveyed,
-        by_layout: &mut ByLayout,
-    ) -> Result<(Fingerprint, Source), Problem> {
-        let reuse_key = s.layout.reuse_key(s.compat.nodatasum);
-        let hit = (self.cached(s.id).map(|c| c.fingerprint))
-            .filter(|hit| (hit.marker, hit.nodatasum) == (s.marker, s.compat.nodatasum));
-        let (digest, hinted, from) = if let Some(hit) = hit {
-            self.stats.fingerprint_cache_hits += 1;
-            (hit.digest, true, Source::Cache)
-        } else if let Some(&(digest, hinted)) = reuse_key.and_then(|key| by_layout.get(key)) {
-            self.stats.layout_shortcuts += 1;
-            (digest, hinted, Source::Layout)
-        } else {
-            let fd = self.reopen_unchanged(s.id, s.marker)?;
-            let fd = fd.as_fd();
-            // Discovery reads shouldn't push useful pages out of the cache.
-            rustix::fs::fadvise(fd, 0, None, Advice::NoReuse)?;
-            let mut sequence = fingerprint::SequenceHasher::new();
-            fingerprint::block_hashes(
-                fd,
-                s.marker.size,
-                &s.layout,
-                s.compat.nodatasum,
-                &self.fs,
-                &mut self.stats.fingerprint_bytes_read,
-                |hash| sequence.push(&hash),
-            )?;
-            self.hook(Stage::Fingerprint, s.id);
-            if ContentMarker::of(&sys::statx(fd)?) != s.marker {
-                return Err(Code::Changed.into());
+        sets: impl Iterator<Item = Vec<Seen>> + Send,
+    ) -> Result<Vec<Vec<Scanned>>, ScanError> {
+        if self.cancel_now() {
+            return Ok(Vec::new());
+        }
+        let files = self.files;
+        let stats = Mutex::new(self.stats);
+        let cancelled = AtomicBool::new(false);
+        let sets = sets
+            .filter(|set| set.len() >= 2)
+            .take_while(|_| !cancelled.load(Ordering::Relaxed));
+        let work = |set| sets::scan_set(set, files, &stats, &cancelled);
+        let mut nominated = Vec::new();
+        pool::in_order(sets, work, |found| {
+            if let Some(found) = found {
+                nominated.extend(found.nominated);
+                self.unmodelled.extend(found.unmodelled);
+                self.fingerprints.extend(found.fingerprints);
+                self.hinted.extend(found.hinted);
+                self.long_surveys.extend(found.long_surveys);
+                for left_out in found.left_out {
+                    self.record_left_out(left_out);
+                }
             }
-            (sequence.finish(), false, Source::Read)
-        };
-        if let Some(key) = reuse_key {
-            by_layout.entry(key.to_vec()).or_insert((digest, hinted));
-        }
-        let fingerprint = Fingerprint {
-            marker: s.marker,
-            nodatasum: s.compat.nodatasum,
-            digest,
-        };
-        Ok((fingerprint, from))
-    }
-
-    /// Opens admitted file `id` again, if its content marker is still
-    /// `marker`.
-    fn reopen_unchanged(
-        &self,
-        id: walk::FileId,
-        marker: ContentMarker,
-    ) -> Result<OwnedFd, Problem> {
-        let (fd, stat) = self.reopen(id)?;
-        if ContentMarker::of(&stat) != marker {
-            return Err(Code::Changed.into());
-        }
-        Ok(fd)
-    }
-
-    /// Opens admitted file `id` again, with its current stat.
-    fn reopen(&self, id: walk::FileId) -> Result<(OwnedFd, Stat), Problem> {
-        match self.inventory.reopen(id)? {
-            Reopen::Opened { fd, stat } => Ok((fd, stat)),
-            Reopen::Gone | Reopen::Replaced => Err(Code::Vanished.into()),
-        }
+            self.stats = *stats.lock().unwrap();
+            self.observer.progress(Phase::Fingerprint, &self.stats);
+            cancelled.store(self.cancel_now(), Ordering::Relaxed);
+        })
+        .map_err(ScanError::Thread)?;
+        Ok(nominated)
     }
 }

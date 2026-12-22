@@ -33,3 +33,7 @@ so output and plans stay deterministic, and keeps the observer, statistics and
 diagnostics, which `Scanner` now holds as `&mut self`. The largest set there was
 16,000 files. The walk, the matcher's streaming (`extent::find`) and planning
 stay on one thread.
+
+## Log
+
+- 2026-12-22 clarified: Closed: Whole files are surveyed, fingerprinted and nominated on four threads (src/scan/pool.rs): 257 s to 97 s unprivileged. The walk, partial matching and planning stay on one thread.

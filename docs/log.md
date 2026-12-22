@@ -141,3 +141,11 @@ is now started over; before, it was left alone, so that a build with a new
 format would have run without a cache until someone deleted the file.
 Unprivileged, the whole run on that home directory now takes 257 s, from 693 s
 before the last-block change.
+
+Whole files are scanned on four threads. The same run went from 257 s to 97 s
+(scan phase 210 s to 51 s) for the same CPU time. As root, the scan phase went
+from 117 s to 33 s, and the whole run, with confirmation gone too, from 633 s to
+210 s. Files/s for the same system
+calls on 300,000 files with cached metadata (Ryzen 9950X3D): 34,000 on one
+thread, 66,000 on two, 128,000 on four, 167,000-223,000 on eight, 102,000 on
+sixteen. Not measured: uncached metadata and spinning disks.

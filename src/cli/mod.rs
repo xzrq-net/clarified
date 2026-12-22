@@ -254,9 +254,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
 
     // The walk needs a directory fd beyond what the scope holds (one per
     // PATH, or two for --filesystem, and one per --exclude) and its own
-    // transient ones.
+    // transient ones; the scan after it needs more of those.
     let fd_budget = walk::default_fd_budget();
-    if fd_budget <= scope.held_fds() + walk::TRANSIENT_FDS {
+    if fd_budget <= scope.held_fds() + scan::TRANSIENT_FDS {
         return Err(Fatal::new(format!(
             "too many PATH and --exclude arguments ({}) for the open file limit \
              (RLIMIT_NOFILE {})",
@@ -384,6 +384,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             "--min-size {min_size}: must be a multiple of the filesystem's block size \
              ({sector_size} bytes)"
         )),
+        scan::ScanError::Thread(error) => Fatal::new(format!("start a thread: {error}")),
     })?;
     // Reports, plans and applies. A failure (of output, say) ends the run,
     // but only once the cache has kept what the run established.

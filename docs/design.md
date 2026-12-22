@@ -335,6 +335,20 @@ synced (`syncfs`) after the walk, so that recent writes reach the extent tree
 and their census can be taken; if that fails, the run warns and goes on, waiting
 for each file's writes instead.
 
+**Threads.** Whole files are surveyed, fingerprinted and nominated on four
+threads (`src/scan/pool.rs`), each working on one candidate set at a time, since
+a set needs nothing of another's. The main thread takes what they find in set
+order, so results don't depend on timing, and it alone reports. Everything else
+runs on the main thread.
+
+- The number is fixed. With metadata cached, the work is system calls bound by
+  the CPU: four threads do 3.8 times the work of one, sixteen less than four,
+  because they contend in the kernel.
+- Spinning disks get no special case. Most reads are scattered metadata, where
+  more requests in flight keep more disks busy, and btrfs picks the mirror by
+  thread ID (`find_live_mirror`, `volumes.c`), so that one thread only ever
+  reads one copy of a raid1 or raid10 block.
+
 ### Walk and scope
 
 **Scope.**
@@ -947,7 +961,8 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
   exactly, and strings would make every consumer convert.
 - Routine info-level skips (inline files, symlinks, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
-  `-v` they are streamed per file as they happen.
+  `-v` they are streamed per file as they happen (from the whole-file scan,
+  once the file's candidate set is done).
 - A missing `run_finished` means the outcome is unknown. A `candidate` with
   no `operation` in apply mode would make knowledge incomplete; the producer
   emits one operation per group, so this is a consistency check.
