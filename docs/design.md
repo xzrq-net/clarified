@@ -32,8 +32,8 @@ only are in that module's header.
    made while it runs.
 
 Sections: Objective · Platform invariants · Concepts · Properties (P1–P6) ·
-Kernel facts · Modes · Pipeline (Walk and scope, Survey, Fingerprint, Nominate,
-Plan, Apply, Verify) · Coverage · Cache · Output · Code shape ·
+Kernel facts · Modes · Pipeline (Walk and scope, Admission, Fingerprint,
+Nominate, Plan, Apply, Verify) · Coverage · Cache · Output · Code shape ·
 Testing · Rejected alternatives.
 
 ## Objective
@@ -83,10 +83,10 @@ filesystems other than btrfs, converting zero-filled data to holes.
 - **Content marker.** (size, mtime, ctime) of a file, taken before and after
   reading it; a result is kept only if the marker didn't change.
 - **Admitted.** Reached through the given paths on the walked mount, and
-  classified when reached.
-- **Roles.** Each admitted file is *source and destination*, *source only*,
-  or *neither* (see Walk, Classification); an excluded file takes neither
-  role. Two files can be paired only if they are *pair-compatible*: the same
+  classified as a file that may take part.
+- **Roles.** An admitted file is *source and destination* or *source only* (see
+  Admission, Classification). Any other, such as an excluded file, has no role.
+  Two files can be paired only if they are *pair-compatible*: the same
   `NODATASUM` and, by default, the same owner.
 - **Held allocation.** One no choice of sources can retire: a source-only
   reference holds it, or one to preallocated space or past EOF, or its census
@@ -121,19 +121,20 @@ In priority order. Each is a promise the tests check.
 - **P1 Content.** We never change file contents. Guaranteed by invariant 1: we
   write file data in no other way.
 - **P2 Scope and side effects.**
-  - Dedupe destinations are admitted files with the destination role.
-    Admission authorizes the inode, so a later rename out of scope does not
-    revoke it (see Walk, Scope is evaluated when an entry is reached).
+  - Dedupe destinations are admitted files with the destination role. Admission
+    authorizes the inode, so a later rename out of scope does not revoke it (see
+    Walk and scope, Scope is evaluated when an entry is reached).
   - Excluded paths and files on a read-only walked mount are never
     destinations. Read-only subvolumes are not either, unless
     `--modify-readonly` is given. Two limits: excludes are looked for between a
     file and the root of the mount it was reached through, so a bind mount of a
     subtree stands on its own; and roles are checked once per group just before
     its calls, not atomically with them.
-  - We never open FIFOs, devices or sockets, and the walk below a PATH never
-    follows symlinks, crosses mounts or triggers automounts. (Resolving the
-    PATH arguments, the entries of `/proc/swaps` and the roots of read-only
-    mounts can cross mounts, and so trigger one.)
+  - We never open FIFOs, devices or sockets, whatever takes the place of a file
+    meanwhile, and the walk below a PATH never follows symlinks, crosses mounts
+    or triggers automounts. (Resolving the PATH arguments, the entries of
+    `/proc/swaps` and the roots of read-only mounts can cross mounts, and so
+    trigger one.)
   - We avoid atime updates where the kernel allows it (`O_NOATIME` needs
     ownership or `CAP_FOWNER`).
   - Known unavoidable side effects of a successful dedupe, documented in the
@@ -145,9 +146,12 @@ In priority order. Each is a promise the tests check.
       extent items keep their source's generation);
     - send and dedupe exclude each other on the destination's subvolume:
       whichever comes second fails with `EAGAIN`.
-  - Reading a file breaks a write lease held on it. `O_NONBLOCK` keeps us from
+  - Opening a file breaks a write lease held on it. `O_NONBLOCK` keeps us from
     waiting, but the holder is still notified and must downgrade
-    (`__break_lease`, `fs/locks.c:1734`).
+    (`__break_lease`, `fs/locks.c:1734`). So only files that something may equal
+    are opened: those with another of their size and owner and, for partial
+    matching, those of at least `--min-size`. The leased file itself is left out
+    (`EAGAIN`). (A PATH that is itself a file is opened in any case.)
 - **P3 Retirement, not churn.**
   - We only plan dedupe that is predicted to *retire whole allocations*:
     every reference to a destination allocation is redirected, and every such
@@ -187,11 +191,11 @@ In priority order. Each is a promise the tests check.
     third, a later run may find that, since deduping changes which copies are
     linked.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
-  with different owners, as observed by the walk and again just before the group
-  (the kernel has no such rule, so a chown in between is not covered). Sharing
-  is observable to each owner (FIEMAP `SHARED`, physical address changes), which
-  would confirm that someone else holds identical content. `--cross-owner` opts
-  in.
+  with different owners, as observed at admission and again just before the
+  group (the kernel has no such rule, so a chown in between is not covered).
+  Sharing is observable to each owner (FIEMAP `SHARED`, physical address
+  changes), which would confirm that someone else holds identical content.
+  `--cross-owner` opts in.
   - On an ID-mapped mount, or in a user namespace that doesn't map every uid,
     all owners without a mapping read as the overflow uid. A file that reads so
     takes no part in dedupe, even with `--cross-owner` (`unknown_owner`). If the
@@ -290,6 +294,8 @@ otherwise. There is no read-everything fallback mode.
 - `TREE_SEARCH_V2` needs `CAP_SYS_ADMIN`. `open_by_handle_at` of a regular file
   needs `CAP_DAC_READ_SEARCH` in the initial user namespace. btrfs handles
   encode (root, inode, generation) and do not validate ancestry (`export.c:79`).
+  Generation 0 matches any, and the inode can be of any type: so a handle is
+  always opened with `O_PATH`, and what it leads to is checked with statx.
 - `BTRFS_IOC_GET_SUBVOL_INFO` is unprivileged and reports read-only
   subvolumes.
 - A file extent item's generation is the transaction that wrote the data.
@@ -299,18 +305,34 @@ otherwise. There is no read-everything fallback mode.
   generation had a moment ago. Good enough to decide what to read; to identify
   an allocation, the model uses the generation in the extent tree, which
   relocation renews.
-- After a successful `syncfs`, the inode and file extent items on disk are
-  current for a file whose mtime and ctime haven't changed since before it. Both
-  are stamped when a write starts (`btrfs_write_check`, `file.c:1062`) or a clean
-  page is made writable (`btrfs_page_mkwrite`), and writeback write-protects
-  pages again. The exception is a write(2) still under way since then.
+- After a successful `syncfs`, the inode and file extent items are current for a
+  file whose mtime and ctime haven't changed since before it. Both are stamped
+  when a write starts (`btrfs_write_check`, `file.c:1062`) or a clean page is
+  made writable (`btrfs_page_mkwrite`), and writeback write-protects pages
+  again. The exception is a write(2) still under way since then.
+- An inode can also be ahead of its item with nothing to write back: a write
+  that fails after the stamp (`EFAULT`, say) leaves it in memory only. syncfs
+  doesn't help, and nothing in the item shows it.
+- A regular file can have something mounted on one of its names. Its inode, and
+  the listing of its directory, don't tell; only looking up the name does. A
+  mount point is a dentry, so it moves with the directories above it.
+  `listmount` lists the mounts below a mount, at any depth. `statmount` gives
+  each one's parent, and its mount point's path as of now, from the caller's
+  root, or nothing if it isn't below that (in a chroot, say). The path's last
+  component is the name of the entry.
 - NOCOW (`FS_NOCOW_FL`, implies nodatasum): sharing forces later in-place
   writes to COW (`inode.c:1857`), defeating the reason the file is NOCOW.
-- btrfs uses multigrain timestamps (`FS_MGTIME`, `super.c:2238`). Once ctime
-  has been observed, the next change gets a distinct ctime. The inode transid
-  is a transaction id, not a per-write counter (`inode.c:4307`).
+- btrfs uses multigrain timestamps (`FS_MGTIME`, `super.c:2238`). Once ctime has
+  been observed, the next change gets a distinct ctime. Only stat observes it:
+  reading the inode item doesn't. Otherwise changes within a tick can share a
+  ctime, but it is never earlier than `CLOCK_REALTIME_COARSE` at the change. The
+  inode transid is a transaction id, not a per-write counter (`inode.c:4307`).
 - An open can stall up to `lease_break_time` (45 s) on a user-held write lease
   unless `O_NONBLOCK` is used (`fs/locks.c:1742`).
+- openat2(2) takes `O_EMPTYPATH`, which opens what an fd holds without a name or
+  `/proc`, and `OPENAT2_REGULAR`, which fails with `EFTYPE` before anything but
+  a regular file is opened. Both came with 7.2. `O_PATH` alone runs no driver's
+  open handler (`fs/open.c:898`).
 - btrfs in 7.2 has no fscrypt wiring, so encrypted files don't exist yet. Treat
   the `ENCRYPTED` csum type as unsupported if it ever appears.
 
@@ -324,6 +346,7 @@ user namespace (`Mode::probe`, `src/mode.rs`). Root mode needs both
 
 | | root | unprivileged |
 |---|---|---|
+| files looked at | inode items (`TREE_SEARCH_V2`), by listed inode number | `O_PATH` pin + statx |
 | extent layout | file extent items (`TREE_SEARCH_V2`) | `GET_CSUMS` ranges + FIEMAP (`SYNC`) |
 | census | `LOGICAL_INO_V2` + `IGNORE_OFFSET` | FIEMAP `SHARED` only (see Plan, Census input) |
 | fingerprints | `GET_CSUMS`, else read | same |
@@ -336,27 +359,28 @@ user namespace (`Mode::probe`, `src/mode.rs`). Root mode needs both
 ## Pipeline
 
 ```
-walk → survey → read → nominate → layouts → model + census → plan ⟲
+walk → admission → read → nominate → layouts → model + census → plan ⟲
      → [apply → verify] → report
 ```
 
-One step isn't visible in the diagram. In root mode the filesystem is
-synced (`syncfs`) after the walk, so that recent writes reach the extent tree
-and their census can be taken; if that fails, the run warns and goes on, waiting
-for each file's writes instead.
+One step isn't visible in the diagram. In root mode the filesystem is synced
+(`syncfs`) after the walk, so that recent changes reach the inode items, and
+recent writes the extent tree, where their census can be taken; if that fails,
+the run warns and goes on, looking at each file itself and waiting for its
+writes instead.
 
 Finding equal content and working out what frees space are separate. Everything
 up to nomination rests on a few words per file: its content marker, whether it is
 `NODATASUM`, and a digest of its extents. Whole layouts, with a lookup per
 allocation, are read only for files that ended up in a class.
 
-**Order.** The survey, the reading and the layouts each go through their files by
+**Order.** Admission, the reading and the layouts each go through their files by
 (subvolume, inode), which is how btrfs stores the metadata they need: neighbours
 share leaves, and a disk seeks forward. Whole-file classes don't depend on it.
 Partial matching compares files in this order, so which blocks it links, and
 what its limits cut off, do.
 
-**Threads.** The survey, the reading and the layouts run on four threads
+**Threads.** Admission, the reading and the layouts run on four threads
 (`src/scan/pool.rs`), each on a batch of files at a time. The main thread takes
 the results in order, so they don't depend on timing, and it alone reports. Few
 results wait for one before them: threads don't get far ahead of a slow file.
@@ -385,13 +409,12 @@ and applying run on the main thread.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles. A
   nonexistent exclude is a usage error (exit 2): an exclude is protective, so a
   typo must not silently dedupe the tree it was meant to protect. A PATH at or
-  under an exclude is an error. Excludes match pinned inodes (the `O_PATH`
-  handles, see below)
-  by `(subvol, ino)` on the scope's filesystem, not by path prefix. Excluding a
-  file thus excludes all of its hardlinks; excluding a directory keeps the walk
-  out of it, but a file in it that is also linked from elsewhere is admitted
-  there. Excludes on another filesystem never match. An exclude the walk never
-  reaches produces an `exclude_unreached` warning.
+  under an exclude is an error. Excludes match by `(subvol, ino)` on the scope's
+  filesystem, not by path prefix. Excluding a file thus excludes all of its
+  hardlinks; excluding a directory keeps the walk out of it, but a file in it
+  that is also linked from elsewhere is admitted there. Excludes on another
+  filesystem never match. An exclude the walk never reaches produces an
+  `exclude_unreached` warning.
 - **Scope is evaluated when an entry is reached.** A directory renamed out of
   scope mid-walk is still walked through its held fd, and its entries are
   admitted; a directory read through a held fd can have entries moved into
@@ -400,51 +423,37 @@ and applying run on the main thread.
   can equally move it out. Data safety rests on P1, P6 (same owner by
   default) and roles, not on path scope.
 
-**Pin, classify, reopen.**
+**Directories only.** The walk opens the PATHs, and below them directories and
+nothing else. What it yields is a *listing*: as root, names of regular files
+with their inode numbers; unprivileged, the files as `statx` showed them.
 
 - Walk the tree iteratively, keeping one directory fd per depth level.
   The budget is half the fd limit; directories deeper than that are skipped with
   a diagnostic (`too_deep`), never silently.
-- **Reading ahead.** Four threads (`src/walk/ahead.rs`) list directories and look
-  at their entries before the walk gets there; the walk takes what they found in
-  its own order, so admission (the first path of a hardlink, say) and skips are
-  those of a walk without them (`reading_ahead_changes_nothing`). Up to 256
-  directories read ahead hold fds from the same budget, at most half of it, which
-  leaves less for depth.
-- An entry that `readdir` gives as a symlink is skipped by that: it would not be
-  opened whatever it is by now. Everything else is pinned and checked.
-- Pin every entry first with `openat2(parent, name, O_PATH | O_NOFOLLOW)` and
-  resolve flags `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`.
-  `O_PATH` bypasses the driver's open handler (`fs/open.c:898`); any other open
-  of a device would run the handler before we could check the type.
-- Classify the pinned fd with `statx`, for regular files too: the type;
-  `STATX_MNT_ID_UNIQUE` equal to the walk's mount (bind-mounted files are not
-  admitted); attributes. The initial PATH arguments get the same treatment.
-- Only then reopen the pinned inode for I/O:
-  - regular files through `/proc/thread-self/fd/N` with
-    `O_RDONLY | O_NONBLOCK | O_NOATIME` (without `O_NOATIME` if that
-    is refused). `O_NONBLOCK` avoids stalling on lease breaks;
-  - directories as `"."` relative to their pin, which needs search
-    permission; a readable but unsearchable directory yields one diagnostic and
-    loses nothing, because its entries couldn't be pinned anyway.
-
-  Anything else is never opened for I/O.
-- ioctls fail with `EBADF` on `O_PATH` fds. Flags (NOCOW) and `GET_CSUMS`
-  therefore run on the reopened regular-file fd, `GET_SUBVOL_INFO` on the
-  reopened fd, and the walk's classification completes after the reopen.
-- **Identity.** statx doesn't expose the inode generation;
-  `name_to_handle_at` is unprivileged and the btrfs handle carries it. A
-  hardlinked inode is one identity, displayed under, and taking the role of,
-  the first path it was reached through.
+- **Reading ahead.** Four threads (`src/walk/ahead.rs`) list directories before
+  the walk gets there, and look at their entries where that takes system calls;
+  the walk takes what they found in its own order, so the listing is that of a
+  walk without them (`reading_ahead_changes_nothing`). Up to 256 directories
+  read ahead hold fds from the same budget, at most half of it, which leaves
+  less for depth.
+- An entry listed as a symlink, FIFO, device or socket is skipped by that: it
+  would not be opened whatever it is by now.
+- A directory is pinned first, with `openat2(parent, name, O_PATH | O_NOFOLLOW)`
+  and resolve flags `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS |
+  RESOLVE_NO_XDEV`, checked with `statx`, and only then opened, as `"."`
+  relative to its pin. That needs search permission; a readable but unsearchable
+  directory yields one diagnostic and loses nothing, because its entries
+  couldn't be looked up anyway. The PATH arguments are pinned as they were
+  resolved.
+- **Regular files, root.** Nothing looks at them: the walk notes the name and
+  the inode number, 24 bytes besides the name itself. Bringing the inode of each
+  into memory would be most of the work of a walk.
+- **Regular files, unprivileged.** Each is pinned like a directory, for `statx`
+  and `name_to_handle_at`. (`statx` by name would follow a mount on it.) Whether
+  the user may read it is asked, not tried: the owner's mode bit says so for
+  one's own files, `faccessat2` on the pin for others.
 - **Snapshot placeholders** (the empty stand-in directory left where a nested
   subvolume was, ino 2, no `STATX_SUBVOL`) are skipped silently.
-- **Swapfiles** are found via `/proc/swaps`, because no inode flag marks them.
-  An active swapfile is always NOCOW, so missing one takes `--include-nocow`,
-  and then apply's `ETXTBSY` skips it. That is why a listed path that doesn't
-  resolve (a directory closed to an unprivileged user) is ignored.
-- `NODATASUM` without NOCOW (files created under `-o nodatasum`) is invisible
-  to `FS_IOC_GETFLAGS`. The survey finds it, in the inode item or from
-  `GET_CSUMS`.
 - **Limits.** Files and directories are numbered in 32 bits. A walk that runs out
   ends there with an error, and coverage is incomplete.
 - **Read-only mounts** restrict only what is reached through them, as in the
@@ -454,18 +463,63 @@ and applying run on the main thread.
   example refused by a seccomp filter), the run exits 1 naming the syscall. A
   non-btrfs PATH is detected with `fstatfs` first, so it still exits 2.
 
-**Classification.** The walk settles most of it; what needs the file's layout
-is settled by the survey (marked †), so a file that drops out earlier never gets
+### Admission
+
+Turns the listing into the files that take part, each with its identity, role,
+content marker and survey.
+
+**Names (`src/walk/listing.rs`).**
+
+- **Covered files (root).** A name with something mounted on it leads to what is
+  mounted, not to the file listed. Even if that is the same file, it is on
+  another mount, which may be read-only. Such names are left out
+  (`mount_point`). They are found by the names of the mounts directly on the
+  walked one: a listed file whose name is among them, wherever it is, has its
+  directory opened again and is looked up under the walk's resolve flags, which
+  fail with `EXDEV` on a mount. Comparing names rather than paths holds however
+  directories are renamed meanwhile. If the kernel doesn't list the mounts, or
+  give the path of one, every name is looked up. (Unprivileged, the pin has
+  found that out.)
+- **Hardlinks.** The names are sorted by inode, and by the order the walk came
+  by them. The first of each inode stays: it is the name the file is displayed
+  under and whose mount decides its role. Covered names are removed first, so
+  another name of the file still counts.
+- **Excludes** count as reached if the listing has their inode.
+
+**Items or inode (root).** One tree search per few hundred inodes returns their
+inode and extent items, in the order they are stored. Before the sync,
+`CLOCK_REALTIME_COARSE` is read. An inode item is trusted only if the sync
+succeeded and the item's ctime is before that reading. The item then has that
+change, and any later change has a later ctime, which shows when the file is
+opened (see Kernel facts). Otherwise the file itself is looked at: opened by
+handle with `O_PATH`, checked to be the regular file of that number, and asked
+with `statx`. So are all files
+
+- if the sync failed, or the clock couldn't be read;
+- if there can be owners without a mapping (P6), as items have the owner on
+  disk, not the one the mount shows.
+
+An item needs to be that of a regular file with links; else the file itself is
+looked at too, and found `vanished` if it is gone.
+
+**Classification** is one pure function of what is known of a file
+(`src/walk/classify.rs`), whether an item, `statx` or preflight told. What needs
+the file open or its layout is marked †, and settled only for files that get
 that far.
 
-- **Neither role:**
+- **No role:**
   - excluded paths;
-  - swapfiles;
-  - NOCOW files without `--include-nocow`;
+  - swapfiles, from `/proc/swaps`, because no inode flag marks them. An active
+    swapfile is always NOCOW, so missing one takes `--include-nocow`, and then
+    apply's `ETXTBSY` skips it. That is why a listed path that doesn't resolve
+    (a directory closed to an unprivileged user) is ignored;
+  - NOCOW files without `--include-nocow` († unless an item tells: `statx`
+    doesn't);
   - inline or unsupported extents †;
   - unreadable files (`unreadable`; another user's in unprivileged mode are
     `other_owner_denied`), files whose owner is unmapped (`unknown_owner`) and
-    files that couldn't be classified;
+    files that couldn't be classified. An open that is refused later counts as
+    unreadable, too.
 - **Source only:**
   - immutable, append-only and fs-verity files;
   - files reached through a read-only walked mount (no override: the kernel
@@ -474,35 +528,61 @@ that far.
   - unprivileged mode: files not owned by and not writable by the user, and
     files with shared or preallocated data †.
 - **Pair compatibility:** source and destination must agree on `NODATASUM` †,
-  and must have the same owner unless `--cross-owner` is given.
+  and must have the same owner unless `--cross-owner` is given. `NODATASUM`
+  without NOCOW (files created under `-o nodatasum`) is invisible to
+  `FS_IOC_GETFLAGS`; the inode item or `GET_CSUMS` tells.
 
-### Survey
+**What is kept.** Files without a role and inline ones are reported and dropped;
+empty ones are just dropped. Then files are grouped by size and owner, and one
+alone in its group is dropped, unless partial matching wants it: that takes
+every file at least `--min-size` long. The others get an entry in the inventory,
+in the order of the walk. For a dropped file that the cache knows something of,
+its marker is noted, so that what the cache has of it is renewed or goes like
+that of others (see Cache).
 
-The survey takes, for each file worth comparing, its `NODATASUM` flag and an
-outline of its extents: a digest of them all, how much data they hold, how many
-there are. No data and no csum is read.
+**Survey.** It takes, for each file kept, its `NODATASUM` flag and an outline of
+its extents: a digest of them all, how much data they hold, how many there are.
+No data and no csum is read.
 
-- **Which files.** Nonempty files are grouped by size and owner. A file alone in
-  its group is dropped; a group without a possible destination is reported
-  unread. Partial matching wants every file at least `--min-size` long besides.
-- **Root mode** opens nothing: one tree search per few hundred inodes returns
-  their inode and extent items, and a file counts as unchanged if its inode item
-  has the walk's marker (see Kernel facts). Files for which it hasn't, and all of
-  them if the sync failed, are reopened, and their marker checked with statx.
-- **Unprivileged mode** reopens each file, for `GET_CSUMS` and FIEMAP, and checks
-  the marker before and after.
-- **What goes on.** A group is split by `NODATASUM`, and its files into contents
-  (see Concepts). It goes on if it still has a possible destination and more than
-  one content.
+- **Root mode** has it from the items above, and opens only the files whose
+  items weren't trusted. For those, NOCOW is checked, writes are waited for, and
+  their extent items read; the marker is checked before and after.
+- **Unprivileged mode** opens each file, looks whether it is NOCOW, and only
+  then asks `GET_CSUMS` and FIEMAP. It checks the marker before and after.
+- **What goes on.** A group without a possible destination is reported unread.
+  The others are split by `NODATASUM`, and their files into contents (see
+  Concepts). A group goes on if it still has a possible destination and more
+  than one content.
 - **Amplified files.** A file whose data spans more than 64 times its size on
   disk plus 64 MiB (many references to the same allocations) is left out with a
   warning: reading it could take a time out of proportion to what it holds.
-- **Write wait.** The survey can miss a write that was under way before the walk
-  and still is. So when a file is reopened to be read, or for its layout, root
+
+**Opening an admitted file.** Its inode is pinned with `O_PATH`: by handle as
+root, else by its path from the root of the walk. If the pin holds a regular
+file of the same identity, that is opened: `openat2` with `O_EMPTYPATH |
+OPENAT2_REGULAR`, `O_RDONLY | O_NONBLOCK | O_NOATIME` (without `O_NOATIME` if
+that is refused). Nothing else than regular files and directories is ever opened
+for more than `O_PATH`.
+
+- If its marker is no longer the admitted one, the file is left out as
+  `changed`.
+- **An inode ahead of its item** (see Kernel facts) would be left out by every
+  run until it leaves memory. So a file admitted by its item that has another
+  marker at its first use is looked at again, once. If size, owner, role and
+  extents are what the item said, it stays, under the marker it has now. Data
+  with checksums is the same if the extents are; of data without, nothing may
+  have been concluded yet.
+- **Cached hints.** Extent items can be new while the inode item isn't yet, so
+  the survey of a file admitted by its item can be of later data than its marker
+  says. Before anything the cache has under that marker is used with the survey,
+  the inode is asked for its marker (`O_PATH` and `statx`). If it has another,
+  the file is opened and looked at again as above, and its data read.
+- **Write wait.** The survey can miss a write that was under way before the sync
+  and still is. So when a file is opened to be read, or for its layout, root
   mode first waits for its writes (a FIEMAP sync). Files in read-only subvolumes
   skip that when the filesystem sync after the walk succeeded. Snapshots make
-  most files such files. A file that shares its content with others is left out if
-  its extents are no longer those that the survey found equal.
+  most files such files. A file that shares its content with others is left out
+  if its extents are no longer those that the survey found equal.
 
 ### Fingerprint
 
@@ -534,7 +614,7 @@ partial matching's sample, or both.
     files is most of the scan. Equal csums still mean what they mean for any
     block.
 - **Change bracketing.** The result is kept only if the content marker is
-  unchanged since the walk. Multigrain timestamps make this sound for ordinary
+  unchanged since admission. Multigrain timestamps make this sound for ordinary
   writes. The inode transid is deliberately not part of the marker: tree search
   sees it only after btrfs flushes delayed inode updates, and our own dedupes
   change it. Known limit: a **direct-I/O overwrite** of a `NODATASUM` file
@@ -625,8 +705,8 @@ rewritten ones matters as much as a long run.
    possible destination are dropped, and once the layouts are read, ranges
    where every member already references the same bytes are cut out.
 
-A file whose layout can't be read, or whose marker is no longer the walk's then,
-leaves every class, whole-file ones too.
+A file whose layout can't be read, or whose marker is no longer the admitted one
+then, leaves every class, whole-file ones too.
 
 Whole-file classes stay in the same model as an exact special case (no
 sampling, no minimum size). Retirement is counted per allocation, so a
@@ -928,7 +1008,9 @@ skipped retry.
 - **Expiry.** An entry goes once no run has seen its file unchanged for 30 days.
   A run renews the entries that still hold, rejections included, but only
   past half that time: one that learns nothing new then has nothing to save.
-  A save also drops the entries of files that the run saw changed.
+  A save also drops the entries of files that the run saw
+  changed. (An inode item alone doesn't show that, as it can be behind: if it has
+  another marker, the inode is asked.)
 - **Save timing.** The cache is saved before any reporting, planning or apply
   error propagates. A broken output pipe therefore doesn't discard a scan's
   fingerprints or an apply's rejections.
@@ -962,10 +1044,11 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
 A library crate plus a thin binary (`src/cli/`, which maps library values to
 events in `report.rs`). The top-level modules follow the pipeline: `sys` (raw
 ioctls, size-asserted against the kernel headers), `mode`, `walk`, `scan` (up to
-the model), `plan`, `apply` (with verify), `events`. `extent` (the
-matcher) and `plan` are pure. `layout` (extent tree readers) is shared by `scan`
-and `apply`, so that what is checked before acting is read the same way as what
-was planned from. `cache` and `lock` keep state across runs.
+the model), `plan`, `apply` (with verify), `events`. `extent` (the matcher) and
+`plan` are pure. `layout` (readers of inode and extent items) and the walk's
+classification are shared by `scan` and `apply`, so that what is checked before
+acting is read the same way as what was planned from. `cache` and `lock` keep
+state across runs.
 
 ## Testing
 
@@ -989,11 +1072,12 @@ was planned from. `cache` and `lock` keep state across runs.
   - **Convergence.** A second run plans nothing.
   - **Filesystem health.** Scrub and `btrfs check` are clean.
   - **P2 observers.** inotify `IN_OPEN` with a positive control, plus a FIFO
-    with no writer as a hang tripwire, plus a structural guard: `sys::reopen`
-    refuses any pin that isn't a regular file or directory. Open attempts that
-    fail inside a driver, which inotify misses, are caught by tracing the open
-    calls with `strace` (`tests/vm/hardening.rs`). Out-of-scope files' layouts
-    and metadata must be unchanged.
+    with no writer as a hang tripwire, plus a structural guard: what is opened
+    from a pin is refused if it isn't a regular file or directory, by `sys` and
+    by the kernel. Open attempts that fail inside a driver, which inotify
+    misses, are caught by tracing the open calls with `strace`
+    (`tests/vm/hardening.rs`). Out-of-scope files' layouts and metadata must be
+    unchanged.
 - **Deterministic races:** test hooks (scan and apply options, and
   `src/cli/test_hooks.rs`, built only with the `vm-tests` feature) pause the
   run at known stages while the test mutates the filesystem. A concurrent
@@ -1007,8 +1091,12 @@ was planned from. `cache` and `lock` keep state across runs.
 - *Caching every fingerprint*: on a filesystem with 18.8M files, 695 MiB of
   cache saved 4% of a run, cost 1.6 GiB of memory, and was rewritten whole for 62
   new files. Nearly all of it was derived from stored checksums.
-- *A walk by tree search alone*: it would be faster, but can't see what is mounted
-  over a file or directory (P2).
+- *A walk by tree search alone*, directories too: it can't see what is mounted
+  over a directory (P2), and a path is what makes a file part of the scope.
+  Listing directories costs little beside looking at the files in them.
+- *Telling covered files by the full paths of mount points*: a rename of a
+  directory above one changes its path during the walk, and a mount over it
+  hides it.
 - *`--reference PATH` for source-only material*: read-only snapshots cover
   the common case. It can be added if a real use appears.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the

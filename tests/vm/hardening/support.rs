@@ -187,7 +187,8 @@ fn annotation(text: &str) -> Option<&str> {
     Some(path.split('<').next().unwrap())
 }
 
-/// Parse *attempts*, including errors and /proc/self/fd reopens. strace -yy
+/// Parse *attempts*, including errors, and reopens by /proc/self/fd or by an
+/// empty path (`O_EMPTYPATH`). strace -yy
 /// supplies dirfd and successful handle targets. Unknown syntax/handles fail
 /// closed. The fixture deliberately uses simple ASCII names (no C escapes).
 pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<String> {
@@ -238,7 +239,11 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
             } else {
                 let base =
                     annotation(prefix).unwrap_or_else(|| panic!("unresolved relative open: {raw}"));
-                Path::new(base).join(path)
+                match name {
+                    // The file itself: not `base/`, which only a directory has.
+                    "" => PathBuf::from(base),
+                    _ => Path::new(base).join(path),
+                }
             }
         };
         let proc_fd = target.to_str().unwrap().starts_with("/proc/")

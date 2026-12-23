@@ -1,58 +1,59 @@
-//! The safe walker: admission, classification and identity
-//! (docs/design.md "Walk", "Scope").
+//! The safe walker: which files are in scope, and under what names
+//! (docs/design.md "Walk and scope").
 //!
-//! Every directory entry is handled in three steps:
+//! It goes through directories, and through nothing else:
 //!
-//! 1. **Pin** it with `openat2(parent, name, O_PATH | O_NOFOLLOW)` and
-//!    `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`. An
+//! 1. **Pin** a directory with `openat2(parent, name, O_PATH | O_NOFOLLOW)`
+//!    and `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`. An
 //!    `O_PATH` open runs no open handler (fs/open.c `do_dentry_open`), so
-//!    FIFOs, devices and sockets are never opened, and a symlink is pinned as
-//!    itself. Anything mounted on the entry (a mount point, a bind-mounted
-//!    file or directory) fails with `EXDEV` (`traverse_mounts`). No
-//!    automount fires either: btrfs dentries are never automount points, an
-//!    automount point is itself a mount on some other filesystem (`EXDEV`),
-//!    and `follow_automount` returns `EXDEV` under `RESOLVE_NO_XDEV`
-//!    (fs/namei.c:1559) or `EISDIR` for an `O_PATH` final component that is
-//!    already populated (fs/namei.c:1553).
-//! 2. **Classify** the pin with statx: the type and the attributes. The
-//!    unique mount id equals the root's by induction (each pin is resolved
-//!    with `RESOLVE_NO_XDEV` from a directory on the root's mount), which is
-//!    asserted rather than checked.
-//! 3. Only then **open** it: directories as `"."` from the pin with
-//!    `O_DIRECTORY`; regular files through `/proc/thread-self/fd/N`
-//!    ([`sys::Pin::open`], which refuses other types) with
-//!    `O_RDONLY | O_NONBLOCK` (no stall on a write lease) and `O_NOATIME`
-//!    when we own the file. Nothing else is opened. Classification completes
-//!    on the open file (NOCOW), because ioctls refuse `O_PATH` fds.
+//!    should a FIFO, device or socket have taken the directory's place, it
+//!    isn't opened, and a symlink is pinned as itself. Anything mounted on the
+//!    entry fails with `EXDEV` (`traverse_mounts`). No automount fires either:
+//!    btrfs dentries are never automount points, an automount point is itself a
+//!    mount on some other filesystem (`EXDEV`), and `follow_automount` returns
+//!    `EXDEV` under `RESOLVE_NO_XDEV` (fs/namei.c:1559) or `EISDIR` for an
+//!    `O_PATH` final component that is already populated (fs/namei.c:1553).
+//! 2. **Check** the pin with statx. The unique mount id equals the root's by
+//!    induction (each pin is resolved with `RESOLVE_NO_XDEV` from a directory
+//!    on the root's mount), which is asserted rather than checked.
+//! 3. Only then **open** it, as `"."` from the pin with `O_DIRECTORY`, and list
+//!    its entries, which come with their type and inode number.
 //!
-//! The type a directory lists an entry with saves work where it can't let
-//! anything through: a listed symlink isn't pinned at all, and a listed
-//! directory only once, to enter it.
+//! Symlinks, FIFOs, devices and sockets are skipped by the type they are
+//! listed with. Regular files are not opened. In root mode they are not even
+//! looked at: a listed inode number is all it takes to read its inode item,
+//! many at a time, which is for the scan to do. As an inode doesn't tell when
+//! something is mounted on one of its names, such names are found once the
+//! walk is over (`listing.rs`). Unprivileged, each file is pinned like a
+//! directory, for statx, its handle, and whether the user may read and write
+//! it.
 //!
 //! The walk is iterative and depth-first, holding one directory fd per level
 //! within an fd budget; deeper directories are skipped with a diagnostic. A
 //! directory is walked at most once, however it is moved around meanwhile.
-//! The walk yields each admitted file once; [`Inventory::reopen`] opens it
-//! again.
+//! The walk yields each name of a file, and leaves a [`Listing`], which the scan
+//! reduces to one name per file. [`Inventory::reopen`] opens the files that take part.
 //!
 //! All of the above is done by looking (`look.rs`), and with
 //! [`Walk::reading_ahead`] threads look at what the walk will come to next
 //! (`ahead.rs`): the rest of a directory, and the directories after the one
 //! it is in. What a look finds is taken in the walk's order, and only the walk
-//! decides on it, so the inventory is the same as without the threads.
+//! decides on it, so the listing is the same as without the threads.
 //!
-//! Left to later stages, which see the extents: inline files and
-//! `NODATASUM` without NOCOW (both visible only through `GET_CSUMS` or tree
-//! search); pair rules (same owner, matching `NODATASUM`), which use
-//! [`FileRecord::uid`] and the `Nocow` reason.
+//! Left to later stages: in root mode, all that takes looking at a file;
+//! unprivileged, NOCOW, inline files and `NODATASUM`, which take opening it. In
+//! both, pair rules (same owner, matching `NODATASUM`), which use
+//! [`FileRecord::uid`].
 
 mod ahead;
 mod classify;
 mod diag;
 mod inventory;
+mod listing;
 mod look;
 mod scope;
 mod swaps;
+mod tree;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -61,24 +62,27 @@ use std::sync::Arc;
 
 use rustix::fs::{FileType, OFlags, ResolveFlags};
 
-pub use classify::{Policy, Reason, Reasons, Role};
+pub use classify::{Attributes, Facts, Policy, Reason, Reasons, Role, Rules};
 pub use diag::{Code, Diagnostic, Severity};
-pub use inventory::{ContentMarker, FileId, FileRecord, Identity, Inventory, Reopen, Subvolume};
+pub(crate) use inventory::Observed;
+pub use inventory::{ContentMarker, FileId, FileRecord, Found, Identity, Inventory, Reopen};
+pub use listing::Listing;
+pub(crate) use listing::{Files, Link, Monitor};
 pub use scope::{Root, Scope, ScopeError};
+pub use tree::{Place, Subvolume, Tree};
 
 use crate::sys::uapi::BTRFS_EMPTY_SUBVOL_DIR_OBJECTID;
 use crate::sys::{self, Errno, Pin, Stat};
 use ahead::{Ahead, Later};
-use inventory::{DirId, NewFile};
-use look::{Dir, Entered, Entry, FileLook, Look, Opened, Rules};
+use look::{Dir, Entered, Entry, FileLook, Look, Opened};
+use tree::DirId;
 
 /// `(subvol, ino)`: an inode of the scope's filesystem.
-type InodeKey = (u64, u64);
+pub type InodeKey = (u64, u64);
 
 /// Fds the walk may hold besides the scope's and its directory stack: an
-/// entry's pin, the file or directory opened from it, and the thread's
-/// `/proc/thread-self/fd`.
-pub const TRANSIENT_FDS: usize = 3;
+/// entry's pin, and the directory opened from it.
+pub const TRANSIENT_FDS: usize = 2;
 
 /// The default total fd budget for a walk: half the current soft
 /// `RLIMIT_NOFILE`, leaving the rest to later stages. The library never
@@ -124,22 +128,23 @@ const MAX_DIRS_AHEAD: usize = 256;
 
 /// One step of the walk.
 pub enum Event<'a> {
-    /// A newly admitted regular file (each identity once).
-    File(Admitted<'a>),
+    /// A name of a regular file.
+    File(File<'a>),
     /// An entry skipped for its type alone, as expected of any tree.
     Skipped(Skipped<'a>),
     Diagnostic(Diagnostic),
 }
 
-pub struct Admitted<'a> {
-    pub id: FileId,
-    pub record: &'a FileRecord,
-    inventory: &'a Inventory,
+/// A regular file, as the walk came by it. One with several names comes as
+/// often, except that an unprivileged walk knows it again.
+pub struct File<'a> {
+    pub place: Place,
+    tree: &'a Tree,
 }
 
-impl Admitted<'_> {
+impl File<'_> {
     pub fn path(&self) -> Vec<u8> {
-        self.inventory.path(self.id)
+        self.tree.path(self.place)
     }
 }
 
@@ -251,8 +256,8 @@ pub enum Poll<'a> {
 
 /// What one step produced.
 enum Step {
-    /// A file was admitted.
-    File(FileId),
+    /// The walk came by a file.
+    File(Place),
     /// An entry of the directory on top of the stack was skipped.
     Skipped(Code, CString),
     Diagnostic(Diagnostic),
@@ -263,10 +268,13 @@ enum Step {
 }
 
 /// The walk over a [`Scope`]: call [`Walk::next`] until `None`, then take
-/// the [`Inventory`].
+/// the [`Listing`].
 pub struct Walk {
-    inventory: Inventory,
+    tree: Tree,
+    files: Files,
     rules: Arc<Rules>,
+    /// Files, and directories, that there may be: ids have 32 bits.
+    limit: usize,
     ahead: Option<Ahead>,
     /// Directories that may be, and are, entered ahead at once.
     max_dirs_ahead: usize,
@@ -275,7 +283,10 @@ pub struct Walk {
     max_depth: usize,
     /// Directories entered so far.
     visited: HashSet<InodeKey>,
-    readonly_subvols: HashMap<u64, bool>,
+    /// Unprivileged: files with several names come by so far.
+    linked: HashSet<InodeKey>,
+    /// Index in [`Tree::subvolumes`], by id.
+    subvolumes: HashMap<u64, u32>,
     /// The root being walked, and the next one to start.
     root: usize,
     next_root: usize,
@@ -284,6 +295,8 @@ pub struct Walk {
     path: Vec<u8>,
     pending: VecDeque<Diagnostic>,
     finished: bool,
+    /// It ended before it went through everything.
+    cut_short: bool,
 }
 
 impl Walk {
@@ -335,21 +348,30 @@ impl Walk {
                 .map(|r| r.key())
                 .collect(),
         };
+        let rules = Arc::new(rules);
         Walk {
-            inventory: Inventory::new(scope, policy),
-            rules: Arc::new(rules),
+            files: if rules.unprivileged {
+                Files::Found(Vec::new())
+            } else {
+                Files::Links(Vec::new())
+            },
+            tree: Tree::new(scope, Arc::clone(&rules)),
+            rules,
+            limit: u32::MAX as usize,
             ahead: None,
             max_dirs_ahead: 0,
             dirs_ahead: 0,
             max_depth: fd_budget - reserved,
             visited: HashSet::new(),
-            readonly_subvols: HashMap::new(),
+            linked: HashSet::new(),
+            subvolumes: HashMap::new(),
             root: 0,
             next_root: 0,
             stack: Vec::new(),
             path: Vec::new(),
             pending,
             finished: false,
+            cut_short: false,
         }
     }
 
@@ -372,31 +394,33 @@ impl Walk {
         self
     }
 
-    /// Test hook: admits at most `files` files (and enters as many
+    /// Test hook: takes at most `files` names of files (and enters as many
     /// directories), as if ids ran out.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
     pub fn limited(mut self, files: usize) -> Walk {
-        self.inventory.limit(files);
+        self.limit = files;
         self
     }
 
     /// The subvolumes entered so far, in order.
     pub fn subvolumes(&self) -> &[Subvolume] {
-        self.inventory.subvolumes()
+        self.tree.subvolumes()
     }
 
-    /// The inventory so far. After `next` returns `None`, it is complete.
-    pub fn into_inventory(self) -> Inventory {
+    /// What the walk came by so far: all there is, once `next` has returned
+    /// `None`.
+    pub fn finish(self) -> Listing {
+        let complete = self.finished && !self.cut_short;
         let Walk {
-            mut inventory,
-            ahead,
-            visited,
-            ..
+            mut tree, files, ..
         } = self;
-        drop((ahead, visited));
-        inventory.seal();
-        inventory
+        tree.seal();
+        Listing {
+            tree,
+            files,
+            complete,
+        }
     }
 
     #[allow(clippy::should_implement_trait)] // lending: events borrow the walk
@@ -425,10 +449,9 @@ impl Walk {
 
     fn event(&self, step: Step) -> Poll<'_> {
         Poll::Ready(match step {
-            Step::File(id) => Event::File(Admitted {
-                id,
-                record: self.inventory.file(id),
-                inventory: &self.inventory,
+            Step::File(place) => Event::File(File {
+                place,
+                tree: &self.tree,
             }),
             Step::Skipped(code, name) => Event::Skipped(Skipped {
                 code,
@@ -450,12 +473,13 @@ impl Walk {
         if self.finished {
             return Step::Done;
         }
-        let ended = self.stack.is_empty() && self.next_root == self.inventory.scope().roots().len();
-        if !ended && self.inventory.is_full() {
+        let ended = self.stack.is_empty() && self.next_root == self.tree.scope().roots().len();
+        if !ended && self.is_full() {
             // The rest goes unseen: excludes, too, may be there.
             self.diagnose(Code::Error, self.path.clone(), Some(Errno::OVERFLOW));
             self.stack.clear();
             self.finished = true;
+            self.cut_short = true;
             return Step::Continue;
         }
         if let Some(frame) = self.stack.last_mut() {
@@ -476,17 +500,16 @@ impl Walk {
             return self.start_root();
         }
         self.finished = true;
-        for exclude in &self.inventory.scope().excludes {
-            if !exclude.reached {
-                self.pending.push_back(Diagnostic {
-                    code: Code::ExcludeUnreached,
-                    path: exclude.path.clone(),
-                    errno: None,
-                    owner: None,
-                });
-            }
-        }
         Step::Continue
+    }
+
+    /// No room for another file or directory.
+    fn is_full(&self) -> bool {
+        let files = match &self.files {
+            Files::Links(links) => links.len(),
+            Files::Found(found) => found.len(),
+        };
+        files.max(self.tree.dir_count()) >= self.limit
     }
 
     /// Gets the next entries of the directory on top of the stack, or leaves
@@ -517,7 +540,8 @@ impl Walk {
         let Some(ahead) = &self.ahead else { return };
         let too_deep = self.stack.len() >= self.max_depth;
         let frame = self.stack.last_mut().expect("inside a directory");
-        while frame.listings.len() < LISTINGS_AHEAD
+        while ahead.rules().looks_at_files()
+            && frame.listings.len() < LISTINGS_AHEAD
             && let Some(mut entries) = frame.list()
         {
             let dir = frame.dir.clone();
@@ -562,7 +586,7 @@ impl Walk {
     }
 
     fn start_root(&mut self) -> Step {
-        let root = &self.inventory.scope().roots()[self.root];
+        let root = &self.tree.scope().roots()[self.root];
         self.path = root.path().to_vec();
         // Statted afresh: time has passed since the scope was resolved.
         let pin = match rustix::io::dup(&root.fd).and_then(Pin::new) {
@@ -586,26 +610,29 @@ impl Walk {
             self.enter_dir(opened, &stat, subvol, None, b"", 0);
             return Step::Continue;
         }
-        let file = match self.rules.look_at_file(&pin) {
-            Ok(file) => file,
-            Err(errno) => {
-                self.diagnose(Code::Error, self.path.clone(), Some(errno));
-                return Step::Continue;
+        let look = self.rules.look_at(&pin);
+        let subvol = self.subvolumes[&subvol];
+        // A file root has a directory to itself, with its path and no name.
+        let dir = (self.tree).push_dir(None, self.root, subvol, stat.ino, b"");
+        match look {
+            Look::Link(ino) => self.visit_link(ino, dir, b""),
+            Look::File(file) => self.visit_file(file, dir, b""),
+            Look::Failed(code, errno) => {
+                self.diagnose(code, self.path.clone(), Some(errno));
+                Step::Continue
             }
-        };
-        let dir = self.inventory.push_dir(None, self.root, b"");
-        self.visit_file(file, dir, b"")
+            Look::Skip(_) | Look::Dir => unreachable!("a root is a directory or a regular file"),
+        }
     }
 
     /// Visits an entry of the directory on top of the stack.
     fn visit(&mut self, Listed { entry, entered }: Listed) -> Step {
         let frame = self.stack.last_mut().expect("inside a directory");
         let (dir, dir_id) = (frame.dir.clone(), frame.id);
+        let mut entry = entry;
+        let ahead = entry.look.take();
+        let mut look = ahead.unwrap_or_else(|| self.rules.look(&dir, &entry));
         let name = entry.name.as_c_str();
-        let mut look = match entry.look {
-            Some(look) => look,
-            None => self.rules.look(&dir, name, entry.listed),
-        };
         if let Look::Dir = look {
             let entered = match entered {
                 Some(entered) => {
@@ -628,6 +655,7 @@ impl Walk {
             };
         }
         match look {
+            Look::Link(ino) => self.visit_link(ino, dir_id, name.to_bytes()),
             Look::File(file) => self.visit_file(file, dir_id, name.to_bytes()),
             Look::Skip(code) => Step::Skipped(code, entry.name),
             Look::Failed(code, errno) => {
@@ -663,7 +691,7 @@ impl Walk {
         };
         let key = (subvol, stat.ino);
         if self.rules.excluded.contains(&key) {
-            self.inventory.scope_mut().reached(key);
+            self.tree.scope_mut().reached(key);
             self.diagnose(Code::Excluded, path, None);
             return;
         }
@@ -715,7 +743,8 @@ impl Walk {
         };
         self.visited.insert((subvol, stat.ino));
         self.note_subvol(subvol, dir.fd.as_fd());
-        let id = self.inventory.push_dir(parent, self.root, name);
+        let index = self.subvolumes[&subvol];
+        let id = (self.tree).push_dir(parent, self.root, index, stat.ino, name);
         let mut frame = Frame::new(dir, id, parent_path_len);
         if let Some(entries) = first.and_then(|first| frame.listed(first)) {
             frame.push(entries);
@@ -725,10 +754,9 @@ impl Walk {
     }
 
     /// Learns whether `subvol` is read-only, from `fd` inside it, unless
-    /// known. Every file's subvolume is noted before the file is visited:
-    /// it is its directory's (or, for a file root, noted by `start_root`).
+    /// known.
     fn note_subvol(&mut self, subvol: u64, fd: BorrowedFd<'_>) {
-        if self.readonly_subvols.contains_key(&subvol) {
+        if self.subvolumes.contains_key(&subvol) {
             return;
         }
         let readonly = match sys::subvol_info(fd) {
@@ -741,64 +769,60 @@ impl Walk {
                 None
             }
         };
-        self.inventory.push_subvolume(Subvolume {
+        let index = self.tree.push_subvolume(Subvolume {
             id: subvol,
             path: self.path.clone(),
             readonly,
-            readonly_mount: self.inventory.scope().roots()[self.root].readonly_mount(),
+            readonly_mount: self.tree.scope().roots()[self.root].readonly_mount(),
         });
-        // Fail closed: unknown counts as read-only.
-        self.readonly_subvols
-            .insert(subvol, readonly.unwrap_or(true));
+        self.subvolumes.insert(subvol, index);
     }
 
-    /// Admits a regular file of directory `dir`, unless it was admitted
-    /// already (a hardlink).
+    /// Root mode: takes down a name of the regular file `ino` in directory
+    /// `dir`.
+    fn visit_link(&mut self, ino: u64, dir: DirId, name: &[u8]) -> Step {
+        let place = self.tree.push_place(dir, name);
+        let link = Link::new(&self.tree, place, ino);
+        match &mut self.files {
+            Files::Links(links) => links.push(link),
+            Files::Found(_) => unreachable!("an unprivileged walk looks at files"),
+        }
+        Step::File(place)
+    }
+
+    /// Unprivileged: takes down a regular file found in directory `dir`, unless
+    /// it was already (a hardlink).
     fn visit_file(&mut self, file: FileLook, dir: DirId, name: &[u8]) -> Step {
         let FileLook {
             stat,
             identity,
-            mut reasons,
-            not_writable,
-            errors,
+            attributes,
+            denied,
+            error,
         } = file;
-        // A hardlink reached again. (The same `(subvol, ino)` with another
-        // generation would mean the first inode was deleted and its number
-        // reused mid-walk; the newer one then goes unadmitted, which only
-        // misses an opportunity.)
-        if self.inventory.contains(identity) {
+        let key = (identity.subvol, identity.ino);
+        if stat.nlink > 1 && !self.linked.insert(key) {
             return Step::Continue;
         }
-        if reasons.contains(Reason::Excluded) {
-            let key = (identity.subvol, identity.ino);
-            self.inventory.scope_mut().reached(key);
-        }
-        if self.inventory.scope().roots()[self.root].readonly_mount() {
-            reasons.insert(Reason::ReadonlyMount);
-        }
-        if self.readonly_subvols[&identity.subvol] {
-            reasons.insert(Reason::ReadonlySubvolume);
-        }
-        for errno in errors {
-            self.diagnose(Code::Error, join(&self.path, name), Some(errno));
-        }
-        let policy = self.rules.policy;
-        if let Some(errno) = not_writable
-            && reasons.role(policy) == Role::SourceAndDestination
+        let place = self.tree.push_place(dir, name);
+        let mut reasons = self.tree.reasons(place, key, stat.uid, attributes);
+        // What the rest rules out already isn't also denied.
+        let role = reasons.role(self.rules.policy);
+        if let Some(denied) = denied
+            && denied.limit(self.rules.policy) < role
         {
-            reasons.insert(Reason::NotWritable);
-            if !matches!(errno, Errno::ACCESS | Errno::PERM | Errno::ROFS) {
+            reasons.insert(denied);
+            if let Some(errno) = error {
                 self.diagnose(Code::Error, join(&self.path, name), Some(errno));
             }
         }
-        let file = NewFile {
-            identity,
-            uid: stat.uid,
-            marker: ContentMarker::of(&stat),
-            reasons,
-            role: reasons.role(policy),
-        };
-        Step::File(self.inventory.push_file(file, dir, name))
+        let marker = ContentMarker::of(&stat);
+        let found = Found::new(identity, stat.uid, reasons, marker, place);
+        match &mut self.files {
+            Files::Found(all) => all.push(found),
+            Files::Links(_) => unreachable!("a root mode walk doesn't look at files"),
+        }
+        Step::File(place)
     }
 }
 

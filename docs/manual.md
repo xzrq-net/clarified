@@ -47,8 +47,9 @@ data elsewhere. A *source* is only read.
 
 - If PATH itself is on a read-only mount, every file is source only.
 - The walk crosses subvolumes but not mounts, and doesn't follow symlinks below
-  your PATHs. What is mounted below a PATH takes a PATH of its own; all must be
-  on one btrfs filesystem. `clarified / /home` covers both, for example.
+  your PATHs. What is mounted below a PATH, even a single file, takes a PATH of
+  its own; all must be on one btrfs filesystem. `clarified / /home` covers both,
+  for example.
 - A subvolume that isn't mounted anywhere, `@snapshots` say, is out of reach until
   you mount it, or the top level that holds them all:
   `mount -o subvolid=5 DEVICE /mnt && clarified /mnt`. Even unmounted, what it
@@ -84,9 +85,11 @@ Even a report writes its cache and a lock file, and:
 
 - as root it runs `syncfs` after walking the tree (and after apply), which
   writes back all dirty data on the filesystem;
-- checksum lookups write back a file's dirty pages, and opening a file breaks a
-  write lease on it;
-- without root, it can update the atime of other users' files.
+- files that are compared are opened. That writes back their dirty pages, breaks
+  a write lease on them (such a file is left out of the run), and without root,
+  can update the atime of other users' files. The only file of its size isn't
+  opened, unless it is itself a PATH or partial matching looks at it (as root,
+  from `--min-size` up).
 
 ## Root and unprivileged modes
 
@@ -112,10 +115,10 @@ long-diverged copy still match.
 It indexes the block checksums of the files it matches, or a sample of them if
 they don't fit its memory budget (a quarter of RAM, or of the cgroup's
 `memory.max` if lower; the rest of the program needs memory besides, about 100
-bytes per file, and on trees of many millions of files that leaves less for the
-index). When it
-samples, the output ends with a `sampled` line that gives the chance that a
-`--min-size` match is found; longer matches are likelier.
+bytes per file, and up to 200 for a while after the walk; on trees of many
+millions of files that leaves less for the index). When it samples, the output
+ends with a `sampled` line that gives the chance that a `--min-size` match is
+found; longer matches are likelier.
 
 A retirement may at most double the number of pieces that part of a file is in,
 or add one per 128 KiB, whichever is more. `--whole-files` avoids most of that,

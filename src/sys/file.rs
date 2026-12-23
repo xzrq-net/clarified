@@ -1,10 +1,10 @@
 //! Opening and identifying files: statx, openat2, file handles, inode flags.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 
 use rustix::fs::{
-    AtFlags, CWD, FileType, IFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags,
+    AtFlags, FileType, IFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags,
 };
 
 use super::uapi::{self, Pod};
@@ -144,44 +144,50 @@ pub fn openat2(
 }
 
 /// Opens the regular file or directory `pin` refers to (typically an
-/// `O_PATH` fd), through its `/proc/thread-self/fd/N` magic link: no name is
-/// looked up again, so the result is exactly the pinned inode, which is
-/// checked. The open runs the usual permission checks (and, unlike an
-/// `O_PATH` pin, the filesystem's open handler). Accepts the same flags as
-/// [`openat2`] except `O_NOFOLLOW`.
-///
-/// `ENOENT` if `/proc` is not procfs.
+/// `O_PATH` fd), by an empty path relative to it (`O_EMPTYPATH`): no name is
+/// looked up again, so the result is exactly the pinned inode. The open runs
+/// the usual permission checks (and, unlike an `O_PATH` pin, the filesystem's
+/// open handler). Accepts the same flags as [`openat2`].
 ///
 /// # Panics
 ///
 /// If `pin` is anything but a regular file or directory: opening a FIFO,
 /// device or socket runs its driver's open handler, which the tool never
-/// does. If `flags` aren't read-only (see [`openat2`]) or include
-/// `O_NOFOLLOW`, which would refuse the magic link itself. If the opened
-/// file is not the pinned one (the fd table changed under us).
+/// does. (The kernel is told the type as well, and would refuse another.) If
+/// `flags` aren't read-only (see [`openat2`]).
 pub fn reopen(pin: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd> {
-    let pinned = statx(pin)?;
-    let fd = open_link(pin, &pinned, flags)?;
-    let opened = statx(fd.as_fd())?;
-    let same = |st: &Stat| (st.mnt_id, st.dev, st.ino);
-    assert_eq!(same(&opened), same(&pinned), "reopen reached another file");
-    Ok(fd)
+    open_pinned(pin, statx(pin)?.file_type, flags)
 }
 
-/// Opens what `fd` refers to through its magic link; `stat` is `fd`'s.
-fn open_link(fd: BorrowedFd<'_>, stat: &Stat, flags: OFlags) -> Result<OwnedFd> {
-    assert!(
-        !flags.contains(OFlags::NOFOLLOW),
-        "reopen follows a magic link; O_NOFOLLOW would refuse it"
-    );
-    let flags = read_only_open(flags);
-    assert!(
-        matches!(stat.file_type, FileType::RegularFile | FileType::Directory),
-        "reopen of a {:?}: only regular files and directories are opened",
-        stat.file_type
-    );
-    let link = thread_fd_link(fd)?;
-    rustix::fs::openat2(CWD, &link, flags, Mode::empty(), ResolveFlags::empty())
+/// [`reopen`] of a file whose type is known.
+fn open_pinned(pin: BorrowedFd<'_>, file_type: FileType, flags: OFlags) -> Result<OwnedFd> {
+    let only = match file_type {
+        FileType::RegularFile => uapi::OPENAT2_REGULAR,
+        FileType::Directory => u64::from(OFlags::DIRECTORY.bits()),
+        other => panic!("reopen of a {other:?}: only regular files and directories are opened"),
+    };
+    let how = uapi::OpenHow {
+        flags: u64::from(read_only_open(flags).bits()) | uapi::O_EMPTYPATH | only,
+        ..Default::default()
+    };
+    // rustix's openat2 takes 32 bits of flags.
+    // SAFETY: the path is a valid NUL-terminated string and how a complete
+    // struct open_how of the size given; the kernel only reads them. Integers
+    // are widened to long, the type syscall(2) reads.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::c_long::from(pin.as_raw_fd()),
+            c"".as_ptr(),
+            &raw const how,
+            size_of::<uapi::OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: the kernel returned a new fd that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// A file held by an `O_PATH` fd, with its statx: which file an fd refers to,
@@ -204,10 +210,15 @@ impl Pin {
         &self.stat
     }
 
-    /// [`reopen`] in one system call: the type is known, and while the fd is
-    /// ours its link leads to no other file.
+    /// [`reopen`] in one system call: the type is known.
     pub fn open(&self, flags: OFlags) -> Result<OwnedFd> {
-        open_link(self.fd.as_fd(), &self.stat, flags)
+        open_pinned(self.fd.as_fd(), self.stat.file_type, flags)
+    }
+}
+
+impl From<Pin> for OwnedFd {
+    fn from(pin: Pin) -> OwnedFd {
+        pin.fd
     }
 }
 
@@ -256,13 +267,24 @@ fn thread_fd_link(fd: BorrowedFd<'_>) -> Result<String> {
     Ok(format!("/proc/thread-self/fd/{}", fd.as_raw_fd()))
 }
 
-/// `faccessat2(fd, "", W_OK, AT_EACCESS | AT_EMPTY_PATH)`: `Ok` if the
-/// caller's credentials may write the inode `fd` refers to. Works on `O_PATH`
-/// fds. This is the `inode_permission(MAY_WRITE)` test FIDEDUPERANGE applies
-/// to a destination the caller neither owns nor opened for writing
-/// (`may_dedupe_file`, fs/remap_range.c:416). Failures: `EACCES`, `EPERM`
+/// Whether the caller's credentials may write the inode `fd` refers to: the
+/// `inode_permission(MAY_WRITE)` test FIDEDUPERANGE applies to a destination the
+/// caller neither owns nor opened for writing (`may_dedupe_file`,
+/// fs/remap_range.c:416). Works on `O_PATH` fds. Failures: `EACCES`, `EPERM`
 /// (immutable), `EROFS` (read-only mount or filesystem; fs/open.c:504-519).
 pub fn write_access(fd: BorrowedFd<'_>) -> Result<()> {
+    access(fd, libc::W_OK)
+}
+
+/// Whether the caller's credentials may read the inode `fd` refers to, without
+/// opening it, which would break a write lease. Works on `O_PATH` fds. A
+/// security module may still refuse the open.
+pub fn read_access(fd: BorrowedFd<'_>) -> Result<()> {
+    access(fd, libc::R_OK)
+}
+
+/// `faccessat2(fd, "", mode, AT_EACCESS | AT_EMPTY_PATH)`.
+fn access(fd: BorrowedFd<'_>, mode: libc::c_int) -> Result<()> {
     let flags = libc::AT_EACCESS | libc::AT_EMPTY_PATH;
     // SAFETY: the path is a valid NUL-terminated string; the kernel reads
     // nothing else. Integers are widened to long, the type syscall(2) reads.
@@ -271,7 +293,7 @@ pub fn write_access(fd: BorrowedFd<'_>) -> Result<()> {
             libc::SYS_faccessat2,
             libc::c_long::from(fd.as_raw_fd()),
             c"".as_ptr(),
-            libc::c_long::from(libc::W_OK),
+            libc::c_long::from(mode),
             libc::c_long::from(flags),
         )
     };

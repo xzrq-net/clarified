@@ -95,6 +95,26 @@ fn open_attempts_respect_scope_and_file_type() {
             .any(|line| line.contains("\"/proc/self/fd/4\"")),
         "observer missed a device reopened through procfs: {observed:#?}"
     );
+    // Reopens of a pin by an empty path, which bash can't make.
+    let reopen = |path: &PathBuf, annotation: &str| {
+        let path = path.to_str().unwrap();
+        format!(
+            "7 openat2(3<{path}{annotation}>, \"\", {{flags=O_RDONLY|O_CLOEXEC|0x104000000, resolve=0}}, 24) = -1 ENXIO (No such device or address)"
+        )
+    };
+    let reopened = [
+        (reopen(&fifo, ""), true),
+        (reopen(&char_device, "<char 1:3>"), true),
+        (reopen(&block_device, "<block 240:0>"), true),
+        (reopen(&fs.path("outside/file"), ""), true),
+        (reopen(&fs.path("scope/a"), ""), false),
+    ];
+    let empty_trace = fs.root().with_file_name("empty.trace");
+    for (line, forbidden_open) in reopened {
+        fs::write(&empty_trace, &line).unwrap();
+        let observed = violations(&empty_trace, &scope, &forbidden);
+        assert_eq!(!observed.is_empty(), forbidden_open, "{line}");
+    }
     // The control deliberately truncated a permitted file; restore the fixture.
     fs.write("scope/a", &data);
     fs.sync();

@@ -189,11 +189,13 @@ impl<'a> Scanner<'a> {
         let read = outcome.read;
         *cache_hits += u64::from(read.as_ref().is_some_and(|r| r.hit));
         if let Some(i) = item.sample {
-            self.stats.extent_files += 1;
-            self.stats.extent_mirrors += files - 1;
             hashed.known.resize_with(i as usize + 1, || None);
         }
         let Some(read) = read else { return };
+        if item.sample.is_some() {
+            self.stats.extent_files += 1;
+            self.stats.extent_mirrors += files - 1;
+        }
         if item.digest {
             self.stats.fingerprinted += files;
             self.stats.layout_shortcuts += files - 1;
@@ -250,8 +252,9 @@ fn read_content<'a>(
         return outcome;
     }
     let cached = (rows.iter()).find_map(|r| files.cached_hashes(r.file, nodatasum));
+    let expected = contents.expected(item.content as usize, cached.is_some());
     for row in rows {
-        let opened = files.open_as_surveyed(row.file, contents.shared_key(item.content as usize));
+        let opened = files.open_as_surveyed(row.file, &expected);
         let read = opened.map_err(Stop::File).and_then(|fd| {
             let fd = fd.as_fd();
             read_file(

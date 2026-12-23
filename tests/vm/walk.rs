@@ -1,5 +1,5 @@
 //! The safe walker on real btrfs trees: admission, classification, identity
-//! and reopening (docs/design.md "Walk", "Scope", "Testing").
+//! and reopening (docs/design.md "Walk and scope", "Testing").
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
@@ -8,8 +8,8 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
+use clarified::scan::{self, admitted};
 use clarified::sys::statx;
 use clarified::walk::{
     Code, Event, FileId, Inventory, Policy, Reason, Reasons, Reopen, Role, Scope, ScopeError,
@@ -18,15 +18,19 @@ use clarified::walk::{
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
-use crate::fixture::{Btrfs, Config, USER, as_user, run};
+use crate::fixture::{Btrfs, Config, USER, as_user, next_tick, run, take_write_lease};
 
-use Role::{Neither, SourceAndDestination as Both, SourceOnly};
+const BOTH: Option<Role> = Some(Role::SourceAndDestination);
+const SOURCE_ONLY: Option<Role> = Some(Role::SourceOnly);
+/// Takes no part.
+const NEITHER: Option<Role> = None;
 
-/// A finished walk, with paths relative to the mount point.
+/// What a finished walk came by, admitted, with paths relative to the mount
+/// point.
 struct Walked {
     mnt: Vec<u8>,
     inventory: Inventory,
-    files: BTreeMap<Vec<u8>, (Role, Reasons)>,
+    files: BTreeMap<Vec<u8>, (Option<Role>, Reasons)>,
     diagnostics: Vec<(Code, Vec<u8>, Option<Errno>)>,
 }
 
@@ -35,7 +39,7 @@ impl Walked {
         self.inventory.scope().mode().is_root()
     }
 
-    fn role(&self, rel: &str) -> (Role, Reasons) {
+    fn role(&self, rel: &str) -> (Option<Role>, Reasons) {
         *self
             .files
             .get(rel.as_bytes())
@@ -88,8 +92,10 @@ fn reasons(list: &[Reason]) -> Reasons {
     list.iter().copied().collect()
 }
 
-/// Walks to the end. `dir_levels` limits the directory fds; `None` takes
+/// Walks to the end, and admits every file. `dir_levels` limits the directory fds; `None` takes
 /// the default budget.
+/// Of what was written before the current clock tick, so that in root mode,
+/// inode items tell all, NOCOW too.
 fn walk_with(
     fs: &Btrfs,
     paths: &[&str],
@@ -97,6 +103,7 @@ fn walk_with(
     policy: Policy,
     dir_levels: Option<usize>,
 ) -> Walked {
+    next_tick();
     let scope = resolve(fs, paths, excludes).unwrap();
     let budget = match dir_levels {
         Some(levels) => scope.held_fds() + TRANSIENT_FDS + levels,
@@ -105,35 +112,34 @@ fn walk_with(
     collect(fs, Walk::new(scope, policy, budget))
 }
 
-fn collect(fs: &Btrfs, mut walk: Walk) -> Walked {
-    let mut files = BTreeMap::new();
-    let mut diagnostics = Vec::new();
-    while let Some(event) = walk.next() {
-        match event {
-            Event::File(file) => {
-                let record = file.record;
-                let path = file.path();
-                let previous = files.insert(path, (record.role, record.reasons));
-                assert!(previous.is_none(), "admitted twice");
+fn collect(fs: &Btrfs, walk: Walk) -> Walked {
+    let mnt = fs.root().as_os_str().as_bytes().to_vec();
+    let (inventory, diagnostics, left) = admitted(walk).unwrap();
+    let mut diagnostics: Vec<_> = (diagnostics.into_iter())
+        .map(|d| (d.code, rel(&mnt, &d.path), d.errno))
+        .collect();
+    let mut files: BTreeMap<_, _> = (inventory.files())
+        .map(|(id, record)| {
+            let path = rel(&mnt, &inventory.path(id));
+            (path, (Some(record.role), record.reasons))
+        })
+        .collect();
+    assert_eq!(files.len(), inventory.len(), "admitted twice");
+    for left in left {
+        let scan::Diagnostic::File(left) = left else {
+            panic!("{left:?}")
+        };
+        let path = rel(&mnt, &inventory.tree().path(left.place));
+        match left.code {
+            scan::Code::Ineligible(reasons) => {
+                assert_eq!(reasons.role(inventory.policy()), None);
+                let previous = files.insert(path, (None, reasons));
+                assert!(previous.is_none(), "admitted, too");
             }
-            Event::Skipped(skipped) => {
-                let d = skipped.diagnostic();
-                assert_eq!((d.code, d.errno), (skipped.code, None));
-                diagnostics.push((d.code, d.path, d.errno));
-            }
-            Event::Diagnostic(d) => diagnostics.push((d.code, d.path, d.errno)),
+            scan::Code::Vanished => diagnostics.push((Code::Vanished, path, left.errno)),
+            code => panic!("{code:?}"),
         }
     }
-    let inventory = walk.into_inventory();
-    let mnt = fs.root().as_os_str().as_bytes().to_vec();
-    let files = files
-        .into_iter()
-        .map(|(path, role)| (rel(&mnt, &path), role))
-        .collect();
-    let diagnostics = diagnostics
-        .into_iter()
-        .map(|(code, path, errno)| (code, rel(&mnt, &path), errno))
-        .collect();
     Walked {
         mnt,
         inventory,
@@ -166,7 +172,7 @@ fn content(fd: OwnedFd) -> Vec<u8> {
     out
 }
 
-fn mkfifo(path: &Path) {
+pub fn mkfifo(path: &Path) {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: path is a valid NUL-terminated string.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
@@ -336,10 +342,10 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
         walked.paths(),
         [&b"ro/f"[..], b"rw/f", b"sv/f", b"sv/inner/g"]
     );
-    assert_eq!(walked.role("sv/f"), (Both, none));
-    assert_eq!(walked.role("sv/inner/g"), (Both, none));
-    assert_eq!(walked.role("rw/f"), (Both, none));
-    assert_eq!(walked.role("ro/f"), (SourceOnly, ro));
+    assert_eq!(walked.role("sv/f"), (BOTH, none));
+    assert_eq!(walked.role("sv/inner/g"), (BOTH, none));
+    assert_eq!(walked.role("rw/f"), (BOTH, none));
+    assert_eq!(walked.role("ro/f"), (SOURCE_ONLY, ro));
     assert!(walked.diagnostics().is_empty());
     // The placeholder: inode 2, and no subvolume id from statx (its inode
     // ops have no getattr), which is how the walk recognizes it.
@@ -356,14 +362,14 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
         Some(walked.id("ro/f"))
     );
     // A file given as a PATH gets its subvolume checked too.
-    assert_eq!(walk(&fs, &["ro/f"]).role("ro/f"), (SourceOnly, ro));
+    assert_eq!(walk(&fs, &["ro/f"]).role("ro/f"), (SOURCE_ONLY, ro));
 
     let policy = Policy {
         modify_readonly: true,
         ..Policy::default()
     };
     let walked = walk_with(&fs, &["."], &[], policy, None);
-    assert_eq!(walked.role("ro/f"), (Both, ro));
+    assert_eq!(walked.role("ro/f"), (BOTH, ro));
 }
 
 #[test]
@@ -473,9 +479,9 @@ fn swapfiles_are_neither() {
     };
     let walked = walk_with(&fs, &["."], &[], policy, None);
     let (role, why) = walked.role("private/swap");
-    assert_eq!(role, Neither);
+    assert_eq!(role, NEITHER);
     assert!(why.contains(Reason::Swapfile), "{why:?}");
-    assert_eq!(walked.role("nocow"), (Both, reasons(&[Reason::Nocow])));
+    assert_eq!(walked.role("nocow"), (BOTH, reasons(&[Reason::Nocow])));
 
     // One listed in a directory closed to the user costs their walk nothing.
     fs.mkdir("u");
@@ -485,7 +491,7 @@ fn swapfiles_are_neither() {
 }
 
 /// `FS_IOC_ENABLE_VERITY` with SHA-256 and 4 KiB blocks.
-fn enable_verity(fs: &Btrfs, rel: &str) {
+pub fn enable_verity(fs: &Btrfs, rel: &str) {
     #[repr(C)]
     struct FsverityEnableArg {
         version: u32,
@@ -537,18 +543,18 @@ fn inode_attributes_limit_roles() {
     let walked = walk(&fs, &["."]);
     assert_eq!(
         walked.role("immutable"),
-        (SourceOnly, reasons(&[Reason::Immutable]))
+        (SOURCE_ONLY, reasons(&[Reason::Immutable]))
     );
     assert_eq!(
         walked.role("append"),
-        (SourceOnly, reasons(&[Reason::AppendOnly]))
+        (SOURCE_ONLY, reasons(&[Reason::AppendOnly]))
     );
     assert_eq!(
         walked.role("verity"),
-        (SourceOnly, reasons(&[Reason::Verity]))
+        (SOURCE_ONLY, reasons(&[Reason::Verity]))
     );
-    assert_eq!(walked.role("nocow"), (Neither, reasons(&[Reason::Nocow])));
-    assert_eq!(walked.role("plain"), (Both, Reasons::default()));
+    assert_eq!(walked.role("nocow"), (NEITHER, reasons(&[Reason::Nocow])));
+    assert_eq!(walked.role("plain"), (BOTH, Reasons::default()));
 }
 
 #[test]
@@ -565,12 +571,12 @@ fn readonly_mounts_are_source_only() {
     assert!(walked.inventory.scope().roots()[0].readonly_mount());
     assert_eq!(
         walked.role("view/f"),
-        (SourceOnly, reasons(&[Reason::ReadonlyMount]))
+        (SOURCE_ONLY, reasons(&[Reason::ReadonlyMount]))
     );
     // Through the writable mount they are ordinary files.
     assert_eq!(
         walk(&fs, &["data"]).role("data/f"),
-        (Both, Reasons::default())
+        (BOTH, Reasons::default())
     );
 }
 
@@ -599,15 +605,15 @@ fn unprivileged_user_vs_other_owners() {
     let walked = as_user(USER, USER, || walk(&fs, &["u"]));
     assert!(!walked.is_root());
     assert!(walk(&fs, &["u"]).is_root());
-    assert_eq!(walked.role("u/mine"), (Both, Reasons::default()));
-    assert_eq!(walked.role("u/shared"), (Both, Reasons::default()));
+    assert_eq!(walked.role("u/mine"), (BOTH, Reasons::default()));
+    assert_eq!(walked.role("u/shared"), (BOTH, Reasons::default()));
     assert_eq!(
         walked.role("u/theirs"),
-        (SourceOnly, reasons(&[Reason::NotWritable]))
+        (SOURCE_ONLY, reasons(&[Reason::NotWritable]))
     );
     assert_eq!(
         walked.role("u/secret"),
-        (Neither, reasons(&[Reason::Unreadable]))
+        (NEITHER, reasons(&[Reason::Unreadable]))
     );
     assert_eq!(walked.files.len(), 4);
     assert_eq!(
@@ -636,7 +642,7 @@ fn excludes_remove_subtrees_and_files() {
     // The exclusion follows the inode: every link of it is out.
     assert_eq!(
         walked.role("t/skipfile"),
-        (Neither, reasons(&[Reason::Excluded]))
+        (NEITHER, reasons(&[Reason::Excluded]))
     );
     assert_eq!(
         walked.diagnostics(),
@@ -717,15 +723,12 @@ fn scope_errors() {
     // An exclude on another filesystem excludes nothing, and says so.
     other.mkdir("x");
     let scope = Scope::resolve(&[fs.path(".")], &[other.path("x")]).unwrap();
-    let mut walk = Walk::new(scope, Policy::default(), default_fd_budget());
-    let mut unreached = Vec::new();
-    while let Some(event) = walk.next() {
-        if let Event::Diagnostic(d) = event
-            && d.code == Code::ExcludeUnreached
-        {
-            unreached.push(d.path);
-        }
-    }
+    let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let (_, diagnostics, _) = admitted(walk).unwrap();
+    let unreached: Vec<_> = (diagnostics.into_iter())
+        .filter(|d| d.code == Code::ExcludeUnreached)
+        .map(|d| d.path)
+        .collect();
     let x = other.path("x").as_os_str().as_bytes().to_vec();
     assert_eq!(unreached, [x]);
 }
@@ -750,17 +753,13 @@ fn magic_links_name_what_they_link_to() {
         &["--bind", over.to_str().unwrap(), d.to_str().unwrap()],
     );
 
-    let mut walk = Walk::new(
+    let walk = Walk::new(
         resolve(&dir).unwrap(),
         Policy::default(),
         default_fd_budget(),
     );
-    let mut files = Vec::new();
-    while let Some(event) = walk.next() {
-        if let Event::File(file) = event {
-            files.push(file.record.identity.ino);
-        }
-    }
+    let (inventory, ..) = admitted(walk).unwrap();
+    let files: Vec<u64> = inventory.files().map(|(_, f)| f.identity.ino).collect();
     assert_eq!(files, [ino]);
     assert!(matches!(
         resolve(&file),
@@ -806,19 +805,12 @@ fn cloned_filesystems_stay_apart() {
     assert!(matches!(err, Err(ScopeError::OtherFilesystem { .. })));
 
     let scope = Scope::resolve(&[a.path(".")], &[b.path("x")]).unwrap();
-    let mut walk = Walk::new(scope, Policy::default(), default_fd_budget());
-    let (mut files, mut diagnostics) = (0, Vec::new());
-    while let Some(event) = walk.next() {
-        match event {
-            Event::File(file) => {
-                assert!(file.record.reasons.is_empty());
-                files += 1;
-            }
-            Event::Skipped(skipped) => panic!("skipped: {:?}", skipped.code),
-            Event::Diagnostic(d) => diagnostics.push((d.code, d.path)),
-        }
-    }
-    assert_eq!(files, 1);
+    let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let (inventory, diagnostics, left) = admitted(walk).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(inventory.len(), 1);
+    assert!(inventory.files().all(|(_, f)| f.reasons.is_empty()));
+    let diagnostics: Vec<_> = diagnostics.into_iter().map(|d| (d.code, d.path)).collect();
     let bx = b.path("x").as_os_str().as_bytes().to_vec();
     assert_eq!(diagnostics, [(Code::ExcludeUnreached, bx)]);
 }
@@ -956,48 +948,30 @@ fn directories_are_walked_once() {
     assert_eq!(diagnostics, [(Code::Revisited, b"t/z/a".to_vec())]);
 }
 
-/// A write lease held elsewhere: the walk's `O_NONBLOCK` open fails at once
-/// instead of waiting up to `lease_break_time` (45 s), but still starts
-/// breaking the lease (`__break_lease` notifies the holder).
+/// A write lease held elsewhere stays as it is: an open would start breaking
+/// it, and wait for that.
 #[test]
-fn write_leases_do_not_stall_the_walk() {
+fn write_leases_are_left_alone() {
     let fs = Btrfs::new();
     fs.mkdir("t");
     fs.write("t/leased", b"leased");
-    fs.write("t/plain", b"plain");
     let holder = fs.open("t/leased");
-    let fd = holder.as_raw_fd();
-    // SAFETY: fcntl on an fd we own. The break notification goes to
-    // SIGWINCH, which is ignored by default (SIGIO would kill the process).
-    unsafe {
-        // F_SETSIG (include/uapi/asm-generic/fcntl.h); not in the libc crate.
-        const F_SETSIG: libc::c_int = 10;
-        assert_eq!(libc::fcntl(fd, F_SETSIG, libc::SIGWINCH), 0);
-        assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
-    }
-
-    let started = Instant::now();
-    let walked = walk(&fs, &["t"]);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "the walk waited"
-    );
-    assert_eq!(
-        walked.role("t/leased"),
-        (Neither, reasons(&[Reason::Unreadable]))
-    );
-    assert_eq!(walked.role("t/plain"), (Both, Reasons::default()));
-    let leased = walked
-        .diagnostics
-        .iter()
-        .find(|(_, path, _)| path == b"t/leased");
-    assert_eq!(
-        leased,
-        Some(&(Code::Error, b"t/leased".to_vec(), Some(Errno::AGAIN)))
-    );
-    // The holder is now asked to downgrade to a read lease.
+    fs.chown("t/leased", USER, USER);
+    take_write_lease(&holder);
+    let whole = |walked: Walked| assert_eq!(walked.role("t/leased"), (BOTH, Reasons::default()));
+    whole(walk(&fs, &["t"]));
+    whole(as_user(USER, USER, || walk(&fs, &["t"])));
     // SAFETY: fcntl on an fd we own.
-    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETLEASE) }, libc::F_RDLCK);
+    let lease = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETLEASE) };
+    assert_eq!(lease, libc::F_WRLCK);
+
+    // Positive control: an open is refused, and starts breaking the lease.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    let opened = rustix::fs::open(fs.path("t/leased"), flags, rustix::fs::Mode::empty());
+    assert_eq!(opened.unwrap_err(), Errno::AGAIN);
+    // SAFETY: as before.
+    let lease = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETLEASE) };
+    assert_eq!(lease, libc::F_RDLCK);
 }
 
 /// Root mode reopens by handle: renames don't matter, a new inode at the
@@ -1124,42 +1098,57 @@ fn poll_yields_between_directories() {
     assert!(pending >= 100, "{pending}");
 }
 
-/// Only files that may take part are opened, once; the others are told apart
-/// without.
+/// Neither walking nor admission opens a file.
 #[test]
-fn files_that_take_no_part_are_not_opened() {
+fn files_are_not_opened() {
     let fs = Btrfs::new();
     fs.mkdir("t");
-    for name in ["t/plain", "t/out", "t/readonly"] {
+    let names = ["t/plain", "t/nocow", "t/readonly", "t/theirs"];
+    for name in names {
+        fs.write(name, b"");
+        fs.chown(name, USER, USER);
+    }
+    fs.chattr("t/nocow", "+C");
+    for name in names {
         fs.write(name, b"data");
     }
-    run("chattr", &["+i", fs.path("t/readonly").to_str().unwrap()]);
-    let opens = |name| Opens::watch(&[fs.path(name)]);
-    let [plain, out, readonly] = ["t/plain", "t/out", "t/readonly"].map(opens);
-    let walked = walk_with(&fs, &["t"], &["t/out"], Policy::default(), None);
-    assert_eq!(walked.role("t/plain").0, Both);
-    assert_eq!(walked.role("t/out").0, Neither);
-    assert_eq!(walked.role("t/readonly").0, SourceOnly);
-    let counts = [plain.count(), out.count(), readonly.count()];
-    run("chattr", &["-i", fs.path("t/readonly").to_str().unwrap()]);
-    assert_eq!(counts, [1, 0, 1]);
+    fs.chown("t/theirs", 0, 0);
+    fs.chattr("t/readonly", "+i");
+    let opens = Opens::watch(&names.map(|name| fs.path(name)));
+    let walked = walk(&fs, &["t"]);
+    assert_eq!(walked.role("t/plain").0, BOTH);
+    assert_eq!(walked.role("t/nocow").0, NEITHER);
+    assert_eq!(walked.role("t/readonly").0, SOURCE_ONLY);
+    assert_eq!(opens.count(), 0);
+    let walked = as_user(USER, USER, || walk(&fs, &["t"]));
+    assert_eq!(walked.role("t/plain").0, BOTH);
+    // Which would take opening it.
+    assert_eq!(walked.role("t/nocow"), (BOTH, Reasons::default()));
+    assert_eq!(walked.role("t/readonly").0, SOURCE_ONLY);
+    assert_eq!(walked.role("t/theirs").0, SOURCE_ONLY);
+    assert_eq!(opens.count(), 0);
+    drop(fs.open("t/plain"));
+    assert_eq!(opens.count(), 1);
+    fs.chattr("t/readonly", "-i");
 }
 
-/// Everything the walk tells of a tree, in its order.
+/// Everything the walk tells of a tree, in its order, and what comes of it.
 fn told(fs: &Btrfs, mut walk: Walk) -> (Vec<String>, Inventory) {
     let mut told = Vec::new();
     while let Some(event) = walk.next() {
         told.push(match event {
             Event::File(file) => {
                 let path = rel(fs.root().as_os_str().as_bytes(), &file.path());
-                let path = path.escape_ascii().to_string();
-                format!("{path} {:?} {:?}", file.record.role, file.record.identity)
+                path.escape_ascii().to_string()
             }
             Event::Skipped(skipped) => format!("{:?}", skipped.diagnostic()),
             Event::Diagnostic(d) => format!("{d:?}"),
         });
     }
-    (told, walk.into_inventory())
+    let (inventory, diagnostics, left) = admitted(walk).unwrap();
+    told.extend(diagnostics.iter().map(|d| format!("{d:?}")));
+    told.extend(left.iter().map(|left| format!("{left:?}")));
+    (told, inventory)
 }
 
 /// With threads looking ahead, the walk tells the same in the same order:
@@ -1200,8 +1189,10 @@ fn reading_ahead_changes_nothing() {
         let (told, inventory) = told(&fs, new().reading_ahead());
         assert_eq!(told, told_plainly);
         assert_eq!(inventory.subvolumes(), plain.subvolumes());
+        assert_eq!(inventory.len(), plain.len());
         for ((_, a), (_, b)) in inventory.files().zip(plain.files()) {
-            assert_eq!((a.marker(), a.uid), (b.marker(), b.uid));
+            assert_eq!((a.place(), a.identity), (b.place(), b.identity));
+            assert_eq!((a.marker(), a.uid, a.role), (b.marker(), b.uid, b.role));
         }
     }
     // Abandoned halfway, the threads end with the walk.

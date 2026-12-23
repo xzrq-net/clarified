@@ -1,9 +1,9 @@
 JSONL output contract
 =====================
 
-`clarified --json` writes one JSON object per line to stdout, and nothing
-else goes there. This is the contract for consuming it. The schema version is
-in `run_started.schema_version`, currently 3. Recipes:
+`clarified --json` writes one JSON object per line to stdout, and nothing else
+goes there. This is the contract for consuming it. The schema version is in
+`run_started.schema_version`, currently 4. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -144,14 +144,22 @@ Fields in serialization order:
 
 ### `progress`
 
-`phase` is `walk`, `scan`, `match` (root) or `apply`. `pass` says how far the phase is: `files` of
-`files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
-their data had to be read. The `scan` phase makes two passes: over the files
-worth comparing, then over those that have to be compared, one for all with the
-same extents. `pass` is null where the total isn't known: walking, comparing the pairs that matching found, applying. The
-other counters are cumulative for the run. `cache_hits` counts
-cached hints used instead of reading data; `groups_done` counts the groups
-apply is through with, whatever came of them.
+`phase` is `walk`, `scan`, `match` (root) or `apply`. `pass` says how far the
+phase is: `files` of `files_total` and `bytes` of `bytes_total`, by the files'
+sizes, whether or not their data had to be read. The `scan` phase makes up to
+three passes, each starting again from 0: over all files as root, before their
+sizes are known (so `bytes_total` is 0); over those that have to be opened to
+see where their data is (without root, all that are worth comparing); then over
+those that have to be compared, one for all with the same extents. `pass` is
+null where the total isn't known: walking, comparing the pairs that matching
+found, applying.
+
+The other counters are for the run so far. While `phase` is `walk`,
+`files_scanned` counts what the walk found, as root by names, of which a file
+can have several, and `bytes_scanned` is 0. From `scan` on they count, from 0
+again, the files that may take part. `cache_hits` counts cached hints used
+instead of reading data; `groups_done` counts the groups apply is through with,
+whatever came of them.
 
 ### `subvolume`
 
@@ -307,11 +315,11 @@ predicted allocation bytes.
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
   | `work_skipped` | comparisons of two files at one relative offset cut short: work limit | `work_limit` (limit) |
 
-  The rest describe the work done: `files` (files streamed through the
+  The rest describe the work done: `files` (files read and streamed through the
   matcher), `mirrors` (files with exactly another's extents, matched through
-  that one), `indexed` (sampled hashes indexed), `classes` (sets of equal
-  ranges found), `bytes_read` (read to hash blocks without a usable stored
-  checksum: mostly compressed or `NODATASUM` data).
+  that one), `indexed` (sampled hashes indexed), `classes` (sets of equal ranges
+  found), `bytes_read` (read to hash blocks without a usable stored checksum:
+  mostly compressed or `NODATASUM` data).
 
 Coverage
 --------
@@ -371,39 +379,43 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `symlink` | skip | info | none | A symlink; never followed. Nothing to do. |
+| `symlink` | skip | info | none | A symlink; never followed. Nothing to do. This and the next four go by the type the directory lists, also if something is mounted on the entry. |
 | `fifo` | skip | info | none | A FIFO; not opened. |
 | `char_device` | skip | info | none | A character device; not opened. |
 | `block_device` | skip | info | none | A block device; not opened. |
 | `socket` | skip | info | none | A socket; not opened. |
 | `unknown_type` | skip | warning | incomplete | statx reported a file type clarified doesn't know, so the entry wasn't examined. Investigate the entry. |
-| `mount_point` | skip | info | none | Something is mounted here, so the walk didn't cross it. To include it, pass it as its own PATH (if it is the same btrfs). |
+| `mount_point` | skip | info | none | Something is mounted here, on a directory or a file, so the walk didn't cross it. To include it, pass it as its own PATH (if it is the same btrfs). |
 | `excluded` | skip | info | none | An `--exclude`d directory (not what is in it) or file. This is what you asked for. |
 | `nested_root` | skip | info | none | This path is also a PATH argument, so it is walked once, as its own root. |
 | `too_deep` | skip | warning | incomplete | The directory is deeper than the file-descriptor budget allows, so its subtree wasn't walked. Raise the hard `RLIMIT_NOFILE`. |
 | `revisited` | skip | info | none | A directory moved during the walk and was reached again; not walked twice. |
-| `vanished` | skip | info | none | Deleted during the walk or before it could be read (also used for a subvolume deleted during the run). |
+| `vanished` | skip | info | none | Deleted or replaced during the walk (also used for a subvolume deleted during the run). |
 | `permission_denied` | skip | warning | incomplete | A directory you own, or any directory when running as root, couldn't be opened (`errno` set). Fix the permissions or run as root. |
 | `other_owner_denied` | skip | info | **limited** | Unprivileged mode: another user's directory is closed to you, or their file isn't readable by you. Expected for the mode; run as root to cover it. |
 | `exclude_unreached` | notice | warning | none | An `--exclude` path was never reached by the walk, so it excluded nothing. Check the argument. |
-| `error` | notice | warning | incomplete | A walk error (`errno` set when known; the message says what failed). It accompanies `unclassified`, and `unreadable` when the errno isn't EACCES/EPERM. |
+| `error` | notice | warning | incomplete | A walk error (`errno` set when known; the message says what failed). It accompanies `unreadable` when the errno isn't EACCES/EPERM. |
 | `swapfile` | skip | info | none | An active swapfile; left out. |
-| `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. |
-| `unreadable` | skip | warning | incomplete | A file you own (or, as root, any file) couldn't be opened for reading. Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
-| `unclassified` | skip | warning | incomplete | A check needed to classify the file failed (reading its inode flags). A separate `error` diagnostic for the same path gives the errno. |
+| `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
+| `unreadable` | skip | warning | incomplete | Without root: the permissions of a file you own don't let you read it. Either mode: opening a file worth comparing was refused (`errno` set). Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
+| `unclassified` | skip | warning | incomplete | The inode flags of a file worth comparing couldn't be read (`errno` set), so whether it is NOCOW isn't known. |
 | `unknown_owner` | skip | info | none | The mount is ID-mapped, or the user namespace doesn't map every uid, and the owner reads as the overflow uid: it isn't mapped, so the file takes no part. This holds even under `--cross-owner`. |
 
 #### Scan (per file, per allocation, filesystem)
 
+Files that have nothing to be compared with (the only one of its size, and too
+short for partial matching) are dropped without being opened (unless they are a
+PATH), and what would have gone wrong is not reported.
+
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `vanished` | skip | info | none | The file was deleted before it could be read. |
+| `vanished` | skip | info | none | The file was deleted or replaced before it could be read. |
 | `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. |
-| `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. |
+| `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
 | `amplified` | skip | warning | incomplete | The file's logical data spans far more than its disk footprint, so it wasn't read. |
 | `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
-| `error` | notice | warning | incomplete | Per file: another scan error (`errno` set). With `file: null`: syncing the filesystem after the walk failed. |
+| `error` | notice | warning | incomplete | Per file: another scan error (`errno` set), EAGAIN for one that has a write lease on it, say. With `file: null`: syncing the filesystem after the walk failed. |
 | `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, or an errno), so it won't be retired. |
 | `allocation_changed` | skip | info | none | `file: null`. One allocation was written, freed or got other references during the scan: it is in use, so it won't be retired. |
 

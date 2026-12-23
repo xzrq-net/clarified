@@ -361,13 +361,38 @@ pub const AT_HANDLE_MNT_ID_UNIQUE: i32 = 0x001;
 pub const FILEID_BTRFS_WITHOUT_PARENT: i32 = 0x4d;
 
 // ---------------------------------------------------------------------------
-// statmount (include/uapi/linux/mount.h:157-216)
+// openat2 (include/uapi/linux/openat2.h, include/uapi/asm-generic/fcntl.h:96)
+
+/// `struct open_how`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+layout!(OpenHow, size 24, flags @ 0, mode @ 8, resolve @ 16);
+
+/// An empty path means the file `dirfd` refers to.
+pub const O_EMPTYPATH: u64 = 1 << 26;
+/// Refuses anything but a regular file, with [`EFTYPE`], before its open
+/// handler runs (`do_open`, fs/namei.c). Only openat2 has it: the bit is beyond
+/// open(2)'s 32.
+pub const OPENAT2_REGULAR: u64 = 1 << 32;
+/// include/uapi/asm-generic/errno.h:125
+pub const EFTYPE: i32 = 134;
+
+// ---------------------------------------------------------------------------
+// statmount and listmount (include/uapi/linux/mount.h:157-216)
 
 /// `__NR_statmount`. Syscalls added since 5.1 share one number on every
 /// architecture but alpha (arch/x86/entry/syscalls/syscall_64.tbl:457).
 pub const SYS_STATMOUNT: libc::c_long = 457;
+/// `__NR_listmount`.
+pub const SYS_LISTMOUNT: libc::c_long = 458;
 pub const STATMOUNT_SB_BASIC: u64 = 0x1;
 pub const STATMOUNT_MNT_BASIC: u64 = 0x2;
+pub const STATMOUNT_MNT_POINT: u64 = 0x10;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
 /// `mount_attr` flag (include/uapi/linux/mount.h:127): an idmapped mount.
@@ -447,6 +472,13 @@ pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
 pub const BTRFS_INODE_ITEM_SIZE: usize = 160;
 /// `btrfs_inode_item.flags`: its data has no csums.
 pub const BTRFS_INODE_NODATASUM: u64 = 1 << 0;
+/// `FS_NOCOW_FL`.
+pub const BTRFS_INODE_NODATACOW: u64 = 1 << 1;
+pub const BTRFS_INODE_IMMUTABLE: u64 = 1 << 6;
+pub const BTRFS_INODE_APPEND: u64 = 1 << 7;
+/// `BTRFS_INODE_RO_VERITY`, bit 0 of the read-only flags, which are the upper
+/// half of the item's field (`btrfs_inode_combine_flags`).
+pub const BTRFS_INODE_RO_VERITY: u64 = 1 << 32;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;
 /// An allocation in the extent tree, keyed `(bytenr, EXTENT_ITEM, num_bytes)`.
 pub const BTRFS_EXTENT_ITEM_KEY: u8 = 168;

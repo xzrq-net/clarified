@@ -261,3 +261,37 @@ In a VM, 60,000 files and a read-only snapshot of them, `--no-cache`:
 Whole-file candidates are the same as before on four random trees. Those of
 partial matching differ by up to 0.5%, both ways, since files reach the matcher in
 another order. Not measured again on the large filesystem yet.
+
+## 2026-12-23 the walk opens directories only
+
+Bringing every file into memory was most of the work of a walk and of the survey
+after it. Two independent reviews against the kernel source (7.2.5 and 7.3) went
+over what it takes to do without, and agreed on the design now in design.md,
+"Walk and scope" and "Admission".
+
+- As root the walk lists directories, and files are classified and surveyed in
+  one pass over their inode and extent items, in inode order. Files with nothing
+  to be compared with are dropped there, before the inventory.
+- Without root, files are still pinned, but no longer opened to be classified.
+  Their write leases and atimes are left alone until they are compared.
+- Names covered by a mount are found by comparing with the names of mount
+  points. Matching whole paths was rejected: a rename above the mount point
+  defeats it.
+- An item is believed only if its ctime is before a clock reading taken before
+  the sync. An inode ahead of its item because a write failed is looked at once
+  more, instead of being left out by each run. Extent items can be ahead of the
+  inode item as well, so cached hashes are used only once the inode itself
+  confirms the marker.
+- `O_EMPTYPATH | OPENAT2_REGULAR` replaces opening through `/proc`.
+- Schema 4: `nocow`, `inline`, `unreadable` and `unclassified` are reported only
+  for files that the new stages look at, `unclassified` has its own errno, and
+  `progress` counts names while walking as root. The cache format stays, as
+  markers mean the same.
+
+A file that changes between the sync and the reading of its items is now either
+taken as it is then, or left out as before.
+
+Not done here: listing directories in parallel for cold walks, beyond the
+reading ahead there is, and the order of requests to disks. Admission works on
+ranges of (subvolume, inode) that could be split differently. Not benchmarked
+yet.

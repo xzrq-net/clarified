@@ -1,11 +1,16 @@
+use std::fs::{self, File};
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::PermissionsExt;
 
 use clarified::sys::uapi::BTRFS_EXTENT_DATA_KEY;
 use clarified::sys::{
-    Errno, FileExtentItem, FileExtentKind, InodeItem, Key, Tree, fiemap, statx, tree_search,
+    CsumRangeKind, Errno, FileExtentItem, FileExtentKind, InodeItem, Key, Tree, fiemap, get_csums,
+    inode_flags, name_to_handle, statx, tree_search,
 };
+use clarified::walk::Attributes;
 
-use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, random_bytes};
+use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, random_bytes, run};
+use crate::walk::enable_verity;
 
 /// The file extent items of `fd`'s inode, keyed by file offset.
 pub fn file_extents(fd: BorrowedFd<'_>) -> Vec<(u64, FileExtentItem)> {
@@ -213,35 +218,88 @@ fn skips_to_a_key() {
     assert!(search.next().unwrap().is_none());
 }
 
-/// After a sync, a file's inode item says what statx does.
+/// The inode item of `file`.
+pub fn inode_item(file: &File) -> InodeItem {
+    let key = Key {
+        objectid: statx(file.as_fd()).unwrap().ino,
+        item_type: 1, // INODE_ITEM
+        offset: 0,
+    };
+    let mut search = tree_search(file.as_fd(), Tree::OfFd, key, key);
+    let item = search.next().unwrap().expect("the inode item");
+    assert!(InodeItem::parse(&item.data[..159]).is_none());
+    InodeItem::parse(item.data).unwrap()
+}
+
+/// After a sync, a file's inode item says what statx and the flags ioctl do,
+/// and is classified the same.
 #[test]
-fn inode_items_match_statx() {
+fn inode_items_match_the_inodes() {
     let fs = Btrfs::new();
-    fs.write("plain", &random_bytes(1, 3 * BLOCK_USIZE + 5));
-    fs.chown("plain", USER, USER + 1);
-    fs.write("nocow", b"");
+    let names = [
+        "plain",
+        "linked",
+        "empty",
+        "nocow",
+        "nodatasum",
+        "immutable",
+        "append",
+        "verity",
+    ];
+    for name in names {
+        fs.write(name, b"");
+    }
     fs.chattr("nocow", "+C");
-    fs.write_at("nocow", 0, &random_bytes(2, BLOCK_USIZE));
-    fs.write("empty", b"");
+    let datasum = |on: &str| {
+        run(
+            "mount",
+            &["-o", &format!("remount,{on}"), fs.root().to_str().unwrap()],
+        )
+    };
+    // Taken over from the mount when the file is created.
+    datasum("nodatasum");
+    fs::remove_file(fs.path("nodatasum")).unwrap();
+    fs.write("nodatasum", b"");
+    datasum("datasum");
+    for (i, name) in (1..).zip(names).filter(|(_, name)| *name != "empty") {
+        fs.write_at(name, 0, &random_bytes(i, i as usize * BLOCK_USIZE + 5));
+    }
+    fs.chown("plain", USER, USER + 1);
+    fs::set_permissions(fs.path("plain"), fs::Permissions::from_mode(0o4751)).unwrap();
+    fs::hard_link(fs.path("linked"), fs.path("link")).unwrap();
+    enable_verity(&fs, "verity");
+    fs.chattr("immutable", "+i");
+    fs.chattr("append", "+a");
     fs.sync();
-    for name in ["plain", "nocow", "empty"] {
+    let mut limited = Vec::new();
+    for name in names {
         let file = fs.open(name);
         let stat = statx(file.as_fd()).unwrap();
-        let key = Key {
-            objectid: stat.ino,
-            item_type: 1, // INODE_ITEM
-            offset: 0,
-        };
-        let mut search = tree_search(file.as_fd(), Tree::OfFd, key, key);
-        let item = search.next().unwrap().expect("the inode item");
-        let inode = InodeItem::parse(item.data).unwrap();
+        let inode = inode_item(&file);
         assert_eq!(
-            (inode.size, inode.uid, inode.mtime, inode.ctime),
-            (stat.size, stat.uid, stat.mtime, stat.ctime)
+            (inode.size, inode.uid, inode.mtime, inode.ctime, inode.nlink),
+            (stat.size, stat.uid, stat.mtime, stat.ctime, stat.nlink)
         );
-        assert_eq!(inode.is_nodatasum(), name == "nocow");
-        assert!(InodeItem::parse(&item.data[..159]).is_none());
+        assert_eq!(inode.file_type(), stat.file_type);
+        assert_eq!(inode.mode & 0o7777, u32::from(stat.mode));
+        let fid = name_to_handle(file.as_fd()).unwrap().btrfs_fid().unwrap();
+        assert_eq!(inode.generation as u32, fid.generation);
+        let mut ranges = get_csums(file.as_fd(), 0, BLOCK).unwrap();
+        let first = ranges.next().unwrap().unwrap();
+        let nodatasum = first.kind == CsumRangeKind::NoDataSum;
+        assert_eq!(inode.is_nodatasum(), nodatasum, "{name}");
+        assert_eq!(nodatasum, matches!(name, "nocow" | "nodatasum"), "{name}");
+
+        let by_item = Attributes::of_item(&inode);
+        let flags = inode_flags(file.as_fd()).unwrap();
+        assert_eq!(by_item, Attributes::of_stat(&stat, Some(flags)), "{name}");
+        if by_item != Attributes::default() {
+            limited.push(name);
+        }
     }
+    assert_eq!(limited, ["nocow", "immutable", "append", "verity"]);
+    fs.chattr("immutable", "-i");
+    fs.chattr("append", "-a");
 }
 
 /// The design's mode probe: a trivial search succeeds only for root.

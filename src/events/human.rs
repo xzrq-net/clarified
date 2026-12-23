@@ -202,21 +202,20 @@ impl<O: Write, E: Write> Human<O, E> {
                     } else {
                         match progress.pass {
                             Some(p) => {
-                                write!(
-                                    self.stderr,
-                                    ": {} of {} files, {} of {}",
-                                    p.files,
-                                    p.files_total,
-                                    bytes(p.bytes),
-                                    bytes(p.bytes_total)
-                                )?;
+                                let (files, total) = (p.files, p.files_total);
+                                write!(self.stderr, ": {files} of {total} files")?;
+                                if p.bytes_total != 0 {
+                                    let (done, total) = (bytes(p.bytes), bytes(p.bytes_total));
+                                    write!(self.stderr, ", {done} of {total}")?;
+                                }
                             }
-                            None => write!(
-                                self.stderr,
-                                ": {}, {}",
-                                count(progress.files_scanned, "file", "files"),
-                                bytes(progress.bytes_scanned)
-                            )?,
+                            None => {
+                                let files = count(progress.files_scanned, "file", "files");
+                                write!(self.stderr, ": {files}")?;
+                                if progress.bytes_scanned != 0 {
+                                    write!(self.stderr, ", {}", bytes(progress.bytes_scanned))?;
+                                }
+                            }
                         }
                         if progress.bytes_read != 0 {
                             write!(self.stderr, " ({} read)", bytes(progress.bytes_read))?;

@@ -191,8 +191,8 @@ impl<'s, 'a> Source<'s, 'a> {
                     continue;
                 }
                 let checked = if stands_in {
-                    let key = self.contents.shared_key(content);
-                    files.open_as_surveyed(row.file, key).map(drop)
+                    let expected = self.contents.expected(content, true);
+                    files.open_as_surveyed(row.file, &expected).map(drop)
                 } else {
                     Ok(())
                 };

@@ -91,7 +91,7 @@ Human output
   CR and ANSI erase-line sequences. Where the phase knows its extent, the line
   says how many of its files and bytes are done ("scan: 41509 of 80452 files,
   45.9 MiB of 411.4 MiB (16.8 MiB read)"): most data is covered by its checksums
-  and never read. It defaults to false: redirected stderr
+  and never read. Bytes are omitted while no sizes are known. It defaults to false: redirected stderr
   has no progress or terminal controls. Progress is cleared before
   diagnostics or plan/results output. Diagnostics go to stderr in both modes.
 

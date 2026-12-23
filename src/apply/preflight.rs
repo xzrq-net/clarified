@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use rustix::fs::{IFlags, StatVfsMountFlags, StatxAttributes};
+use rustix::fs::StatVfsMountFlags;
 
 use super::layout::{self, AllocKey};
 use super::{Context, Files, Mismatch, Options};
 use crate::plan::{AllocId, FileId, Group};
 use crate::scan::{AllocIdentity, ContentMarker};
 use crate::sys::{self, Errno, FiemapFlags, Stat};
-use crate::walk::{self, Reason, Reasons, Reopen, Role};
+use crate::walk::{self, Attributes, Facts, Identity, Reason, Reasons, Reopen, Role};
 
 /// Opens the group's files and checks them; see the module docs of
 /// [`super`] for what is checked. `None` if `options.cancel` was set
@@ -79,56 +79,32 @@ fn open(ctx: &Context<'_>, file: FileId, needs: Role) -> Result<OwnedFd, Mismatc
     }
     // Admission decided the most a file may do; attributes since can only
     // narrow it.
-    let reasons = reclassify(ctx, record.reasons, fd.as_fd(), &stat).map_err(error)?;
-    if record.role.min(reasons.role(inventory.policy())) < needs {
+    let reasons = classify(ctx, record.identity, fd.as_fd(), &stat).map_err(error)?;
+    if Some(record.role).min(reasons.role(inventory.policy())) < Some(needs) {
         return Err(Mismatch::Role { file, reasons });
     }
     Ok(fd)
 }
 
-/// The walk's `reasons`, with those that can change since observed again
-/// on `fd` (whose statx is `stat`).
-fn reclassify(
+/// What limits the role of the file now, by the walk's rules: all of it
+/// observed again on `fd` (whose statx is `stat`).
+fn classify(
     ctx: &Context<'_>,
-    walked: Reasons,
+    identity: Identity,
     fd: BorrowedFd<'_>,
     stat: &Stat,
 ) -> sys::Result<Reasons> {
-    const OBSERVED: [Reason; 7] = [
-        Reason::Immutable,
-        Reason::AppendOnly,
-        Reason::Verity,
-        Reason::ReadonlySubvolume,
-        Reason::ReadonlyMount,
-        Reason::Nocow,
-        Reason::NotWritable,
-    ];
-    let mut reasons: Reasons = walked.iter().filter(|r| !OBSERVED.contains(r)).collect();
-    let attributes = [
-        (StatxAttributes::IMMUTABLE, Reason::Immutable),
-        (StatxAttributes::APPEND, Reason::AppendOnly),
-        (StatxAttributes::VERITY, Reason::Verity),
-    ];
-    for (attribute, reason) in attributes {
-        if stat.attributes.contains(attribute) {
-            reasons.insert(reason);
-        }
-    }
-    if sys::subvol_info(fd)?.readonly() {
-        reasons.insert(Reason::ReadonlySubvolume);
-    }
-    if (rustix::fs::fstatvfs(fd)?.f_flag).contains(StatVfsMountFlags::RDONLY) {
-        reasons.insert(Reason::ReadonlyMount);
-    }
-    if sys::inode_flags(fd)?.contains(IFlags::NOCOW) {
-        reasons.insert(Reason::Nocow);
-    }
-    if !ctx.root && stat.uid != ctx.euid {
-        match sys::write_access(fd) {
-            Ok(()) => {}
-            Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => reasons.insert(Reason::NotWritable),
-            Err(errno) => return Err(errno),
-        }
+    let rules = ctx.scan.inventory.tree().rules();
+    let mount = rustix::fs::fstatvfs(fd)?.f_flag;
+    let mut reasons = rules.reasons(&Facts {
+        key: (identity.subvol, identity.ino),
+        uid: stat.uid,
+        attributes: Attributes::of_stat(stat, Some(sys::inode_flags(fd)?)),
+        readonly_subvolume: sys::subvol_info(fd)?.readonly(),
+        readonly_mount: mount.contains(StatVfsMountFlags::RDONLY),
+    });
+    if !rules.may_write(fd, stat.uid)? {
+        reasons.insert(Reason::NotWritable);
     }
     Ok(reasons)
 }

@@ -1,5 +1,5 @@
-//! The PATH and `--exclude` arguments, resolved once (docs/design.md "Walk",
-//! "Scope").
+//! The PATH and `--exclude` arguments, resolved once (docs/design.md "Walk
+//! and scope").
 
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

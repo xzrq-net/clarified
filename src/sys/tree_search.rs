@@ -3,6 +3,8 @@
 use std::cell::Cell;
 use std::os::fd::BorrowedFd;
 
+use rustix::fs::FileType;
+
 use super::uapi::{self, BtrfsIoctlSearchArgsV2, BtrfsIoctlSearchHeader, BtrfsIoctlSearchKey};
 use super::{Errno, HeaderBuf, Result, Timestamp, Tree, ioctl};
 
@@ -357,8 +359,13 @@ pub struct InodeItem {
     pub generation: u64,
     /// The size on disk: behind the file's while appended data is unwritten.
     pub size: u64,
+    /// 0 once it is deleted, but still open somewhere or not cleaned up yet.
+    pub nlink: u32,
+    /// The owner as the filesystem has it: no mount's ID mapping applies.
     pub uid: u32,
-    /// `BTRFS_INODE_*`, including `BTRFS_INODE_NODATASUM`.
+    /// `st_mode`, with the file type.
+    pub mode: u32,
+    /// `BTRFS_INODE_*`; the read-only flags are the upper half.
     pub flags: u64,
     pub ctime: Timestamp,
     pub mtime: Timestamp,
@@ -377,7 +384,9 @@ impl InodeItem {
         Some(InodeItem {
             generation: u64_at(0),
             size: u64_at(16),
+            nlink: u32_at(40),
             uid: u32_at(44),
+            mode: u32_at(52),
             flags: u64_at(64),
             ctime: time_at(124),
             mtime: time_at(136),
@@ -385,7 +394,16 @@ impl InodeItem {
     }
 
     pub fn is_nodatasum(&self) -> bool {
-        self.flags & uapi::BTRFS_INODE_NODATASUM != 0
+        self.has(uapi::BTRFS_INODE_NODATASUM)
+    }
+
+    /// Whether `flags` has `flag`, a `BTRFS_INODE_*`.
+    pub fn has(&self, flag: u64) -> bool {
+        self.flags & flag != 0
+    }
+
+    pub fn file_type(&self) -> FileType {
+        FileType::from_raw_mode(self.mode)
     }
 }
 

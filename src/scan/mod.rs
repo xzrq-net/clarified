@@ -1,5 +1,5 @@
 //! From a walk to the planner's input, for whole-file and (root mode)
-//! extent-level dedupe (docs/design.md "Fingerprint", "Nominate",
+//! extent-level dedupe (docs/design.md "Admission", "Fingerprint", "Nominate",
 //! "Cache", and "Plan": census input).
 //!
 //! [`scan`] runs in stages. What it knows of a file grows only as far as it
@@ -7,20 +7,26 @@
 //! inodes, which is how btrfs stores their metadata; several at a time
 //! (`pool.rs`).
 //!
-//! 1. **Walk.** Each admitted file's size, owner and content marker
-//!    ([`ContentMarker`]). In root mode, the filesystem is then synced once, so
-//!    that the extent tree has every allocation written so far (the census and
-//!    allocation identities need it).
-//! 2. **Survey** (`table.rs`, `survey.rs`). A whole-file class needs two files
-//!    of one size (and one owner, unless `--cross-owner`), so most files go no
-//!    further. Of those *candidate sets*, and (root mode, unless
-//!    [`Options::extent`] is `None`) of any file at least `min_size` long, the
-//!    survey takes the `NODATASUM` flag and a digest of where the data is. Files
-//!    of a set that reference the same data are one *content*: never told apart
-//!    until their layouts are read. A group of one compatibility
-//!    ([`Compat`](plan::Compat)) goes on only if it has two members, one a
-//!    possible destination, and more than one content. Sets and groups that stop
-//!    here unread are reported ([`Unmodelled`]).
+//! 1. **Walk.** The names of the regular files in scope ([`crate::walk`]). In
+//!    root mode, the filesystem is then synced once, so that inode items are
+//!    current, and the extent tree has every allocation written so far (the
+//!    census and allocation identities need it).
+//! 2. **Admission** (`admit.rs`). Each file's role, size, owner and content
+//!    marker ([`ContentMarker`]), and its *survey*: the `NODATASUM` flag and a
+//!    digest of where the data is. In root mode the file's items tell all
+//!    that, many files at a time. Where they can't be relied on, and in
+//!    unprivileged mode, statx tells all but the survey, which takes opening the
+//!    file (`survey.rs`). Only files that something may be
+//!    found equal to are kept ([`Inventory`]): a whole-file class needs two of
+//!    one size (and one owner, unless `--cross-owner`), partial matching (root
+//!    mode, unless [`Options::extent`] is `None`) a file at least `min_size`
+//!    long.
+//!
+//!    Of a size's files (`table.rs`), those that reference the same data are
+//!    one *content*: never told apart until their layouts are read. A group of
+//!    one compatibility ([`Compat`](plan::Compat)) goes on only if it has two
+//!    members, one a possible destination, and more than one content. Sets and
+//!    groups that stop here unread are reported ([`Unmodelled`]).
 //! 3. **Read** (`read.rs`) the block hashes of one file per content, once: for
 //!    the digest that whole files are compared by, for partial matching's
 //!    sample, or both. A digest or block hashes of the same identity, marker and
@@ -36,13 +42,15 @@
 //!    allocation that a class touches and that could be retired; and the cached
 //!    rejections that still hold.
 //!
-//! A file whose marker is no longer the walk's when it is looked at, before or
-//! after, is left out of the run with a diagnostic.
+//! A file whose marker is no longer the admitted one when it is looked at,
+//! before or after, is left out of the run with a diagnostic (but see
+//! `Files::open_as_surveyed` for inodes ahead of their items).
 //!
 //! Equal checksums are taken for equal content, also weak ones (crc32c,
 //! xxhash64), and so are cached hints: the kernel compares every byte before
 //! it remaps, so a wrong class costs a failed dedupe, never data.
 
+mod admit;
 mod census;
 mod files;
 mod fingerprint;
@@ -70,7 +78,8 @@ use crate::extent::{self, SamplingPolicy};
 use crate::plan;
 use crate::sys::{CsumType, Errno};
 pub use crate::walk::ContentMarker;
-use crate::walk::{self, Event, Identity, Inventory, Scope, Walk};
+use crate::walk::{self, Event, Found, Identity, Inventory, Listing, Place, Reasons, Scope, Walk};
+use admit::{Surveyed, Worth};
 use files::Files;
 use model::{ModelFile, Run};
 use read::Known;
@@ -89,8 +98,13 @@ pub struct Options {
     /// Test hook, called at each [`Stage`] of each file.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
-    pub hook: Option<fn(Stage, &Inventory, walk::FileId)>,
+    pub hook: Option<Hook>,
 }
+
+/// See [`Options::hook`]. Gets a file by where the walk came by it.
+#[cfg(feature = "vm-tests")]
+#[doc(hidden)]
+pub type Hook = fn(Stage, &walk::Tree, Place);
 
 /// How extent-level matching runs (docs/design.md "Nominate").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +167,8 @@ impl SamplingReport {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// Before the file is surveyed.
+    /// Before the file is surveyed; in root mode, after the sync, before any
+    /// is.
     Survey,
     /// After its hashes are read (not for one whose digest is cached, or that
     /// another file with the same content was read for), before the closing
@@ -180,7 +195,7 @@ pub struct Cached<'a> {
 
 /// What a scan found.
 pub struct Scan {
-    /// Everything the walk admitted; reopens files for apply.
+    /// The files that took part; reopens them for apply.
     pub inventory: Inventory,
     /// The planner's input. Its files are the members of its runs: whole-file
     /// classes and extent-level classes (with mirrors).
@@ -205,7 +220,7 @@ pub struct Scan {
     pub unmodelled: Vec<Unmodelled>,
     pub stats: Stats,
     /// [`Observer::cancelled`] ended the scan early: the inventory and
-    /// diagnostics cover what was reached, and the model is empty.
+    /// diagnostics cover some of the files, and the model is empty.
     pub cancelled: bool,
 }
 
@@ -281,13 +296,7 @@ pub trait Observer {
     }
     /// A file left out ([`Diagnostic::File`]), as it happens: `true` to keep
     /// it in [`Scan::diagnostics`], `false` if the observer dealt with it.
-    fn left_out(
-        &mut self,
-        _inventory: &Inventory,
-        _file: walk::FileId,
-        _code: Code,
-        _errno: Option<Errno>,
-    ) -> bool {
+    fn left_out(&mut self, _tree: &walk::Tree, _left: &Left) -> bool {
         true
     }
 }
@@ -295,9 +304,12 @@ pub trait Observer {
 /// The scan's stages, for [`Observer::progress`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Walking: [`Stats::considered`] grows.
+    /// Walking: [`Stats::considered`] grows, by names in root mode.
     Walk,
-    /// Surveying the files worth comparing.
+    /// Admitting files and surveying them, which may take two passes: one over
+    /// all files ([`Stats::considered`] starts over; its [`Pass::bytes_total`]
+    /// is 0, as sizes aren't known yet), and one over those that have to be
+    /// opened.
     Survey,
     /// Reading their block hashes.
     Fingerprint,
@@ -362,8 +374,8 @@ impl Pass {
 pub struct Stats {
     /// The pass being made, if its extent is known.
     pub pass: Option<Pass>,
-    /// Admitted files that may take part (a role other than neither), and
-    /// their total size: what the scan considered.
+    /// Files that may take part ([`walk::Role`]), and their total size: what
+    /// the scan considered. During the walk, what it found: names in root mode.
     pub considered: u64,
     pub considered_bytes: u64,
     /// Files whose digest is known, to compare them whole.
@@ -407,11 +419,7 @@ impl Stats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Diagnostic {
     /// A file left out of this run's candidates.
-    File {
-        file: walk::FileId,
-        code: Code,
-        errno: Option<Errno>,
-    },
+    File(Left),
     /// An allocation that could otherwise be retired has no usable census.
     Census {
         alloc: AllocIdentity,
@@ -422,17 +430,49 @@ pub enum Diagnostic {
     Sync { errno: Errno },
 }
 
-/// Why a file was left out. The codes are stable: they appear in the event
-/// stream.
+/// A file left out, as far as it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// Where the walk came by it.
+    pub place: Place,
+    pub identity: Option<Identity>,
+    /// The owner, as the mount it was reached through maps it.
+    pub uid: Option<u32>,
+    pub code: Code,
+    pub errno: Option<Errno>,
+}
+
+impl Left {
+    fn at(place: Place, Problem { code, errno }: Problem) -> Left {
+        Left {
+            place,
+            identity: None,
+            uid: None,
+            code,
+            errno,
+        }
+    }
+
+    fn of(found: &Found, problem: Problem) -> Left {
+        Left {
+            identity: Some(found.identity),
+            uid: Some(found.uid),
+            ..Left::at(found.place, problem)
+        }
+    }
+}
+
+/// Why a file was left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Code {
+    /// These rule out that it takes any part ([`Reasons::role`]).
+    Ineligible(Reasons),
     /// Deleted since the walk, or (unprivileged) no longer at the path it
     /// was admitted by.
     Vanished,
     /// Its content marker changed during the run: it is in use.
     Changed,
-    /// It has an inline extent: dedupe would copy it, not share it, so it
-    /// takes neither role.
+    /// It has an inline extent: dedupe would copy it, not share it.
     Inline,
     /// An extent encoding or layout this tool doesn't handle (encryption).
     Unsupported,
@@ -442,15 +482,6 @@ pub enum Code {
     Amplified,
     /// Another failure; `errno` says which.
     Error,
-}
-
-impl Code {
-    pub fn severity(self) -> walk::Severity {
-        match self {
-            Code::Vanished | Code::Changed | Code::Inline => walk::Severity::Info,
-            Code::Unsupported | Code::Amplified | Code::Error => walk::Severity::Warning,
-        }
-    }
 }
 
 /// Why a scan couldn't run at all.
@@ -495,7 +526,7 @@ pub const TRANSIENT_FDS: usize = pool::THREADS * walk::TRANSIENT_FDS;
 /// fingerprints and nominates classes of equal content (whole
 /// files, and in root mode with [`Options::extent`] equal ranges) and
 /// models them for the planner. The scan runs the walk itself, so it sees
-/// every file the walk admits. Reads credentials from the calling thread,
+/// every file there is in scope. Reads credentials from the calling thread,
 /// like the walk.
 pub fn scan(scope: Scope, fd_budget: usize, options: Options) -> Result<Scan, ScanError> {
     scan_with(scope, fd_budget, options, None, &mut Quiet)
@@ -521,77 +552,48 @@ pub fn scan_with(
             });
         }
     }
-    let mut walk = Walk::new(scope, options.policy, fd_budget).reading_ahead();
-    let mut walk_diagnostics = Vec::new();
-    let mut stats = Stats::default();
-    let mut cancelled = false;
-    let mut subvolumes = 0;
-    loop {
-        if observer.cancelled() {
-            cancelled = true;
-            break;
-        }
-        let considered = match walk.poll() {
-            walk::Poll::Done => break,
-            walk::Poll::Pending => None,
-            walk::Poll::Ready(Event::Diagnostic(d)) => {
-                walk_diagnostics.extend(observer.walk_diagnostic(d));
-                None
-            }
-            walk::Poll::Ready(Event::Skipped(skipped)) => {
-                if observer.skipped(&skipped) {
-                    walk_diagnostics.push(skipped.diagnostic());
-                }
-                None
-            }
-            walk::Poll::Ready(Event::File(file)) => {
-                (file.record.role != walk::Role::Neither).then(|| file.record.marker().size)
-            }
-        };
-        // Entered while finding this file, so reported before it.
-        for subvolume in &walk.subvolumes()[subvolumes..] {
-            observer.subvolume(subvolume);
-        }
-        subvolumes = walk.subvolumes().len();
-        let Some(size) = considered else {
-            continue;
-        };
-        stats.considered += 1;
-        stats.considered_bytes = stats.considered_bytes.saturating_add(size);
-        observer.progress(Phase::Walk, &stats);
-    }
-    // Entered by the last steps (empty subvolumes at the end of the walk).
-    for subvolume in &walk.subvolumes()[subvolumes..] {
-        observer.subvolume(subvolume);
-    }
-    let inventory = walk.into_inventory();
-
-    let fs = *inventory.scope().fs_info();
+    let fs = *scope.fs_info();
     if let CsumType::Other(id) = fs.csum_type {
         return Err(ScanError::UnsupportedCsum(UnsupportedCsumType(id)));
     }
-    let root = inventory.scope().mode().is_root();
-    let mut diagnostics = Vec::new();
-    // Data written before now reaches the extent tree, so its allocations
-    // can be identified and their census taken (otherwise LOGICAL_INO_V2
-    // sees delayed refs as nothing). This writes back all of the
-    // filesystem's dirty data, like `sync`.
-    let mut synced = false;
-    if !cancelled && root {
-        match rustix::fs::syncfs(inventory.scope().fs_fd()) {
-            Ok(()) => synced = true,
-            Err(errno) => diagnostics.push(Diagnostic::Sync { errno }),
-        }
-    }
+    let root = scope.mode().is_root();
+    let mut control = Control::new(observer);
+    let walk = Walk::new(scope, options.policy, fd_budget).reading_ahead();
+    let listing = control.walk(walk);
+    let worth = Worth {
+        cross_owner: options.cross_owner,
+        partial_from: extent_options.map(|x| x.min_size),
+        all: false,
+    };
+    let admit::Admitted {
+        mut inventory,
+        surveys,
+        synced,
+    } = control.admit(
+        listing,
+        worth,
+        cached,
+        #[cfg(feature = "vm-tests")]
+        options.hook,
+    )?;
     let files = Files {
         inventory: &inventory,
         fs,
         root,
         options,
+        partial_from: worth.partial_from,
         cached,
         synced,
         hash_room: files::HashRoom::new(),
+        amended: files::Amended::default(),
     };
+    let Control {
+        observer,
+        cancelled,
+        walk_diagnostics,
+        diagnostics,
+        stats,
+    } = control;
     let mut scanner = Scanner {
         files: &files,
         observer,
@@ -602,7 +604,7 @@ pub fn scan_with(
         matcher_problem: None,
         stats,
     };
-    let found = scanner.found(extent_options)?;
+    let found = scanner.found(surveys, extent_options)?;
     let Scanner {
         mut diagnostics,
         unmodelled,
@@ -611,7 +613,7 @@ pub fn scan_with(
         ..
     } = scanner;
 
-    let Found {
+    let Classes {
         runs,
         members,
         sampling,
@@ -621,6 +623,9 @@ pub fn scan_with(
     let built = model::build(&inventory, files.block(), &members, &runs, rejections);
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
+    }
+    for (id, marker) in files.amended.into_markers() {
+        inventory.amend(id, marker);
     }
     let stats = Stats {
         census_not_taken: built.census_not_taken,
@@ -643,9 +648,106 @@ pub fn scan_with(
     })
 }
 
+/// Test hook: admits all files that `walk` comes by and that may take part,
+/// whether or not anything can be found equal to them.
+#[cfg(feature = "vm-tests")]
+#[doc(hidden)]
+pub fn admitted(
+    walk: Walk,
+) -> Result<(Inventory, Vec<walk::Diagnostic>, Vec<Diagnostic>), ScanError> {
+    let mut quiet = Quiet;
+    let mut control = Control::new(&mut quiet);
+    let listing = control.walk(walk);
+    let worth = Worth {
+        cross_owner: true,
+        partial_from: None,
+        all: true,
+    };
+    let admitted = control.admit(listing, worth, None, None)?;
+    Ok((
+        admitted.inventory,
+        control.walk_diagnostics,
+        control.diagnostics,
+    ))
+}
+
+/// The first stages, until there is an [`Inventory`]: what they report to, and
+/// what stops them.
+struct Control<'a> {
+    observer: &'a mut dyn Observer,
+    /// Set once the observer cancels.
+    cancelled: bool,
+    walk_diagnostics: Vec<walk::Diagnostic>,
+    diagnostics: Vec<Diagnostic>,
+    stats: Stats,
+}
+
+impl walk::Monitor for Control<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.cancel_now()
+    }
+
+    fn report(&mut self, diagnostic: walk::Diagnostic) {
+        let kept = self.observer.walk_diagnostic(diagnostic);
+        self.walk_diagnostics.extend(kept);
+    }
+}
+
+impl<'a> Control<'a> {
+    fn new(observer: &'a mut dyn Observer) -> Control<'a> {
+        Control {
+            observer,
+            cancelled: false,
+            walk_diagnostics: Vec::new(),
+            diagnostics: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    /// Polls the observer; once cancelled, stays cancelled.
+    fn cancel_now(&mut self) -> bool {
+        self.cancelled = self.cancelled || self.observer.cancelled();
+        self.cancelled
+    }
+
+    fn walk(&mut self, mut walk: Walk) -> Listing {
+        let mut subvolumes = 0;
+        while !self.cancel_now() {
+            let mut file = false;
+            match walk.poll() {
+                walk::Poll::Done => break,
+                walk::Poll::Pending => {}
+                walk::Poll::Ready(Event::Diagnostic(d)) => walk::Monitor::report(self, d),
+                walk::Poll::Ready(Event::Skipped(skipped)) => {
+                    if self.observer.skipped(&skipped) {
+                        self.walk_diagnostics.push(skipped.diagnostic());
+                    }
+                }
+                walk::Poll::Ready(Event::File(_)) => file = true,
+            }
+            // Entered by this step, so reported before what is found there.
+            for subvolume in &walk.subvolumes()[subvolumes..] {
+                self.observer.subvolume(subvolume);
+            }
+            subvolumes = walk.subvolumes().len();
+            if file {
+                self.stats.considered += 1;
+                self.observer.progress(Phase::Walk, &self.stats);
+            }
+        }
+        walk.finish()
+    }
+
+    fn leave_out(&mut self, tree: &walk::Tree, left: Left) {
+        if self.observer.left_out(tree, &left) {
+            self.diagnostics.push(Diagnostic::File(left));
+        }
+    }
+}
+
 /// What the model is built from.
 #[derive(Default)]
-struct Found {
+struct Classes {
     /// Classes of equal content; none if the scan was cancelled, as they would
     /// be a partial view.
     runs: Vec<Run>,
@@ -672,15 +774,19 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    /// Stages 2 to 4, and the members' layouts.
-    fn found(&mut self, extent_options: Option<ExtentOptions>) -> Result<Found, ScanError> {
-        let mut found = Found::default();
+    /// The stages after admission, up to the members' layouts.
+    fn found(
+        &mut self,
+        surveys: Vec<Surveyed>,
+        extent_options: Option<ExtentOptions>,
+    ) -> Result<Classes, ScanError> {
+        let mut found = Classes::default();
         if self.cancel_now() {
             return Ok(found);
         }
         let files = self.files;
         let mut table = Table::new(files, &mut self.unmodelled);
-        self.survey(&mut table)?;
+        self.survey(&mut table, surveys)?;
         if self.cancelled {
             return Ok(found);
         }
@@ -787,11 +893,19 @@ impl Scanner<'_> {
     }
 
     fn leave_out(&mut self, file: walk::FileId, Problem { code, errno }: Problem) {
-        if self.left.insert(file)
-            && (self.observer).left_out(self.files.inventory, file, code, errno)
-        {
-            self.diagnostics
-                .push(Diagnostic::File { file, code, errno });
+        if !self.left.insert(file) {
+            return;
+        }
+        let record = self.files.inventory.file(file);
+        let left = Left {
+            place: record.place(),
+            identity: Some(record.identity),
+            uid: Some(record.uid),
+            code,
+            errno,
+        };
+        if (self.observer).left_out(self.files.inventory.tree(), &left) {
+            self.diagnostics.push(Diagnostic::File(left));
         }
     }
 }

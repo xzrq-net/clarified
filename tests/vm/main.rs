@@ -6,6 +6,7 @@
 
 mod fixture;
 
+mod admit;
 mod apply;
 mod cli;
 mod cli_cache;

@@ -15,26 +15,30 @@ use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
 use clarified::scan::{self, AllocIdentity, CensusGap, Code, Diagnostic, Options, Scan, Stage};
 use clarified::sys::{CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums};
-use clarified::walk::{self, Inventory, Scope, default_fd_budget};
+use clarified::walk::{self, Place, Scope, Tree, default_fd_budget};
 
 use crate::fixture::{
-    BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, random_bytes,
+    BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, next_tick, random_bytes,
 };
 
 /// A finished scan, with model files named by path relative to the mount.
-struct Scanned {
-    scan: Scan,
-    mnt: PathBuf,
+pub struct Scanned {
+    pub scan: Scan,
+    pub mnt: PathBuf,
 }
 
 impl Scanned {
     /// Model file `file`'s path, relative to the mount point.
-    fn rel(&self, file: plan::FileId) -> String {
+    pub fn rel(&self, file: plan::FileId) -> String {
         self.rel_of(self.scan.files[file.0])
     }
 
     fn rel_of(&self, id: walk::FileId) -> String {
-        let path = PathBuf::from(OsStr::from_bytes(&self.scan.inventory.path(id)));
+        self.rel_path(&self.scan.inventory.path(id))
+    }
+
+    pub fn rel_path(&self, path: &[u8]) -> String {
+        let path = PathBuf::from(OsStr::from_bytes(path));
         let rel = path.strip_prefix(&self.mnt).unwrap();
         rel.to_str().unwrap().to_owned()
     }
@@ -47,7 +51,7 @@ impl Scanned {
     }
 
     /// The model's equal runs as sorted member paths, each a whole file.
-    fn classes(&self) -> Vec<Vec<String>> {
+    pub fn classes(&self) -> Vec<Vec<String>> {
         let model = &self.scan.model;
         let mut classes: Vec<Vec<String>> = (model.equal.iter())
             .map(|run| {
@@ -108,10 +112,13 @@ impl Scanned {
         named
     }
 
-    fn file_diagnostics(&self) -> Vec<(String, Code)> {
+    pub fn file_diagnostics(&self) -> Vec<(String, Code)> {
         let mut out: Vec<_> = (self.scan.diagnostics.iter())
             .map(|d| match *d {
-                Diagnostic::File { file, code, .. } => (self.rel_of(file), code),
+                Diagnostic::File(left) => {
+                    let path = self.scan.inventory.tree().path(left.place);
+                    (self.rel_path(&path), left.code)
+                }
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -120,11 +127,10 @@ impl Scanned {
     }
 }
 
-fn scan_with(fs: &Btrfs, paths: &[&str], options: Options) -> Scanned {
+pub fn scan_with(fs: &Btrfs, paths: &[&str], options: Options) -> Scanned {
     let paths: Vec<PathBuf> = paths.iter().map(|p| fs.path(p)).collect();
     let scope = Scope::resolve(&paths, &[] as &[PathBuf]).unwrap();
     let scan = scan::scan(scope, default_fd_budget(), options).unwrap();
-    assert_eq!(scan.walk_diagnostics, []);
     Scanned {
         scan,
         mnt: fs.root().to_owned(),
@@ -134,11 +140,12 @@ fn scan_with(fs: &Btrfs, paths: &[&str], options: Options) -> Scanned {
 /// A scan that leaves no file out.
 fn scan(fs: &Btrfs, paths: &[&str]) -> Scanned {
     let s = scan_with(fs, paths, Options::default());
+    assert_eq!(s.scan.walk_diagnostics, []);
     assert_eq!(s.scan.diagnostics, []);
     s
 }
 
-fn strings(names: &[&[&str]]) -> Vec<Vec<String>> {
+pub fn strings(names: &[&[&str]]) -> Vec<Vec<String>> {
     let to_owned = |class: &&[&str]| class.iter().map(|s| s.to_string()).collect();
     names.iter().map(to_owned).collect()
 }
@@ -619,8 +626,8 @@ fn touch(path: &[u8]) {
 
 /// A test hook: at `stage`, touches the file named `victim` and deletes the
 /// one named `gone`.
-fn hook_at(stage: Stage, at: Stage, inventory: &Inventory, id: walk::FileId) {
-    let path = inventory.path(id);
+fn hook_at(stage: Stage, at: Stage, tree: &Tree, place: Place) {
+    let path = tree.path(place);
     if stage != at {
     } else if path.ends_with(b"/victim") {
         touch(&path);
@@ -629,7 +636,7 @@ fn hook_at(stage: Stage, at: Stage, inventory: &Inventory, id: walk::FileId) {
     }
 }
 
-fn with_hook(hook: fn(Stage, &Inventory, walk::FileId)) -> Options {
+pub fn with_hook(hook: fn(Stage, &Tree, Place)) -> Options {
     Options {
         hook: Some(hook),
         ..Options::default()
@@ -643,7 +650,7 @@ fn file_changed_while_fingerprinted_is_left_out() {
     fs.write("victim", &data);
     fs.write("twin", &data);
     fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Fingerprint, inventory, id);
+    let hook = |stage, tree: &_, place| hook_at(stage, Stage::Fingerprint, tree, place);
     let s = scan_with(&fs, &["."], with_hook(hook));
     assert_eq!(
         s.file_diagnostics(),
@@ -923,31 +930,36 @@ fn census_sees_writes_the_scan_found_uncommitted() {
     assert_eq!(s.plan().groups.len(), 1);
 }
 
+/// A file changed after the sync: if its items have the change when they are
+/// read, it is as good as one changed before. If not, that is found out when
+/// the file is read.
 #[test]
-fn file_changed_since_the_walk_is_left_out() {
-    // Whether its metadata has the change yet, when it is surveyed, or not:
-    // then it is found out when the file is read.
+fn a_file_changed_after_the_sync_is_seen_changed_or_left_out() {
     for synced in [true, false] {
         let fs = Btrfs::new();
         let data = random_bytes(26, 4 * BLOCK_USIZE);
         fs.write("victim", &data);
         fs.write("twin", &data);
         fs.sync();
-        let touched = |stage, inventory: &_, id| hook_at(stage, Stage::Survey, inventory, id);
-        let touched_and_synced = |stage, inventory: &Inventory, id| {
-            hook_at(stage, Stage::Survey, inventory, id);
+        next_tick();
+        let touched = |stage, tree: &_, place| hook_at(stage, Stage::Survey, tree, place);
+        let touched_and_synced = |stage, tree: &Tree, place| {
+            hook_at(stage, Stage::Survey, tree, place);
             if stage == Stage::Survey {
-                rustix::fs::syncfs(inventory.scope().fs_fd()).unwrap();
+                rustix::fs::syncfs(tree.fs_fd()).unwrap();
             }
         };
         let hook = if synced { touched_and_synced } else { touched };
         let s = scan_with(&fs, &["."], with_hook(hook));
-        assert_eq!(
-            s.file_diagnostics(),
-            [("victim".to_string(), Code::Changed)]
-        );
-        assert!(s.scan.stats.fingerprinted <= u64::from(!synced));
-        assert_eq!(s.scan.model.files.len(), 0);
+        if synced {
+            assert_eq!(s.file_diagnostics(), []);
+            assert_eq!(s.classes(), strings(&[&["twin", "victim"]]));
+        } else {
+            let left_out = [("victim".to_string(), Code::Changed)];
+            assert_eq!(s.file_diagnostics(), left_out);
+            assert_eq!(s.scan.stats.fingerprinted, 1, "only twin");
+            assert_eq!(s.scan.model.files.len(), 0);
+        }
     }
 }
 
@@ -962,11 +974,11 @@ fn unprivileged_changed_and_vanished_files_are_left_out() {
         fs.chown(name, USER, USER);
     }
     fs.sync();
-    let hook = |stage, inventory: &Inventory, id| {
+    let hook = |stage, tree: &Tree, place| {
         if stage != Stage::Survey {
             return;
         }
-        let path = inventory.path(id);
+        let path = tree.path(place);
         if path.ends_with(b"/victim") {
             // Change the size after admission, before reopen: no dependence
             // on how soon a same-byte write advances the timestamps.
@@ -1071,8 +1083,8 @@ fn relocation_gives_allocations_new_identities() {
 /// A test hook: before `victim` is surveyed, writes a copy of it to
 /// `fresh` and dedupes `victim` onto that: its content and marker stay,
 /// but its data now lives in an allocation the extent tree doesn't have yet.
-fn move_victim_to_fresh(stage: Stage, inventory: &Inventory, id: walk::FileId) {
-    let path = inventory.path(id);
+fn move_victim_to_fresh(stage: Stage, tree: &Tree, place: Place) {
+    let path = tree.path(place);
     if stage != Stage::Survey || !path.ends_with(b"/victim") {
         return;
     }
@@ -1161,7 +1173,7 @@ fn files_amplified_by_reflinks_are_skipped() {
 }
 
 /// Extent-level matching with every block indexed.
-fn with_extents(hook: Option<fn(Stage, &Inventory, walk::FileId)>) -> Options {
+pub fn with_extents(hook: Option<fn(Stage, &Tree, Place)>) -> Options {
     Options {
         extent: Some(scan::ExtentOptions {
             min_size: 128 << 10,
@@ -1195,13 +1207,16 @@ fn files_changed_or_gone_during_partial_matching_are_left_out() {
         }
     }
     fs.sync();
-    let hook = |stage, inventory: &_, id| {
-        let at = if inventory_path_ends(inventory, id, b"/gone") {
-            Stage::Survey
+    let hook = |stage, tree: &Tree, place| {
+        if path_ends(tree, place, b"/gone") {
+            hook_at(stage, Stage::Survey, tree, place);
+            if stage == Stage::Survey {
+                // Its items are gone, too.
+                rustix::fs::syncfs(tree.fs_fd()).unwrap();
+            }
         } else {
-            Stage::Fingerprint
-        };
-        hook_at(stage, at, inventory, id)
+            hook_at(stage, Stage::Fingerprint, tree, place);
+        }
     };
     let s = scan_with(&fs, &["."], with_extents(Some(hook)));
     assert_eq!(
@@ -1212,7 +1227,7 @@ fn files_changed_or_gone_during_partial_matching_are_left_out() {
         ]
     );
     let sampling = s.scan.sampling.as_ref().unwrap();
-    assert_eq!(sampling.files, 3, "gone never reached the matcher");
+    assert_eq!(sampling.files, 2, "only what could be read");
     // twin and third still match each other; victim takes no part.
     let mut members: Vec<String> = (s.scan.model.equal.iter())
         .flat_map(|run| run.members.iter().map(|m| s.rel(m.file)))
@@ -1223,8 +1238,8 @@ fn files_changed_or_gone_during_partial_matching_are_left_out() {
     assert_eq!(s.plan().groups.len(), 1);
 }
 
-fn inventory_path_ends(inventory: &Inventory, id: walk::FileId, suffix: &[u8]) -> bool {
-    inventory.path(id).ends_with(suffix)
+pub fn path_ends(tree: &Tree, place: Place, suffix: &[u8]) -> bool {
+    tree.path(place).ends_with(suffix)
 }
 
 /// A file that changes once its classes are established, whole-file and
@@ -1242,7 +1257,7 @@ fn a_file_changed_after_matching_leaves_its_classes() {
     fs.write("twin", &data);
     fs.write("longer", &longer);
     fs.sync();
-    let hook = |stage, inventory: &_, id| hook_at(stage, Stage::Layout, inventory, id);
+    let hook = |stage, tree: &_, place| hook_at(stage, Stage::Layout, tree, place);
     for change in [false, true] {
         let s = scan_with(&fs, &["."], with_extents(change.then_some(hook)));
         let runs = s.scan.model.equal.iter();
@@ -1305,7 +1320,8 @@ impl scan::Observer for Passes {
     fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
         let Some(pass) = stats.pass else { return };
         match self.0.last_mut() {
-            Some(last) if last.0 == phase => {
+            // Another pass of the same phase starts over, once one is done.
+            Some(last) if last.0 == phase && last.1.files != last.1.files_total => {
                 assert!(pass.files >= last.1.files && pass.bytes >= last.1.bytes);
                 assert_eq!(pass.files_total, last.1.files_total);
                 last.1 = pass;
@@ -1341,11 +1357,17 @@ fn every_pass_ends_at_its_total() {
         fs.write(name, data);
     }
     fs.reflink("long1", "shared");
-    fs.sync();
-    let hook = |stage, inventory: &Inventory, id| {
-        if stage == Stage::Survey && inventory.path(id).ends_with(b"/changes") {
-            let path = PathBuf::from(OsStr::from_bytes(&inventory.path(id)));
+    next_tick();
+    let hook = |stage, tree: &Tree, place| {
+        if stage == Stage::Survey && tree.path(place).ends_with(b"/changes") {
+            let path = PathBuf::from(OsStr::from_bytes(&tree.path(place)));
             fs::write(path, b"changed").unwrap();
+        }
+        // In its item, but newer than the scan trusts: it takes opening.
+        if stage == Stage::Survey && tree.path(place).ends_with(b"/long2") {
+            let path = PathBuf::from(OsStr::from_bytes(&tree.path(place)));
+            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            rustix::fs::syncfs(tree.fs_fd()).unwrap();
         }
     };
     let options = with_extents(Some(hook));
@@ -1361,14 +1383,17 @@ fn every_pass_ends_at_its_total() {
     )
     .unwrap();
     let phases: Vec<scan::Phase> = passes.0.iter().map(|p| p.0).collect();
-    assert_eq!(phases, [scan::Phase::Survey, scan::Phase::Fingerprint]);
+    use scan::Phase::{Fingerprint, Survey};
+    assert_eq!(phases, [Survey, Survey, Fingerprint]);
+    let files: Vec<u64> = passes.0.iter().map(|p| p.1.files).collect();
+    assert_eq!(files[..2], [12, 1]);
+    assert!(files[2] >= 3, "{files:?}");
     for (phase, pass) in passes.0 {
         assert_eq!(
             (pass.files, pass.bytes),
             (pass.files_total, pass.bytes_total),
             "{phase:?}"
         );
-        assert!(pass.files >= 3, "{phase:?}: {pass:?}");
     }
 }
 
@@ -1390,9 +1415,9 @@ fn equal_files_stand_in_for_one_that_changes() {
         fs.write("zlonger", &longer);
         fs.sync();
         // Read last, as the newest inode.
-        let hook = |stage, inventory: &Inventory, id| {
-            if stage == Stage::Fingerprint && inventory_path_ends(inventory, id, b"/zlonger") {
-                let path = PathBuf::from(OsStr::from_bytes(&inventory.path(id)));
+        let hook = |stage, tree: &Tree, place| {
+            if stage == Stage::Fingerprint && path_ends(tree, place, b"/zlonger") {
+                let path = PathBuf::from(OsStr::from_bytes(&tree.path(place)));
                 touch(path.with_file_name("victim").as_os_str().as_bytes());
             }
         };
@@ -1500,8 +1525,8 @@ fn a_write_under_way_makes_no_file_equal_to_its_snapshot() {
         let buffer = StalledBuffer::new(&new);
         SURVEYED.store(false, Ordering::SeqCst);
         // `other` is read first, by its inode, and that is after the survey.
-        let hook = |stage, inventory: &Inventory, id| {
-            if stage == Stage::Fingerprint && inventory_path_ends(inventory, id, b"/other") {
+        let hook = |stage, tree: &Tree, place| {
+            if stage == Stage::Fingerprint && path_ends(tree, place, b"/other") {
                 SURVEYED.store(true, Ordering::SeqCst);
             }
         };

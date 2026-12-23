@@ -22,9 +22,9 @@ impl Cache {
     pub fn record(
         &mut self,
         findings: Findings,
-        current: impl Fn(Identity) -> Option<ContentMarker>,
+        seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
     ) -> bool {
-        self.data.record(now(), findings, current)
+        self.data.record(now(), findings, seen_with)
     }
 }
 
@@ -45,8 +45,8 @@ impl Data {
         }
     }
 
-    /// Folds in a run's findings at time `now`. `current`: the marker of a file
-    /// that the run saw. Returns whether anything is worth saving.
+    /// Folds in a run's findings at time `now`. `seen_with`: whether a file
+    /// has that marker, if the run saw it. Returns whether anything is worth saving.
     ///
     /// - A finding replaces its file's entry, of either kind.
     /// - Entries go once a file of theirs is seen changed (a marker never comes
@@ -58,7 +58,7 @@ impl Data {
         &mut self,
         now: u64,
         findings: Findings,
-        current: impl Fn(Identity) -> Option<ContentMarker>,
+        seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
     ) -> bool {
         let Findings {
             learned: Learned {
@@ -67,7 +67,7 @@ impl Data {
             },
             rejections,
         } = findings;
-        let holds = |file, marker| current(file) == Some(marker);
+        let holds = |file, marker| seen_with(file, marker) == Some(true);
         let renewed = renew(&mut self.fingerprints, now, |f| {
             holds(f.identity, f.fingerprint.marker)
         }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker))
@@ -78,7 +78,7 @@ impl Data {
             return renewed;
         }
 
-        let changed = |file, marker| current(file).is_some_and(|now| now != marker);
+        let changed = |file, marker| seen_with(file, marker) == Some(false);
         let mut new: HashSet<Rejection> = rejections.iter().copied().collect();
         self.rejections.retain(|Seen { value: r, .. }| {
             !changed(r.src, r.src_marker) && !changed(r.dst, r.dst_marker) && !new.contains(r)
@@ -211,10 +211,10 @@ mod tests {
     }
 
     /// The files that a run saw, and when each last changed.
-    fn current(files: &[(u64, i64)]) -> impl Fn(Identity) -> Option<ContentMarker> + '_ {
-        |file| {
+    fn current(files: &[(u64, i64)]) -> impl Fn(Identity, ContentMarker) -> Option<bool> + '_ {
+        |file, known| {
             let found = files.iter().find(|(ino, _)| *ino == file.ino)?;
-            Some(marker(found.1))
+            Some(marker(found.1) == known)
         }
     }
 

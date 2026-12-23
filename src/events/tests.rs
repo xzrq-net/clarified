@@ -346,23 +346,34 @@ fn only_paths_needing_quotes_are_quoted() {
 #[test]
 fn tty_progress_updates_one_line_and_clears_before_other_output() {
     let mut events = example();
-    events.insert(
-        4,
-        Event::Progress(Progress {
-            phase: Phase::Match,
-            files_scanned: 2,
-            bytes_scanned: 262_144,
-            bytes_read: 524_288,
-            pass: Some(Pass {
-                files: 1,
-                files_total: 2,
-                bytes: 131_072,
-                bytes_total: 262_144,
-            }),
-            cache_hits: 0,
-            groups_done: 0,
+    let matching = Progress {
+        phase: Phase::Match,
+        files_scanned: 2,
+        bytes_scanned: 262_144,
+        bytes_read: 524_288,
+        pass: Some(Pass {
+            files: 1,
+            files_total: 2,
+            bytes: 131_072,
+            bytes_total: 262_144,
         }),
-    );
+        cache_hits: 0,
+        groups_done: 0,
+    };
+    // Sizes aren't known yet.
+    let admitting = Progress {
+        phase: Phase::Scan,
+        bytes_read: 0,
+        pass: Some(Pass {
+            files: 1,
+            files_total: 3,
+            bytes: 0,
+            bytes_total: 0,
+        }),
+        ..matching.clone()
+    };
+    events.insert(4, Event::Progress(admitting));
+    events.insert(5, Event::Progress(matching));
     let (out, tty) = human_with_options(
         &events,
         HumanOptions {
@@ -374,6 +385,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
         tty,
         concat!(
             "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)",
+            "\r\x1b[2Kscan: 1 of 3 files",
             "\r\x1b[2Kmatch: 1 of 2 files, 128 KiB of 256 KiB (512 KiB read)",
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )

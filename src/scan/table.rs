@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::files::Files;
+use super::files::{Expected, Files};
 use super::layout::Outline;
 use super::model::Run;
 use super::{Compared, Digest, NotModelled, Unmodelled};
@@ -39,12 +39,11 @@ pub(super) struct Table {
 }
 
 impl Table {
-    /// Of the files that may take part, those of candidate sets worth
-    /// comparing, and those long enough for partial matching. Sets without a
-    /// possible destination are [`Unmodelled`]. Nothing is read.
+    /// The files of candidate sets worth comparing, and those long enough for
+    /// partial matching. Sets without a possible destination are
+    /// [`Unmodelled`]. Nothing is read.
     pub fn new(files: &Files<'_>, unmodelled: &mut Vec<Unmodelled>) -> Table {
         let mut candidates: Vec<(u64, u32, walk::FileId)> = (files.inventory.files())
-            .filter(|(_, record)| record.role != walk::Role::Neither)
             .map(|(id, record)| {
                 let owner = if files.options.cross_owner {
                     0
@@ -53,7 +52,6 @@ impl Table {
                 };
                 (record.marker().size, owner, id)
             })
-            .filter(|&(size, ..)| size != 0)
             .collect();
         candidates.sort_unstable();
         let mut table = Table {
@@ -221,11 +219,14 @@ impl Contents {
         runs
     }
 
-    /// What makes the files of content `i` equal, if it has several: the
-    /// [`Outline::key`] that the survey found them all to have. For
-    /// [`Files::open_as_surveyed`].
-    pub fn shared_key(&self, i: usize) -> Option<[u64; 2]> {
-        (self.rows_of(i).len() > 1).then(|| self.survey(i).outline.key)
+    /// What was found so far of each file of content `i`, for
+    /// [`Files::open_as_surveyed`]. `hashed`: something is known of its data.
+    pub fn expected(&self, i: usize, hashed: bool) -> Expected {
+        Expected {
+            survey: *self.survey(i),
+            shared: self.rows_of(i).len() > 1,
+            hashed,
+        }
     }
 
     /// The survey of content `i`'s first file; all have the same `nodatasum`,

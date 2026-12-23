@@ -455,3 +455,33 @@ pub fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
 pub fn compressible_bytes(len: usize) -> Vec<u8> {
     b"clarified ".iter().copied().cycle().take(len).collect()
 }
+
+/// Takes a write lease on `file`, which no one else may have open. Whoever
+/// opens it then starts breaking the lease.
+pub fn take_write_lease(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    // F_SETSIG (include/uapi/asm-generic/fcntl.h); not in the libc crate.
+    const F_SETSIG: libc::c_int = 10;
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on an fd we own. The break notification goes to
+    // SIGWINCH, which is ignored by default (SIGIO would kill the process).
+    unsafe {
+        assert_eq!(libc::fcntl(fd, F_SETSIG, libc::SIGWINCH), 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
+    }
+}
+
+/// Waits until the coarse clock is past all timestamps given so far. A scan
+/// started then takes the inode items of files last changed before at their
+/// word.
+pub fn next_tick() {
+    use rustix::time::{ClockId, clock_gettime};
+    let time = |clock| {
+        let now = clock_gettime(clock);
+        (now.tv_sec, now.tv_nsec)
+    };
+    let start = time(ClockId::Realtime);
+    while time(ClockId::RealtimeCoarse) <= start {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}

@@ -12,8 +12,9 @@ use clarified::cache::{Data, LoadStatus, MAX_AGE};
 use clarified::sys;
 use serde_json::Value;
 
+use crate::admit::fail_to_write;
 use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, random_bytes};
+use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, next_tick, random_bytes};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
@@ -367,10 +368,136 @@ fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
 /// Moves everything in the cache of `fs` into the past.
 fn age(fs: &Btrfs, seconds: u64) {
     let mut cache = cache(fs);
-    for h in &mut cache.data.hashes {
-        h.last_seen -= seconds;
-    }
+    let Data {
+        fingerprints,
+        hashes,
+        rejections,
+        ..
+    } = &mut cache.data;
+    let last_seen = (fingerprints.iter_mut().map(|e| &mut e.last_seen))
+        .chain(hashes.iter_mut().map(|e| &mut e.last_seen))
+        .chain(rejections.iter_mut().map(|e| &mut e.last_seen));
+    last_seen.for_each(|at| *at -= seconds);
     let _ = cache.save().unwrap();
+}
+
+/// What is known of a file stays for as long as the file does, also while runs
+/// have no use for it: nothing equals it any more, or it is excluded.
+#[test]
+fn entries_of_files_dropped_early_are_renewed() {
+    for whole_files in [false, true] {
+        let args: &[&str] = if whole_files { &["--whole-files"] } else { &[] };
+        let fs = compressed();
+        let data = compressible(230, 256 * BLOCK_USIZE);
+        for name in ["alone", "gone", "excluded", "changed"] {
+            fs.write(name, &data);
+        }
+        fs.sync();
+        let first = json(&fs, args, 0);
+        assert_eq!(first.finished()["cache"]["entries"], 4);
+        fs::remove_file(fs.path("gone")).unwrap();
+        // No longer of the same size, and changed.
+        fs.write("changed", &data[BLOCK_USIZE..]);
+        fs.sync();
+        age(&fs, MAX_AGE / 2 + 1);
+        let excluded = fs.path("excluded");
+        let dropping = ["--whole-files", "--exclude", excluded.to_str().unwrap()];
+        let renewing = json(&fs, &dropping, 0);
+        assert_eq!(reads(&renewing), (0, 0));
+        assert_eq!(renewing.finished()["cache"]["status"], "saved");
+        let cache = cache(&fs);
+        let newest = (cache.data.fingerprints.iter().map(|e| e.last_seen))
+            .chain(cache.data.hashes.iter().map(|e| e.last_seen))
+            .max()
+            .unwrap();
+        let renewed = |ino: u64| {
+            let fingerprints = cache.data.fingerprints.iter();
+            let hashes = cache.data.hashes.iter();
+            (fingerprints.map(|e| (e.value.identity.ino, e.last_seen)))
+                .chain(hashes.map(|e| (e.value.identity.ino, e.last_seen)))
+                .find(|e| e.0 == ino)
+                .is_some_and(|e| newest - e.1 < MAX_AGE / 4)
+        };
+        assert!(renewed(ino(&fs, "alone")));
+        assert!(renewed(ino(&fs, "excluded")));
+        assert!(!renewed(ino(&fs, "changed")));
+        let current = [ino(&fs, "alone"), ino(&fs, "excluded")];
+        let fresh = (cache.data.fingerprints.iter().map(|e| e.value.identity.ino))
+            .chain(cache.data.hashes.iter().map(|e| e.value.identity.ino))
+            .filter(|&ino| renewed(ino));
+        assert!(fresh.into_iter().all(|ino| current.contains(&ino)));
+    }
+}
+
+/// So does the kernel's verdict on two files, though neither is looked at: here
+/// one is excluded, which leaves the other alone.
+#[test]
+fn rejections_of_files_dropped_early_are_renewed() {
+    let fs = Btrfs::new();
+    let a = random_bytes(231, 4 * BLOCK_USIZE);
+    fs.write("a", &a);
+    fs.write("f", &forge(&a));
+    fs.sync();
+    json(&fs, &["--apply"], 3);
+    assert_eq!(cache(&fs).data.rejections.len(), 1);
+    let last_seen = || cache(&fs).data.rejections[0].last_seen;
+    let excluded = fs.path("f");
+    let dropping = ["--exclude", excluded.to_str().unwrap()];
+
+    age(&fs, MAX_AGE / 2 + 1);
+    let old = last_seen();
+    let run = json(&fs, &dropping, 0);
+    assert_eq!(run.finished()["cache"]["status"], "saved");
+    assert!(last_seen() > old + MAX_AGE / 4);
+    assert!(json(&fs, &["--apply"], 0).candidates().is_empty());
+
+    // One of them changed: the verdict isn't renewed.
+    touch(&fs, "f");
+    fs.sync();
+    age(&fs, MAX_AGE / 2 + 1);
+    let old = last_seen();
+    json(&fs, &dropping, 0);
+    assert_eq!(last_seen(), old);
+}
+
+/// An inode that is ahead of its item, for a write that failed, has its entry
+/// under the inode's marker. That the item has another doesn't drop it.
+#[test]
+fn entries_of_files_ahead_of_their_items_are_kept() {
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["nodatasum"],
+        ..Config::default()
+    });
+    let args = ["--whole-files"];
+    let data = random_bytes(232, 4 * BLOCK_USIZE);
+    fs.write("victim", &data);
+    fs.write("twin", &data);
+    fs.sync();
+    next_tick();
+    let file = (OpenOptions::new().write(true))
+        .open(fs.path("victim"))
+        .unwrap();
+    fail_to_write(&file);
+    next_tick();
+    let first = json(&fs, &args, 0);
+    assert_eq!(first.candidates().len(), 1);
+    let ino = ino(&fs, "victim");
+    let kept = || {
+        let cache = cache(&fs);
+        let mut inos = cache.data.fingerprints.iter().map(|e| e.value.identity.ino);
+        inos.any(|i| i == ino)
+    };
+    assert!(kept());
+    // Something new, so that the cache is saved.
+    for name in ["x", "y"] {
+        fs.write(name, &data[BLOCK_USIZE..]);
+    }
+    next_tick();
+    let excluded = fs.path("victim");
+    let dropping = ["--whole-files", "--exclude", excluded.to_str().unwrap()];
+    let second = json(&fs, &dropping, 0);
+    assert_eq!(second.finished()["cache"]["status"], "saved");
+    assert!(kept());
 }
 
 /// A run that learns nothing leaves the cache file alone, until its entries

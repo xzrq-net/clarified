@@ -49,11 +49,11 @@ pub use dedupe::{DedupeDest, DedupeStatus, MAX_DEDUPE_DESTS, MAX_DEDUPE_LEN, ded
 pub use fiemap::{FiemapExtent, FiemapFlags, fiemap, sync_extents};
 pub use file::{
     BtrfsFid, FileHandle, Mount, Pin, Stat, Timestamp, fd_path, inode_flags, name_to_handle,
-    open_by_handle, openat2, read_procfs, reopen, statx, write_access,
+    open_by_handle, openat2, read_access, read_procfs, reopen, statx, write_access,
 };
 pub use fs_info::{CsumType, FsInfo, fs_info};
 pub use logical_ino::{ExtentRef, LogicalIno, logical_ino_v2};
-pub use mount::{MountInfo, Superblock, mount_info};
+pub use mount::{MountInfo, Superblock, mount_info, mounted_on};
 pub use subvol::{SubvolInfo, subvol_info};
 pub use tree_search::{
     ExtentItem, ExtentPtr, FileExtentItem, FileExtentKind, InodeItem, Key, SearchItem, TreeSearch,

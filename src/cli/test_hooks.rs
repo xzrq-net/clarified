@@ -63,18 +63,17 @@ impl Pause {
 ///   PATH (as admitted) when the scan surveys it.
 ///
 /// The hook is a plain `fn`, so it reads the environment each time.
-pub fn scan_hook()
--> Option<fn(clarified::scan::Stage, &clarified::walk::Inventory, clarified::walk::FileId)> {
+pub fn scan_hook() -> Option<clarified::scan::Hook> {
     if std::env::var_os("CLARIFIED_TEST_SCAN_PAUSE_DIR").is_none()
         && std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN").is_none()
     {
         return None;
     }
-    Some(|stage, inventory, id| {
+    Some(|stage, tree, place| {
         use clarified::scan::Stage;
         if let Some(path) = std::env::var_os("CLARIFIED_TEST_WRITE_DURING_SCAN")
             && stage == Stage::Survey
-            && inventory.path(id) == path.as_encoded_bytes()
+            && tree.path(place) == path.as_encoded_bytes()
         {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()

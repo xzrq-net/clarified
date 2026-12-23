@@ -1,35 +1,20 @@
 //! Looking at directory entries: what each is and what limits its role
-//! (steps 1 to 3 of [`super`]'s docs). What comes of it (admission,
+//! (steps 1 to 3 of [`super`]'s docs). What comes of it (listing it,
 //! descending, hardlinks) is for the walk to decide: a look changes nothing,
 //! so entries can be looked at in any order and from any thread.
 
-use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use rustix::fs::{FileType, IFlags, OFlags, RawDir, StatxAttributes};
+use rustix::fs::{FileType, OFlags, RawDir};
 
-use super::classify::{Policy, Reason, Reasons, Role};
+use super::classify::{Attributes, Facts, Reason, Role, Rules};
 use super::diag::Code;
-use super::inventory::{Identity, btrfs_fid};
-use super::{InodeKey, PIN, STRICT, with_noatime};
+use super::tree::identify;
+use super::{Identity, PIN, STRICT, with_noatime};
 use crate::sys::{self, Errno, Pin, Stat};
-
-/// What entries are looked at by: the same for the whole walk.
-#[derive(Default)]
-pub(super) struct Rules {
-    pub policy: Policy,
-    pub unprivileged: bool,
-    pub euid: u32,
-    /// The uid of [`Reason::UnknownOwner`], if there can be unmapped owners.
-    pub unmapped_uid: Option<u32>,
-    pub swapfiles: HashSet<InodeKey>,
-    pub excluded: HashSet<InodeKey>,
-    /// Directory roots, which are walked once, as roots.
-    pub root_dirs: HashSet<InodeKey>,
-}
 
 /// Where a name is looked up: a directory, and the mount it is on.
 #[derive(Clone)]
@@ -46,20 +31,24 @@ pub(super) enum Look {
     Skip(Code),
     /// [`Rules::enter`] says more.
     Dir,
+    /// Root mode: a regular file, by its inode number. Whether something is
+    /// mounted on it is for `listing.rs` to find out, and what it is, for its
+    /// inode item to say.
+    Link(u64),
+    /// Unprivileged: a regular file.
     File(FileLook),
 }
 
-/// What a regular file is, and what limits its role by itself (its subvolume
-/// or mount being read-only is known of its directory).
+/// What a regular file is, and what the user may not do with it.
 pub(super) struct FileLook {
     pub stat: Stat,
     pub identity: Identity,
-    pub reasons: Reasons,
-    /// Unprivileged, if `reasons` don't limit the role: the error that says
-    /// the user may not write the file.
-    pub not_writable: Option<Errno>,
-    /// Failures to report.
-    pub errors: Vec<Errno>,
+    pub attributes: Attributes,
+    /// [`Reason::Unreadable`] or [`Reason::NotWritable`]. Not asked for where
+    /// the file itself rules it out.
+    pub denied: Option<Reason>,
+    /// A failure to report.
+    pub error: Option<Errno>,
 }
 
 /// What entering a directory comes to.
@@ -84,6 +73,7 @@ pub(super) struct Opened {
 pub(super) struct Entry {
     pub name: CString,
     pub listed: FileType,
+    pub ino: u64,
     pub look: Option<Look>,
 }
 
@@ -102,6 +92,7 @@ pub(super) fn list(dir: BorrowedFd<'_>) -> sys::Result<Option<Vec<Entry>>> {
             listed.push(Entry {
                 name: entry.file_name().to_owned(),
                 listed: entry.file_type(),
+                ino: entry.ino(),
                 look: None,
             });
         }
@@ -129,7 +120,7 @@ pub(super) fn open_file(pin: &Pin) -> sys::Result<OwnedFd> {
 
 impl Dir {
     /// Pins entry `name`.
-    fn pin(&self, name: &CStr) -> Result<Pin, (Code, Errno)> {
+    pub fn pin(&self, name: &CStr) -> Result<Pin, (Code, Errno)> {
         let fd = sys::openat2(self.fd.as_fd(), name, PIN, STRICT).map_err(|errno| {
             let code = match errno {
                 Errno::NOENT => Code::Vanished,
@@ -150,50 +141,63 @@ impl Dir {
 }
 
 impl Rules {
-    /// Looks at entry `name` of `dir`, which lists it as a `listed`.
+    /// Looks at entry `entry` of `dir`.
     ///
-    /// The listing settles two types, saving a pin: a symlink is skipped
-    /// whatever became of it since, and a directory is pinned to enter it.
-    /// (Should something be mounted on a symlink, which takes a magic link to
-    /// do, that is skipped as well.)
-    pub fn look(&self, dir: &Dir, name: &CStr, listed: FileType) -> Look {
-        match listed {
-            FileType::Symlink => return Look::Skip(Code::Symlink),
-            FileType::Directory => return Look::Dir,
-            _ => {}
+    /// The listing settles the types that are skipped, saving a pin, whatever
+    /// became of the entry since or is mounted on it. A directory is pinned to
+    /// enter it. In root mode, that leaves nothing to look at.
+    pub(super) fn look(&self, dir: &Dir, entry: &Entry) -> Look {
+        match entry.listed {
+            FileType::RegularFile if !self.unprivileged => return Look::Link(entry.ino),
+            FileType::RegularFile | FileType::Unknown => {}
+            listed => return self.look_at_type(listed),
         }
-        match dir.pin(name) {
+        match dir.pin(&entry.name) {
             Ok(pin) => self.look_at(&pin),
             Err((code, errno)) => Look::Failed(code, errno),
         }
     }
 
-    fn look_at(&self, pin: &Pin) -> Look {
+    pub(super) fn look_at(&self, pin: &Pin) -> Look {
         match pin.stat().file_type {
+            FileType::RegularFile if !self.unprivileged => Look::Link(pin.stat().ino),
             FileType::RegularFile => match self.look_at_file(pin) {
                 Ok(file) => Look::File(file),
                 Err(errno) => Look::Failed(Code::Error, errno),
             },
+            other => self.look_at_type(other),
+        }
+    }
+
+    /// Of all but regular files, the type says enough.
+    fn look_at_type(&self, file_type: FileType) -> Look {
+        match file_type {
             FileType::Directory => Look::Dir,
             FileType::Symlink => Look::Skip(Code::Symlink),
             FileType::Fifo => Look::Skip(Code::Fifo),
             FileType::CharacterDevice => Look::Skip(Code::CharDevice),
             FileType::BlockDevice => Look::Skip(Code::BlockDevice),
             FileType::Socket => Look::Skip(Code::Socket),
-            FileType::Unknown => Look::Skip(Code::UnknownType),
+            FileType::RegularFile | FileType::Unknown => Look::Skip(Code::UnknownType),
         }
     }
 
+    /// Whether looking at entries takes system calls, so that doing it ahead of
+    /// time pays.
+    pub(super) fn looks_at_files(&self) -> bool {
+        self.unprivileged
+    }
+
     /// Looks at all of `entries` of `dir`.
-    pub fn look_at_all(&self, dir: &Dir, entries: &mut [Entry]) {
+    pub(super) fn look_at_all(&self, dir: &Dir, entries: &mut [Entry]) {
         for e in entries {
-            e.look = Some(self.look(dir, &e.name, e.listed));
+            e.look = Some(self.look(dir, e));
         }
     }
 
     /// Pins entry `name` of `dir`, and opens it if it is a directory that the
     /// walk may enter (and `open`).
-    pub fn enter(&self, dir: &Dir, name: &CStr, open: bool) -> Entered {
+    pub(super) fn enter(&self, dir: &Dir, name: &CStr, open: bool) -> Entered {
         let pin = match dir.pin(name) {
             Ok(pin) => pin,
             Err((code, errno)) => return Entered::Other(Look::Failed(code, errno)),
@@ -219,7 +223,7 @@ impl Rules {
     }
 
     /// [`Rules::enter`], and a look at the directory's first entries.
-    pub fn enter_ahead(&self, dir: &Dir, name: &CStr) -> Entered {
+    pub(super) fn enter_ahead(&self, dir: &Dir, name: &CStr) -> Entered {
         let mut entered = self.enter(dir, name, true);
         if let Entered::Dir {
             opened: Some(Ok(Opened { dir, first })),
@@ -235,66 +239,72 @@ impl Rules {
         entered
     }
 
-    /// Identifies and classifies a pinned regular file, opening it only if it
-    /// could take part.
-    pub fn look_at_file(&self, pin: &Pin) -> sys::Result<FileLook> {
+    /// Unprivileged: identifies a pinned regular file, and asks what the user
+    /// may do with it. It isn't opened: that would break a write lease, and
+    /// most files are never compared.
+    fn look_at_file(&self, pin: &Pin) -> sys::Result<FileLook> {
         let stat = *pin.stat();
-        let fid = btrfs_fid(&sys::name_to_handle(pin.as_fd())?);
-        assert_eq!(
-            (Some(fid.root), fid.ino),
-            (stat.subvol, stat.ino),
-            "file handle and statx disagree"
-        );
-        let key = (fid.root, fid.ino);
-        let has = |attribute| stat.attributes.contains(attribute);
-        let mut reasons: Reasons = [
-            (self.excluded.contains(&key), Reason::Excluded),
-            (self.swapfiles.contains(&key), Reason::Swapfile),
-            (self.unmapped_uid == Some(stat.uid), Reason::UnknownOwner),
-            (has(StatxAttributes::IMMUTABLE), Reason::Immutable),
-            (has(StatxAttributes::APPEND), Reason::AppendOnly),
-            (has(StatxAttributes::VERITY), Reason::Verity),
-        ]
-        .into_iter()
-        .filter_map(|(holds, reason)| holds.then_some(reason))
-        .collect();
-        let mut errors = Vec::new();
-        // NOCOW is the one fact that takes an open file: neither statx nor
-        // file_getattr(2) reports it.
-        if reasons.role(self.policy) > Role::Neither {
-            match open_file(pin) {
-                Ok(fd) => match sys::inode_flags(fd.as_fd()) {
-                    Ok(flags) if flags.contains(IFlags::NOCOW) => reasons.insert(Reason::Nocow),
-                    Ok(_) => {}
-                    Err(errno) => {
-                        reasons.insert(Reason::Unclassified);
-                        errors.push(errno);
-                    }
-                },
-                Err(errno) => {
-                    reasons.insert(Reason::Unreadable);
-                    if !matches!(errno, Errno::ACCESS | Errno::PERM) {
-                        errors.push(errno);
-                    }
-                }
+        let identity = identify(pin)?;
+        let attributes = Attributes::of_stat(&stat, None);
+        let itself = Facts {
+            key: (identity.subvol, identity.ino),
+            uid: stat.uid,
+            attributes,
+            readonly_subvolume: false,
+            readonly_mount: false,
+        };
+        let role = self.reasons(&itself).role(self.policy);
+        let (mut denied, mut error) = (None, None);
+        if role.is_some() {
+            match self.may_read(pin) {
+                Ok(true) => {}
+                Ok(false) => denied = Some(Reason::Unreadable),
+                Err(errno) => (denied, error) = (Some(Reason::Unreadable), Some(errno)),
             }
         }
-        let may_be_refused = self.unprivileged
-            && stat.uid != self.euid
-            && reasons.role(self.policy) == Role::SourceAndDestination;
-        let not_writable = may_be_refused
-            .then(|| sys::write_access(pin.as_fd()).err())
-            .flatten();
+        if denied.is_none() && role == Some(Role::SourceAndDestination) {
+            match self.may_write(pin.as_fd(), stat.uid) {
+                Ok(true) => {}
+                Ok(false) => denied = Some(Reason::NotWritable),
+                Err(errno) => (denied, error) = (Some(Reason::NotWritable), Some(errno)),
+            }
+        }
         Ok(FileLook {
             stat,
-            identity: Identity {
-                subvol: fid.root,
-                ino: fid.ino,
-                generation: fid.generation,
-            },
-            reasons,
-            not_writable,
-            errors,
+            identity,
+            attributes,
+            denied,
+            error,
         })
+    }
+
+    /// Whether the user may read the file `pin` holds, as far as its mode and
+    /// ACL say.
+    fn may_read(&self, pin: &Pin) -> sys::Result<bool> {
+        // The owner's bits are all that counts for the owner (`acl_permission_check`,
+        // fs/namei.c), and most files are the user's.
+        let stat = pin.stat();
+        if stat.uid == self.euid && stat.mode & 0o400 != 0 {
+            return Ok(true);
+        }
+        match sys::read_access(pin.as_fd()) {
+            Ok(()) => Ok(true),
+            Err(Errno::ACCESS | Errno::PERM) => Ok(false),
+            Err(errno) => Err(errno),
+        }
+    }
+
+    /// Whether the kernel lets the user dedupe into the file `fd` refers to,
+    /// of owner `uid`, which takes owning it or write access
+    /// (`may_dedupe_file`, fs/remap_range.c:416). Always so in root mode.
+    pub(crate) fn may_write(&self, fd: BorrowedFd<'_>, uid: u32) -> sys::Result<bool> {
+        if !self.unprivileged || uid == self.euid {
+            return Ok(true);
+        }
+        match sys::write_access(fd) {
+            Ok(()) => Ok(true),
+            Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
+            Err(errno) => Err(errno),
+        }
     }
 }

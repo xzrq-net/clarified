@@ -11,7 +11,7 @@ use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
 use clarified::lock::LockError;
 use clarified::scan::{self, Learned};
 use clarified::sys::FsInfo;
-use clarified::walk::{Identity, Inventory};
+use clarified::walk::Inventory;
 
 /// How the cache began, for `run_started`.
 pub struct Opened {
@@ -81,12 +81,9 @@ impl Opened {
             learned,
             rejections,
         };
-        let current = |file: Identity| {
-            let record = inventory.file(inventory.find(file.subvol, file.ino)?);
-            (record.identity == file).then(|| record.marker())
-        };
+        let seen_with = |file, marker| inventory.seen_with(file, marker);
         let replaced = matches!(cache.load_status(), LoadStatus::Ignored(_));
-        if !cache.record(findings, current) && !replaced {
+        if !cache.record(findings, seen_with) && !replaced {
             return CacheSave::Unchanged {
                 entries: entries(&cache.data),
             };

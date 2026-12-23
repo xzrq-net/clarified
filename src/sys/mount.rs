@@ -1,4 +1,7 @@
-//! `statmount(2)`: which filesystem instance a mount shows.
+//! `statmount(2)` and `listmount(2)`: which filesystem instance a mount shows,
+//! and what is mounted on it.
+
+use std::collections::HashSet;
 
 use super::uapi::{self, MntIdReq, StatmountHead};
 use super::{Errno, Result, last_errno};
@@ -30,32 +33,9 @@ pub struct MountInfo {
 /// `ENOENT` if no such mount.
 pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
     let wanted = uapi::STATMOUNT_SB_BASIC | uapi::STATMOUNT_MNT_BASIC;
-    let req = MntIdReq {
-        size: uapi::MNT_ID_REQ_SIZE_VER0,
-        mnt_fd: 0,
-        mnt_id,
-        param: wanted,
-    };
-    // 8-aligned, the size of the fixed part; no strings are requested.
+    // No strings are requested: the fixed part is all there is.
     let mut buf = [0u64; uapi::STATMOUNT_SIZE / 8];
-    // SAFETY: req is a complete mnt_id_req of the size it states; buf has
-    // room for the fixed part of struct statmount, all the kernel writes
-    // when no string fields are requested. Integers are widened to long.
-    let ret = unsafe {
-        libc::syscall(
-            uapi::SYS_STATMOUNT,
-            &raw const req,
-            buf.as_mut_ptr(),
-            uapi::STATMOUNT_SIZE as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    if ret < 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: buf is 8-aligned and larger than StatmountHead, which is Pod
-    // (any bytes are a valid value).
-    let head = unsafe { buf.as_ptr().cast::<StatmountHead>().read() };
+    let head = statmount(mnt_id, wanted, &mut buf)?;
     if head.mask & wanted != wanted {
         return Err(Errno::OPNOTSUPP);
     }
@@ -66,4 +46,118 @@ pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
         },
         idmapped: head.mnt_attr & uapi::MOUNT_ATTR_IDMAP != 0,
     })
+}
+
+/// The names of the directory entries of mount `mnt_id` that something is
+/// mounted on now, wherever in it they are; `None` if one of them can't be
+/// told: the kernel gives a mount point as a path from the caller's root, and
+/// has none for one outside of it (in a chroot, say).
+///
+/// Names rather than paths, because a path says where a mount point is only
+/// until a directory above it is renamed, and leads elsewhere if that is
+/// mounted over.
+pub fn mounted_on(mnt_id: u64) -> Result<Option<HashSet<Vec<u8>>>> {
+    let mut names = HashSet::new();
+    let mut last = 0;
+    loop {
+        let mut below = [0; 512];
+        let found = listmount(mnt_id, last, &mut below)?;
+        for &id in &below[..found] {
+            match mount_point(id) {
+                // The mounts listed are all those below, at any depth.
+                Ok((parent, _)) if parent != mnt_id => {}
+                Ok((_, Some(name))) => {
+                    names.insert(name);
+                }
+                Ok((_, None)) => return Ok(None),
+                // Unmounted since.
+                Err(Errno::NOENT) => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        if found < below.len() {
+            return Ok(Some(names));
+        }
+        last = below[found - 1];
+    }
+}
+
+/// The mount that `mnt_id` is mounted on, and the name of its mount point, if
+/// the caller can be told.
+fn mount_point(mnt_id: u64) -> Result<(u64, Option<Vec<u8>>)> {
+    let wanted = uapi::STATMOUNT_MNT_BASIC | uapi::STATMOUNT_MNT_POINT;
+    let mut buf = vec![0u64; (uapi::STATMOUNT_SIZE + 512) / 8];
+    let head = loop {
+        match statmount(mnt_id, wanted, &mut buf) {
+            // Too small for the path, which can be longer than PATH_MAX.
+            Err(Errno::OVERFLOW) if buf.len() < 1 << 20 => buf = vec![0; buf.len() * 2],
+            head => break head?,
+        }
+    };
+    if head.mask & uapi::STATMOUNT_MNT_BASIC == 0 {
+        return Err(Errno::OPNOTSUPP);
+    }
+    let path = (head.mask & uapi::STATMOUNT_MNT_POINT != 0).then(|| {
+        let start = uapi::STATMOUNT_SIZE + head.mnt_point as usize;
+        let bytes = buf.iter().flat_map(|word| word.to_ne_bytes());
+        // Raw bytes: the kernel escapes none (`statmount_mnt_point`).
+        let path: Vec<u8> = bytes.skip(start).take_while(|&b| b != 0).collect();
+        path
+    });
+    // "/" is the caller's root itself, whose name isn't told.
+    let name = path.and_then(|path| Some(path.rsplit(|&b| b == b'/').next()?.to_vec()));
+    Ok((head.mnt_parent_id, name.filter(|name| !name.is_empty())))
+}
+
+/// `statmount(mnt_id, wanted)` into `buf`, which must have room for the fixed
+/// part. `EOVERFLOW` if the strings wanted don't fit after it.
+fn statmount(mnt_id: u64, wanted: u64, buf: &mut [u64]) -> Result<StatmountHead> {
+    assert!(size_of_val(buf) >= uapi::STATMOUNT_SIZE);
+    let req = MntIdReq {
+        size: uapi::MNT_ID_REQ_SIZE_VER0,
+        mnt_fd: 0,
+        mnt_id,
+        param: wanted,
+    };
+    // SAFETY: req is a complete mnt_id_req of the size it states; the kernel
+    // writes at most the bytes of buf it is told of. Integers are widened to
+    // long.
+    let ret = unsafe {
+        libc::syscall(
+            uapi::SYS_STATMOUNT,
+            &raw const req,
+            buf.as_mut_ptr(),
+            size_of_val(buf) as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    if ret < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: buf is 8-aligned and larger than StatmountHead, which is Pod
+    // (any bytes are a valid value).
+    Ok(unsafe { buf.as_ptr().cast::<StatmountHead>().read() })
+}
+
+/// The ids above `last` of the mounts below mount `mnt_id`, in ascending order,
+/// as many as fit `ids`; returns how many.
+fn listmount(mnt_id: u64, last: u64, ids: &mut [u64]) -> Result<usize> {
+    let req = MntIdReq {
+        size: uapi::MNT_ID_REQ_SIZE_VER0,
+        mnt_fd: 0,
+        mnt_id,
+        param: last,
+    };
+    // SAFETY: req is a complete mnt_id_req of the size it states; the kernel
+    // writes at most ids.len() ids. Integers are widened to long.
+    let ret = unsafe {
+        libc::syscall(
+            uapi::SYS_LISTMOUNT,
+            &raw const req,
+            ids.as_mut_ptr(),
+            ids.len(),
+            0 as libc::c_long,
+        )
+    };
+    usize::try_from(ret).map_err(|_| last_errno())
 }

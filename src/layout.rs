@@ -1,6 +1,6 @@
-//! Root mode: the btrfs metadata that says where a file's data lives
-//! (docs/design.md "Code shape"): a file's extent items, the extent item of
-//! an allocation, and the census of who references it.
+//! Root mode: the btrfs metadata that says what a file is and where its data
+//! lives (docs/design.md "Code shape"): inode items, a file's extent items, the
+//! extent item of an allocation, and the census of who references it.
 //!
 //! These read and parse, and nothing more. What an item a caller can't use
 //! means is the caller's to say: the scan rejects a file with an inline or
@@ -85,14 +85,15 @@ pub enum InodePart {
 /// Reads the inode and `EXTENT_DATA` items of the inodes `inos` (ascending)
 /// of subvolume `subvol` in one pass over its tree, whose leaves hold
 /// neighbouring inodes together: `each` gets the index of the inode in `inos`
-/// with each item. Nothing is opened, so nothing is waited for either: the
+/// with each item, and returns whether it wants the (further) `EXTENT_DATA` items
+/// of that inode. Nothing is opened, so nothing is waited for either: the
 /// items are those in the tree now, which writes reach when they are written
 /// back and inode changes at the latest with a commit.
 pub fn inodes(
     fd: BorrowedFd<'_>,
     subvol: u64,
     inos: &[u64],
-    mut each: impl FnMut(usize, InodePart),
+    mut each: impl FnMut(usize, InodePart) -> bool,
 ) -> sys::Result<()> {
     assert!(inos.windows(2).all(|w| w[0] < w[1]), "ascending inodes");
     let (Some(&first), Some(&last)) = (inos.first(), inos.last()) else {
@@ -119,22 +120,30 @@ pub fn inodes(
             search.skip_to(key(inos[at], BTRFS_INODE_ITEM_KEY, 0));
             continue;
         }
-        match found.item_type {
+        let wants_extents = match found.item_type {
             BTRFS_INODE_ITEM_KEY => {
-                if let Some(inode) = InodeItem::parse(item.data) {
-                    each(at, InodePart::Inode(inode));
+                let inode = InodeItem::parse(item.data);
+                let wanted = inode.is_some_and(|inode| each(at, InodePart::Inode(inode)));
+                if wanted {
+                    // Over its names, xattrs and verity's hashes.
+                    search.skip_to(key(found.objectid, BTRFS_EXTENT_DATA_KEY, 0));
                 }
-                // Over its names, xattrs and verity's hashes.
-                search.skip_to(key(found.objectid, BTRFS_EXTENT_DATA_KEY, 0));
+                wanted
             }
-            BTRFS_EXTENT_DATA_KEY => each(
-                at,
-                InodePart::Extent(FileItem {
+            BTRFS_EXTENT_DATA_KEY => {
+                let extent = FileItem {
                     offset: found.offset,
                     parsed: FileExtentItem::parse(item.data),
-                }),
-            ),
-            _ => {}
+                };
+                each(at, InodePart::Extent(extent))
+            }
+            _ => true,
+        };
+        if !wants_extents {
+            match inos.get(at + 1) {
+                Some(&next) => search.skip_to(key(next, BTRFS_INODE_ITEM_KEY, 0)),
+                None => return Ok(()),
+            }
         }
     }
     Ok(())

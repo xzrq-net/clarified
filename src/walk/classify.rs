@@ -1,11 +1,18 @@
-//! Roles and the reasons that limit them (docs/design.md "Walk",
-//! Classification). Pure: the walker observes reasons; this decides.
+//! Roles and the reasons that limit them (docs/design.md "Admission",
+//! Classification). Pure: others find out the [`Facts`] of a file, from its
+//! inode item or by looking at it; this decides.
 
-/// What a file may take part in, from least to most permissive.
+use std::collections::HashSet;
+
+use rustix::fs::{IFlags, StatxAttributes};
+
+use super::InodeKey;
+use crate::sys::{InodeItem, Stat, uapi};
+
+/// What a file may take part in. One that may do neither has no role, and is
+/// left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
-    /// Neither read nor modified by dedupe.
-    Neither,
     /// Its data may be shared into other files; it is never modified.
     SourceOnly,
     /// May also be a dedupe destination.
@@ -24,9 +31,9 @@ pub enum Reason {
     /// `FS_NOCOW_FL`: sharing would make its in-place writes COW. Also implies
     /// `NODATASUM`, which pairing must match.
     Nocow,
-    /// Could not be opened for reading (permissions, a write lease, ...).
+    /// The user may not read it.
     Unreadable,
-    /// A check needed to classify it failed; a diagnostic says which.
+    /// Reading its inode flags failed.
     Unclassified,
     Immutable,
     AppendOnly,
@@ -82,23 +89,23 @@ impl Reason {
     }
 
     /// The most permissive role a file with this reason can have, after
-    /// `policy`'s opt-ins.
-    pub fn limit(self, policy: Policy) -> Role {
+    /// `policy`'s opt-ins; `None` if it takes no part.
+    pub fn limit(self, policy: Policy) -> Option<Role> {
         match self {
-            Reason::Nocow if policy.include_nocow => Role::SourceAndDestination,
-            Reason::ReadonlySubvolume if policy.modify_readonly => Role::SourceAndDestination,
+            Reason::Nocow if policy.include_nocow => Some(Role::SourceAndDestination),
+            Reason::ReadonlySubvolume if policy.modify_readonly => Some(Role::SourceAndDestination),
             Reason::Excluded
             | Reason::Swapfile
             | Reason::Nocow
             | Reason::Unreadable
             | Reason::Unclassified
-            | Reason::UnknownOwner => Role::Neither,
+            | Reason::UnknownOwner => None,
             Reason::Immutable
             | Reason::AppendOnly
             | Reason::Verity
             | Reason::ReadonlySubvolume
             | Reason::ReadonlyMount
-            | Reason::NotWritable => Role::SourceOnly,
+            | Reason::NotWritable => Some(Role::SourceOnly),
         }
     }
 }
@@ -126,11 +133,11 @@ impl Reasons {
 
     /// The role these reasons leave a file under `policy`: the most
     /// restrictive limit among them.
-    pub fn role(self, policy: Policy) -> Role {
+    pub fn role(self, policy: Policy) -> Option<Role> {
         self.iter()
             .map(|reason| reason.limit(policy))
             .min()
-            .unwrap_or(Role::SourceAndDestination)
+            .unwrap_or(Some(Role::SourceAndDestination))
     }
 }
 
@@ -160,8 +167,103 @@ pub struct Policy {
     pub modify_readonly: bool,
 }
 
+/// What an inode says of itself that bears on its role.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attributes {
+    pub immutable: bool,
+    pub append_only: bool,
+    pub verity: bool,
+    pub nocow: bool,
+}
+
+impl Attributes {
+    pub fn of_item(inode: &InodeItem) -> Attributes {
+        Attributes {
+            immutable: inode.has(uapi::BTRFS_INODE_IMMUTABLE),
+            append_only: inode.has(uapi::BTRFS_INODE_APPEND),
+            verity: inode.has(uapi::BTRFS_INODE_RO_VERITY),
+            nocow: inode.has(uapi::BTRFS_INODE_NODATACOW),
+        }
+    }
+
+    /// Without `flags` ([`crate::sys::inode_flags`]), which take an open file,
+    /// NOCOW isn't known: neither statx nor file_getattr(2) reports it.
+    pub fn of_stat(stat: &Stat, flags: Option<IFlags>) -> Attributes {
+        let has = |attribute| stat.attributes.contains(attribute);
+        Attributes {
+            immutable: has(StatxAttributes::IMMUTABLE),
+            append_only: has(StatxAttributes::APPEND),
+            verity: has(StatxAttributes::VERITY),
+            nocow: flags.is_some_and(|flags| flags.contains(IFlags::NOCOW)),
+        }
+    }
+}
+
+/// What a regular file is classified by, whichever way it was found out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub key: InodeKey,
+    /// The owner, as the mount it was reached through maps it.
+    pub uid: u32,
+    pub attributes: Attributes,
+    /// Of the subvolume it is in.
+    pub readonly_subvolume: bool,
+    /// Of the mount it was reached through.
+    pub readonly_mount: bool,
+}
+
+/// What a run classifies files by.
+#[derive(Debug, Default)]
+pub struct Rules {
+    pub(super) policy: Policy,
+    pub(super) unprivileged: bool,
+    pub(super) euid: u32,
+    /// The uid of [`Reason::UnknownOwner`], if there can be unmapped owners.
+    pub(super) unmapped_uid: Option<u32>,
+    pub(super) swapfiles: HashSet<InodeKey>,
+    pub(super) excluded: HashSet<InodeKey>,
+    /// Directory roots, which are walked once, as roots.
+    pub(super) root_dirs: HashSet<InodeKey>,
+}
+
+impl Rules {
+    /// Whether each owner is known for who it is. Then the uids that inode
+    /// items have are those that statx reports.
+    pub(crate) fn owners_mapped(&self) -> bool {
+        self.unmapped_uid.is_none()
+    }
+
+    /// What limits the role of a file of which this is known. (What an
+    /// unprivileged user may do with it, only the kernel can say:
+    /// `Rules::may_read` and `Rules::may_write`.)
+    pub fn reasons(&self, facts: &Facts) -> Reasons {
+        let Attributes {
+            immutable,
+            append_only,
+            verity,
+            nocow,
+        } = facts.attributes;
+        [
+            (self.excluded.contains(&facts.key), Reason::Excluded),
+            (self.swapfiles.contains(&facts.key), Reason::Swapfile),
+            (nocow, Reason::Nocow),
+            (immutable, Reason::Immutable),
+            (append_only, Reason::AppendOnly),
+            (verity, Reason::Verity),
+            (facts.readonly_subvolume, Reason::ReadonlySubvolume),
+            (facts.readonly_mount, Reason::ReadonlyMount),
+            (self.unmapped_uid == Some(facts.uid), Reason::UnknownOwner),
+        ]
+        .into_iter()
+        .filter_map(|(holds, reason)| holds.then_some(reason))
+        .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use rustix::fs::FileType;
+
     use super::*;
 
     #[test]
@@ -174,19 +276,119 @@ mod tests {
         }
     }
 
+    fn facts(attributes: Attributes) -> Facts {
+        Facts {
+            key: (256, 257),
+            uid: 1000,
+            attributes,
+            readonly_subvolume: false,
+            readonly_mount: false,
+        }
+    }
+
+    /// An inode's flags mean the same whether its item or statx tells them.
+    #[test]
+    fn items_and_statx_classify_alike() {
+        let zero = crate::sys::Timestamp { sec: 0, nsec: 0 };
+        let item = |flags| InodeItem {
+            generation: 7,
+            size: 1,
+            nlink: 1,
+            uid: 1000,
+            mode: 0o100_644,
+            flags,
+            ctime: zero,
+            mtime: zero,
+        };
+        let stat = |attributes| Stat {
+            file_type: FileType::RegularFile,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            nlink: 1,
+            dev: 1,
+            ino: 257,
+            size: 1,
+            mtime: zero,
+            ctime: zero,
+            mnt_id: 1,
+            subvol: Some(256),
+            attributes,
+            attributes_mask: attributes,
+        };
+        let none = StatxAttributes::empty();
+        let nodatasum = uapi::BTRFS_INODE_NODATASUM;
+        let nocow = nodatasum | uapi::BTRFS_INODE_NODATACOW;
+        for (flags, attributes, iflags, reason) in [
+            (0, none, None, None),
+            (nodatasum, none, Some(IFlags::empty()), None),
+            (nocow, none, Some(IFlags::NOCOW), Some(Reason::Nocow)),
+            (
+                uapi::BTRFS_INODE_IMMUTABLE,
+                StatxAttributes::IMMUTABLE,
+                None,
+                Some(Reason::Immutable),
+            ),
+            (
+                uapi::BTRFS_INODE_APPEND,
+                StatxAttributes::APPEND,
+                None,
+                Some(Reason::AppendOnly),
+            ),
+            (
+                uapi::BTRFS_INODE_RO_VERITY,
+                StatxAttributes::VERITY,
+                None,
+                Some(Reason::Verity),
+            ),
+        ] {
+            let by_item = Attributes::of_item(&item(flags));
+            assert_eq!(by_item, Attributes::of_stat(&stat(attributes), iflags));
+            let reasons = Rules::default().reasons(&facts(by_item));
+            assert_eq!(reasons, reason.into_iter().collect(), "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn rules_name_inodes_and_owners() {
+        let rules = Rules {
+            unmapped_uid: Some(65534),
+            swapfiles: HashSet::from([(256, 300)]),
+            excluded: HashSet::from([(256, 257), (5, 300)]),
+            ..Rules::default()
+        };
+        let plain = facts(Attributes::default());
+        let of = |facts: Facts| rules.reasons(&facts).iter().collect::<Vec<_>>();
+        assert_eq!(of(plain), [Reason::Excluded]);
+        let other = Facts {
+            key: (256, 300),
+            uid: 65534,
+            readonly_subvolume: true,
+            readonly_mount: true,
+            ..plain
+        };
+        let all = [
+            Reason::Swapfile,
+            Reason::ReadonlySubvolume,
+            Reason::ReadonlyMount,
+            Reason::UnknownOwner,
+        ];
+        assert_eq!(of(other), all);
+    }
+
     #[test]
     fn role_is_the_most_restrictive_limit() {
         let strict = Policy::default();
         let none = Reasons::default();
-        assert_eq!(none.role(strict), Role::SourceAndDestination);
+        assert_eq!(none.role(strict), Some(Role::SourceAndDestination));
 
         let ro: Reasons = [Reason::ReadonlySubvolume, Reason::Immutable]
             .into_iter()
             .collect();
-        assert_eq!(ro.role(strict), Role::SourceOnly);
+        assert_eq!(ro.role(strict), Some(Role::SourceOnly));
 
         let nocow_ro: Reasons = [Reason::Nocow, Reason::ReadonlyMount].into_iter().collect();
-        assert_eq!(nocow_ro.role(strict), Role::Neither);
+        assert_eq!(nocow_ro.role(strict), None);
         assert_eq!(
             nocow_ro.iter().collect::<Vec<_>>(),
             [Reason::Nocow, Reason::ReadonlyMount]
@@ -200,9 +402,9 @@ mod tests {
             modify_readonly: true,
         };
         let nocow: Reasons = [Reason::Nocow].into_iter().collect();
-        assert_eq!(nocow.role(both), Role::SourceAndDestination);
+        assert_eq!(nocow.role(both), Some(Role::SourceAndDestination));
         let ro_subvol: Reasons = [Reason::ReadonlySubvolume].into_iter().collect();
-        assert_eq!(ro_subvol.role(both), Role::SourceAndDestination);
+        assert_eq!(ro_subvol.role(both), Some(Role::SourceAndDestination));
 
         // --modify-readonly covers subvolumes, not mounts or other owners.
         for reason in [
@@ -211,10 +413,10 @@ mod tests {
             Reason::Immutable,
         ] {
             let reasons: Reasons = [Reason::ReadonlySubvolume, reason].into_iter().collect();
-            assert_eq!(reasons.role(both), Role::SourceOnly, "{reason:?}");
+            assert_eq!(reasons.role(both), Some(Role::SourceOnly), "{reason:?}");
         }
         // A swapfile stays out even with --include-nocow (swapfiles are NOCOW).
         let swap: Reasons = [Reason::Nocow, Reason::Swapfile].into_iter().collect();
-        assert_eq!(swap.role(both), Role::Neither);
+        assert_eq!(swap.role(both), None);
     }
 }

@@ -380,7 +380,6 @@ struct Context<'a> {
     scan: &'a Scan,
     root: bool,
     block: u64,
-    euid: u32,
 }
 
 impl<'a> Context<'a> {
@@ -389,8 +388,6 @@ impl<'a> Context<'a> {
             scan,
             root: scan.inventory.scope().mode().is_root(),
             block: u64::from(scan.inventory.scope().fs_info().sectorsize),
-            // SAFETY: geteuid has no preconditions.
-            euid: unsafe { libc::geteuid() },
         }
     }
 

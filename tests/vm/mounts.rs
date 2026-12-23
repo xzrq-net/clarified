@@ -1,4 +1,4 @@
-//! PATHs on mounts of all kinds, end to end (docs/design.md "Scope"): mounts
+//! PATHs on mounts of all kinds, end to end (docs/design.md "Walk and scope"): mounts
 //! below a PATH, read-only and ID-mapped ones, several at once, and unmounted
 //! subvolumes reached through the top level.
 
@@ -238,6 +238,55 @@ fn idmapped_mounts_never_pair_different_owners() {
     assert_eq!(both.code(), 2, "{}", both.stderr);
     let refused = format!("{} is on an ID-mapped mount", to_str(&idmapped.0));
     assert!(both.stderr.contains(&refused), "{}", both.stderr);
+}
+
+/// The owners that an ID-mapped mount does map are told apart as it maps them,
+/// not as the filesystem has them: an unmapped one is unknown even if its uid
+/// on disk is one that the mount gives to another.
+#[test]
+fn idmapped_mounts_pair_files_of_one_mapped_owner() {
+    let fs = Btrfs::new();
+    let x = random_bytes(974, 16 * BLOCK_USIZE);
+    let y = random_bytes(975, 16 * BLOCK_USIZE);
+    for (rel, data, uid) in [
+        ("p1", &x, 1000),
+        ("p2", &x, 1001),
+        ("p3", &x, 5000), // not mapped, but what 1000 is mapped to
+        ("p4", &x, 5000),
+        ("q1", &y, 1000),
+        ("q2", &y, 1000),
+    ] {
+        fs.write(rel, data);
+        fs.chown(rel, uid, uid);
+    }
+    fs.sync();
+    fixture::next_tick();
+    let idmapped = Mount::at(
+        &Mount::point(),
+        &[
+            "--bind",
+            "-o",
+            "X-mount.idmap=b:1000:5000:2",
+            to_str(fs.root()),
+        ],
+    );
+    let uid = |rel| fs::metadata(idmapped.path(rel)).unwrap().uid();
+    assert_eq!(["p1", "p2", "p3"].map(uid), [5000, 5001, 65534]);
+
+    let stream = json(&[
+        OsStr::new("--apply"),
+        OsStr::new("-v"),
+        OsStr::new("--no-cache"),
+        idmapped.0.as_os_str(),
+    ]);
+    assert_eq!(stream.candidates().len(), 1, "{:?}", stream.pairs());
+    assert_eq!(physical(&fs, "q1"), physical(&fs, "q2"));
+    let unknown: Vec<_> = (stream.reasons().into_iter())
+        .filter(|(reason, _)| reason == "unknown_owner")
+        .map(|(_, path)| path)
+        .collect();
+    let path = |rel| idmapped.path(rel).as_os_str().as_encoded_bytes().to_vec();
+    assert_eq!(unknown, ["p3", "p4"].map(path));
 }
 
 /// `nobody` is an owner like any other where every uid is mapped. In a user

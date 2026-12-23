@@ -31,18 +31,15 @@ fn reports_each_csum_algorithm() {
 fn fsid_matches_superblock() {
     let fs = Btrfs::new();
     let info = fs_info(fs.root_fd()).unwrap();
-    // `btrfs filesystem show` prints "... uuid: <fsid>" for the mount.
-    let show = run(
-        "btrfs",
-        &["filesystem", "show", fs.root().to_str().unwrap()],
-    );
-    let uuid = show
-        .split("uuid: ")
-        .nth(1)
+    // From the superblock. (`btrfs filesystem show` scans the devices of other
+    // tests, too, and fails if one goes away.)
+    let mnt = fs.root().to_str().unwrap();
+    let device = run("findmnt", &["-n", "-o", "SOURCE", mnt]);
+    let dump = run("btrfs", &["inspect-internal", "dump-super", device.trim()]);
+    let uuid = (dump.lines())
+        .find_map(|line| line.strip_prefix("fsid"))
         .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap();
+        .trim();
     let hex: String = info.fsid.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(uuid.replace('-', ""), hex);
     assert_eq!(info.uuid(), uuid);

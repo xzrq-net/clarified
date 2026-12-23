@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use super::look::Rules;
+use super::classify::Rules;
 
 /// Looking is system calls that wait for metadata, or, once that is cached,
 /// contend for the filesystem's trees: a few threads do.
@@ -158,6 +158,10 @@ impl Ahead {
             })
             .collect();
         (!threads.is_empty()).then_some(Ahead { shared, threads })
+    }
+
+    pub fn rules(&self) -> &Rules {
+        &self.shared.rules
     }
 
     /// Queues `work`, before all that is queued already: the walk is

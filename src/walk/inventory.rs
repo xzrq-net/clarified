@@ -1,17 +1,17 @@
-//! What the walk admitted: one record per regular file identity, the paths
+//! The files that take part: one record per regular file identity, the places
 //! they were reached by, and reopening them later (docs/design.md "Apply",
 //! step 1).
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 
-use rustix::fs::{FileType, OFlags};
+use rustix::fs::FileType;
 
 use super::classify::{Policy, Reasons, Role};
 use super::look::open_file;
-use super::scope::{Root, Scope};
-use super::{PIN, STRICT, with_noatime};
-use crate::sys::{self, BtrfsFid, Errno, FileHandle, Pin, Stat, Timestamp};
+use super::scope::Scope;
+use super::tree::{Place, Subvolume, Tree, identify};
+use crate::sys::{self, InodeItem, Pin, Stat, Timestamp};
 
 /// A file's identity: stable across renames, never shared by two inodes
 /// (the generation tells apart inodes that reuse a number).
@@ -50,6 +50,16 @@ impl ContentMarker {
             ctime: stat.ctime,
         }
     }
+
+    /// Reading an item doesn't count as observing its ctime, so this is a
+    /// marker only under the conditions of docs/design.md "Admission".
+    pub(crate) fn of_item(inode: &InodeItem) -> ContentMarker {
+        ContentMarker {
+            size: inode.size,
+            mtime: inode.mtime,
+            ctime: inode.ctime,
+        }
+    }
 }
 
 /// Index of a [`FileRecord`] in its [`Inventory`].
@@ -68,44 +78,88 @@ impl FileId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DirId(u32);
-
-/// A name stored in the inventory's arena (one allocation for all names):
-/// its start, shifted left 8 bits, and its length (a directory entry's
-/// name has at most `NAME_MAX` = 255 bytes). One word, as there is one per
-/// file.
+/// A regular file as it was found, before it is known whether it takes part.
 #[derive(Clone, Copy, Debug)]
-struct Name(u64);
+pub struct Found {
+    pub identity: Identity,
+    /// The owner, as the mount it was reached through maps it.
+    pub uid: u32,
+    /// What limits its role.
+    pub reasons: Reasons,
+    /// Its marker is from its inode item: statx may know better
+    /// (docs/design.md "Admission").
+    pub(crate) by_item: bool,
+    pub place: Place,
+    marker: PackedMarker,
+}
 
-impl Name {
-    fn start(self) -> usize {
-        (self.0 >> 8) as usize
+impl Found {
+    pub(crate) fn new(
+        identity: Identity,
+        uid: u32,
+        reasons: Reasons,
+        marker: ContentMarker,
+        place: Place,
+    ) -> Found {
+        Found {
+            identity,
+            uid,
+            reasons,
+            by_item: false,
+            place,
+            marker: marker.into(),
+        }
     }
 
-    fn len(self) -> usize {
-        (self.0 & 0xff) as usize
+    pub fn marker(&self) -> ContentMarker {
+        self.marker.into()
     }
 }
 
-/// An admitted regular file. Hardlinks share one record, under the first
-/// path the walk reached.
+/// A regular file that takes part. Hardlinks share one record, under the first
+/// place the walk came by.
 #[derive(Clone, Debug)]
 pub struct FileRecord {
     pub identity: Identity,
-    /// The owner, as statx reported it during the walk.
+    /// The owner, as the mount it was reached through maps it.
     pub uid: u32,
     pub role: Role,
-    /// What limited the role, including reasons the policy waived (so `Nocow`
-    /// is present whenever the file was NOCOW and opened). Checks that could
-    /// not lower the role further are skipped, so a `Neither` file may lack
-    /// reasons a fuller look would find.
+    /// What limited the role, including reasons the policy waived. Checks that
+    /// could not lower the role further are skipped, and one is made only when
+    /// the file is opened: `Nocow` can be missing where the policy waives it.
     pub reasons: Reasons,
-    dir: DirId,
-    /// Empty for a PATH argument that is itself a file.
-    name: Name,
-    /// The [`ContentMarker`], packed: there can be tens of millions of
-    /// records.
+    /// [`Found::by_item`].
+    pub(crate) by_item: bool,
+    place: Place,
+    marker: PackedMarker,
+}
+
+impl FileRecord {
+    pub(crate) fn new(found: Found, role: Role) -> FileRecord {
+        FileRecord {
+            identity: found.identity,
+            uid: found.uid,
+            role,
+            reasons: found.reasons,
+            by_item: found.by_item,
+            place: found.place,
+            marker: found.marker,
+        }
+    }
+
+    /// The content marker, as of its admission.
+    pub fn marker(&self) -> ContentMarker {
+        self.marker.into()
+    }
+
+    pub fn place(&self) -> Place {
+        self.place
+    }
+}
+
+/// A [`ContentMarker`] without padding: there can be tens of millions.
+#[derive(Clone, Copy, Debug)]
+struct PackedMarker {
     size: u64,
     mtime_sec: i64,
     ctime_sec: i64,
@@ -113,55 +167,35 @@ pub struct FileRecord {
     ctime_nsec: u32,
 }
 
-impl FileRecord {
-    /// The content marker, as of the walk.
-    pub fn marker(&self) -> ContentMarker {
+impl From<ContentMarker> for PackedMarker {
+    fn from(marker: ContentMarker) -> PackedMarker {
+        PackedMarker {
+            size: marker.size,
+            mtime_sec: marker.mtime.sec,
+            ctime_sec: marker.ctime.sec,
+            mtime_nsec: marker.mtime.nsec,
+            ctime_nsec: marker.ctime.nsec,
+        }
+    }
+}
+
+impl From<PackedMarker> for ContentMarker {
+    fn from(packed: PackedMarker) -> ContentMarker {
         ContentMarker {
-            size: self.size,
+            size: packed.size,
             mtime: Timestamp {
-                sec: self.mtime_sec,
-                nsec: self.mtime_nsec,
+                sec: packed.mtime_sec,
+                nsec: packed.mtime_nsec,
             },
             ctime: Timestamp {
-                sec: self.ctime_sec,
-                nsec: self.ctime_nsec,
+                sec: packed.ctime_sec,
+                nsec: packed.ctime_nsec,
             },
         }
     }
 }
 
-/// What the walk found of a file it admits.
-pub(super) struct NewFile {
-    pub identity: Identity,
-    pub uid: u32,
-    pub marker: ContentMarker,
-    pub reasons: Reasons,
-    pub role: Role,
-}
-
-/// A directory on an admission path. Roots have no parent and no name.
-struct DirNode {
-    parent: Option<DirId>,
-    root: usize,
-    name: Name,
-}
-
-/// A subvolume the walk entered, as first reached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Subvolume {
-    pub id: u64,
-    /// Where the walk first entered it: its root directory, or the PATH
-    /// argument inside it.
-    pub path: Vec<u8>,
-    /// Whether it is read-only (`None`: `GET_SUBVOL_INFO` failed, and the walk
-    /// treated it as read-only).
-    pub readonly: Option<bool>,
-    /// It was entered through a read-only mount
-    /// ([`super::Reason::ReadonlyMount`]).
-    pub readonly_mount: bool,
-}
-
-/// Reopening an admitted file for apply.
+/// Reopening a file.
 #[derive(Debug)]
 pub enum Reopen {
     /// The admitted inode, open read-only (`O_NONBLOCK`). `stat` is current.
@@ -175,263 +209,155 @@ pub enum Reopen {
     Replaced,
 }
 
+/// The files that take part, numbered in the order the walk came by them.
 pub struct Inventory {
-    scope: Scope,
-    /// The role opt-ins the walk classified with.
-    policy: Policy,
-    dirs: Vec<DirNode>,
-    files: Chunked<FileRecord>,
-    names: Vec<u8>,
-    subvolumes: Vec<Subvolume>,
-    /// `(subvol, ino)` → record, for hardlink collapse and for looking up
-    /// backrefs, which carry no generation.
-    index: Index,
-    /// The most files, and directories, there may be.
-    limit: usize,
+    tree: Tree,
+    files: Vec<FileRecord>,
+    /// By `(subvol, ino)`, to look up backrefs, which carry no generation.
+    by_inode: Vec<FileId>,
+    /// Files seen that aren't among `files`, of those that were asked for.
+    observed: HashMap<Identity, Observed>,
 }
 
-/// A vector grown a chunk at a time: one record per file, and doubling
-/// a vector of millions would leave up to as many slots unused.
-struct Chunked<T> {
-    chunks: Vec<Vec<T>>,
+/// What is noted of a file that doesn't take part.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Observed {
+    marker: ContentMarker,
+    /// [`Found::by_item`].
+    by_item: bool,
+    place: Place,
 }
 
-impl<T> Chunked<T> {
-    const CHUNK: usize = 1 << 14;
-
-    fn len(&self) -> usize {
-        self.chunks
-            .last()
-            .map_or(0, |last| (self.chunks.len() - 1) * Self::CHUNK + last.len())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    fn get(&self, i: usize) -> &T {
-        &self.chunks[i / Self::CHUNK][i % Self::CHUNK]
-    }
-
-    fn push(&mut self, value: T) {
-        match self.chunks.last_mut() {
-            Some(last) if last.len() < Self::CHUNK => last.push(value),
-            _ => {
-                let mut chunk = Vec::with_capacity(Self::CHUNK);
-                chunk.push(value);
-                self.chunks.push(chunk);
-            }
+impl From<&Found> for Observed {
+    fn from(found: &Found) -> Observed {
+        Observed {
+            marker: found.marker(),
+            by_item: found.by_item,
+            place: found.place,
         }
     }
-
-    fn iter(&self) -> impl Iterator<Item = &T> {
-        self.chunks.iter().flatten()
-    }
 }
 
-impl<T> Default for Chunked<T> {
-    fn default() -> Self {
-        Chunked { chunks: Vec::new() }
+impl From<&FileRecord> for Observed {
+    fn from(file: &FileRecord) -> Observed {
+        Observed {
+            marker: file.marker(),
+            by_item: file.by_item,
+            place: file.place,
+        }
     }
-}
-
-/// [`Inventory::find`]'s index: a map while the walk adds files, then
-/// (one word per file instead of four) the ids in `(subvol, ino)` order.
-enum Index {
-    Walking(HashMap<(u64, u64), FileId>),
-    Sorted(Vec<FileId>),
 }
 
 impl Inventory {
-    pub(super) fn new(scope: Scope, policy: Policy) -> Inventory {
-        Inventory {
-            scope,
-            policy,
-            dirs: Vec::new(),
-            files: Chunked::default(),
-            names: Vec::new(),
-            subvolumes: Vec::new(),
-            index: Index::Walking(HashMap::new()),
-            limit: u32::MAX as usize,
-        }
+    /// `by_inode[i]` is the index in `files` of the one with the `i`th
+    /// `(subvol, ino)`.
+    pub(crate) fn new(
+        tree: Tree,
+        files: Vec<FileRecord>,
+        by_inode: Vec<u32>,
+        observed: HashMap<Identity, Observed>,
+    ) -> Inventory {
+        let inventory = Inventory {
+            tree,
+            files,
+            by_inode: by_inode.into_iter().map(FileId).collect(),
+            observed,
+        };
+        let key = |id: &FileId| inventory.inode_of(*id);
+        assert!(
+            inventory.by_inode.len() == inventory.files.len()
+                && inventory.by_inode.is_sorted_by(|a, b| key(a) < key(b)),
+            "each file is indexed, once"
+        );
+        inventory
     }
 
-    /// Lowers the limit from the most that ids can number.
-    #[cfg(feature = "vm-tests")]
-    pub(super) fn limit(&mut self, files: usize) {
-        self.limit = self.limit.min(files);
+    /// What the walk went through.
+    pub fn tree(&self) -> &Tree {
+        &self.tree
     }
 
-    /// No id is left for another file or directory.
-    pub(super) fn is_full(&self) -> bool {
-        self.files.len().max(self.dirs.len()) >= self.limit
-    }
-
-    /// The walk is done: no files are added from now on. Trims what was
-    /// sized for growth.
-    pub(super) fn seal(&mut self) {
-        // The map goes first: it is larger than what replaces it.
-        self.index = Index::Sorted(Vec::new());
-        let mut sorted: Vec<FileId> = self.files().map(|(id, _)| id).collect();
-        sorted.sort_unstable_by_key(|&id| {
-            let identity = self.file(id).identity;
-            (identity.subvol, identity.ino)
-        });
-        self.index = Index::Sorted(sorted);
-        self.names.shrink_to_fit();
-        self.dirs.shrink_to_fit();
-    }
-
-    /// The scope, including the [`crate::mode::Mode`] the walk ran in.
+    /// [`Tree::scope`].
     pub fn scope(&self) -> &Scope {
-        &self.scope
+        self.tree.scope()
     }
 
-    /// The role opt-ins the walk classified with, so later stages can
-    /// classify again under the same policy.
+    /// [`Tree::policy`].
     pub fn policy(&self) -> Policy {
-        self.policy
+        self.tree.policy()
     }
 
-    pub(super) fn scope_mut(&mut self) -> &mut Scope {
-        &mut self.scope
-    }
-
-    /// The subvolumes the walk entered, in the order it entered them.
+    /// [`Tree::subvolumes`].
     pub fn subvolumes(&self) -> &[Subvolume] {
-        &self.subvolumes
-    }
-
-    pub(super) fn push_subvolume(&mut self, subvolume: Subvolume) {
-        self.subvolumes.push(subvolume);
+        self.tree.subvolumes()
     }
 
     pub fn len(&self) -> usize {
         self.files.len()
     }
 
-    /// Bytes held, once the walk is done.
-    pub(crate) fn bytes(&self) -> usize {
-        self.len() * (size_of::<FileRecord>() + size_of::<FileId>())
-            + size_of_val(&self.dirs[..])
-            + self.names.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
+    /// Bytes held.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&self.files[..]) + size_of_val(&self.by_inode[..]) + self.tree.bytes()
+    }
+
     pub fn file(&self, id: FileId) -> &FileRecord {
-        self.files.get(id.index())
+        &self.files[id.index()]
     }
 
     pub fn files(&self) -> impl Iterator<Item = (FileId, &FileRecord)> {
-        (0..).map(FileId).zip(self.files.iter())
+        (0..).map(FileId).zip(&self.files)
     }
 
-    /// The record for inode `ino` of subvolume `subvol`, if admitted. Callers
-    /// holding a generation compare it with the record's identity.
+    fn inode_of(&self, id: FileId) -> (u64, u64) {
+        let identity = self.file(id).identity;
+        (identity.subvol, identity.ino)
+    }
+
+    /// The record for inode `ino` of subvolume `subvol`, if it takes part.
+    /// Callers holding a generation compare it with the record's identity.
     pub fn find(&self, subvol: u64, ino: u64) -> Option<FileId> {
-        match &self.index {
-            Index::Walking(map) => map.get(&(subvol, ino)).copied(),
-            Index::Sorted(ids) => {
-                let key = |id: &FileId| {
-                    let identity = self.file(*id).identity;
-                    (identity.subvol, identity.ino)
-                };
-                let i = ids.binary_search_by_key(&(subvol, ino), key).ok()?;
-                Some(ids[i])
-            }
+        let key = |&id: &FileId| self.inode_of(id);
+        let i = self.by_inode.binary_search_by_key(&(subvol, ino), key);
+        Some(self.by_inode[i.ok()?])
+    }
+
+    /// Whether file `identity` was seen with `marker`, if it was seen: any file
+    /// that takes part, and those left out that the scan was asked about (by
+    /// the cache's entries).
+    ///
+    /// An inode item with another marker doesn't settle that, since it can be
+    /// behind: an earlier run may have seen the inode itself. So this asks it.
+    pub fn seen_with(&self, identity: Identity, marker: ContentMarker) -> Option<bool> {
+        let id = self.find(identity.subvol, identity.ino);
+        let seen = match id.map(|id| self.file(id)) {
+            Some(record) if record.identity == identity => record.into(),
+            _ => *self.observed.get(&identity)?,
+        };
+        if seen.marker == marker || !seen.by_item {
+            return Some(seen.marker == marker);
         }
+        let pin = self.pin(identity, seen.place).ok()?;
+        Some(pin.is_ok_and(|pin| ContentMarker::of(pin.stat()) == marker))
+    }
+
+    /// Notes that file `id` turned out to have `marker`.
+    pub(crate) fn amend(&mut self, id: FileId, marker: ContentMarker) {
+        let file = &mut self.files[id.index()];
+        file.marker = marker.into();
+        file.by_item = false;
     }
 
     /// The full display path the file was admitted under.
     pub fn path(&self, id: FileId) -> Vec<u8> {
-        let record = self.file(id);
-        let mut path = self.root_of(record).path().to_vec();
-        for name in self.components(record) {
-            if !path.ends_with(b"/") {
-                path.push(b'/');
-            }
-            path.extend_from_slice(name);
-        }
-        path
+        self.tree.path(self.file(id).place)
     }
 
-    /// The names from the file's root down to the file; none for a file
-    /// root.
-    fn components(&self, record: &FileRecord) -> Vec<&[u8]> {
-        let mut names = vec![self.name(record.name)];
-        let mut dir = Some(record.dir);
-        while let Some(id) = dir {
-            let node = &self.dirs[id.0 as usize];
-            names.push(self.name(node.name));
-            dir = node.parent;
-        }
-        names.retain(|n| !n.is_empty());
-        names.reverse();
-        names
-    }
-
-    fn name(&self, name: Name) -> &[u8] {
-        &self.names[name.start()..name.start() + name.len()]
-    }
-
-    fn store_name(&mut self, name: &[u8]) -> Name {
-        let len = u8::try_from(name.len()).expect("a file name has at most NAME_MAX bytes");
-        let stored = Name((self.names.len() as u64) << 8 | u64::from(len));
-        self.names.extend_from_slice(name);
-        stored
-    }
-
-    fn root_of(&self, record: &FileRecord) -> &Root {
-        &self.scope.roots()[self.dirs[record.dir.0 as usize].root]
-    }
-
-    pub(super) fn push_dir(&mut self, parent: Option<DirId>, root: usize, name: &[u8]) -> DirId {
-        let id = DirId(u32::try_from(self.dirs.len()).expect("fewer than 2^32 directories"));
-        let name = self.store_name(name);
-        self.dirs.push(DirNode { parent, root, name });
-        id
-    }
-
-    /// Whether `identity`'s `(subvol, ino)` has a record already.
-    pub(super) fn contains(&self, identity: Identity) -> bool {
-        self.find(identity.subvol, identity.ino).is_some()
-    }
-
-    pub(super) fn push_file(&mut self, file: NewFile, dir: DirId, name: &[u8]) -> FileId {
-        let NewFile {
-            identity,
-            uid,
-            marker,
-            reasons,
-            role,
-        } = file;
-        let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
-        let Index::Walking(map) = &mut self.index else {
-            panic!("a file added after the walk");
-        };
-        let previous = map.insert((identity.subvol, identity.ino), id);
-        assert!(previous.is_none(), "{identity:?} recorded twice");
-        let name = self.store_name(name);
-        self.files.push(FileRecord {
-            identity,
-            uid,
-            role,
-            reasons,
-            dir,
-            name,
-            size: marker.size,
-            mtime_sec: marker.mtime.sec,
-            ctime_sec: marker.ctime.sec,
-            mtime_nsec: marker.mtime.nsec,
-            ctime_nsec: marker.ctime.nsec,
-        });
-        id
-    }
-
-    /// Opens admitted file `id` again, read-only, for apply.
+    /// Opens admitted file `id` again, read-only.
     ///
     /// - Root mode: by handle, through the root's mount. Admission
     ///   authorized the inode, so where it lives now doesn't matter.
@@ -443,96 +369,51 @@ impl Inventory {
     /// as `EACCES` after a permission change or `EAGAIN` from a write lease.
     /// Credentials are the calling thread's.
     pub fn reopen(&self, id: FileId) -> sys::Result<Reopen> {
-        let record = self.file(id);
-        let root = self.root_of(record);
-        if self.scope.mode().is_root() {
-            reopen_by_handle(record, root)
-        } else {
-            self.reopen_by_path(record, root)
-        }
-    }
-
-    fn reopen_by_path(&self, record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
-        let mut pin = rustix::io::dup(&root.fd)?;
-        for path in lookups(&self.components(record)) {
-            pin = match sys::openat2(pin.as_fd(), path, PIN, STRICT) {
-                // Missing, or reachable only through a symlink or mount now.
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
-                    return Ok(Reopen::Gone);
-                }
-                next => next?,
-            };
-        }
-        let pin = Pin::new(pin)?;
-        let stat = *pin.stat();
-        assert_eq!(stat.mnt_id, root.mnt_id(), "RESOLVE_NO_XDEV left the mount");
-        let wanted = record.identity;
-        if stat.file_type != FileType::RegularFile
-            || stat.subvol != Some(wanted.subvol)
-            || stat.ino != wanted.ino
-            || btrfs_fid(&sys::name_to_handle(pin.as_fd())?).generation != wanted.generation
-        {
-            return Ok(Reopen::Replaced);
-        }
-        if stat.nlink == 0 {
-            return Ok(Reopen::Gone); // deleted, still pinned (a file root)
-        }
+        let file = self.file(id);
+        let pin = match self.pin(file.identity, file.place)? {
+            Ok(pin) => pin,
+            Err(lost) => return Ok(lost),
+        };
         let fd = open_file(&pin)?;
+        let stat = sys::statx(fd.as_fd())?;
         Ok(Reopen::Opened { fd, stat })
     }
-}
 
-/// `components` joined into as few paths as `PATH_MAX` allows, each to be
-/// looked up from where the last one led.
-fn lookups(components: &[&[u8]]) -> Vec<Vec<u8>> {
-    let mut paths: Vec<Vec<u8>> = Vec::new();
-    for name in components {
-        match paths.last_mut() {
-            // One byte is for the terminating NUL.
-            Some(path) if path.len() + 1 + name.len() < libc::PATH_MAX as usize => {
-                path.push(b'/');
-                path.extend_from_slice(name);
-            }
-            _ => paths.push(name.to_vec()),
+    /// The marker that file `id` has now, without opening it; `None` if it is
+    /// gone.
+    pub(crate) fn current_marker(&self, id: FileId) -> sys::Result<Option<ContentMarker>> {
+        let file = self.file(id);
+        let pin = self.pin(file.identity, file.place)?;
+        Ok(pin.ok().map(|pin| ContentMarker::of(pin.stat())))
+    }
+
+    /// Pins file `identity`, found at `place`, or says what became of it.
+    fn pin(&self, identity: Identity, place: Place) -> sys::Result<Result<Pin, Reopen>> {
+        let pin = if self.scope().mode().is_root() {
+            let key = (identity.subvol, identity.ino);
+            self.tree.pin_by_handle(place, key, identity.generation)?
+        } else {
+            self.tree.pin_by_path(place)?
+        };
+        let Some(pin) = pin else {
+            return Ok(Err(Reopen::Gone));
+        };
+        if !is_file(&pin, identity)? {
+            return Ok(Err(Reopen::Replaced));
         }
+        if pin.stat().nlink == 0 {
+            return Ok(Err(Reopen::Gone)); // deleted, still pinned (a file root)
+        }
+        Ok(Ok(pin))
     }
-    paths
 }
 
-fn reopen_by_handle(record: &FileRecord, root: &Root) -> sys::Result<Reopen> {
-    let wanted = record.identity;
-    let fid = BtrfsFid {
-        root: wanted.subvol,
-        ino: wanted.ino,
-        generation: wanted.generation,
-    };
-    let handle = FileHandle::btrfs(fid, root.mnt_id());
-    let opened = with_noatime(|noatime| {
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | noatime;
-        root.mount().open_by_handle(&handle, flags)
-    });
-    let fd = match opened {
-        // btrfs_get_dentry: no such root, inode, or generation.
-        Err(Errno::STALE | Errno::NOENT) => return Ok(Reopen::Gone),
-        fd => fd?,
-    };
-    let stat = sys::statx(fd.as_fd())?;
-    assert!(
-        stat.file_type == FileType::RegularFile
-            && (stat.subvol, stat.ino) == (Some(wanted.subvol), wanted.ino),
-        "open_by_handle returned another inode than {wanted:?}"
-    );
-    if stat.nlink == 0 {
-        return Ok(Reopen::Gone); // unlinked, but still open somewhere
-    }
-    Ok(Reopen::Opened { fd, stat })
-}
-
-/// The btrfs fid of a handle taken on the walk's filesystem.
-pub(super) fn btrfs_fid(handle: &FileHandle) -> BtrfsFid {
-    handle
-        .btrfs_fid()
-        .expect("files on btrfs have btrfs handles")
+/// Whether `pin` is the regular file `identity`.
+fn is_file(pin: &Pin, identity: Identity) -> sys::Result<bool> {
+    let stat = pin.stat();
+    Ok(stat.file_type == FileType::RegularFile
+        && (stat.subvol, stat.ino) == (Some(identity.subvol), identity.ino)
+        && identify(pin)? == identity)
 }
 
 #[cfg(test)]
@@ -543,17 +424,6 @@ mod tests {
     #[test]
     fn records_are_compact() {
         assert_eq!(size_of::<FileRecord>(), 80);
-    }
-
-    #[test]
-    fn long_paths_are_looked_up_in_pieces() {
-        let name = [b'n'; 255];
-        for (names, pieces) in [(0, 0), (1, 1), (15, 1), (16, 1), (17, 2), (40, 3)] {
-            let components = vec![&name[..]; names];
-            let paths = lookups(&components);
-            assert_eq!(paths.len(), pieces, "{names} names");
-            assert!(paths.iter().all(|p| p.len() < libc::PATH_MAX as usize));
-            assert_eq!(paths.join(&b'/'), components.join(&b'/'));
-        }
+        assert_eq!(size_of::<Found>(), 80);
     }
 }

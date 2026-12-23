@@ -44,13 +44,6 @@ pub fn diagnostics<E>(
     for d in &scan.walk_diagnostics {
         emit(walk_diagnostic(d, other_owner(root, d.owner)))?;
     }
-    let policy = scan.inventory.policy();
-    for (id, record) in scan.inventory.files() {
-        if record.role == Role::Neither {
-            let other = other_owner(root, Some(record.uid));
-            emit(neither(scan, id, record, policy, other))?;
-        }
-    }
     for d in &scan.diagnostics {
         emit(scan_diagnostic(scan, d))?;
     }
@@ -256,78 +249,31 @@ fn limiting(reasons: walk::Reasons, policy: walk::Policy) -> Option<Reason> {
     let mut found: Option<Reason> = None;
     for reason in reasons.iter() {
         let limit = reason.limit(policy);
-        if limit < Role::SourceAndDestination && found.is_none_or(|f| limit < f.limit(policy)) {
+        if limit < Some(Role::SourceAndDestination) && found.is_none_or(|f| limit < f.limit(policy))
+        {
             found = Some(reason);
         }
     }
     found
 }
 
-fn identity(record: &walk::FileRecord) -> Identity {
+fn identity(identity: walk::Identity) -> Identity {
     Identity {
-        subvolume: record.identity.subvol,
-        inode: record.identity.ino,
-        generation: u64::from(record.identity.generation),
+        subvolume: identity.subvol,
+        inode: identity.ino,
+        generation: u64::from(identity.generation),
     }
 }
 
 fn walk_file(scan: &Scan, id: walk::FileId) -> File {
-    inventory_file(&scan.inventory, id)
-}
-
-fn inventory_file(inventory: &walk::Inventory, id: walk::FileId) -> File {
     File {
-        identity: Some(identity(inventory.file(id))),
-        location: EventPath(inventory.path(id)),
+        identity: Some(identity(scan.inventory.file(id).identity)),
+        location: EventPath(scan.inventory.path(id)),
     }
 }
 
 fn model_file(scan: &Scan, file: plan::FileId) -> File {
     walk_file(scan, scan.files[file.0])
-}
-
-/// A file the walk admitted but that takes neither role.
-fn neither(
-    scan: &Scan,
-    id: walk::FileId,
-    record: &walk::FileRecord,
-    policy: walk::Policy,
-    other_owner: bool,
-) -> Diagnostic {
-    let reason = limiting(record.reasons, policy).expect("a file of role neither has a reason");
-    if reason == Reason::Unreadable && other_owner {
-        return Diagnostic {
-            reason: ReasonCode::OtherOwnerDenied,
-            severity: Severity::Info,
-            kind: DiagnosticKind::Skip,
-            count: 1,
-            file: Some(walk_file(scan, id)),
-            errno: None,
-            message: "another user's file, not readable by you (expected without root)".into(),
-        };
-    }
-    let (severity, message) = match reason {
-        Reason::Excluded => (Severity::Info, "excluded"),
-        Reason::Swapfile => (Severity::Info, "active swapfile"),
-        Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
-        Reason::Unreadable => (Severity::Warning, "not readable"),
-        Reason::Unclassified => (Severity::Warning, "could not be classified"),
-        Reason::UnknownOwner => (
-            Severity::Info,
-            "owner not mapped by the mount's idmapping or this user namespace; left out, \
-             so that files of different owners never share data",
-        ),
-        _ => unreachable!("only these reasons exclude a file from both roles"),
-    };
-    Diagnostic {
-        reason: reason_code(reason),
-        severity,
-        kind: DiagnosticKind::Skip,
-        count: 1,
-        file: Some(walk_file(scan, id)),
-        errno: None,
-        message: message.to_owned(),
-    }
 }
 
 /// An allocation that isn't retired as its references aren't known.
@@ -372,9 +318,7 @@ fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
 
 fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
     match *d {
-        scan::Diagnostic::File { file, code, errno } => {
-            left_out(&scan.inventory, file, code, errno)
-        }
+        scan::Diagnostic::File(ref left) => left_out(scan.inventory.tree(), left),
         scan::Diagnostic::Census { alloc, gap } => census_gap(alloc, gap),
         scan::Diagnostic::Sync { errno } => Diagnostic {
             reason: ReasonCode::Error,
@@ -389,49 +333,97 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
 }
 
 /// A file the scan left out, as an event.
-pub fn left_out(
-    inventory: &walk::Inventory,
-    file: walk::FileId,
-    code: scan::Code,
-    errno: Option<Errno>,
-) -> Diagnostic {
-    use scan::Code;
-    let (reason, text) = left_out_reason(code, errno);
+pub fn left_out(tree: &walk::Tree, left: &scan::Left) -> Diagnostic {
+    let other = other_owner(tree.scope().mode().is_root(), left.uid);
+    let (reason, severity, text) = left_out_reason(left, tree.policy(), other);
     Diagnostic {
         reason,
-        severity: severity(code.severity()),
-        kind: if code == Code::Error {
+        severity,
+        kind: if left.code == scan::Code::Error {
             DiagnosticKind::Notice
         } else {
             DiagnosticKind::Skip
         },
         count: 1,
-        file: Some(inventory_file(inventory, file)),
-        errno: errno_value(errno),
-        message: with_errno(text, errno),
+        file: Some(File {
+            identity: left.identity.map(identity),
+            location: EventPath(tree.path(left.place)),
+        }),
+        errno: errno_value(left.errno),
+        message: with_errno(text, left.errno),
     }
 }
 
-/// The stream code of a scan [`scan::Code`], and what it says.
-pub fn left_out_reason(code: scan::Code, errno: Option<Errno>) -> (ReasonCode, &'static str) {
+/// The stream code of a file left out, and what it says. `other_owner`: the
+/// file is another user's, in unprivileged mode.
+pub fn left_out_reason(
+    left: &scan::Left,
+    policy: walk::Policy,
+    other_owner: bool,
+) -> (ReasonCode, Severity, &'static str) {
     use scan::Code;
-    match code {
-        Code::Vanished => (ReasonCode::Vanished, "vanished before it could be read"),
+    match left.code {
+        Code::Ineligible(reasons) => {
+            let reason = limiting(reasons, policy).expect("an ineligible file has a reason");
+            ineligible(reason, other_owner)
+        }
+        Code::Vanished => (
+            ReasonCode::Vanished,
+            Severity::Info,
+            "vanished before it could be read",
+        ),
         Code::Changed => (
             ReasonCode::Changed,
+            Severity::Info,
             "changed during the scan: in use, so left out",
         ),
         Code::Inline => (
             ReasonCode::Inline,
+            Severity::Info,
             "inline data; dedupe would copy it, not share it",
         ),
-        Code::Unsupported => (ReasonCode::Unsupported, "unsupported extent encoding"),
+        Code::Unsupported => (
+            ReasonCode::Unsupported,
+            Severity::Warning,
+            "unsupported extent encoding",
+        ),
         Code::Amplified => (
             ReasonCode::Amplified,
+            Severity::Warning,
             "data spans far more than its disk footprint; not read",
         ),
-        Code::Error => (error_reason(errno), "scan error"),
+        Code::Error => (error_reason(left.errno), Severity::Warning, "scan error"),
     }
+}
+
+/// [`left_out_reason`] for `reason`, one that rules out both roles.
+fn ineligible(reason: Reason, other_owner: bool) -> (ReasonCode, Severity, &'static str) {
+    let (severity, text) = match reason {
+        Reason::Excluded => (Severity::Info, "excluded"),
+        Reason::Swapfile => (Severity::Info, "active swapfile"),
+        Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
+        Reason::Unreadable if other_owner => {
+            return (
+                ReasonCode::OtherOwnerDenied,
+                Severity::Info,
+                "another user's file, not readable by you (expected without root)",
+            );
+        }
+        Reason::Unreadable => (Severity::Warning, "not readable"),
+        Reason::Unclassified => (Severity::Warning, "could not be classified"),
+        Reason::UnknownOwner => (
+            Severity::Info,
+            "owner not mapped by the mount's idmapping or this user namespace; left out, \
+             so that files of different owners never share data",
+        ),
+        Reason::Immutable
+        | Reason::AppendOnly
+        | Reason::Verity
+        | Reason::ReadonlySubvolume
+        | Reason::ReadonlyMount
+        | Reason::NotWritable => unreachable!("leaves a file the role of a source"),
+    };
+    (reason_code(reason), severity, text)
 }
 
 fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {

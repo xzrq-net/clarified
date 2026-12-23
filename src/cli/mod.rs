@@ -491,19 +491,12 @@ impl scan::Observer for ScanObserver<'_> {
         (!self.routine(event)).then_some(d)
     }
 
-    fn left_out(
-        &mut self,
-        inventory: &walk::Inventory,
-        file: walk::FileId,
-        code: scan::Code,
-        errno: Option<Errno>,
-    ) -> bool {
+    fn left_out(&mut self, tree: &walk::Tree, left: &scan::Left) -> bool {
+        let other = report::other_owner(self.root, left.uid);
+        let (reason, severity, _) = report::left_out_reason(left, self.policy, other);
         // Warnings are kept.
-        if code.severity() != walk::Severity::Info {
-            return true;
-        }
-        let (reason, _) = report::left_out_reason(code, errno);
-        !self.routine_of(reason, || report::left_out(inventory, file, code, errno))
+        severity != events::Severity::Info
+            || !self.routine_of(reason, || report::left_out(tree, left))
     }
 }
 
