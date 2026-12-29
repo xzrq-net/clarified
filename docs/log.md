@@ -375,6 +375,18 @@ savings go from 54.77 to 54.47 GiB, and a run takes the same 100 s as before. On
 part of a disk array, with an earlier form of the holding rule, they went from
 0.830 to 0.823 GiB, and dead space kept by sources from 0.041 to 0.001 GiB.
 
-Not graded for lack of data: the number of threads on disk arrays, and the rule
-for leaves on real trees (by default it takes nine writable snapshots of a file
-to matter).
+The rule for leaves, measured in a VM: 4,000 duplicates of 8 KiB, 31 MiB in all,
+in a subvolume and its snapshots, retired with and without it. With it, none are.
+
+| snapshots | duplicates | data freed without it | metadata added |
+|---|---|---|---|
+| 1 | all files | 31 MiB | 3 MiB |
+| 10 | all files | 31 MiB | 32 MiB |
+| 50 | all files | 31 MiB | 168 MiB |
+| 1 | 1 file in 100 | 0.3 MiB | 0.8 MiB |
+| 50 | 1 file in 100 | 0.3 MiB | 35 MiB |
+
+So it prevents a real loss, and gives up small files next to each other that
+would be worth it with few snapshots.
+
+Not graded for lack of data: the number of threads on disk arrays.
