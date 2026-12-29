@@ -391,7 +391,7 @@ pub fn left_out_reason(
         ),
         Code::Amplified => (
             ReasonCode::Amplified,
-            Severity::Warning,
+            Severity::Info,
             "data spans far more than its disk footprint; not read",
         ),
         Code::Error => (error_reason(left.errno), Severity::Warning, "scan error"),
@@ -1417,7 +1417,8 @@ mod tests {
             None,
             (Outcome::Partial, different, BLOCK, 0),
         );
-        assert_eq!(partial.exit_code(), 3);
+        // The kernel's comparison is no failure.
+        assert_eq!(partial.exit_code(), 0);
         check(
             stopped,
             result(Done::Unfinished, 0, 0),

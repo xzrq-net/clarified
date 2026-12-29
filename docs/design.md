@@ -584,8 +584,8 @@ No data and no csum is read.
   Concepts). A group goes on if it still has a possible destination and more
   than one content.
 - **Amplified files.** A file whose data spans more than 64 times its size on
-  disk plus 64 MiB (many references to the same allocations) is left out with a
-  warning: reading it could take a time out of proportion to what it holds.
+  disk plus 64 MiB (many references to the same allocations) is left out:
+  reading it could take a time out of proportion to what it holds.
 
 **Opening an admitted file.** Its inode is pinned with `O_PATH`: by handle as
 root, else by its path from the root of the walk. If the pin holds a regular
@@ -687,14 +687,13 @@ rewritten ones matters as much as a long run.
 - **Choosing M.** Once the files to match are surveyed, the run takes the
   smallest power of two at which a sample of their data fills at most half the
   index; the matches found share the memory. Files with the same extents count
-  once, and holes and preallocated space don't. `run_finished` reports M, and the
-  output gives the chance of finding a `--min-size` match unless M is 1. M is
+  once, and holes and preallocated space don't. `run_finished` reports M. M is
   not kept: deduping leaves less to match, so a later run can only choose a finer
   one, unless the files or the memory change. It may then find more (P5).
-- **Probability.** The figure is the chance that a match has a sampled block,
-  before any of the bounds below. It holds for non-adversarial content and
-  counts per distinct sampled hash (repeated identical blocks share one sampling
-  decision). Crafted content gets no probabilistic guarantee.
+- **Odds.** A match of n distinct blocks has a sampled one with a chance of
+  1 - (1 - 1/M)^n. That says little about actual data, where blocks repeat and
+  share one decision, and the bounds below apply. So the output only tells M's
+  scale.
 
 #### Bounds
 
@@ -753,7 +752,7 @@ which costs a failed group, never data (P1).
   found in practice. This gets no special case. Which formats do it can't be
   listed, and a rejected pairing is remembered like any other.
 - **On purpose**, a crafted file can join a class and be chosen as its source.
-  Every group that uses it fails and the run exits 3. The kernel's verdicts are
+  Every group that uses it is left off. The kernel's verdicts are
   remembered (see Cache, Rejection evidence), so the next run plans around it
   (`a_forged_file_only_delays_the_dedupe_of_real_copies`). Two cases can last:
   several crafted files in a class stored in more than 32 ways can keep the hub
@@ -955,11 +954,12 @@ empty) and the rules.
      destinations per call. A call that would pass `RLIMIT_FSIZE` ends the
      group instead.
   3. On the first failure, stop the group. Earlier actions in the group stay
-     `ok`, because their calls succeeded. The group counts as failed; verify
-     still observes its allocation (see Verify).
+     `ok`, because their calls succeeded. Verify still observes the group's
+     allocation (see Verify).
 - Outcomes:
   - `FILE_DEDUPE_RANGE_DIFFERS` → reported as `different`, never as "file
-    changed", because inequality doesn't reveal its cause. Rejection evidence
+    changed", because inequality doesn't reveal its cause. It is why the kernel
+    compares, so the group counts as skipped, not as failed. Rejection evidence
     is recorded.
   - Any other failure ends the group with a reason, and the run goes on: a
     send in progress (`EAGAIN`), a quota (`EDQUOT`), a damaged block (`EIO`)
@@ -1018,8 +1018,8 @@ coverage, some or all of it.
 
 - **limited** (exit 0 if no group failed): known and not actionable; the limits
   are listed.
-  - `bucket_capped` and `work_limit` (partial matching) and
-    `class_size_limit`. A later run may still find more after these (see P5,
+  - `bucket_capped` and `work_limit` (partial matching), `class_size_limit` and
+    `amplified`. A later run may still find more after these (see P5,
     which also excepts `memory_limit`);
   - in unprivileged mode, other users' entries closed to the user
     (`other_owner_denied`).
@@ -1031,8 +1031,9 @@ coverage, some or all of it.
 Files in use don't affect it. Policing other programs is out of scope: a file
 that changes or vanishes during the scan is left out and counted (`changed`,
 `vanished`), an allocation that does is not retired (`allocation_changed`), and
-a group whose files or extents changed after the scan is skipped
-(`totals.groups_skipped`). None is a failure, and the next run looks again.
+a group whose files or extents changed after the scan, or that the kernel finds
+different, is skipped (`totals.groups_skipped`). None is a failure, and the next
+run looks again.
 
 ## Cache
 

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 5;
+pub const SCHEMA_VERSION: u64 = 6;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -562,10 +562,11 @@ pub enum GroupOutcome {
     /// The run stopped before finishing it: every non-`ok` action is
     /// `interrupted` or `run_stopped` (the group may have remapped part).
     Stopped,
-    /// Not attempted, since something it rests on changed after the scan
-    /// ([`ReasonCode::is_concurrent`]): the next run looks again.
+    /// Nothing went wrong, but it no longer holds: something it rests on
+    /// changed after the scan ([`ReasonCode::is_concurrent`]), or the kernel
+    /// found the data different (then the group may have remapped part).
     Skipped,
-    /// Anything else: a different, failed or skipped action.
+    /// Anything else: a failed action, or one skipped for a failure.
     Failed,
 }
 
@@ -579,7 +580,13 @@ impl Operation {
         if !self.actions.is_empty() && self.actions.iter().all(overtaken) {
             return GroupOutcome::Skipped;
         }
-        let mut failed = (self.actions.iter()).filter(|a| a.outcome != Outcome::Ok);
+        let unfinished = || (self.actions.iter()).filter(|a| a.outcome != Outcome::Ok);
+        let is = |code| move |a: &ActionOutcome| a.reason == Some(code);
+        let (different, stopped) = (is(ReasonCode::Different), is(ReasonCode::GroupStopped));
+        if unfinished().any(different) && unfinished().all(|a| different(a) || stopped(a)) {
+            return GroupOutcome::Skipped;
+        }
+        let mut failed = unfinished();
         let stopped_by_run = |a: &ActionOutcome| {
             matches!(
                 a.reason,
@@ -670,14 +677,15 @@ reason_codes! {
 impl ReasonCode {
     /// A stable consequence of the declared policy: coverage is `limited`,
     /// not `incomplete`, and the run exits 0. Partial matching's caps on
-    /// very common content and on work, and the class size up to which its
-    /// plan converges.
+    /// very common content and on work, the class size up to which its plan
+    /// converges, and files whose data is too large for what it takes on disk.
     pub fn is_limit(self) -> bool {
         matches!(
             self,
             ReasonCode::BucketCapped
                 | ReasonCode::WorkLimit
                 | ReasonCode::ClassSizeLimit
+                | ReasonCode::Amplified
                 | ReasonCode::OtherOwnerDenied
         )
     }

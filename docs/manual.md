@@ -122,11 +122,10 @@ they don't fit its memory budget (a quarter of RAM, or of the cgroup's
 `memory.max` if lower; the rest of the program needs memory besides, about 100
 bytes per file, and up to 200 for a while after the walk; on trees of many
 millions of files that leaves less for the index). When it samples, the output
-ends with a `sampled` line that gives the chance that a `--min-size` match is
-found; longer matches are likelier.
+ends with a `sampled` line that tells how short matches have to be to be missed.
 
-A retirement may at most double the number of pieces that part of a file is in,
-or add one per 128 KiB, whichever is more. `--whole-files` avoids most of that,
+A retirement may add one piece per full 128 KiB to the part of a file that it
+redirects, as compression would. `--whole-files` avoids most of that,
 but not all: a file takes on the layout of the copy it shares, which can be in
 more pieces. `--exclude` files whose layout must not change, such as databases or
 VM images rewritten in place.
@@ -135,7 +134,8 @@ VM images rewritten in place.
 
 It is safe to run clarified on files in use, such as the image of a running VM. A
 file that changes during the scan is left out, and a group is skipped if its
-files changed since. That is normal and not a failure. A write during a dedupe
+files changed since, or left off if the kernel finds their data different. That is
+normal and not a failure. A write during a dedupe
 call waits for it.
 
 Trouble with one file or group doesn't stop the run. A file that can't be read

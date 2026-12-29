@@ -40,8 +40,7 @@ pub struct Human<O, E> {
     intent: Intent,
     mode: Mode,
     whole_files: bool,
-    /// `--min-size`, in bytes and in blocks.
-    min_size: (u64, u64),
+    block_size: u64,
     plan_shown: bool,
     progress_active: bool,
     last_progress: Option<Progress>,
@@ -135,7 +134,7 @@ impl<O: Write, E: Write> Human<O, E> {
             intent: Intent::ReportOnly,
             mode: Mode::Root,
             whole_files: false,
-            min_size: (0, 0),
+            block_size: 0,
             plan_shown: false,
             progress_active: false,
             last_progress: None,
@@ -181,9 +180,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.intent = start.intent;
                 self.mode = start.mode;
                 self.whole_files = start.policies.whole_files;
-                let min_size = start.policies.min_size;
-                let block = start.filesystem.block_size.max(1);
-                self.min_size = (min_size, min_size / block);
+                self.block_size = start.filesystem.block_size;
                 self.status(start)?;
             }
             Event::Progress(progress) => {
@@ -817,7 +814,7 @@ impl<O: Write, E: Write> Human<O, E> {
             if finish.totals.groups_skipped != 0 {
                 writeln!(
                     self.stdout,
-                    "skipped: {}, overtaken by changes since the scan ({})",
+                    "skipped: {}, no longer as scanned ({})",
                     count(finish.totals.groups_skipped, "group", "groups"),
                     reasons(&self.skipped_reasons)
                 )?;
@@ -892,13 +889,11 @@ impl<O: Write, E: Write> Human<O, E> {
         if let SamplingSummary::Completed { modulus, .. } = finish.sampling
             && modulus != 1
         {
-            let (min_size, blocks) = self.min_size;
             writeln!(
                 self.stdout,
-                "sampled 1 in {modulus} blocks, to fit memory: a {} match is found with {} \
-                 probability if its blocks differ from each other",
-                bytes(min_size),
-                hit_probability(modulus, blocks)
+                "sampled 1 in {modulus} blocks, to fit memory: matches much shorter than {} \
+                 can be missed",
+                bytes(modulus.saturating_mul(self.block_size))
             )?;
         }
         match &finish.coverage {
@@ -1169,20 +1164,6 @@ fn span(start: u64, end: u64, verbose: bool) -> String {
             return format!("{}–{} {}", show(a), show(b), UNITS[index]);
         }
         index -= 1;
-    }
-}
-
-/// The chance that a run of `blocks` distinct blocks has one of 1 in
-/// `modulus` sampled (1 − (1 − 1/M)^n, the matcher's ideal model for
-/// non-adversarial data), rounded down to a tenth of a percent: shown as a
-/// lower bound, never more than it is.
-fn hit_probability(modulus: u64, blocks: u64) -> String {
-    let miss = (-1.0 / modulus as f64).ln_1p() * blocks as f64;
-    // Short of certain, however close: at most 99.9%.
-    let tenths = ((-miss.exp_m1() * 1000.0).floor() as u64).min(999);
-    match tenths {
-        0 => "< 0.1%".to_owned(),
-        t => format!("≥ {}.{}%", t / 10, t % 10),
     }
 }
 

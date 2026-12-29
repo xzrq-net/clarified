@@ -152,10 +152,17 @@ impl Stream {
                     && a["errno"].is_null()
                     && !failures.contains(&a["reason"].as_str().unwrap())
             };
+            let refused = |not_ok: &[_]| {
+                let reason = |a: &&Value| a["reason"].as_str().unwrap().to_owned();
+                let mut reasons: Vec<String> = not_ok.iter().map(reason).collect();
+                reasons.retain(|r| r != "group_stopped");
+                !reasons.is_empty() && reasons.iter().all(|r| r == "different")
+            };
             match not_ok.is_empty() {
                 true => {}
                 false if not_ok.iter().all(by_stop) => stopped += 1,
                 false if not_ok.iter().all(overtaken) => skipped += 1,
+                false if refused(&not_ok) => skipped += 1,
                 false => failed += 1,
             }
         }
@@ -1516,6 +1523,30 @@ fn a_damaged_block_does_not_stop_the_run() {
     for name in ["b1", "b2"] {
         assert_eq!(fs::read(fs.path(name)).unwrap(), good);
     }
+}
+
+/// A file whose metadata can't be read isn't taken for a deleted one, though the
+/// kernel says `ESTALE` of both when it is opened by handle.
+#[test]
+fn unreadable_metadata_is_an_error() {
+    let fs = Btrfs::new();
+    let name = |i| format!("f{i:03}");
+    for i in 0..600 {
+        fs.write(&name(i), &random_bytes(i / 2, 2 * BLOCK_USIZE));
+    }
+    // In the tree block with the inode item.
+    let mark = random_bytes(4711, 64);
+    let victim = fs.path(&name(301));
+    rustix::fs::setxattr(&victim, "user.mark", &mark, rustix::fs::XattrFlags::empty()).unwrap();
+    fs.corrupt_metadata(&mark);
+
+    let out = clarified(&["--json".as_ref(), fs.root().as_os_str()]);
+    assert_eq!(out.code(), 3, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let counts = &stream.finished()["reason_counts"];
+    assert!(counts["io_error"].as_u64() >= Some(1), "{counts}");
+    assert_eq!(counts["vanished"], serde_json::Value::Null, "{counts}");
+    assert!(stream.candidates().len() > 100);
 }
 
 /// Routine per-file skips (symlinks here) come as one count per reason in

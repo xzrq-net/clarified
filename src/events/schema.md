@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 5. Recipes:
+`run_started.schema_version`, currently 6. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -71,7 +71,7 @@ Read `run_finished` in this order:
 | (record missing) | | 1 or 2; none if killed or crashed | outcome unknown; exit 1 or 2 with no `run_started` means the run never started (usage error, missing kernel support, held run lock, …), with the cause on stderr |
 | `completion` | `interrupted`, `fatal_error` | 1 | a signal or fatal errno stopped the run, possibly after all work was done (committing it can fail); an interrupted scan plans nothing. Wins over everything below |
 | `coverage.status` | `incomplete` | 3 | something in scope wasn't examined and a rerun or a fix may help; `coverage.reasons` say what |
-| `totals.groups_failed` | > 0 | 3 | some planned groups failed; see the `operation` records. Groups overtaken by changes to the files are in `totals.groups_skipped` instead |
+| `totals.groups_failed` | > 0 | 3 | some planned groups failed; see the `operation` records. Groups whose files changed, or proved different, are in `totals.groups_skipped` instead |
 | `coverage.status` | `limited` | 0 | known, expected gaps (see Coverage) |
 | otherwise | | 0 | success, including nothing to do |
 
@@ -292,7 +292,7 @@ predicted allocation bytes.
   | `pending_retired_bytes` | the sum of the operations' `pending_bytes` |
   | `predicted_retired_bytes` | an estimate: the candidates' predictions summed |
   | `groups_stopped` | groups the run's stop left unfinished: every non-ok action has reason `interrupted` or `run_stopped` (some may have remapped part first); only an interrupted or fatal run has them |
-  | `groups_skipped` | groups left alone because something they rest on changed after the scan: every action is `skipped`, without an `errno`, for a preflight reason other than `census_unknown`. Not a failure |
+  | `groups_skipped` | groups that no longer hold, which is not a failure. Either something they rest on changed after the scan: every action is `skipped`, without an `errno`, for a preflight reason other than `census_unknown`. Or the kernel found data different: every non-ok action has reason `different` or `group_stopped` (part may have been remapped) |
   | `groups_failed` | the other groups with any non-ok action |
 
   Rounds can count a logical range again. Never add or subtract candidate,
@@ -344,7 +344,7 @@ it doesn't claim to find every possible duplicate. Sampling itself is not a
 coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
-  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`), and in
+  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`, `amplified`), and in
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
@@ -425,7 +425,7 @@ PATH), and what would have gone wrong is not reported.
 | `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. |
 | `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
-| `amplified` | skip | warning | incomplete | The file's logical data spans far more than its disk footprint, so it wasn't read. |
+| `amplified` | skip | info | **limited** | The file's logical data spans far more than its disk footprint, so it wasn't read. |
 | `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
 | `error` | notice | warning | incomplete | Per file: another scan error (`errno` set), EAGAIN for one that has a write lease on it, say. With `file: null`: syncing the filesystem after the walk failed. |
 | `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, or an errno), so it won't be retired. |

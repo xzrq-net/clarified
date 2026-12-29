@@ -83,7 +83,8 @@ Human output
   may also include notices and failures and are not all labelled as skips. A
   run whose scan was interrupted says so instead of "nothing to dedupe".
 * The `sampled` line, at the end and only when not every block was indexed, shows
-  the chance that a `--min-size` match is found, rounded down.
+  how much data there is per sampled block on average. It gives no odds: they
+  depend on the data.
 * Byte quantities use IEC units with at most one decimal, calculated using
   integer arithmetic; lower bounds round downward. Notices give sizes in IEC
   units too; JSON fields carry the exact counts.

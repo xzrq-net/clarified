@@ -1213,9 +1213,9 @@ fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
             ],
             false,
         );
-        assert!(out.contains(
-            "skipped: 1 group, overtaken by changes since the scan (files changed during the run)"
-        ));
+        assert!(
+            out.contains("skipped: 1 group, no longer as scanned (files changed during the run)")
+        );
     }
     // Remapped bytes need an observation (or an explicit unknown).
     let mut partial = operation();
@@ -1747,10 +1747,10 @@ fn unretired_data_is_checked() {
     rejected(&late[..8]);
 }
 
-/// The sampling line says how likely a --min-size match is found, rounded
-/// down; without sampling there is none.
+/// The sampling line says which matches can be missed; without sampling there
+/// is none.
 #[test]
-fn sampling_states_the_detection_chance() {
+fn sampling_states_what_can_be_missed() {
     let text = |sampled| {
         let mut start = started();
         start.intent = Intent::ReportOnly;
@@ -1775,14 +1775,9 @@ fn sampling_states_the_detection_chance() {
         )
         .0
     };
-    // 128 KiB is 32 blocks: 1 − (3/4)^32 = 99.99%, shown as at least 99.9%;
-    // 1 − (511/512)^32 = 6.06%, at least 6.0%.
-    let out = text(4);
-    assert!(
-        out.contains("sampled 1 in 4 blocks, to fit memory: a 128 KiB match is found with ≥ 99.9% probability if its blocks differ from each other"),
-        "{out}"
-    );
-    assert!(text(512).contains("found with ≥ 6.0% probability"));
+    let line = "sampled 1 in 512 blocks, to fit memory: matches much shorter than 2 MiB can be \
+                missed";
+    assert!(text(512).contains(line));
     assert!(!text(1).contains("sampled"));
 }
 

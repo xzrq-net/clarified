@@ -10,6 +10,7 @@ use super::classify::{Policy, Rules};
 use super::look::Dir;
 use super::scope::{Root, Scope};
 use super::{Identity, InodeKey, PIN, STRICT};
+use crate::layout::{InodePart, inodes};
 use crate::sys::{self, BtrfsFid, Errno, FileHandle, Pin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -275,8 +276,15 @@ fn pin_by_handle(root: &Root, key: InodeKey, generation: u32) -> sys::Result<Opt
     };
     let handle = FileHandle::btrfs(fid, root.mnt_id());
     let fd = match root.mount().open_by_handle(&handle, OFlags::PATH) {
-        // btrfs_get_dentry: no such root, inode, or generation.
-        Err(Errno::STALE | Errno::NOENT) => return Ok(None),
+        // No such root, inode or generation (btrfs_get_dentry). But any other
+        // error is made this one too (do_handle_to_path, fs/fhandle.c), such as
+        // that of a tree block that can't be read.
+        Err(Errno::STALE | Errno::NOENT) => {
+            return match exists(root.fd.as_fd(), key, generation)? {
+                true => Err(Errno::STALE),
+                false => Ok(None),
+            };
+        }
         fd => fd?,
     };
     let pin = Pin::new(fd)?;
@@ -289,6 +297,25 @@ fn pin_by_handle(root: &Root, key: InodeKey, generation: u32) -> sys::Result<Opt
     // Without links: deleted, but still open somewhere.
     let linked = stat.nlink != 0;
     Ok(linked.then_some(pin))
+}
+
+/// Whether the subvolume tree has the inode, with a link. Fails if that can't be
+/// read.
+fn exists(fd: BorrowedFd<'_>, key: InodeKey, generation: u32) -> sys::Result<bool> {
+    let mut exists = false;
+    let found = inodes(fd, key.0, &[key.1], |_, part| {
+        if let InodePart::Inode(inode) = part {
+            // A handle has the low half.
+            let same = [ANY_GENERATION, inode.generation as u32].contains(&generation);
+            exists = inode.nlink != 0 && same;
+        }
+        false
+    });
+    match found {
+        // No such subvolume.
+        Err(Errno::NOENT) => Ok(false),
+        found => found.map(|()| exists),
+    }
 }
 
 /// The identity of a pinned file.

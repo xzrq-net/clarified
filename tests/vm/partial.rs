@@ -437,8 +437,10 @@ fn a_crafted_crc32c_collision_in_a_range_is_refused_once() {
     fs.sync();
     let hashes = [hash(&fs, "a"), hash(&fs, "b")];
 
-    let applied = json(&fs, &["--apply"], 3);
+    // The kernel did what it is for: nothing failed.
+    let applied = json(&fs, &["--apply"], 0);
     assert_eq!(applied.finished()["reason_counts"]["different"], 1);
+    assert_eq!(applied.finished()["totals"]["groups_skipped"], 1);
     assert_eq!([hash(&fs, "a"), hash(&fs, "b")], hashes);
     let again = json(&fs, &["--apply"], 0);
     assert!(again.candidates().is_empty(), "{:?}", actions(&again));

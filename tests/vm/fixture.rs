@@ -343,6 +343,30 @@ impl Btrfs {
         fs::write("/proc/sys/vm/drop_caches", "1").unwrap();
     }
 
+    /// Damages every copy on disk of the metadata that holds `bytes`, such as
+    /// the value of an xattr, so that its tree block can't be read.
+    pub fn corrupt_metadata(&self, bytes: &[u8]) {
+        self.sync();
+        let path = self.scratch.join("image");
+        let image = OpenOptions::new().write(true).open(&path).unwrap();
+        // The parts of a sparse image that have data.
+        let (mut at, mut found) = (0, 0);
+        while let Ok(start) = rustix::fs::seek(&image, rustix::fs::SeekFrom::Data(at)) {
+            let end = rustix::fs::seek(&image, rustix::fs::SeekFrom::Hole(start)).unwrap();
+            let mut data = vec![0; (end - start) as usize];
+            (File::open(&path).unwrap())
+                .read_exact_at(&mut data, start)
+                .unwrap();
+            for (i, _) in (data.windows(bytes.len()).enumerate()).filter(|w| w.1 == bytes) {
+                image.write_all_at(&[0xbd; 16], start + i as u64).unwrap();
+                found += 1;
+            }
+            at = end;
+        }
+        assert_ne!(found, 0, "the bytes are in the image");
+        fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
+    }
+
     /// Remounts with `options` added, e.g. `"compress-force=zstd"`. Applies
     /// to data written afterwards.
     pub fn remount(&self, options: &str) {

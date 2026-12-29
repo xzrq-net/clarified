@@ -255,7 +255,7 @@ fn a_poisoned_hint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
         let layouts = (physical(&fs, "x"), physical(&fs, "y"));
 
         let apply = [args, &["--apply"]].concat();
-        let refused = json(&fs, &apply, 3);
+        let refused = json(&fs, &apply, 0);
         assert_eq!(refused.candidates().len(), x.len() / COMPRESSED);
         for operation in refused.operations() {
             let action = &operation["actions"][0];
@@ -306,7 +306,7 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     fs.sync();
     // One verdict per allocation of f.
     let refuse = |allocations| {
-        let refused = json(&fs, &["--apply"], 3);
+        let refused = json(&fs, &["--apply"], 0);
         let action = &refused.operations()[0]["actions"][0];
         assert_eq!(action["outcome"], "different", "{action}");
         assert_eq!(fs::read(fs.path("a")).unwrap(), a);
@@ -333,8 +333,7 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     assert_eq!(physical(&fs, "a"), physical(&fs, "f"));
 }
 
-/// A forged collision among real copies costs failed groups and another
-/// run, not their dedupe: whichever file the plan pairs with it, the next run
+/// A forged collision among real copies costs groups and another run, not their dedupe: whichever file the plan pairs with it, the next run
 /// knows better. The worst case for the plan is a forgery that may only be a
 /// source.
 #[test]
@@ -349,16 +348,13 @@ fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
         fs.write(name, &data);
     }
     fs.sync();
-    let runs = (1..=4).find(|_| {
-        let all = [OsStr::new("--apply"), fs.root().as_os_str()];
-        let done = clarified(&all).code() == 0;
+    for _ in 0..2 {
+        json(&fs, &["--apply"], 0);
         assert_eq!(fs::read(fs.path("a")).unwrap(), forged);
         for name in copies {
             assert_eq!(fs::read(fs.path(name)).unwrap(), data);
         }
-        done
-    });
-    assert_eq!(runs, Some(2));
+    }
     assert_eq!(physical(&fs, "b"), physical(&fs, "c"));
     assert_eq!(physical(&fs, "b"), physical(&fs, "d"));
     fs.chattr("a", "-i");
@@ -437,7 +433,7 @@ fn rejections_of_files_dropped_early_are_renewed() {
     fs.write("a", &a);
     fs.write("f", &forge(&a));
     fs.sync();
-    json(&fs, &["--apply"], 3);
+    json(&fs, &["--apply"], 0);
     assert_eq!(cache(&fs).data.rejections.len(), 1);
     let last_seen = || cache(&fs).data.rejections[0].last_seen;
     let excluded = fs.path("f");
