@@ -18,7 +18,7 @@ const LAYOUTS_MAX: usize = 32;
 
 /// Blocks `start..end` of the file this edge belongs to have the same content
 /// as blocks `src_start..` of file `src`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Edge {
     pub start: u64,
     pub end: u64,
@@ -54,6 +54,11 @@ impl EdgeIndex {
             max_end,
             leaves,
         }
+    }
+
+    /// By start.
+    pub fn all(&self) -> &[Edge] {
+        &self.edges
     }
 
     /// Replaces `out` with the edges overlapping blocks `start..end`.

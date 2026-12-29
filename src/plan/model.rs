@@ -92,7 +92,7 @@ pub struct Extent {
     pub alloc_offset: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExtentKind {
     /// Written data.
     Data,

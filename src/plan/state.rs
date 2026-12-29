@@ -27,7 +27,7 @@ impl fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 /// A run of file blocks referencing consecutive blocks of one allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Seg {
     pub start: u64,
     pub len: u64,

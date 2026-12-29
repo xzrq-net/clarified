@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::model::ExtentKind;
 use super::state::State;
@@ -15,12 +16,22 @@ use super::state::State;
 /// Answers for one state of the plan.
 pub(super) struct Holding<'a> {
     st: &'a State,
-    /// The files asked about.
-    files: RefCell<HashMap<usize, Asked>>,
+    asked: RefCell<Asked>,
+}
+
+#[derive(Default)]
+struct Asked {
+    /// Per file asked about, the first that was like it: there can be many
+    /// reflinks and snapshots of a file, and what is known of one is as large
+    /// as its sources are fragmented.
+    like: HashMap<usize, usize>,
+    /// Those, by a hash of what makes them alike.
+    firsts: HashMap<u64, Vec<usize>>,
+    files: HashMap<usize, Known>,
 }
 
 /// What of a file the answers rest on, and those given.
-struct Asked {
+struct Known {
     /// Per allocation it references, the blocks that do.
     refs: HashMap<usize, Vec<(u64, u64)>>,
     /// Per allocation it has equal data for.
@@ -43,7 +54,7 @@ impl<'a> Holding<'a> {
     pub fn new(st: &'a State) -> Holding<'a> {
         Holding {
             st,
-            files: RefCell::default(),
+            asked: RefCell::default(),
         }
     }
 
@@ -58,9 +69,12 @@ impl<'a> Holding<'a> {
     ///   frees: the part of `d`'s references to `x` that it has equal data for.
     ///   What `d` can use is all that is equal, whatever is retired now.
     ///
-    /// So sources that each serve another part of `x` together waste no more
-    /// than it frees. (Where they could serve the same part, they may waste more:
-    /// ruling that out would make each choice depend on the others.)
+    /// So sources that each serve another part of `d`'s references waste no more
+    /// together than is freed. This is an estimate: it takes each file by
+    /// itself, sources that could serve the same part may waste more, and with
+    /// blocks that are equal among themselves `d` may have less use for
+    /// `source` than is counted. To be exact, choices would have to depend on
+    /// each other.
     ///
     /// Sizes that aren't known don't count against a source. (Nor does all of
     /// a compressed one that is used in part, since that is compared by its
@@ -73,8 +87,8 @@ impl<'a> Holding<'a> {
         let (Some(size), Some(freed)) = (allocs[source].disk_bytes, allocs[x].disk_bytes) else {
             return true;
         };
-        let mut files = self.files.borrow_mut();
-        let file = files.entry(d).or_insert_with(|| Asked::new(self.st, d));
+        let mut asked = self.asked.borrow_mut();
+        let file = asked.about(self.st, d);
         *(file.allowed.entry((x, source))).or_insert_with(|| {
             if file.refs.contains_key(&source) {
                 return true;
@@ -83,6 +97,9 @@ impl<'a> Holding<'a> {
                 return false;
             };
             let waste = size.saturating_sub(used.blocks.saturating_mul(self.st.block_size));
+            if waste == 0 {
+                return true;
+            }
             let (of, served) = (blocks(refs), common(refs, &used.own));
             u128::from(waste) * u128::from(of) <= u128::from(freed) * u128::from(served)
         })
@@ -90,14 +107,31 @@ impl<'a> Holding<'a> {
 }
 
 impl Asked {
-    fn new(st: &State, d: usize) -> Asked {
+    fn about(&mut self, st: &State, d: usize) -> &mut Known {
+        let like = *(self.like.entry(d)).or_insert_with(|| {
+            let facts = |f: usize| (st.files[f].compat, &st.files[f].segs, st.edges[f].all());
+            let mut hasher = DefaultHasher::new();
+            facts(d).hash(&mut hasher);
+            let firsts = self.firsts.entry(hasher.finish()).or_default();
+            let like = firsts.iter().copied().find(|&f| facts(f) == facts(d));
+            like.unwrap_or_else(|| {
+                firsts.push(d);
+                d
+            })
+        });
+        (self.files.entry(like)).or_insert_with(|| Known::new(st, like))
+    }
+}
+
+impl Known {
+    fn new(st: &State, d: usize) -> Known {
         let mut refs: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
         for seg in &st.files[d].segs {
             refs.entry(seg.alloc)
                 .or_default()
                 .push((seg.start, seg.end()));
         }
-        Asked {
+        Known {
             refs,
             uses: uses_of(st, d),
             allowed: HashMap::new(),
@@ -109,10 +143,8 @@ impl Asked {
 fn uses_of(st: &State, d: usize) -> HashMap<usize, Use> {
     // Per allocation, ranges of its blocks and the file's that are equal.
     let mut ranges: HashMap<usize, [Vec<(u64, u64)>; 2]> = HashMap::new();
-    let mut edges = Vec::new();
-    st.edges[d].overlapping(0, u64::MAX, &mut edges);
     let compat = st.files[d].compat;
-    for e in edges.iter().filter(|e| st.files[e.src].compat == compat) {
+    for e in (st.edges[d].all().iter()).filter(|e| st.files[e.src].compat == compat) {
         let (from, to) = (e.src_start, e.src_start + (e.end - e.start));
         let segs = &st.files[e.src].segs;
         let first = segs.partition_point(|s| s.end() <= from);
@@ -141,17 +173,15 @@ fn blocks(ranges: &[(u64, u64)]) -> u64 {
     ranges.iter().map(|(start, end)| end - start).sum()
 }
 
-/// How many blocks `a` and `b`, both sorted and disjoint, have in common.
-fn common(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+/// How many blocks `few` and `many`, both sorted and disjoint, have in common.
+/// Takes a search in `many` for each of `few`, as this is asked for all the
+/// allocations of a file.
+fn common(few: &[(u64, u64)], many: &[(u64, u64)]) -> u64 {
     let mut blocks = 0;
-    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
-        blocks += x.1.min(y.1).saturating_sub(x.0.max(y.0));
-        if x.1 <= y.1 {
-            a.next()
-        } else {
-            b.next()
-        };
+    for &(start, end) in few {
+        let first = many.partition_point(|r| r.1 <= start);
+        let within = many[first..].iter().take_while(|r| r.0 < end);
+        blocks += within.map(|r| r.1.min(end) - r.0.max(start)).sum::<u64>();
     }
     blocks
 }

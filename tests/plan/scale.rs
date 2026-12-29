@@ -134,3 +134,42 @@ fn many_equally_good_sources_are_compared_in_linear_time() {
     let p = timed(&w, Duration::from_secs(1));
     assert_eq!(p.groups.len(), 1);
 }
+
+#[test]
+fn many_extents_with_a_common_source() {
+    // D's written blocks, each its own allocation, equal every other block of
+    // one that is mostly of no use to D, which has to be weighed for each.
+    const N: u64 = 40_000;
+    let mut w = World::default();
+    let content: Vec<u32> = (0..2 * N as u32).collect();
+    let xs = w.alloc(&content, Some(3 * N * B), Kind::Complete);
+    let d_exts: Vec<_> = (0..N)
+        .map(|i| data(2 * i, 1, w.plain(&[2 * i as u32]), 0))
+        .collect();
+    let d = w.rw(2 * N, &d_exts);
+    let s = w.rw(2 * N, &[data(0, 2 * N, xs, 0)]);
+    for i in 0..N {
+        w.equal(d, 2 * i, s, 2 * i, 1);
+    }
+    let p = timed(&w, Duration::from_secs(1));
+    assert!(p.groups.is_empty());
+}
+
+#[test]
+fn many_reflinks_with_a_fragmented_source() {
+    // What the fragmented copy is made of is worked out once, not per reflink.
+    const M: usize = 2_000;
+    const N: u64 = 10_000;
+    let mut w = World::default();
+    let content: Vec<u32> = (0..N as u32).collect();
+    let (x, y) = (w.plain(&content), w.plain(&content));
+    let shreds: Vec<_> = (0..N)
+        .map(|i| data(i, 1, w.plain(&[i as u32]), 0))
+        .collect();
+    let mut files = vec![w.rw(N, &shreds), w.rw(N, &[data(0, N, y, 0)])];
+    files.extend((0..M).map(|_| w.rw(N, &[data(0, N, x, 0)])));
+    w.census[y.0] = Kind::Outside;
+    w.class(&files);
+    let p = timed(&w, Duration::from_secs(5));
+    assert!(p.groups.iter().any(|g| g.retires == x));
+}

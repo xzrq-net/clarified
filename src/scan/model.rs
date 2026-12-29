@@ -26,8 +26,8 @@ pub(super) struct Built {
     /// preallocated reference, or no run touches them), so had no census
     /// taken.
     pub census_not_taken: u64,
-    /// Allocations whose census was asked for but is unusable, in address
-    /// order.
+    /// Allocations whose census was asked for but is unusable, or that weren't
+    /// identified, in address order.
     pub census_gaps: Vec<(AllocIdentity, CensusGap)>,
 }
 
@@ -257,6 +257,12 @@ fn add_extent_items(
             }
         } else {
             built.census_not_taken += 1;
+            // It could have been a source.
+            if let Err(gap) = allocation.generation
+                && used.in_run
+            {
+                built.census_gaps.push((identity, gap));
+            }
             Census::Unknown
         };
         built.model.allocations.push(plan::Allocation {
@@ -450,5 +456,6 @@ mod tests {
         let mut built = empty();
         add_extent_items(&mut built, &files, &draft.uses, &allocations, Vec::new());
         assert_eq!(built.model.allocations[1].census, Census::Unidentified);
+        assert_eq!(built.census_gaps.len(), 1);
     }
 }

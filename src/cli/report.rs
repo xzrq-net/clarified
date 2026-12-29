@@ -283,7 +283,7 @@ fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
             "freed during the scan, or its references not yet committed (recent writes)"
         }
         CensusGap::Reallocated => "allocated during the scan, perhaps in place of another",
-        CensusGap::Error(_) => "listing its references failed",
+        CensusGap::Error(_) => "looking up it or its references failed",
     };
     let errno = match gap {
         CensusGap::Error(errno) => Some(errno),
@@ -312,7 +312,7 @@ fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
         count: 1,
         file: None,
         errno: errno_value(errno),
-        message: with_errno(&format!("{at}: not retired: {why}"), errno),
+        message: with_errno(&format!("{at}: left alone: {why}"), errno),
     }
 }
 
