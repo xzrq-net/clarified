@@ -346,10 +346,9 @@ fn within_file_duplicates_and_overlapping_runs() {
 }
 
 #[test]
-fn read_only_snapshot_is_a_source_but_pins_what_it_holds() {
-    // O and its read-only snapshot S share X. P is a copy with Y, paired
-    // only with S. Y is retired onto the snapshot's data; X stays (S is
-    // source-only).
+fn source_only_file_is_a_source_but_pins_what_it_holds() {
+    // O and its source-only reflink S share X. P is a copy with Y, paired
+    // only with S. Y is retired onto X, which stays.
     let mut w = World::default();
     let x = w.plain(&[1, 2]);
     let y = w.plain(&[1, 2]);
@@ -897,9 +896,9 @@ fn unretired(p: &Plan) -> Vec<(usize, Obstacle)> {
 }
 
 #[test]
-fn copies_shared_with_a_read_only_snapshot_explain_why_nothing_is_planned() {
-    // O1 and O2 are equal copies; a read-only snapshot taken afterwards
-    // holds both allocations (S1, S2), so neither can be retired.
+fn copies_shared_with_source_only_files_explain_why_nothing_is_planned() {
+    // O1 and O2 are equal copies; source-only files (S1, S2) hold both
+    // allocations, so neither can be retired.
     let mut w = World::default();
     let x = w.plain(&[1, 2]);
     let y = w.plain(&[1, 2]);

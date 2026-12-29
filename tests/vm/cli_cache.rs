@@ -295,8 +295,10 @@ fn a_forged_file_costs_at_most_the_dedupe_of_real_copies() {
     fs.sync();
     let excluded = fs.path("a");
     let excluding = ["--apply", "--exclude", excluded.to_str().unwrap()];
-    for args in [&excluding[..1], &excluding] {
-        json(&fs, args, 0);
+    for (args, refused) in [(&excluding[..1], true), (&excluding, false)] {
+        let run = json(&fs, args, 0);
+        let totals = &run.finished()["totals"];
+        assert_eq!(u64_of(&totals["groups_skipped"]) > 0, refused, "{totals}");
         assert_eq!(fs::read(fs.path("a")).unwrap(), forged);
         for name in copies {
             assert_eq!(fs::read(fs.path(name)).unwrap(), data);

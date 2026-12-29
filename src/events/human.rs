@@ -72,7 +72,7 @@ pub struct Human<O, E> {
     /// Every (destination, source) pair of files the plan touches.
     file_pairs: BTreeSet<FilePair>,
     /// Subvolumes not yet shown (unless verbose, that waits for the scan's end):
-    /// (id, location, why source only).
+    /// (id, location).
     subvolumes: Vec<(u64, String)>,
     /// Groups the run stopped before finishing, and how many of those had
     /// remapped part of their data.
@@ -974,12 +974,11 @@ impl<O: Write, E: Write> Human<O, E> {
         for exclusion in &start.scope.exclusions {
             writeln!(self.stdout, "            excluded {exclusion}")?;
         }
-        let mut exceptions = Vec::new();
         if start.policies.cross_owner {
-            exceptions.push("cross-owner (sharing may disclose equal content)");
-        }
-        if !exceptions.is_empty() {
-            writeln!(self.stdout, "exceptions  {}", exceptions.join("; "))?;
+            writeln!(
+                self.stdout,
+                "exceptions  cross-owner (sharing may disclose equal content)"
+            )?;
         }
         match &start.cache {
             Cache::Disabled => writeln!(self.stdout, "cache       disabled (--no-cache)")?,

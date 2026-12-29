@@ -268,6 +268,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         )),
         scan::ScanError::Thread(error) => Fatal::new(format!("start a thread: {error}")),
     })?;
+    let interrupted_scan = scan.cancelled || signals::received().is_some();
     // What the scan established is kept whatever comes after, also if it was
     // interrupted or couldn't be reported.
     let learned = std::mem::take(&mut scan.learned);
@@ -276,7 +277,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         return Err(fatal);
     }
     stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
-    let interrupted_scan = scan.cancelled || signals::received().is_some();
     let mut plan = if interrupted_scan {
         // Nothing is planned from a partial scan; what it found is reported.
         plan::Plan::default()

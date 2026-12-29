@@ -52,8 +52,8 @@ pub struct File {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// May be read from, never remapped: read-only subvolumes and mounts,
-    /// immutable or append-only files, files the user can't modify.
+    /// May be read from, never remapped: files on read-only mounts,
+    /// immutable or append-only ones, files the user can't modify.
     SourceOnly,
     /// May be a source or a destination.
     Both,

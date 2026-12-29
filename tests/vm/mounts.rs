@@ -185,6 +185,14 @@ fn readonly_path_mount_makes_everything_source_only() {
         "{warnings:?}"
     );
     assert!(stream.candidates().is_empty());
+    // As neither file can be a destination, they were never read.
+    let unretired = stream.of_type("unretired");
+    assert_eq!(unretired.len(), 1, "{unretired:?}");
+    assert_eq!(unretired[0]["reason"], "no_destination");
+    assert_eq!(unretired[0]["equality"], "size_only");
+    for progress in stream.of_type("progress") {
+        assert_eq!(progress["bytes_read"], 0, "{progress}");
+    }
     assert_eq!((physical(&fs, "a/x"), physical(&fs, "a/y")), before);
 }
 

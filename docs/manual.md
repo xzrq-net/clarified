@@ -13,13 +13,12 @@ Reference for what the [README](../README.md) only touches on.
   files and free nothing. (That can still happen if a group fails midway.)
 - A *group* is the work that retires one allocation. One pair of files can take
   several groups, and one group can span several files.
-- Duplicates stay as long as any snapshot holds them. With rotating snapshots
-  (snapper, timeshift), run clarified before the next snapshot captures new
-  duplicates.
+- Duplicates that a snapshot holds, too, can only be freed if the snapshot is
+  within your PATHs. (Without root, not at all.)
 - Some duplicates are left alone because sharing them could cost more than it
   frees: a small file would hold on to a large allocation, a file would end up
   in too many pieces, a preallocated file would lose the space it reserved, or
-  many writable snapshots would each need metadata of their own. `-v` gives the
+  many snapshots would each need metadata of their own. `-v` gives the
   reason.
 - Files count as equal when their btrfs checksums are. Only the kernel compares
   the contents, just before it shares them, so a report-only run shows what
@@ -71,15 +70,19 @@ data elsewhere. A *source* is only read.
 
 A deduped destination keeps its mtime and ctime, but its extents and inode item
 are rewritten: incremental `btrfs send` can see it as changed, and the NFS
-change attribute is bumped. A dedupe into a subvolume and a `btrfs send` of it
-exclude each other, and whichever comes second fails: clarified skips the group
-until another run, but a send that fails to start has to be started again, so
-don't schedule the two together. Writers to either file block while a call (at
-most 16 MiB) compares. With quotas, a limit can refuse a dedupe, and a file
-counts in full towards its subvolume's referenced data whatever it shares.
-Simple quotas (`btrfs quota enable -s`) charge shared data to the subvolume it
-was first written in, for as long as anything uses it. The output warns when
-quotas are enabled.
+change attribute is bumped. Writers to either file block while a call (at most
+16 MiB) compares. With quotas, a limit can refuse a dedupe, and a file counts in
+full towards its subvolume's referenced data whatever it shares. Simple quotas
+(`btrfs quota enable -s`) charge shared data to the subvolume it was first
+written in, for as long as anything uses it. The output warns when quotas are
+enabled.
+
+A dedupe into a subvolume and a `btrfs send` that uses it, also as the parent or
+a clone source, exclude each other, and whichever comes second fails. A group
+that fails this way is picked up by the next run, but a send has to be started
+again, so don't schedule the two together. And where `btrfs send -c` is left to
+choose the parent itself, it can choose another one after a dedupe, as it goes
+by how recently each snapshot was changed; `-p` settles it.
 
 Even a report writes its cache and a lock file, and:
 
@@ -100,9 +103,9 @@ Even a report writes its cache and a lock file, and:
 | freed space | predicted, then observed | unknown |
 
 Root mode needs `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH` (root in a user
-namespace usually gets unprivileged mode). Without them, clarified can't see
-who else references data, so files in a snapshot or reflinked elsewhere can't
-be destinations, and after `--apply` freed space is reported as unknown.
+namespace usually gets unprivileged mode). Without them, clarified can't see who
+else references data, so files that share data with a snapshot or another file
+can't be destinations, and after `--apply` freed space is reported as unknown.
 
 ## Partial matching
 
@@ -150,15 +153,16 @@ it is:
   denied, the memory budget exceeded.
 
 The output names the reasons. SIGINT or SIGTERM finishes the current call,
-verifies, saves the cache and exits 1; a second signal exits at once.
+verifies and exits 1; a second signal exits at once.
 
 ## Cache and locks
 
 Root's cache is `/var/cache/clarified/<fs-uuid>.cache`; other users'
 is in `$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It keeps what
 took reading file data: checksums of compressed data and of files without
-checksums (`nodatasum`), so that later runs reread only changed ones. Other files' checksums come from the filesystem
-on every run, so on an uncompressed filesystem the cache stays nearly empty.
+checksums (`nodatasum`), so that later runs reread only changed ones. Other
+files' checksums come from the filesystem on every run, so on an uncompressed
+filesystem the cache stays nearly empty.
 
 The cache holds only hints: a wrong entry can cost savings, never data. One that
 is damaged or from another version is started over. What is known of a file goes
@@ -187,7 +191,8 @@ one in a container with a `/var/cache` of its own. Such runs waste work at worst
   can still be deduped, and one moved in, even from an excluded directory, can
   be included.
 - **Owners and roles are checked just before each group, not atomically with the
-  kernel call.** A file made immutable in between can still be a destination.
+  kernel call.** A file that is given to another owner in between can still be
+  deduped with those of its old one.
 - **`--exclude` is only looked for between a PATH and the root of the mount it is
   on.** If a subtree of an excluded tree is bind-mounted elsewhere and you give
   that mount as PATH, its files can be destinations.

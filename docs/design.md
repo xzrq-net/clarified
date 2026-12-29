@@ -552,8 +552,8 @@ that far.
   dedupe doesn't change those: the kernel refuses writes, reflinks and
   defragmentation there, but lets dedupes through on purpose
   (`reflink.c:848`). The flag and the UUIDs that incremental sends go by stay,
-  too. The kernel keeps a dedupe and a send of the same subvolume apart: the later of
-  the two gets `EAGAIN`.
+  too. The kernel keeps a dedupe into a subvolume and a send that uses it, also as
+  parent or clone source, apart: the later of the two gets `EAGAIN`.
 - **Pair compatibility:** source and destination must agree on `NODATASUM` †,
   and must have the same owner unless `--cross-owner` is given. `NODATASUM`
   without NOCOW (files created under `-o nodatasum`) is invisible to
@@ -966,7 +966,7 @@ empty) and the rules.
   file with a damaged block can be planned, and its group fails on every run
   until the file is repaired, deleted or excluded.
 - SIGINT and SIGTERM: finish the current call, stop, verify what was done,
-  save the cache, report, exit 1. Interruption at any point is content-safe.
+  report, exit 1. Interruption at any point is content-safe.
   - The handlers are installed before the walk. They only set a flag (polled
     by the scan between files and by apply before each call) and reset both
     signals to their default, so a second signal kills at once.
@@ -1166,7 +1166,7 @@ state across runs.
 - *Remembering which ranges the kernel found different*, to plan around them: it
   took a third kind of cache record with an expiry of its own, a rule in the
   planner, and one more thing for every stage to pass along. All to save a
-  failed call per run, and the dedupe of real copies in the same class as a
+  failed call for each affected group, and the dedupe of real copies in the same class as a
   collision, which is rare.
 - *Leaving read-only subvolumes alone*, with an option to change that: most of
   what snapshots hold on to can only be freed by redirecting them too, so on a

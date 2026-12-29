@@ -407,7 +407,7 @@ there. Two went.
   access, went with it. Schema 7.
 - **Rejections**, the kernel's `DIFFERS` verdicts, kept for 30 days so that later
   runs could plan around them. They were threaded through every stage for the sake
-  of checksum collisions, of which one kind has been seen. Now such a pair fails
-  one call on every run, and a file that collides with real copies can keep them
+  of checksum collisions, of which one kind has been seen. Now each group
+  that pairs such files fails its call on every run, and a file that collides with real copies can keep them
   from being deduped. As only the scan teaches the cache anything now, it is saved
   before planning. Format 7.

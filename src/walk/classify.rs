@@ -37,8 +37,6 @@ pub enum Reason {
     Immutable,
     AppendOnly,
     Verity,
-    /// In a read-only subvolume, e.g. a `-r` snapshot. FIDEDUPERANGE would
-    /// not refuse it (fs/btrfs/reflink.c:848).
     /// Reached through a read-only mount (FIDEDUPERANGE fails with `EROFS`).
     ReadonlyMount,
     /// Unprivileged mode: neither owned by nor writable for the user
