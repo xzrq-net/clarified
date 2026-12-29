@@ -1,6 +1,5 @@
 //! Issuing a group's dedupe calls and recording their outcomes.
 
-use std::collections::HashMap;
 use std::os::fd::AsFd;
 
 use super::{
@@ -9,7 +8,7 @@ use super::{
 };
 use crate::plan::{Action, FileId, Group};
 use crate::scan::ContentMarker;
-use crate::sys::{self, DedupeDest, DedupeStatus};
+use crate::sys::{self, DedupeStatus, Errno};
 
 /// Longest call: one btrfs remap piece (`BTRFS_MAX_DEDUPE_LEN`,
 /// fs/btrfs/reflink.c:20), so a cancelled run stops soon. (A piece is not
@@ -17,77 +16,24 @@ use crate::sys::{self, DedupeDest, DedupeStatus};
 /// have remapped part of its range.)
 pub const CHUNK_LEN: u64 = 16 << 20;
 
-/// Most destinations per call (the kernel takes up to
-/// [`sys::MAX_DEDUPE_DESTS`]).
-pub const MAX_DESTS: usize = 64;
-
-/// One `FIDEDUPERANGE` call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Call {
-    pub src: FileId,
-    pub src_offset: u64,
-    pub len: u64,
-    pub dests: Vec<Dest>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Dest {
-    /// Index of the action in its group.
-    pub action: usize,
-    pub file: FileId,
-    pub offset: u64,
-}
-
-/// The calls for `actions`, in order. Actions reading the same source range
-/// share calls, up to `max_dests` destinations each; every action is cut
-/// into chunks of at most `chunk` bytes (a multiple of the block size, so
-/// only an action's last chunk can end in a partial block).
-pub(super) fn plan_calls(actions: &[Action], chunk: u64, max_dests: usize) -> Vec<Call> {
-    // Batches in order of first appearance.
-    let mut batches: Vec<((FileId, u64, u64), Vec<usize>)> = Vec::new();
-    let mut batch_of = HashMap::new();
-    for (i, a) in actions.iter().enumerate() {
-        let key = (a.src, a.src_offset, a.len);
-        let batch = *batch_of.entry(key).or_insert_with(|| {
-            batches.push((key, Vec::new()));
-            batches.len() - 1
-        });
-        batches[batch].1.push(i);
-    }
-    let mut calls = Vec::new();
-    for ((src, src_offset, len), members) in batches {
-        for slice in members.chunks(max_dests) {
-            let mut done = 0;
-            while done < len {
-                let this = chunk.min(len - done);
-                let dests = (slice.iter())
-                    .map(|&i| Dest {
-                        action: i,
-                        file: actions[i].dst,
-                        offset: actions[i].dst_offset + done,
-                    })
-                    .collect();
-                calls.push(Call {
-                    src,
-                    src_offset: src_offset + done,
-                    len: this,
-                    dests,
-                });
-                done += this;
-            }
-        }
-    }
-    calls
-}
-
 pub(super) struct Ran {
     pub state: GroupState,
     pub stop: Option<Stop>,
 }
 
+/// The dedupe calls for `actions`, as (index of the action, where in it, length):
+/// one action after the other, in chunks of at most `chunk` bytes (a multiple of
+/// the block size, so only an action's last chunk can end in a partial block).
+fn calls(actions: &[Action], chunk: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+    (actions.iter().enumerate()).flat_map(move |(i, action)| {
+        let chunks = (0..action.len.div_ceil(chunk)).map(move |n| n * chunk);
+        chunks.map(move |at| (i, at, chunk.min(action.len - at)))
+    })
+}
+
 /// Issues group `g`'s calls on `files` (from preflight), recording each
-/// action's result in `results`, until the first call that isn't `Same`
-/// for every destination, or cancellation.
+/// action's result in `results`, until the first that isn't `Same`, or
+/// cancellation.
 pub(super) fn run(
     ctx: &Context<'_>,
     g: usize,
@@ -96,8 +42,7 @@ pub(super) fn run(
     options: &Options<'_>,
     results: &mut [ActionResult],
 ) -> Ran {
-    let calls = plan_calls(&group.actions, CHUNK_LEN, MAX_DESTS);
-    for (n, call) in calls.iter().enumerate() {
+    for (n, (i, at, len)) in calls(&group.actions, CHUNK_LEN).enumerate() {
         options.hook(Stage::Call { group: g, call: n });
         if options.cancelled() {
             return Ran {
@@ -105,59 +50,39 @@ pub(super) fn run(
                 stop: Some(Stop::Cancelled { group: g }),
             };
         }
-        let dests: Vec<DedupeDest<'_>> = (call.dests.iter())
-            .map(|d| DedupeDest {
-                fd: files[&d.file].as_fd(),
-                offset: d.offset,
-            })
-            .collect();
-        let statuses =
-            match sys::dedupe_range(files[&call.src].as_fd(), call.src_offset, call.len, &dests) {
-                Ok(statuses) => statuses,
-                Err(errno) => {
-                    let failure = Failure {
-                        errno,
-                        top_level: true,
-                    };
-                    for d in &call.dests {
-                        results[d.action].outcome = ActionOutcome::Failed(failure);
-                    }
-                    return stopped(g, Cause::Failed(failure));
+        let (action, result) = (&group.actions[i], &mut results[i]);
+        let status = sys::dedupe_range(
+            files[&action.src].as_fd(),
+            action.src_offset + at,
+            len,
+            files[&action.dst].as_fd(),
+            action.dst_offset + at,
+        );
+        let cause = match status {
+            Ok(DedupeStatus::Same) => {
+                // If not, the kernel may have left out a partial last block.
+                let whole = len.is_multiple_of(ctx.block)
+                    || (unchanged(ctx, files, action.src) && unchanged(ctx, files, action.dst));
+                let tail = if whole { 0 } else { len % ctx.block };
+                result.deduped += len - tail;
+                result.uncertain += tail;
+                if at + len == action.len {
+                    result.outcome = ActionOutcome::Ok;
                 }
-            };
-        let mut causes = Vec::new();
-        for (d, status) in call.dests.iter().zip(statuses) {
-            let result = &mut results[d.action];
-            let cause = match status {
-                DedupeStatus::Same => {
-                    let unchanged = |file| unchanged(ctx, files, file);
-                    let whole = call.len.is_multiple_of(ctx.block)
-                        || (unchanged(call.src) && unchanged(d.file));
-                    record_same(ctx, call, d, &group.actions[d.action], whole, result);
-                    continue;
-                }
-                DedupeStatus::Differs => {
-                    result.outcome = ActionOutcome::Different;
-                    Cause::Different
-                }
-                DedupeStatus::Failed(errno) => {
-                    let failure = Failure {
-                        errno,
-                        top_level: false,
-                    };
-                    result.outcome = ActionOutcome::Failed(failure);
-                    result.uncertain += call.len;
-                    Cause::Failed(failure)
-                }
-            };
-            causes.push(cause);
-        }
-        // The group stops on the first cause, unless another one stops the
-        // run.
-        let worst = |c: &&Cause| matches!(c, Cause::Failed(f) if stops_run(f.errno));
-        if let Some(&cause) = causes.iter().find(worst).or(causes.first()) {
-            return stopped(g, cause);
-        }
+                continue;
+            }
+            Ok(DedupeStatus::Differs) => {
+                result.outcome = ActionOutcome::Different;
+                Cause::Different
+            }
+            Ok(DedupeStatus::Failed(errno)) => {
+                // It may have remapped a part.
+                result.uncertain += len;
+                failed(result, errno, false)
+            }
+            Err(errno) => failed(result, errno, true),
+        };
+        return stopped(g, cause);
     }
     Ran {
         state: GroupState::Completed,
@@ -165,23 +90,10 @@ pub(super) fn run(
     }
 }
 
-/// A `Same` status for destination `dest` of `call`, which is for `action`.
-/// Without `whole`, the kernel may have left out a partial last block. The
-/// action is `Ok` once its last call succeeds.
-fn record_same(
-    ctx: &Context<'_>,
-    call: &Call,
-    dest: &Dest,
-    action: &Action,
-    whole: bool,
-    result: &mut ActionResult,
-) {
-    let tail = if whole { 0 } else { call.len % ctx.block };
-    result.deduped += call.len - tail;
-    result.uncertain += tail;
-    if dest.offset + call.len == action.dst_offset + action.len {
-        result.outcome = ActionOutcome::Ok;
-    }
+fn failed(result: &mut ActionResult, errno: Errno, top_level: bool) -> Cause {
+    let failure = Failure { errno, top_level };
+    result.outcome = ActionOutcome::Failed(failure);
+    Cause::Failed(failure)
 }
 
 /// Whether `file` still has the content the plan rests on, by its marker. A
@@ -222,77 +134,17 @@ mod tests {
         }
     }
 
-    /// (source, source offset, length, [(action, destination offset)]).
-    type Shape = (usize, u64, u64, Vec<(usize, u64)>);
-
-    fn shape(calls: &[Call]) -> Vec<Shape> {
-        (calls.iter())
-            .map(|c| {
-                let dests = c.dests.iter().map(|d| (d.action, d.offset)).collect();
-                (c.src.0, c.src_offset, c.len, dests)
-            })
-            .collect()
-    }
-
     #[test]
     fn chunks_cut_long_actions_and_keep_the_tail_last() {
-        let calls = plan_calls(&[action(0, 8, 1, 16, 20)], 8, 64);
+        let actions = [action(0, 8, 1, 16, 20), action(0, 8, 2, 0, 16)];
         assert_eq!(
-            shape(&calls),
-            [
-                (0, 8, 8, vec![(0, 16)]),
-                (0, 16, 8, vec![(0, 24)]),
-                (0, 24, 4, vec![(0, 32)]),
-            ]
+            calls(&actions, 8).collect::<Vec<_>>(),
+            [(0, 0, 8), (0, 8, 8), (0, 16, 4), (1, 0, 8), (1, 8, 8)]
         );
     }
 
     #[test]
-    fn same_source_ranges_share_calls_up_to_the_limit() {
-        let actions = [
-            action(0, 0, 1, 0, 8),
-            action(0, 0, 2, 0, 8),
-            action(0, 8, 3, 0, 8), // another source range
-            action(0, 0, 4, 0, 8),
-            action(5, 0, 6, 0, 8), // another source
-        ];
-        let calls = plan_calls(&actions, 16, 2);
-        assert_eq!(
-            shape(&calls),
-            [
-                (0, 0, 8, vec![(0, 0), (1, 0)]),
-                (0, 0, 8, vec![(3, 0)]),
-                (0, 8, 8, vec![(2, 0)]),
-                (5, 0, 8, vec![(4, 0)]),
-            ]
-        );
-    }
-
-    #[test]
-    fn every_action_byte_is_requested_once() {
-        let actions = [
-            action(0, 0, 1, 0, 100),
-            action(0, 0, 2, 32, 100),
-            action(1, 0, 2, 0, 32),
-        ];
-        let calls = plan_calls(&actions, 16, 64);
-        for (i, a) in actions.iter().enumerate() {
-            let mut covered = 0;
-            for c in &calls {
-                for d in c.dests.iter().filter(|d| d.action == i) {
-                    assert_eq!(c.src, a.src);
-                    assert_eq!(c.src_offset - a.src_offset, d.offset - a.dst_offset);
-                    assert_eq!(d.offset, a.dst_offset + covered, "in order");
-                    covered += c.len;
-                }
-            }
-            assert_eq!(covered, a.len);
-        }
-    }
-
-    #[test]
-    fn chunk_is_one_btrfs_piece_and_dests_fit_a_call() {
-        const { assert!(MAX_DESTS <= sys::MAX_DEDUPE_DESTS) };
+    fn a_chunk_is_one_btrfs_piece() {
         assert_eq!(CHUNK_LEN, 16 << 20);
     }
 }

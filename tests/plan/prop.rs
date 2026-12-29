@@ -203,6 +203,13 @@ fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
     let compat = w.model.files[base].compat;
     let mut members = vec![clarified::plan::FileId(base)];
     for _ in 0..8 + crowd % 48 {
+        // One in four: the last one again, in a snapshot.
+        if ch.next().is_multiple_of(4) {
+            let last = w.model.files[members[members.len() - 1].0].clone();
+            w.model.files.push(last);
+            members.push(clarified::plan::FileId(w.model.files.len() - 1));
+            continue;
+        }
         let (size, exts) = copy_layout(w, base, ch);
         let role = if ch.next().is_multiple_of(8) {
             Role::SourceOnly
@@ -652,6 +659,21 @@ fn generator_exercises_the_planner() {
                 .any(|g| w.census[g.retires.0] == Kind::Asserted),
         );
         hit("remapped again", sim.remapped_again > 0);
+        // Worth its metadata only as its neighbours bear a part of that.
+        hit(
+            "shared leaf",
+            p.groups.iter().filter(|g| g.round == 0).any(|g| {
+                let mut inodes: Vec<_> = (w.model.files.iter())
+                    .filter(|f| f.extents.iter().any(|e| e.alloc == g.retires))
+                    .map(|f| f.inode)
+                    .collect();
+                let files = inodes.len();
+                inodes.sort_unstable();
+                inodes.dedup();
+                let leaves = (files - inodes.len()) as u64;
+                (g.retired_bytes).is_some_and(|b| b <= leaves * w.model.node_size)
+            }),
+        );
         for u in &p.unretired {
             let what = match u.obstacle {
                 Obstacle::SourceOnly { .. } => "unretired: source only",

@@ -55,15 +55,58 @@ fn may_hold(
     u128::from(held.saturating_sub(used)) * of.len() as u128 <= u128::from(freed) * served as u128
 }
 
-/// Whether retiring `x` frees more than a tree block for each file that
-/// references it and has the inode number of another that does.
-fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], x: usize) -> bool {
-    let holds = |map: &Vec<Block>| map.iter().any(|b| alloc_of(*b) == Some(x));
-    let holders = (maps.iter().zip(&model.files)).filter(|(map, _)| holds(map));
-    let inodes: Vec<u64> = holders.map(|(_, file)| file.inode).collect();
-    let distinct: HashSet<u64> = inodes.iter().copied().collect();
-    let leaves = (inodes.len() - distinct.len()) as u64;
-    leaves == 0 || (model.allocations[x].disk_bytes).is_none_or(|b| b > leaves * model.node_size)
+/// Whether retiring `x` frees more than the tree blocks that snapshots stop
+/// sharing by it: of the files with the same inode number that reference it, all
+/// but one, each at most one. A stretch of blocks that all have copies outside of
+/// what they reference costs one, and `x` as much of that as it has of the
+/// blocks; an extent of `x` that isn't all in one costs one by itself.
+fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> bool {
+    let Some(freed) = model.allocations[x].disk_bytes else {
+        return true;
+    };
+    let mut costs: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (d, map) in maps.iter().enumerate() {
+        let own = |i: usize| alloc_of(map[i]);
+        if !(0..map.len()).any(|i| own(i) == Some(x)) {
+            continue;
+        }
+        let sources = sources_of(model, maps, equal, d);
+        let elsewhere = |i: usize| sources[i].iter().any(|s| Some(s.0) != own(i));
+        let continues = |i: usize| match (map[i - 1], map[i]) {
+            (Block::Data(a, o), Block::Data(b, p)) => a == b && o + 1 == p,
+            (Block::Prealloc(a, o), Block::Prealloc(b, p)) => a == b && o + 1 == p,
+            _ => false,
+        };
+        // Blocks of `x` by the stretch they are in.
+        let mut parts: HashMap<(usize, usize), u64> = HashMap::new();
+        for i in (0..map.len()).filter(|&i| own(i) == Some(x)) {
+            let (mut from, mut to) = (i, i + 1);
+            while from > 0 && continues(from) {
+                from -= 1;
+            }
+            while to < map.len() && continues(to) {
+                to += 1;
+            }
+            if (from..to).all(elsewhere) {
+                while from > 0 && elsewhere(from - 1) {
+                    from -= 1;
+                }
+                while to < map.len() && elsewhere(to) {
+                    to += 1;
+                }
+            }
+            *parts.entry((from, to)).or_default() += 1;
+        }
+        let cost = |(&(from, to), &blocks): (&(usize, usize), &u64)| {
+            model.node_size * blocks / (to - from) as u64
+        };
+        let cost: u64 = parts.iter().map(cost).sum();
+        let of_inode = costs.entry(model.files[d].inode).or_default();
+        of_inode.push(cost.min(model.node_size));
+    }
+    let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
+    let copied: u64 = costs.values().map(but_one).sum();
+    copied == 0 || freed > copied
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -130,15 +173,13 @@ pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
         .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
+        .filter(|&x| worth_its_leaves(&model, maps, &equal, x))
         .filter(|&x| alone_retirable(&model, maps, &sources, x))
         .collect()
 }
 
 fn alone_retirable(model: &Model, maps: &[Vec<Block>], sources: &[Sources], x: usize) -> bool {
     let bs = model.block_size;
-    if !worth_its_leaves(model, maps, x) {
-        return false;
-    }
     let mut any = false;
     for (d, map) in maps.iter().enumerate() {
         let file = &model.files[d];
@@ -295,7 +336,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
             }
-            if !worth_its_leaves(model, &before, x) {
+            if !worth_its_leaves(model, &before, &equal_to, x) {
                 return Err(ctx("costs snapshots more metadata than it frees".into()));
             }
             let mut takes: Vec<(usize, usize)> = (g.actions.iter())

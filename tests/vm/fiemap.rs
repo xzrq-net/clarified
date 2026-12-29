@@ -3,7 +3,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::FileExt;
 
 use clarified::sys::uapi::{FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP, Fiemap};
-use clarified::sys::{DedupeDest, DedupeStatus, FiemapFlags, dedupe_range, fiemap};
+use clarified::sys::{DedupeStatus, FiemapFlags, dedupe_range, fiemap};
 
 use crate::fixture::{
     BLOCK, BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, random_bytes,
@@ -112,12 +112,8 @@ fn retries_when_counting_undercounts() {
     fs.write("other", &data);
     let (f, other) = (fs.open("f"), fs.open("other"));
     for i in (0..count).step_by(2) {
-        let dest = DedupeDest {
-            fd: other.as_fd(),
-            offset: i * BLOCK,
-        };
-        let statuses = dedupe_range(f.as_fd(), i * BLOCK, BLOCK, &[dest]).unwrap();
-        assert_eq!(statuses, [DedupeStatus::Same]);
+        let statuses = dedupe_range(f.as_fd(), i * BLOCK, BLOCK, other.as_fd(), i * BLOCK).unwrap();
+        assert_eq!(statuses, DedupeStatus::Same);
     }
 
     let counted = counting_mode(&f);

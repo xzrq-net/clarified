@@ -232,8 +232,8 @@ otherwise. There is no read-everything fallback mode.
   The CLI raises the soft limit at startup and ignores the signal (so that a
   cache file over a hard limit is only a failed save); apply doesn't start under
   a limit.
-- The argument must fit in a page: at most 127 destinations with 4 KiB pages,
-  else `ENOMEM` (`fs/ioctl.c:428`). Per-destination status is separate from the
+- A call can take several destinations, but the kernel handles them one after the
+  other (`remap_range.c:538`), so we give it one. Its status is separate from the
   top-level return; a source range past EOF yields a top-level `EINVAL`.
 - Alignment:
   - offsets must be block aligned;
@@ -716,7 +716,8 @@ block by block in both directions until they differ; and what is equal for
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
   all (`bucket_capped` beyond).
 - **Changes during a run.** A file that changes or vanishes during lookups
-  loses its matches; others keep theirs, also if it was read for them.
+  loses its matches, and so do files that equal it, if it was read for them, until
+  the next run. Others keep theirs.
 
 #### Integration
 
@@ -727,12 +728,12 @@ block by block in both directions until they differ; and what is equal for
    them are taken out of the index.
 3. Compare. Lookups go a window of 256 blocks at a time (one `GET_CSUMS` call, or
    reads for compressed, nodatasum and zero-csum blocks), bracketed by the
-   content marker. Up to 32 MiB of windows are kept, packed; keeping every csum
-   would take 32 B per block with sha256, which small hosts don't have. If a file
-   changes, another of the same content or digest stands in for it.
+   content marker. Up to 32 MiB of windows are kept, and all dropped when there
+   are more; keeping every csum would take 32 B per block with sha256, which small
+   hosts don't have.
 4. A class then stands for all files of its members' contents. Those with no
-   possible destination are dropped, and once the layouts are read, ranges
-   where every member already references the same bytes are cut out.
+   possible destination are dropped. What members share already stays in: the
+   planner finds nothing to retire there.
 
 A file whose layout can't be read, or whose marker is no longer the admitted one
 then, leaves every class, whole-file ones too.
@@ -880,10 +881,14 @@ rule 7, and root-only deferral (rule 3).
      space it reserved.
    - **Metadata** (`round::worth_its_metadata`). Snapshots share the tree blocks
      that hold their references, until one is redirected. So where the same
-     inode references the allocation in n subvolumes, retiring it has to free
-     more than n - 1 tree blocks. That is counted per allocation, though
-     allocations referenced from one tree block share the cost: it errs towards
-     leaving snapshots alone.
+     inode references the allocation in n subvolumes, retiring it costs n - 1
+     tree blocks, and has to free more than its part of them. Neighbouring
+     references are in one tree block, so that part is the allocation's share of
+     the stretch around it that has copies elsewhere: all, if it is alone. Without
+     that, a compressed file, whose allocations are small however long it is, would
+     be refused from a few snapshots on. It is an estimate: a stretch may take
+     more than one tree block, not all of it may be retired, and metadata is often
+     stored twice.
    - **Fragmentation bound** (`src/plan/fragmentation.rs`). For each
      destination file, the blocks that reference the allocation being retired
      may end up in one more piece per full 128 KiB of them. That is what an
@@ -906,9 +911,7 @@ rule 7, and root-only deferral (rule 3).
 5. Ranges whose source and destination already map the same disk bytes are not
    planned. This follows from rule 2.
 6. **Fixed point.** The planner applies its plan to an in-memory model and
-   replans until no new action appears, so a single run converges (P5). Later
-   rounds replan only the parts of the model that the last one changed: files
-   connected by classes or allocations.
+   replans until no new action appears, so a single run converges (P5).
 7. **Predicted retired bytes** are the sum of planned destination allocation
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
@@ -956,8 +959,8 @@ empty) and the rules.
      expects. Unprivileged, the planner never gives such a group a destination
      that an earlier round shared, so `SHARED` always cancels.
      A group with more files than the fd budget fails with `EMFILE`.
-  2. Issue `FIDEDUPERANGE` in chunks of at most 16 MiB and at most 64
-     destinations per call.
+  2. Issue `FIDEDUPERANGE` for one action after the other, in chunks of at most
+     16 MiB.
   3. On the first failure, stop the group. Earlier actions in the group stay
      `ok`, because their calls succeeded. Verify still observes the group's
      allocation (see Verify).

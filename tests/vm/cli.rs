@@ -1181,6 +1181,34 @@ fn a_second_signal_kills() {
     }
 }
 
+/// What two files share already may have more references than the kernel lists:
+/// there is nothing to retire, so that is no gap in what was examined.
+#[test]
+fn unknown_references_to_what_is_not_duplicated_go_unmentioned() {
+    let fs = Btrfs::new();
+    fs.subvolume("sv");
+    fs.write("sv/f", &random_bytes(116, 128 << 10));
+    fs.sync();
+    fs.write_at("sv/f", 128 << 10, &random_bytes(117, BLOCK_USIZE));
+    fs.sync();
+    fs.repeat_last_block("sv/f", 5120);
+    for i in 0..150 {
+        fs.snapshot("sv", &format!("snap{i}"), true);
+    }
+    fs.reflink("sv/f", "longer");
+    let end = fs::metadata(fs.path("longer")).unwrap().len();
+    fs.write_at("longer", end, &random_bytes(118, 128 << 10));
+    fs.sync();
+    let paths = ["sv/f", "longer"].map(|f| fs.path(f));
+    let mut args = vec![OsStr::new("--json"), OsStr::new("-v")];
+    args.extend(paths.iter().map(|p| p.as_os_str()));
+    let out = clarified(&args);
+    let stream = Stream::parse(&out);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    assert_eq!(stream.finished()["coverage"]["status"], "complete");
+    assert_eq!(stream.finished()["sampling"]["matches"], 1);
+}
+
 /// Copies that immutable files also hold: nothing is retirable, and the run
 /// says why, per allocation and in a summary.
 #[test]

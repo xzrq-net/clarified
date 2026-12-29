@@ -114,15 +114,12 @@ pub(super) enum Standing {
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
-/// Replaces the edges of the `wanted` files, and which of their runs are too
-/// varied to give each member a source in every layout ([`LAYOUTS_MAX`]). A
-/// run's members are all wanted, or none. Dropped files take part in nothing;
-/// malformed runs are reported in `diags`. `standing` is per
-/// allocation.
+/// Replaces the edges, and which runs are too varied to give each member a
+/// source in every layout ([`LAYOUTS_MAX`]). Dropped files take part in nothing;
+/// malformed runs are reported in `diags`. `standing` is per allocation.
 pub(super) fn build(
     model: &Model,
     st: &mut State,
-    wanted: &[bool],
     standing: &[Standing],
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -130,9 +127,6 @@ pub(super) fn build(
     let bs = model.block_size;
     let mut equal = EdgeSets::new();
     for (index, run) in model.equal.iter().enumerate() {
-        if (run.members.iter()).any(|m| wanted.get(m.file.0) == Some(&false)) {
-            continue;
-        }
         if let Err(problem) = check_shape(model, &run.members, run.len) {
             diags.push(Diagnostic::EqualDropped { index, problem });
             continue;
@@ -176,9 +170,7 @@ pub(super) fn build(
             });
         }
     }
-    for (f, edges) in edges.into_iter().enumerate().filter(|&(f, _)| wanted[f]) {
-        st.edges[f] = EdgeIndex::new(edges);
-    }
+    st.edges = edges.into_iter().map(EdgeIndex::new).collect();
 }
 
 /// The shape rules of [`super::model::EqualRun`].

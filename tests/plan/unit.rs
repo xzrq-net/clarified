@@ -6,7 +6,7 @@ use clarified::plan::{
 };
 
 use crate::sim::check;
-use crate::world::{B, Kind, World, data, owner, prealloc};
+use crate::world::{B, Ext, Kind, World, data, owner, prealloc};
 
 /// (round, retired allocation) per group.
 fn retired(p: &Plan) -> Vec<(u32, usize)> {
@@ -251,6 +251,81 @@ fn snapshots_are_not_given_leaves_worth_more_than_the_data() {
     let p = plan_with(2);
     assert_eq!(retired(&p), []);
     assert_eq!(unretired(&p)[0], (0, Obstacle::Metadata));
+}
+
+#[test]
+fn neighbours_share_the_leaves_that_snapshots_are_given() {
+    // A file in 11 writable snapshots: 40 blocks of `each` blocks an allocation,
+    // of which the first `equal` have copies elsewhere. Redirecting them gives ten
+    // snapshots a leaf, which takes just under
+    // 40 blocks.
+    let plan_with = |each: u64, equal: u64| {
+        let mut w = World::default(); // tree blocks as large as 4 data blocks
+        let content: Vec<u32> = (1..=40).collect();
+        let y = w.alloc(&content, Some(40 * B), Kind::Outside);
+        let extents: Vec<_> = (0..40 / each)
+            .map(|i| {
+                let at = i * each;
+                let x = w.plain(&content[at as usize..(at + each) as usize]);
+                data(at, each, x, 0)
+            })
+            .collect();
+        let copy = w.rw(40, &[data(0, 40, y, 0)]);
+        let mut members = vec![(copy, 0)];
+        for _ in 0..11 {
+            let file = w.rw(40, &extents);
+            w.model.files[file.0].inode = 1000;
+            members.push((file, 0));
+        }
+        w.run(&members, equal);
+        w.model.node_size = 4 * B - 1;
+        check(&w)
+    };
+    // As one, eight allocations are worth it, but none is by itself.
+    assert_eq!(plan_with(5, 40).groups.len(), 8);
+    let short = plan_with(5, 35);
+    assert_eq!(retired(&short), []);
+    let refused = |u: &&(usize, Obstacle)| u.1 == Obstacle::Metadata;
+    assert_eq!(unretired(&short).iter().filter(refused).count(), 7);
+}
+
+/// Three writable snapshots of a file of `extents`, 32 blocks each, and a copy
+/// of its `content` that can't be retired.
+fn three_snapshots(w: &mut World, content: &[u32], extents: &[Ext]) {
+    let y = w.alloc(content, Some(32 * B), Kind::Outside);
+    let mut files = vec![w.rw(32, &[data(0, 32, y, 0)])];
+    for _ in 0..3 {
+        let file = w.rw(32, extents);
+        w.model.files[file.0].inode = 1000;
+        files.push(file);
+    }
+    w.class(&files);
+}
+
+#[test]
+fn an_allocation_bears_the_leaves_of_a_stretch_that_is_all_its_own() {
+    let mut w = World::default();
+    let x = w.plain(&[7]);
+    let extents: Vec<_> = (0..32).map(|i| data(i, 1, x, 0)).collect();
+    three_snapshots(&mut w, &[7; 32], &extents);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    assert_eq!(unretired(&p)[0], (x.0, Obstacle::Metadata));
+}
+
+#[test]
+fn only_snapshots_cost_leaves() {
+    // One allocation is also in another file, which shares none.
+    let mut w = World::default();
+    let content: Vec<u32> = (1..=32).collect();
+    let xs: Vec<_> = content.iter().map(|&c| w.plain(&[c])).collect();
+    let extents: Vec<_> = (0..).zip(&xs).map(|(i, &x)| data(i, 1, x, 0)).collect();
+    three_snapshots(&mut w, &content, &extents);
+    let z = w.alloc(&[1], Some(B), Kind::Outside);
+    let copy = w.rw(1, &[data(0, 1, z, 0)]);
+    let other = w.rw(1, &[data(0, 1, xs[0], 0)]);
+    w.whole(copy, other);
+    assert_eq!(check(&w).groups.len(), 32);
 }
 
 #[test]

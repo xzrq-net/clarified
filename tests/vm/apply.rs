@@ -23,7 +23,7 @@ use clarified::apply::{
 use clarified::lock::LockError;
 use clarified::plan::{self, Plan};
 use clarified::scan::{self, AllocIdentity, Scan};
-use clarified::sys::{DedupeDest, Errno, FiemapFlags, dedupe_range, fiemap};
+use clarified::sys::{Errno, FiemapFlags, dedupe_range, fiemap};
 use clarified::walk::{Reason, Scope, default_fd_budget};
 
 use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, as_user, random_bytes, run};
@@ -423,12 +423,8 @@ fn source_remapped_before_preflight_is_a_mapping_mismatch() {
     let p = Planned::new(&fs, &["in"]);
     let remap = |_: &str, src: &str| {
         let (third, src) = (fs.open("third"), fs.open(src));
-        let dest = DedupeDest {
-            fd: src.as_fd(),
-            offset: 0,
-        };
-        let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, &[dest]).unwrap();
-        assert_eq!(statuses, [clarified::sys::DedupeStatus::Same]);
+        let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, src.as_fd(), 0).unwrap();
+        assert_eq!(statuses, clarified::sys::DedupeStatus::Same);
     };
     assert_cancelled(&p, remap, |_, src, _| Mismatch::Mapping(src));
 }
@@ -746,11 +742,11 @@ fn crafted_plans_are_refused() {
     assert_ne!(physical(&fs, "u/a"), physical(&fs, "u/b"));
 }
 
-/// Two destinations in one call, one of which changed after preflight: the
-/// other is remapped, the changed one is different, and the group stops
+/// The second of two destinations of one source changed after preflight: the
+/// first is remapped, the changed one is different, and the group stops
 /// with its allocation still referenced.
 #[test]
-fn one_call_two_destinations_one_different() {
+fn second_of_two_destinations_different() {
     let fs = Btrfs::new();
     let data = random_bytes(22, 8 * BLOCK_USIZE);
     fs.write("a", &data);
@@ -831,12 +827,8 @@ fn destination_remapped_before_preflight_is_a_mapping_mismatch() {
     let p = Planned::new(&fs, &["in"]);
     let remap = |dst: &str, _: &str| {
         let (third, dst) = (fs.open("third"), fs.open(dst));
-        let dest = DedupeDest {
-            fd: dst.as_fd(),
-            offset: 0,
-        };
-        let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, &[dest]).unwrap();
-        assert_eq!(statuses, [clarified::sys::DedupeStatus::Same]);
+        let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, dst.as_fd(), 0).unwrap();
+        assert_eq!(statuses, clarified::sys::DedupeStatus::Same);
     };
     assert_cancelled(&p, remap, |_, _, dst| Mismatch::Mapping(dst));
 }

@@ -1,7 +1,7 @@
 //! Library values → events (docs/design.md "Output";
 //! `src/events/schema.md`). Pure mapping; the renderers check the result.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use clarified::apply::{
     ActionOutcome as Done, ActionResult, Applied, Cause, GroupResult, GroupState, Mismatch,
@@ -44,7 +44,17 @@ pub fn diagnostics<E>(
     for d in &scan.walk_diagnostics {
         emit(walk_diagnostic(d, other_owner(root, d.owner)))?;
     }
+    let duplicated: HashSet<AllocIdentity> = (plan.unretired.iter())
+        .map(|u| scan.allocations[u.alloc.0])
+        .collect();
     for d in &scan.diagnostics {
+        // Unknown references only matter where they keep a duplicate.
+        if let scan::Diagnostic::Census { alloc, .. } = d
+            && alloc.is_identified()
+            && !duplicated.contains(alloc)
+        {
+            continue;
+        }
         emit(scan_diagnostic(scan, d))?;
     }
     if let Some(problem) = unavailable {

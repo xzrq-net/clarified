@@ -17,12 +17,9 @@
 //!    with a [`Mismatch`]; nothing is issued. Changes between preflight and
 //!    the ioctl are not covered: the kernel's byte comparison keeps them
 //!    content-safe, and verify reports what came of them.
-//! 2. **Calls** (`calls`): `FIDEDUPERANGE` in chunks of at most 16 MiB (one
-//!    btrfs remap piece each) and at most 64 destinations per call;
-//!    destinations of actions with the same source range share calls. The
-//!    group stops at the first
-//!    call with any destination not `Same`.
-//!    The run goes on with the next group, unless the errno (or one from
+//! 2. **Calls** (`calls`): `FIDEDUPERANGE` for one action after the other, in
+//!    chunks of at most 16 MiB (one btrfs remap piece each). The group stops at
+//!    the first call that isn't `Same`. The run goes on with the next group, unless the errno (or one from
 //!    preflight) is `EROFS` or `ENOSPC`: the filesystem takes no more dedupes.
 //! 3. **Cancellation**: [`Options::cancel`] is checked before each group
 //!    and before each call, so a set flag lets the current call finish and
@@ -49,7 +46,7 @@ use crate::scan::{AllocIdentity, ContentMarker, Scan};
 use crate::sys::Errno;
 use crate::walk::{self, Identity, Reasons};
 
-pub use calls::{CHUNK_LEN, MAX_DESTS};
+pub use calls::CHUNK_LEN;
 
 /// How to run.
 pub struct Options<'a> {

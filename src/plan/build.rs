@@ -55,21 +55,13 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         edges: Vec::new(),
         sparse_runs: BTreeMap::new(),
     };
-    state.edges.resize_with(state.files.len(), Default::default);
-    let all = vec![true; state.files.len()];
-    build_edges(model, &mut state, &all, &mut diags);
+    build_edges(model, &mut state, &mut diags);
     Ok((state, diags))
 }
 
-/// (Re)builds the edges of `files`, whole components, from the model's runs
-/// for `st`'s current layouts, which decide how the members of large runs are
-/// linked.
-pub(super) fn build_edges(
-    model: &Model,
-    st: &mut State,
-    files: &[bool],
-    diags: &mut Vec<Diagnostic>,
-) {
+/// (Re)builds the edges from the model's runs for `st`'s current layouts, which
+/// decide how the members of large runs are linked.
+pub(super) fn build_edges(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
     let standing = |a: &AllocState| match (a.unfit, a.complete()) {
         (true, _) => Standing::Unusable,
         (_, false) => Standing::Held,
@@ -82,7 +74,7 @@ pub(super) fn build_edges(
             *standing = (*standing).max(Standing::Held);
         }
     }
-    edges::build(model, st, files, &standing, diags);
+    edges::build(model, st, &standing, diags);
 }
 
 /// The file's extents as normalized segments, or the first problem (with the

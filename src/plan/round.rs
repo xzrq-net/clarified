@@ -42,9 +42,7 @@ pub(super) struct Piece {
 /// Allocations as (file, segment index) references, per allocation.
 pub(super) type Refs = [Vec<(usize, usize)>];
 
-/// Looks only at allocations that `unsettled` files reference: whole
-/// components.
-pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
+pub(super) fn plan_round(st: &State) -> Vec<Retirement> {
     let refs = st.references();
     let mut retired = vec![false; st.allocs.len()];
     // Allocations that stay this round: they can't be retired even with
@@ -55,16 +53,16 @@ pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
     // again. (With nothing retired, the fewest pieces pass the bound
     // whenever any choice does.)
     let none_retired = retired.clone();
-    let holding = Some(&Holding::new(st));
+    let holding = Holding::new(st);
     let mut kept: Vec<bool> = (0..st.allocs.len())
         .map(|x| {
-            // (By its first reference: a component has all or none.)
-            refs[x].first().is_none_or(|&(f, _)| !unsettled[f])
-                || !redirectable(st, x, &refs)
-                || !worth_its_metadata(st, x, &refs[x])
-                || retire_with_fewest_pieces(st, x, &refs[x], &none_retired, holding).is_none()
+            !redirectable(st, x, &refs)
+                || retire_with_fewest_pieces(st, x, &refs[x], &none_retired, Some(&holding))
+                    .is_none()
+                || !worth_its_metadata(st, x, &refs[x], &holding)
         })
         .collect();
+    let holding = Some(&holding);
     let mut out = Vec::new();
     let mut retire = |x: usize, pieces: Vec<Piece>, kept: &mut [bool], retired: &mut [bool]| {
         retired[x] = true;
@@ -139,7 +137,8 @@ fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
             .all(|&(d, i)| st.files[d].redirectable(&st.files[d].segs[i]))
 }
 
-/// Whether retiring `x` frees more than the metadata it makes btrfs copy.
+/// Whether retiring `x` frees more than its share of the metadata that btrfs
+/// copies.
 ///
 /// Snapshots of a subvolume share the leaves that hold their references until
 /// one of them changes. Redirecting a reference in each, as every retirement
@@ -147,13 +146,50 @@ fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
 /// subvolumes costs a leaf for every one but the first, unless they had come
 /// apart before, which isn't known here. (Other references to `x`, such as
 /// reflinks, are in leaves that weren't shared.)
-fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)]) -> bool {
-    let mut inodes: Vec<(u64, usize)> = refs.iter().map(|&(f, _)| (st.files[f].inode, f)).collect();
-    inodes.sort_unstable();
-    inodes.dedup();
-    let twins = inodes.windows(2).filter(|w| w[0].0 == w[1].0).count() as u64;
-    let copied = twins.saturating_mul(st.node_size);
-    twins == 0 || st.allocs[x].disk_bytes.is_none_or(|freed| freed > copied)
+fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)], holding: &Holding) -> bool {
+    let Some(freed) = st.allocs[x].disk_bytes else {
+        return true;
+    };
+    let mut files: Vec<_> = refs.chunk_by(|a, b| a.0 == b.0).collect();
+    files.sort_by_key(|refs| st.files[refs[0].0].inode);
+    let snapshots = files.chunk_by(|a, b| st.files[a[0].0].inode == st.files[b[0].0].inode);
+    let copies = |same: &[_]| same.len() as u128 - 1;
+    let most: u128 = snapshots.clone().map(copies).sum();
+    let (freed, node) = (u128::from(freed), u128::from(st.node_size));
+    if freed > most * node {
+        return true;
+    }
+    let several = snapshots.filter(|same| copies(same) != 0);
+    let copied = several.map(|same| {
+        let shares = same.iter().map(|refs| leaf_share(st, refs, holding));
+        let (sum, least) = shares.fold((0, node), |(sum, least), share| {
+            (sum + share, least.min(share))
+        });
+        sum - least
+    });
+    freed > copied.sum()
+}
+
+/// Of the leaf that a file's references to an allocation, `refs`, are in, the
+/// bytes that the allocation bears. Neighbouring references are in the same leaf:
+/// where a stretch of the file has copies elsewhere, it is taken to be redirected
+/// as one, at the cost of a leaf, and the allocation bears as much of that as it
+/// has of the stretch. That matters for compressed files, whose allocations are
+/// small however long the file is.
+fn leaf_share(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
+    let node = u128::from(st.node_size);
+    let in_stretches: Vec<((u64, u64), u128)> = (refs.iter())
+        .map(|&(d, i)| {
+            let seg = &st.files[d].segs[i];
+            (holding.stretch(d, seg), u128::from(seg.len))
+        })
+        .collect();
+    let shares = in_stretches.chunk_by(|a, b| a.0 == b.0).map(|parts| {
+        let (start, end) = parts[0].0;
+        let blocks: u128 = parts.iter().map(|&(_, len)| len).sum();
+        node * blocks / u128::from(end - start)
+    });
+    shares.sum::<u128>().min(node)
 }
 
 /// The order in which allocations are tried. Each retirement keeps its
@@ -465,8 +501,6 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
                 Obstacle::Prealloc { file }
             } else if let Some(shortfall) = st.allocs[x].shortfall {
                 Obstacle::Census(shortfall)
-            } else if !worth_its_metadata(st, x, refs) {
-                Obstacle::Metadata
             } else {
                 let cover = |holding| {
                     cover_all(
@@ -482,13 +516,14 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
                 match cover(Some(&holding)) {
                     None if cover(None).is_some() => Obstacle::UnfitSource,
                     None => Obstacle::NoSource,
-                    Some(pieces) => {
+                    Some(pieces) if !within_bound(st, refs, &pieces) => Obstacle::Fragmentation,
+                    Some(_) => {
                         // Otherwise the last round would have retired it.
                         assert!(
-                            !within_bound(st, refs, &pieces),
+                            !worth_its_metadata(st, x, refs, &holding),
                             "allocation {x} is retirable at the fixed point"
                         );
-                        Obstacle::Fragmentation
+                        Obstacle::Metadata
                     }
                 }
             };

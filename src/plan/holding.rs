@@ -1,4 +1,5 @@
-//! Which allocations a file may take as sources (rule 3).
+//! Which allocations a file may take as sources, and how much of a file has
+//! copies elsewhere (rule 3).
 //!
 //! btrfs keeps an allocation whole for as long as anything references any part
 //! of it. That is why the planner redirects every reference to one or none; it
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::model::ExtentKind;
-use super::state::State;
+use super::state::{Seg, State};
 
 /// Answers for one state of the plan.
 pub(super) struct Holding<'a> {
@@ -38,6 +39,8 @@ struct Known {
     uses: HashMap<usize, Use>,
     /// Per allocation to retire and source.
     allowed: HashMap<(usize, usize), bool>,
+    /// [`Known::elsewhere`], once asked for.
+    elsewhere: Option<Vec<(u64, u64)>>,
 }
 
 /// What use a file has for an allocation.
@@ -104,6 +107,19 @@ impl<'a> Holding<'a> {
             u128::from(waste) * u128::from(of) <= u128::from(freed) * u128::from(served)
         })
     }
+
+    /// The blocks of file `d` around `seg`, up to the first on either side
+    /// without equal data in an allocation that it doesn't reference: just those
+    /// of `seg` if some of them have none.
+    pub fn stretch(&self, d: usize, seg: &Seg) -> (u64, u64) {
+        let mut asked = self.asked.borrow_mut();
+        let elsewhere = asked.about(self.st, d).elsewhere();
+        let around = elsewhere.get(elsewhere.partition_point(|r| r.1 < seg.end()));
+        match around {
+            Some(&around) if around.0 <= seg.start => around,
+            _ => (seg.start, seg.end()),
+        }
+    }
 }
 
 impl Asked {
@@ -135,7 +151,20 @@ impl Known {
             refs,
             uses: uses_of(st, d),
             allowed: HashMap::new(),
+            elsewhere: None,
         }
+    }
+
+    /// The file's blocks with equal data in an allocation that they don't
+    /// reference: sorted, disjoint ranges.
+    fn elsewhere(&mut self) -> &[(u64, u64)] {
+        self.elsewhere.get_or_insert_with(|| {
+            let ranges = self.uses.iter().flat_map(|(alloc, used)| {
+                let refs = self.refs.get(alloc).map_or(&[][..], Vec::as_slice);
+                without(&used.own, refs)
+            });
+            merged(ranges.collect())
+        })
     }
 }
 
@@ -184,6 +213,24 @@ fn common(few: &[(u64, u64)], many: &[(u64, u64)]) -> u64 {
         blocks += within.map(|r| r.1.min(end) - r.0.max(start)).sum::<u64>();
     }
     blocks
+}
+
+/// What of `ranges` isn't in `taken`, both sorted and disjoint.
+fn without(ranges: &[(u64, u64)], taken: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut left = Vec::new();
+    for &(mut start, end) in ranges {
+        let first = taken.partition_point(|t| t.1 <= start);
+        for t in taken[first..].iter().take_while(|t| t.0 < end) {
+            if start < t.0 {
+                left.push((start, t.0));
+            }
+            start = t.1;
+        }
+        if start < end {
+            left.push((start, end));
+        }
+    }
+    left
 }
 
 /// The union of `ranges`: sorted and disjoint.

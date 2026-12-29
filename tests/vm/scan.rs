@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
 use clarified::scan::{self, AllocIdentity, CensusGap, Code, Diagnostic, Options, Scan, Stage};
-use clarified::sys::{
-    CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums, statx,
-};
+use clarified::sys::{CsumRangeKind, CsumType, DedupeStatus, dedupe_range, get_csums, statx};
 use clarified::walk::{self, Place, Scope, Tree, default_fd_budget};
 
 use crate::fixture::{
@@ -1091,14 +1089,10 @@ fn move_victim_to_fresh(stage: Stage, tree: &Tree, place: Place) {
     let fresh_path = [&path[..path.len() - b"victim".len()], b"fresh"].concat();
     fs::write(OsStr::from_bytes(&fresh_path), &data).unwrap();
     let fresh = fs::File::open(OsStr::from_bytes(&fresh_path)).unwrap();
-    let dest = DedupeDest {
-        fd: victim.as_fd(),
-        offset: 0,
-    };
     let len = data.len() as u64;
     assert_eq!(
-        dedupe_range(fresh.as_fd(), 0, len, &[dest]).unwrap(),
-        [DedupeStatus::Same]
+        dedupe_range(fresh.as_fd(), 0, len, victim.as_fd(), 0).unwrap(),
+        DedupeStatus::Same
     );
 }
 
@@ -1159,12 +1153,8 @@ fn physical(path: &Path) -> Vec<u64> {
 fn dedupe(from: &Path, onto: &Path) {
     let (from, onto) = (fs::File::open(from).unwrap(), fs::File::open(onto).unwrap());
     let len = from.metadata().unwrap().len();
-    let dest = DedupeDest {
-        fd: from.as_fd(),
-        offset: 0,
-    };
-    let done = dedupe_range(onto.as_fd(), 0, len, &[dest]).unwrap();
-    assert_eq!(done, [DedupeStatus::Same]);
+    let done = dedupe_range(onto.as_fd(), 0, len, from.as_fd(), 0).unwrap();
+    assert_eq!(done, DedupeStatus::Same);
 }
 
 /// Frees the allocation of `victim` in the same directory, with content and
@@ -1422,22 +1412,7 @@ fn too_many_references_are_no_census() {
     for name in ["sv/x", "y"] {
         fs.write(name, &block);
         fs.sync();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(fs.path(name))
-            .unwrap();
-        let mut blocks = 1;
-        while blocks < CLONES {
-            // btrfs clones what it can.
-            let more = blocks.min(CLONES - blocks);
-            let (mut from, mut to) = (0, blocks as u64 * BLOCK);
-            let len = more * BLOCK_USIZE;
-            let done =
-                rustix::fs::copy_file_range(&file, Some(&mut from), &file, Some(&mut to), len);
-            assert_eq!(done, Ok(len));
-            blocks += more;
-        }
+        fs.repeat_last_block(name, CLONES);
     }
     for i in 0..SNAPSHOTS {
         fs.snapshot("sv", &format!("snap{i}"), true);
@@ -1525,12 +1500,8 @@ fn files_amplified_by_reflinks_are_skipped() {
     }
     let x = fs.open("x");
     for i in 1..chunks {
-        let dest = DedupeDest {
-            fd: x.as_fd(),
-            offset: i * len,
-        };
-        let status = dedupe_range(x.as_fd(), 0, len, &[dest]).unwrap();
-        assert_eq!(status, [DedupeStatus::Same]);
+        let status = dedupe_range(x.as_fd(), 0, len, x.as_fd(), i * len).unwrap();
+        assert_eq!(status, DedupeStatus::Same);
     }
     drop(x);
     // A same-sized file, so "x" is a candidate.
@@ -1778,10 +1749,10 @@ fn every_pass_ends_at_its_total() {
 }
 
 /// The file that partial matching sampled for several equal ones changes before
-/// the lookups: another stands in for it, whether it was found equal by its
-/// extents or by its digest.
+/// the lookups: what it would have matched is left to the next run, for its equals
+/// too, and other files' matches stand.
 #[test]
-fn equal_files_stand_in_for_one_that_changes() {
+fn a_file_that_changes_before_the_lookups_costs_its_equals_their_matches() {
     for reflink in [true, false] {
         let fs = Btrfs::new();
         let data = random_bytes(960, 1 << 20);
@@ -1793,10 +1764,15 @@ fn equal_files_stand_in_for_one_that_changes() {
         }
         let longer = [&data[..], &random_bytes(961, 1 << 20)].concat();
         fs.write("zlonger", &longer);
+        let shorter = random_bytes(962, 1 << 20);
+        fs.write("other", &shorter);
+        fs.write(
+            "other-longer",
+            &[&shorter[..], &random_bytes(963, 1 << 20)].concat(),
+        );
         fs.sync();
-        // Read last, as the newest inode.
         let hook = |stage, tree: &Tree, place| {
-            if stage == Stage::Fingerprint && path_ends(tree, place, b"/zlonger") {
+            if stage == Stage::Match {
                 let path = PathBuf::from(OsStr::from_bytes(&tree.path(place)));
                 touch(path.with_file_name("victim").as_os_str().as_bytes());
             }
@@ -1812,6 +1788,6 @@ fn equal_files_stand_in_for_one_that_changes() {
             names
         };
         let runs: Vec<_> = s.scan.model.equal.iter().map(members).collect();
-        assert_eq!(runs, strings(&[&["twin", "zlonger"]]), "{reflink}");
+        assert_eq!(runs, strings(&[&["other", "other-longer"]]), "{reflink}");
     }
 }

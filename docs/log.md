@@ -439,3 +439,39 @@ Report only, warm metadata: `/`, `/home` and `/nix` of a workstation on NVMe, an
 | 128K | 14,475 | 25.95 | 10 | 13,291 | 32.58 | 10 |
 
 (On the disks, the time before is from another day, with colder caches.)
+
+## 2026-12-29 every part asked again why it is there
+
+Each of the planner's rules was switched off in turn, on the two filesystems above
+and on generated ones: growing backups, disk images with changed blocks, copies
+partly rewritten, archives of the same files in other orders, contiguous copies
+beside shredded ones, versions of many files. The real ones alone would have
+misled: there, planning a single round lost under 1 %, but 13 % on the rewritten
+copies and, together with other cuts, 40 % on the archives.
+
+- **Cut**, with the same result (but that a class of more than 32 layouts can
+  choose other hubs, now that its range isn't cut up): replanning only the changed parts of the model
+  (planning took 8.9 s instead of 5.8 at worst), cutting what members share already
+  out of partial matches (0.2 s more with 60 snapshots of edited files), the packed
+  LRU cache of windows (a map that is emptied when full is as fast to within 1 s),
+  and several destinations per dedupe call (4.9 s instead of 4.5 for 49,000 remaps).
+- **Cut**, at a price: when the file that partial matching read for several equal
+  ones changes during the run, the others no longer stand in for it. The next run
+  finds their matches.
+- **Kept.** Deferral costs 2 % on the real filesystems, but without it a contiguous
+  16 MiB file ended up in 128 pieces. Without the preference for sources that stay,
+  and marking those up front, the disk images lost 12 %. A single hub for more than
+  two layouts frees about as much, in more fragments. The holding rule costs under
+  1 % on the real filesystems and up to 13 % on the many versions, where it gained
+  nothing clear; on the array of backups it keeps the data that could be left
+  unused once old ones are deleted at 2 GiB instead of 11.
+- **Metadata of snapshots.** Each allocation was charged whole tree blocks. Now it
+  bears its share of those, by its part of the stretch that has copies elsewhere.
+  In a VM, with both copies of the metadata counted:
+
+| duplicates | snapshots | data freed | metadata added | before | now |
+|---|---|---|---|---|---|
+| 150 MiB in one compressed file | 10 | 80 MiB | 2.7 MiB | refused | planned |
+| | 40 | 80 MiB | 12.6 MiB | refused | planned |
+| 40 files of 128 KiB among 4,000 | 10 | 5 MiB | 14 MiB | refused | refused |
+| | 40 | 5 MiB | 58 MiB | refused | refused |

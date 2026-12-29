@@ -292,6 +292,24 @@ impl Btrfs {
         std::os::unix::fs::chown(self.path(rel), Some(uid), Some(gid)).unwrap();
     }
 
+    /// Has file `rel` end in `count` references to its last block, instead of one.
+    pub fn repeat_last_block(&self, rel: &str, count: usize) {
+        let mut options = fs::OpenOptions::new();
+        let file = options.read(true).write(true).open(self.path(rel)).unwrap();
+        let first = file.metadata().unwrap().len() - BLOCK;
+        let mut blocks = 1;
+        while blocks < count {
+            // btrfs clones what it can.
+            let more = blocks.min(count - blocks);
+            let (mut from, mut to) = (first, first + blocks as u64 * BLOCK);
+            let len = more * BLOCK_USIZE;
+            let done =
+                rustix::fs::copy_file_range(&file, Some(&mut from), &file, Some(&mut to), len);
+            assert_eq!(done, Ok(len));
+            blocks += more;
+        }
+    }
+
     /// Makes `dst` a reflink copy of `src` (FICLONE): same extents.
     pub fn reflink(&self, src: &str, dst: &str) -> PathBuf {
         let src = self.open(src);

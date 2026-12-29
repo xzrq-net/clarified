@@ -252,12 +252,10 @@ including skipped and unattempted ones.
   | `different` | the kernel comparison found the bytes unequal (nothing more is known); zero bytes remapped |
   | `skipped` | not attempted; zero bytes remapped |
   | `error` | the call failed; `unknown_bytes` may be nonzero (it may have remapped part of the range) |
-  | `partial` | some bytes remapped, then stopped; can include successful actions of a stopped group |
+  | `partial` | some bytes remapped, then stopped |
 
-  Non-ok outcomes always have a reason. After the first call in which an
-  action fails or differs, the rest of the group is not attempted. One call
-  can carry several actions (same source range), so actions after the first
-  non-`ok` one can still be `ok`, and more than one can fail.
+  Non-ok outcomes always have a reason. Actions are attempted in order; after
+  the first that fails or differs, the rest of the group is not.
 * `retirement`: `retired_bytes` (an observation) and `pending_bytes`
   (allocation bytes held only by subvolumes pending deletion, freed once the
   btrfs cleaner drops them; not included in `retired_bytes`). Observations
@@ -416,13 +414,13 @@ matching, the only one of their size and owner) are dropped without being opened
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
 | `vanished` | skip | info | none | The file was deleted or replaced before it could be read. |
-| `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. |
+| `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. If partial matching was reading it on behalf of files equal to it, they lose their partial matches, too, until the next run. |
 | `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. Rare, as such files are nearly always shorter than `--min-size`, and dropped for that without a word. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
 | `amplified` | skip | info | **limited** | The file's logical data spans far more than its disk footprint, so it wasn't read. |
-| `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
+| `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected, but for files equal to it, as with `changed`. Also from the walk. |
 | `error` | notice | warning | incomplete | Per file: another scan error (`errno` set), EAGAIN for one that has a write lease on it, say. With `file: null`: syncing the filesystem after the walk failed. |
-| `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, or an errno), so it won't be retired. |
+| `census_unknown` | skip | warning | incomplete | `file: null`. The references to one allocation couldn't all be listed (too many, or an errno), so it won't be retired. Not reported where nothing is known to be duplicated, unless the allocation itself couldn't be looked up. |
 | `allocation_changed` | skip | info | none | `file: null`. One allocation was written, freed or got other references during the scan: it is in use, so it won't be retired. |
 
 #### Partial matching (root mode without `--whole-files`; aggregates with `file: null`, and a reason can repeat: sum `count` or use `reason_counts`)
@@ -463,7 +461,7 @@ unprivileged):
 | `shared` | Unprivileged: FIEMAP shows the data shared with something unknown, so whether deduping frees anything can't be established. Also used for a set of files compared by size only, where every possible destination shows FIEMAP `SHARED`. |
 | `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). |
 | `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
-| `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share is as large as the data. |
+| `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share is as large as the data. (Data next to it that also has copies elsewhere shares that cost.) |
 | `fragmentation` | Every block has a source, but no choice of sources keeps a destination within the fragmentation bound. |
 | `error` | The planner treated the allocation's census as malformed (zero disk bytes, or inconsistent input). A bug, and an `error` diagnostic accompanies it. |
 
@@ -511,7 +509,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `error` | error, partial, skipped | Any other errno (`errno` set). In preflight, EAGAIN means another process holds a write lease on a file of the group (retry later), and EMFILE that the group has more files than the fd budget. |
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
-| `group_stopped` | skipped, partial | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
+| `group_stopped` | skipped | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
 | `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
 | `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
 | `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |

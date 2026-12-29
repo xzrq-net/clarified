@@ -7,10 +7,10 @@
 //!   ioctl, so callers can probe for features. `EINTR` is returned, not
 //!   retried; the resumable iterators can simply be advanced again.
 //! - **Per-item status** that the kernel reports alongside a successful call
-//!   (dedupe status per destination, truncated backref census) is part of the
+//!   (dedupe status, truncated backref census) is part of the
 //!   `Ok` value, in types that can't be mistaken for success.
-//! - **Caller bugs** (unaligned GET_CSUMS ranges, too many dedupe
-//!   destinations, ...) panic before the syscall, like out-of-bounds indexing.
+//! - **Caller bugs** (unaligned GET_CSUMS ranges, dedupes of no
+//!   bytes, ...) panic before the syscall, like out-of-bounds indexing.
 //! - **Kernel replies that break the documented structure** (entries outside
 //!   the requested range, lengths past the buffer) panic: our model of the ABI
 //!   would be wrong, and the data can't be vouched for.
@@ -44,7 +44,7 @@ use rustix::ioctl::Opcode;
 pub use csums::{
     CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_supported, get_csums_with_buffer,
 };
-pub use dedupe::{DedupeDest, DedupeStatus, MAX_DEDUPE_DESTS, MAX_DEDUPE_LEN, dedupe_range};
+pub use dedupe::{DedupeStatus, MAX_DEDUPE_LEN, dedupe_range};
 pub use fiemap::{FiemapExtent, FiemapFlags, fiemap, sync_extents};
 pub use file::{
     BtrfsFid, FileHandle, Mount, Pin, Stat, Timestamp, fd_path, inode_flags, name_to_handle,
@@ -156,17 +156,6 @@ impl<H: uapi::Pod> HeaderBuf<H> {
         unsafe {
             let start = self.payload().as_ptr().cast::<T>();
             std::slice::from_raw_parts(start, count)
-        }
-    }
-
-    fn payload_items_mut<T: uapi::Pod>(&mut self, count: usize) -> &mut [T] {
-        assert!(Self::HEADER_LEN.is_multiple_of(align_of::<T>()));
-        let len = count.checked_mul(size_of::<T>());
-        assert!(len.is_some_and(|len| len <= self.payload_len));
-        // SAFETY: as in payload_items(), and &mut self guarantees exclusivity.
-        unsafe {
-            let start = self.words.as_mut_ptr().cast::<u8>().add(Self::HEADER_LEN);
-            std::slice::from_raw_parts_mut(start.cast::<T>(), count)
         }
     }
 

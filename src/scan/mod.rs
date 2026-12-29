@@ -160,6 +160,8 @@ pub enum Stage {
     /// another file with the same content was read for), before the closing
     /// marker.
     Fingerprint,
+    /// Before the matcher looks anything up. Once, with one of the files.
+    Match,
     /// Before its layout is read, for a file in some class.
     Layout,
     /// Root mode: once all layouts are read, before their allocations are
@@ -325,7 +327,7 @@ struct Quiet;
 impl Observer for Quiet {}
 
 /// What a model allocation stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AllocIdentity {
     /// Root mode: the extent item `(disk_bytenr, EXTENT_ITEM,
     /// disk_num_bytes)` with this generation (`None` if it wasn't found). An
@@ -338,6 +340,19 @@ pub enum AllocIdentity {
     /// Unprivileged mode: all data of model file `file`, whose allocations
     /// can't be told apart (see [`crate::plan`]).
     FileData { file: plan::FileId },
+}
+
+impl AllocIdentity {
+    /// Its generation is known, or it needs none.
+    pub fn is_identified(self) -> bool {
+        !matches!(
+            self,
+            AllocIdentity::Extent {
+                generation: None,
+                ..
+            }
+        )
+    }
 }
 
 /// One file's fingerprint: what a cache keeps per identity.
@@ -850,37 +865,21 @@ impl Scanner<'_> {
                 return Ok(found);
             }
         }
-        let member = |id| {
-            let at = members.binary_search_by_key(&id, |m| m.0).ok()?;
-            Some(&members[at].1)
-        };
         let present = |run: &mut Run| {
-            run.members.retain(|&(id, _)| member(id).is_some());
+            (run.members).retain(|(id, _)| members.binary_search_by_key(id, |m| m.0).is_ok());
             run.members.len() >= 2
         };
         whole.retain_mut(present);
         let mut runs = whole;
         if let Some(report) = &mut found.sampling {
             report.layouts_over_budget = over_budget;
-            let mut room = report.index_entries;
-            for mut run in partial {
-                let useful = present(&mut run)
-                    && (run.members.iter()).any(|&(id, _)| files.role(id) == plan::Role::Both);
-                if !useful {
-                    continue;
-                }
-                for run in partial::unshared(run, &allocations, |id| member(id).expect("present")) {
-                    match room.checked_sub(run.members.len()) {
-                        Some(left) => {
-                            room = left;
-                            runs.push(run);
-                        }
-                        None => report.matches_over_budget += 1,
-                    }
-                }
-            }
+            partial.retain_mut(|run| {
+                present(run)
+                    && (run.members.iter()).any(|&(id, _)| files.role(id) == plan::Role::Both)
+            });
+            runs.append(&mut partial);
         }
-        // Files that only had a part in what was cut.
+        // Without files whose partners have no layout.
         let mut used: Vec<_> = (runs.iter())
             .flat_map(|run| run.members.iter().map(|m| m.0))
             .collect();

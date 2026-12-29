@@ -1,7 +1,7 @@
 //! Partial matching's lookups: windows of the block hashes of the contents it
 //! sampled.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -10,13 +10,12 @@ use super::layout::{Layout, Span};
 use super::read::{Known, matcher_hash};
 use super::table::Contents;
 use super::{Phase, Problem, Scanner, Stats};
-use crate::csum::Checksum;
 use crate::extent::{BlockHash, BlockSource, FileIssue, ReadError, WINDOW};
 use crate::plan;
 use crate::walk;
 
-/// Memory for windows looked up before.
-const CACHE_BYTES: usize = 32 << 20;
+/// Windows kept, which take up to 32 MiB.
+const KEPT: usize = (32 << 20) / (WINDOW as usize * size_of::<BlockHash>());
 /// Files kept open: a walk alternates between two.
 const OPEN: usize = 2;
 
@@ -30,96 +29,26 @@ impl fmt::Display for Cancelled {
     }
 }
 
-/// Block hashes of a window, packed: walks can come back to millions.
-struct Packed {
-    /// Per block, whether it is data.
-    data: [u64; WORDS],
-    /// The csums of the blocks that are data.
-    csums: Box<[u8]>,
-}
-
-const WORDS: usize = WINDOW as usize / 64;
-
-impl Packed {
-    fn new(hashes: &[BlockHash]) -> Packed {
-        let mut data = [0; WORDS];
-        let mut csums = Vec::new();
-        for (i, hash) in hashes.iter().enumerate() {
-            if let BlockHash::Data(sum) = hash {
-                data[i / 64] |= 1 << (i % 64);
-                csums.extend(sum.as_bytes());
-            }
-        }
-        Packed {
-            data,
-            csums: csums.into(),
-        }
-    }
-
-    fn unpack(&self, blocks: usize, into: &mut Vec<BlockHash>) {
-        let count: usize = self.data.iter().map(|w| w.count_ones() as usize).sum();
-        // One filesystem's csums all have one length.
-        let mut csums = self
-            .csums
-            .chunks_exact((self.csums.len() / count.max(1)).max(1));
-        into.extend((0..blocks).map(|i| {
-            if self.data[i / 64] & 1 << (i % 64) != 0 {
-                let sum = csums.next().expect("one per block of data");
-                BlockHash::Data(Checksum::from_stored(sum))
-            } else {
-                BlockHash::Unwritten
-            }
-        }));
-    }
-
-    /// What keeping it takes, with its places in [`Windows`].
-    fn bytes(&self) -> usize {
-        self.csums.len() + 256
-    }
-}
-
-/// Windows by (matcher file, window), the least recently used dropped first.
+/// Windows looked up before, by (matcher file, window), as walks come back to
+/// many: all dropped once there are too many.
 struct Windows {
-    map: HashMap<(usize, u64), (u64, Packed)>,
-    order: BTreeMap<u64, (usize, u64)>,
-    clock: u64,
-    /// Bytes left.
-    room: usize,
+    kept: HashMap<(usize, u64), Vec<BlockHash>>,
+    most: usize,
 }
 
 impl Windows {
-    fn new(bytes: usize) -> Windows {
+    fn new(most: usize) -> Windows {
         Windows {
-            map: HashMap::new(),
-            order: BTreeMap::new(),
-            clock: 0,
-            room: bytes,
+            kept: HashMap::new(),
+            most,
         }
     }
 
-    fn get(&mut self, key: (usize, u64)) -> Option<&Packed> {
-        let (stamp, window) = self.map.get_mut(&key)?;
-        self.order.remove(stamp);
-        self.clock += 1;
-        *stamp = self.clock;
-        self.order.insert(self.clock, key);
-        Some(window)
-    }
-
-    /// Adds a window that isn't there.
-    fn insert(&mut self, key: (usize, u64), window: Packed) {
-        while self.room < window.bytes()
-            && let Some((_, oldest)) = self.order.pop_first()
-        {
-            let (_, dropped) = self.map.remove(&oldest).expect("in both");
-            self.room += dropped.bytes();
+    fn insert(&mut self, key: (usize, u64), window: &[BlockHash]) {
+        if self.kept.len() >= self.most {
+            self.kept.clear();
         }
-        if let Some(room) = self.room.checked_sub(window.bytes()) {
-            self.room = room;
-            self.clock += 1;
-            self.order.insert(self.clock, key);
-            self.map.insert(key, (self.clock, window));
-        }
+        self.kept.insert(key, window.to_vec());
     }
 }
 
@@ -130,15 +59,10 @@ pub(super) struct Source<'s, 'a> {
     contents: &'s Contents,
     /// [`super::read::Sampling::contents`].
     sampled: &'s [u32],
-    /// Per matcher file, the equal contents that it stands for.
-    stands_for: &'s [&'s [u32]],
     known: &'s [Option<Known<'a>>],
     windows: Windows,
     /// The last used last.
     open: Vec<(walk::FileId, OwnedFd)>,
-    /// Matcher files with no file left to read: they fail every later lookup
-    /// too.
-    failed: HashSet<usize>,
 }
 
 impl<'s, 'a> Source<'s, 'a> {
@@ -146,52 +70,27 @@ impl<'s, 'a> Source<'s, 'a> {
         scanner: &'s mut Scanner<'a>,
         contents: &'s Contents,
         sampled: &'s [u32],
-        stands_for: &'s [&'s [u32]],
         known: &'s [Option<Known<'a>>],
     ) -> Self {
         Source {
             scanner,
             contents,
             sampled,
-            stands_for,
             known,
-            windows: Windows::new(CACHE_BYTES),
+            windows: Windows::new(KEPT),
             open: Vec::new(),
-            failed: HashSet::new(),
         }
     }
 
-    /// Reads window `window` of matcher file `i` through a file of its
-    /// content, or of one of equal digest.
+    /// Reads window `window` of matcher file `i` through the file that it was
+    /// sampled from: the first of its content that isn't left out.
     fn read(&mut self, i: usize, window: u64, into: &mut Vec<BlockHash>) -> Option<()> {
-        let files = self.scanner.files;
-        let own = self.sampled[i];
-        let equal = (self.stands_for[i].iter().copied()).filter(|&content| content != own);
-        for content in std::iter::once(own).chain(equal) {
-            let content = content as usize;
-            // The first file not left out is the one that was sampled, or has
-            // stood in for it before. Any after it equals that by the survey
-            // alone, so far.
-            let mut stands_in = false;
-            for row in self.contents.rows_of(content) {
-                if self.scanner.left.contains(&row.file) {
-                    continue;
-                }
-                let checked = if stands_in {
-                    files.open_settled(row.file).map(drop)
-                } else {
-                    Ok(())
-                };
-                match checked.and_then(|()| self.read_file(i, row.file, window, into)) {
-                    Ok(()) => return Some(()),
-                    Err(problem) => self.scanner.leave_out(row.file, problem),
-                }
-                stands_in = true;
-                into.clear();
-            }
-        }
-        self.failed.insert(i);
-        None
+        let left = &self.scanner.left;
+        let mut files = self.contents.files(self.sampled[i] as usize);
+        let file = files.find(|file| !left.contains(file))?;
+        let read = self.read_file(i, file, window, into);
+        read.map_err(|problem| self.scanner.leave_out(file, problem))
+            .ok()
     }
 
     fn read_file(
@@ -259,25 +158,18 @@ impl BlockSource for Source<'_, '_> {
         into: &mut Vec<BlockHash>,
     ) -> Result<(), ReadError<Cancelled>> {
         let i = file.0;
-        if self.failed.contains(&i) {
-            return Err(ReadError::File(FileIssue::Unavailable));
-        }
         // Also where every lookup is a hit.
         if self.scanner.cancel_now() {
             return Err(ReadError::Fatal(Cancelled));
         }
-        if let Some(packed) = self.windows.get((i, window)) {
-            let files = self.scanner.files;
-            let first = self.contents.files(self.sampled[i] as usize).next();
-            let size = files.marker(first.expect("contents have files")).size;
-            let blocks = size.div_ceil(files.block()) - window * WINDOW;
-            packed.unpack(blocks.min(WINDOW) as usize, into);
+        if let Some(kept) = self.windows.kept.get(&(i, window)) {
+            into.extend_from_slice(kept);
             return Ok(());
         }
         if self.read(i, window, into).is_none() {
             return Err(ReadError::File(FileIssue::Unavailable));
         }
-        self.windows.insert((i, window), Packed::new(into));
+        self.windows.insert((i, window), into);
         self.scanner.stats.extent_windows += 1;
         if self.scanner.stats.extent_windows.is_multiple_of(256) {
             // How many lookups there will be isn't known.
@@ -294,39 +186,9 @@ impl BlockSource for Source<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csum::Checksum;
     use crate::extent::{self, FileInfo, HashSpan, Matcher, Sampler};
     use crate::plan::Compat;
-
-    #[test]
-    fn windows_unpack_as_packed() {
-        for width in [4, 8, 32] {
-            let hashes: Vec<BlockHash> = (0..WINDOW)
-                .map(|i| match i % 5 {
-                    0 | 1 => BlockHash::Unwritten,
-                    _ => BlockHash::Data(Checksum::from_stored(&vec![i as u8; width])),
-                })
-                .collect();
-            for hashes in [&hashes[..], &hashes[..3], &hashes[..2], &hashes[..1]] {
-                let mut unpacked = Vec::new();
-                Packed::new(hashes).unpack(hashes.len(), &mut unpacked);
-                assert_eq!(unpacked, hashes);
-            }
-        }
-    }
-
-    #[test]
-    fn the_windows_used_last_are_kept() {
-        let window = || Packed::new(&[BlockHash::Unwritten]);
-        let mut windows = Windows::new(3 * window().bytes() + 1);
-        for i in 0..3 {
-            windows.insert((0, i), window());
-        }
-        assert!(windows.get((0, 0)).is_some());
-        windows.insert((0, 3), window());
-        let kept = (0..4).filter(|&i| windows.get((0, i)).is_some());
-        assert_eq!(kept.collect::<Vec<_>>(), [0, 2, 3]);
-        assert_eq!((windows.map.len(), windows.order.len()), (3, 3));
-    }
 
     /// A source with [`Source`]'s windows, over synthetic files: file pairs
     /// `2i`, `2i + 1` hold the same `blocks` blocks, unique to the pair.
@@ -357,13 +219,13 @@ mod tests {
             self.lookups += 1;
             let first = window * WINDOW;
             let end = self.blocks.min(first + WINDOW);
-            if let Some(packed) = self.windows.get((file.0, window)) {
-                packed.unpack((end - first) as usize, into);
+            if let Some(kept) = self.windows.kept.get(&(file.0, window)) {
+                into.extend_from_slice(kept);
                 return Ok(());
             }
             self.fills += 1;
             into.extend((first..end).map(|block| Fake::hash(file.0, block)));
-            self.windows.insert((file.0, window), Packed::new(into));
+            self.windows.insert((file.0, window), into);
             Ok(())
         }
     }
@@ -394,11 +256,9 @@ mod tests {
             }
             matcher.add(sampler.finish().unwrap()).unwrap();
         }
-        let window = (0..WINDOW).map(|block| Fake::hash(0, block));
-        let bytes = Packed::new(&window.collect::<Vec<_>>()).bytes();
         let mut fake = Fake {
             blocks,
-            windows: Windows::new(kept * bytes),
+            windows: Windows::new(kept),
             lookups: 0,
             fills: 0,
         };
