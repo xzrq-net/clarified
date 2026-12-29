@@ -424,37 +424,22 @@ fn entries_of_files_dropped_early_are_renewed() {
     }
 }
 
-/// So does the kernel's verdict on two files, though neither is looked at: here
-/// one is excluded, which leaves the other alone.
+/// The kernel's verdict on two files isn't renewed: once it has expired, they are
+/// tried again.
 #[test]
-fn rejections_of_files_dropped_early_are_renewed() {
+fn a_rejected_pair_is_tried_again_in_time() {
     let fs = Btrfs::new();
     let a = random_bytes(231, 4 * BLOCK_USIZE);
     fs.write("a", &a);
     fs.write("f", &forge(&a));
     fs.sync();
-    json(&fs, &["--apply"], 0);
-    assert_eq!(cache(&fs).data.rejections.len(), 1);
-    let last_seen = || cache(&fs).data.rejections[0].last_seen;
-    let excluded = fs.path("f");
-    let dropping = ["--exclude", excluded.to_str().unwrap()];
-
+    let tried = || json(&fs, &["--apply"], 0).operations().len();
+    assert_eq!((tried(), tried()), (1, 0));
     age(&fs, MAX_AGE / 2 + 1);
-    let old = last_seen();
-    let run = json(&fs, &dropping, 0);
-    assert_eq!(run.finished()["cache"]["status"], "saved");
-    assert!(last_seen() > old + MAX_AGE / 4);
-    assert!(json(&fs, &["--apply"], 0).candidates().is_empty());
-
-    // One of them changed: the verdict isn't renewed.
-    touch(&fs, "f");
-    fs.sync();
+    assert_eq!(tried(), 0);
     age(&fs, MAX_AGE / 2 + 1);
-    let old = last_seen();
-    json(&fs, &dropping, 0);
-    assert_eq!(last_seen(), old);
+    assert_eq!((tried(), tried()), (1, 0));
 }
-
 /// A run that learns nothing leaves the cache file alone, until its entries
 /// are past half their life; then it renews them.
 #[test]

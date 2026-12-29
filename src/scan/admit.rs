@@ -2,7 +2,7 @@
 //! (docs/design.md "Admission"): each is classified and surveyed, and most are
 //! dropped again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::layout::Outliner;
@@ -38,31 +38,9 @@ enum Looked {
     Gone(Left),
 }
 
-/// Files that the cache knows something of, whose markers are to be kept.
-struct Asked<'a> {
-    cached: Option<&'a Cached<'a>>,
-    rejected: HashSet<Identity>,
-}
-
-impl Asked<'_> {
-    fn new<'a>(cached: Option<&'a Cached<'a>>) -> Asked<'a> {
-        let rejections = cached.map_or(&[][..], |c| &c.rejections);
-        Asked {
-            cached,
-            rejected: rejections.iter().flat_map(|r| [r.src, r.dst]).collect(),
-        }
-    }
-
-    fn about(&self, identity: &Identity) -> bool {
-        self.rejected.contains(identity)
-            || (self.cached)
-                .is_some_and(|c| c.files.contains_key(identity) || c.hashes.contains_key(identity))
-    }
-}
-
 /// The files kept so far, and what is noted of the others.
 struct Kept<'a> {
-    asked: Asked<'a>,
+    cached: Option<&'a Cached<'a>>,
     files: Vec<FileRecord>,
     surveys: Vec<Surveyed>,
     observed: HashMap<Identity, ContentMarker>,
@@ -83,7 +61,7 @@ impl Control<'_> {
         self.stats.considered = 0;
         let (tree, files) = listing.resolve(self);
         let mut kept = Kept {
-            asked: Asked::new(cached),
+            cached,
             files: Vec::new(),
             surveys: Vec::new(),
             observed: HashMap::new(),
@@ -207,8 +185,11 @@ impl Control<'_> {
 }
 
 impl Kept<'_> {
+    /// Notes the marker of a file dropped, if the cache has data of it.
     fn observe(&mut self, identity: Identity, marker: ContentMarker) {
-        if self.asked.about(&identity) {
+        let has_data =
+            |c: &Cached<'_>| c.files.contains_key(&identity) || c.hashes.contains_key(&identity);
+        if self.cached.is_some_and(has_data) {
             self.observed.insert(identity, marker);
         }
     }

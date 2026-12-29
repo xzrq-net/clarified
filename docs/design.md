@@ -185,8 +185,8 @@ In priority order. Each is a promise the tests check.
     are deduped to one, a later run indexes others;
   - without a usable cache (`--no-cache`, or the cache reported unavailable),
     a rejected pairing can be tried once per run;
-  - a remembered rejection lasts until either file changes, or isn't seen for 30
-    days, or the cache has to evict it; then the pairing can be tried once more;
+  - a remembered rejection lasts until either file changes, for 30 days, or until
+    the cache has to evict it; then the pairing can be tried once more;
   - partial matching links a sampled block to two others with the same content,
     not to all. If a copy differs from both around that block but would match a
     third, a later run may find that, since deduping changes which copies are
@@ -1070,10 +1070,9 @@ skipped retry.
     same sequence. A run keeps up to 256 MiB of them in memory, and of one file
     at most a quarter of what other files have left. (When it runs short, which
     files get it depends on timing. That changes how much is read, not what is
-    found.) Files past that are read again when needed, and only have a
-    fingerprint cached, if they were compared whole.
-  - **Fingerprints**: the digest of a file's block hash sequence, where block
-    hashes weren't kept (short files, `--whole-files`, unprivileged mode).
+    found.) Files past that are read again when needed, in every run.
+  - **Fingerprints**: the digest of a file's block hash sequence, of files that
+    are only compared whole (short files, `--whole-files`, unprivileged mode).
   - **Rejections**, described next.
 - **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
   content markers, both offsets and the compared length. It suppresses every
@@ -1089,12 +1088,12 @@ skipped retry.
 - **Size.** Capped at 1 GiB. When over it, fingerprints are evicted first, then
   block hashes, which say more and took as much reading; each oldest first.
   Rejections go last, so P5's remembered rejections outlive the other hints.
-- **Expiry.** An entry goes once no run has seen its file unchanged for 30 days.
-  A run renews the entries that still hold, rejections included, but only
-  past half that time: one that learns nothing new then has nothing to save.
-  A save also drops the entries of files that the run saw
-  changed. (An inode item alone doesn't show that, as it can be behind: if it has
-  another marker, the inode is asked.)
+- **Expiry.** What is known of a file goes once no run has seen it unchanged for
+  30 days. A run renews the entries that still hold, but only past half that
+  time: one that learns nothing new then has nothing to save. A rejection goes 30
+  days after the kernel's verdict, which comes without a reason, so that no pair
+  is kept apart for good by whatever it was. A save also drops the entries of
+  files that the run saw changed.
 - **Save timing.** The cache is saved before any reporting, planning or apply
   error propagates. A broken output pipe therefore doesn't discard a scan's
   fingerprints or an apply's rejections.

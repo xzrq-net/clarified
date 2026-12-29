@@ -53,7 +53,9 @@ impl Data {
     ///   back: ctime only moves on). That alone is not worth saving.
     /// - A new rejection drops what is known of both its files: whatever
     ///   paired them was wrong or outdated, so the next run looks afresh.
-    /// - Entries whose files still hold them are renewed.
+    /// - What is known of a file is renewed while the file still has it. A
+    ///   rejection isn't: the kernel says `DIFFERS` without a reason, so the
+    ///   pair gets another chance once it expires.
     pub fn record(
         &mut self,
         now: u64,
@@ -70,10 +72,7 @@ impl Data {
         let holds = |file, marker| seen_with(file, marker) == Some(true);
         let renewed = renew(&mut self.fingerprints, now, |f| {
             holds(f.identity, f.fingerprint.marker)
-        }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker))
-            | renew(&mut self.rejections, now, |r| {
-                holds(r.src, r.src_marker) && holds(r.dst, r.dst_marker)
-            });
+        }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker));
         if fingerprints.is_empty() && hashes.is_empty() && rejections.is_empty() {
             return renewed;
         }

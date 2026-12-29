@@ -167,9 +167,9 @@ that the kernel found to differ. Other files' checksums come from the filesystem
 on every run, so on an uncompressed filesystem the cache stays nearly empty.
 
 The cache holds only hints: a wrong entry can cost savings, never data. One that
-is damaged or from another version is started over. Entries go 30 days after a
-run last saw their file unchanged. To reset it, delete the file, which the output names at
-the top.
+is damaged or from another version is started over. What is known of
+a file goes 30 days after a run last saw it unchanged, a pair found to differ 30
+days after that. To reset it, delete the file, which the output names at the top.
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1 at
 once. Its lock is next to the cache, so it doesn't stop another user's run, or

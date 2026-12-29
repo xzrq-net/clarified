@@ -58,8 +58,9 @@ pub(super) struct Hashed<'c> {
     pub digests: Vec<Option<Digest>>,
     /// Per matcher file.
     pub known: Vec<Option<Known<'c>>>,
-    /// For the cache, if there is one: digests that took reading data, of
-    /// contents whose block hashes weren't kept.
+    /// For the cache, if there is one: digests that took reading data. Not of
+    /// contents that were sampled, which takes their block hashes: a digest
+    /// alone wouldn't save the next run from reading them.
     pub costly: Vec<FileFingerprint>,
 }
 
@@ -210,11 +211,8 @@ impl<'a> Scanner<'a> {
             self.stats.layout_shortcuts += files - 1;
             hashed.digests[item.content as usize] = read.digest;
         }
-        let kept = matches!(read.known, Some(Known::Read(..)));
-        if let Some(digest) = read
-            .digest
-            .filter(|_| read.costly && !kept && self.files.cached.is_some())
-        {
+        let costly = read.costly && item.sample.is_none() && self.files.cached.is_some();
+        if let Some(digest) = read.digest.filter(|_| costly) {
             let nodatasum = contents.survey(item.content as usize).nodatasum;
             hashed.costly.push(FileFingerprint {
                 identity: self.files.inventory.file(read.file).identity,
