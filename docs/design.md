@@ -17,7 +17,7 @@ only are in that module's header.
    redirect all of them to equal data elsewhere, or none.
 3. *How it finds data.* btrfs stores a checksum per block. Files whose
    checksums are all equal are candidates, and so are ranges, found by indexing
-   a sample of the checksums and comparing outwards from each hit. Contents are
+   a few of the checksums and comparing outwards from each hit. Contents are
    compared once, by the kernel, as it dedupes.
 4. *How it decides.* A pure function goes through the allocations, largest
    first, and plans each whose references can all move without costing more than
@@ -28,8 +28,8 @@ only are in that module's header.
    its calls. A group that no longer fits is skipped, one that fails midway is
    stopped (what it remapped so far stays, and is harmless), and both are
    reported. Afterwards it looks whether the allocations are really gone.
-6. *What it doesn't promise.* Finding everything (matching samples, and has
-   limits it reports), or that scope, ownership and roles hold against changes
+6. *What it doesn't promise.* Finding everything (matches have a least
+   length, and there are limits, which it reports), or that scope, ownership and roles hold against changes
    made while it runs.
 
 Sections: Objective · Platform invariants · Concepts · Properties (P1–P6) ·
@@ -151,8 +151,8 @@ In priority order. Each is a promise the tests check.
   - Opening a file breaks a write lease held on it. `O_NONBLOCK` keeps us from
     waiting, but the holder is still notified and must downgrade
     (`__break_lease`, `fs/locks.c:1734`). So only files that something may equal
-    are opened: those with another of their size and owner and, for partial
-    matching, those of at least `--min-size`. The leased file itself is left out
+    are opened: those of at least `--min-size`, and without partial matching only
+    if there is another of their size and owner. The leased file itself is left out
     (`EAGAIN`). (A PATH that is itself a file is opened in any case.)
 - **P3 Retirement, not churn.**
   - We only plan dedupe that is predicted to *retire whole allocations*:
@@ -174,20 +174,22 @@ In priority order. Each is a promise the tests check.
 
   Estimates are labelled as such, and anything unknown is reported as unknown.
 - **P5 Convergence.** After an apply that completed every group, a run with the
-  same options and sampling policy (reported in `run_finished`) over the
+  same options and index stretch (reported in `run_finished`) over the
   otherwise unchanged tree plans nothing. Planning iterates to a fixed point
   within a run (Plan, rule 6). A failed or skipped group is planned again, also
   one that the kernel finds different every time (see Equal checksums are taken
-  for equal data). Exceptions, each reported but the last:
+  for equal data). Exceptions, each reported but the last two:
   - partial matching's losses: `memory_limit` (including partial matching
     not running at all) and `work_limit`;
   - sets of copies stored in too many different ways (`class_size_limit`);
   - blocks more than 4096 copies share (`bucket_capped`): once the first 4096
     are deduped to one, a later run indexes others;
-  - partial matching links a sampled block to two others with the same content,
+  - partial matching links an indexed block to two others with the same content,
     not to all. If a copy differs from both around that block but would match a
     third, a later run may find that, since deduping changes which copies are
-    linked.
+    linked;
+  - matches are pairs, and a copy may only be paired with copies that
+    are redirected themselves in the same run. The next one sees those as one.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
   with different owners, as observed at admission and again just before the
   group (the kernel has no such rule, so a chown in between is not covered).
@@ -559,10 +561,10 @@ that far.
   without NOCOW (files created under `-o nodatasum`) is invisible to
   `FS_IOC_GETFLAGS`; the inode item or `GET_CSUMS` tells.
 
-**What is kept.** Files without a role and inline ones are reported and dropped;
-empty ones are just dropped. Then files are grouped by size and owner, and one
-alone in its group is dropped, unless partial matching wants it: that takes
-every file at least `--min-size` long. The others get an entry in the inventory,
+**What is kept.** Files without a role are reported and dropped; empty ones and
+those shorter than `--min-size`, so nearly all inline ones, are just dropped. Partial matching
+wants all the rest. Without it they are grouped by size and owner, and one
+alone in its group is dropped. The others get an entry in the inventory,
 in the order of the walk. For a dropped file that the cache knows something of,
 its marker is noted, so that what the cache has of it is renewed or goes like
 that of others (see Cache).
@@ -607,7 +609,7 @@ is up to the kernel's comparison, like any wrong hint.
 
 The block hashes of a content are read once, through the first of its files that
 can be read. They go into the digest that whole files are compared by, into
-partial matching's sample, or both.
+partial matching's index, or both.
 
 - **One block hash domain.** The native btrfs data csum of each logical block:
   - from `GET_CSUMS` for uncompressed checksummed extents;
@@ -623,8 +625,7 @@ partial matching's sample, or both.
     fingerprints treat both as the same run of zeros; partial matching skips
     them. `GET_CSUMS` reports both as `Zeroed`; FIEMAP's `UNWRITTEN` flag tells
     them apart and also reveals prealloc past EOF.
-  - All-zero data blocks are ordinary data. They are only left out of the
-    sample index, where they would form a giant bucket.
+  - All-zero data blocks are ordinary data.
   - The EOF partial block counts as padded with zeros, which is how btrfs
     writes and checksums it. Shrinking a file can leave old bytes beyond EOF
     under the stored csum (`tests/vm/csum.rs`), and such a file doesn't match
@@ -643,33 +644,45 @@ partial matching's sample, or both.
 
 ### Nominate
 
-Nomination hands the planner equal content as classes. The planner pairs
-files only within a class; it never infers A = C from A = B in one class and
-B = C in another. So a class should list every member known to be equal.
+Nomination hands the planner equal content as classes: sets of files that are
+equal as a whole, and pairs of equal ranges. The planner pairs files only within a
+class; it never infers A = C from A = B in one class and B = C in another.
+
+`--min-size` is the least length of either. What a match costs hardly depends on
+its length: a call, extent items to rewrite and perhaps fragments. What
+it frees does. And an allocation is freed only if matches cover all of it that is
+referenced, so a short match helps only next to others.
 
 **Whole-file.** Group by (size, `NODATASUM`, owner unless `--cross-owner`),
 then by the sequence of block hashes.
 
 **Extent-level (root mode, unless `--whole-files`).** The matcher is
 `src/extent`, a pure module whose header states its rules, what it misses and
-its bounds; `src/scan/read.rs` and `windows.rs` feed it, and `partial.rs` makes
-classes of files of what it finds. In outline: a sample of every
-file's block hashes is indexed; each indexed block is linked to the first and
-the previous one with the same hash; from a link, the two files are compared
-block by block in both directions, across blocks that differ; if what is equal
-adds up to `--min-size`, all of it is kept, however short the pieces; and
-connected matches become classes.
+its bounds; `src/scan/read.rs` and `windows.rs` feed it, and `partial.rs` turns
+what it finds into classes of files. In outline: of every *stretch*, that is any
+run of so many written blocks, wherever it starts, one block is indexed
+(stretches overlap, and neighbouring ones mostly agree on it); each indexed block is linked to the first and the
+previous one with the same content; from a link, the two files are compared
+block by block in both directions until they differ; and what is equal for
+`--min-size` or more is a match.
 
-Keeping the short pieces is what retires diverged clones, such as a VM image
-copied and then rewritten in scattered places: an allocation is freed only if
-every block of it still referenced has a source, so an equal block between two
-rewritten ones matters as much as a long run.
+#### What is indexed
 
-#### Sampling policy and memory
+- **A pick by content.** Of a stretch's pairs of neighbouring blocks, the one
+  whose hashes mix to the lowest key is indexed. Two equal stretches pick the same
+  one wherever they are, so a match at least a stretch long always has
+  an indexed block in common, and finding it isn't left to chance. A stretch is
+  `--min-size` long, or as much longer as memory requires.
+- **Pairs of blocks**, because a 32-bit checksum doesn't tell enough blocks apart:
+  blocks picked for a low hash collide far more often than others. On 10 TiB
+  about a third of the entries would, and each costs lookups. So the
+  shortest stretch is two blocks, also at a `--min-size` of one.
+- **Never a pair of equal blocks**, so constant data such as zeros has no place in
+  the index, where it would form a giant bucket. It is matched as part of a longer
+  range; alone, only in files equal as a whole.
 
-- **Sampling.** Index only blocks whose native csum falls in a deterministic
-  1-in-M sample (all-zero blocks excluded), so runs are reproducible and P5
-  holds.
+#### Memory
+
 - **Memory budget.** A quarter of the smaller of RAM and the lowest `memory.max`
   of the process's cgroup and its ancestors, at most 16 GiB. The index costs 80 B
   per entry (`extent::BYTES_PER_ENTRY`). It gets the whole budget, unless what
@@ -681,37 +694,35 @@ rewritten ones matters as much as a long run.
   warning. A budget that can't hold any index leaves
   partial matching off for the run: whole files only, announced in
   `run_started.warnings`, and coverage incomplete (`memory_limit`).
-- **Choosing M.** Once the files to match are surveyed, the run takes the
-  smallest power of two at which a sample of their data fills at most half the
-  index; the matches found share the memory. Files with the same extents count
-  once, and holes and preallocated space don't. `run_finished` reports M. M is
-  not kept: deduping leaves less to match, so a later run can only choose a finer
-  one, unless the files or the memory change. It may then find more (P5).
-- **Odds.** A match of n distinct blocks has a sampled one with a chance of
-  1 - (1 - 1/M)^n. That says little about actual data, where blocks repeat and
-  share one decision, and the bounds below apply. So the output only tells M's
-  scale.
+- **Choosing the stretch.** That comes to about two indexed blocks per
+  stretch's length of data. Once the files
+  to match are surveyed, the run takes the shortest stretch from `--min-size` up
+  that is expected to fill at most seven eighths of the index. Files with the same
+  extents count once, and holes and preallocated space don't. `run_finished`
+  reports it. It is not kept: deduping leaves less to match, so a later run can
+  only choose a shorter one, unless the files or the memory change. It may then
+  find more (P5).
 
 #### Bounds
 
-- **Gap.** A comparison goes on across blocks that differ until more than 128
-  KiB of them in a row, and more than were equal so far.
 - **Work.** A file is compared with those before it in inode order, and with
   itself, for at most 32 times its *written* blocks (`work_limit` beyond), so
   holes and sparse files can't inflate the allowance.
-- **Memory.** The blocks indexed, the ranges found (two entries each) and the
-  members of all classes (files with the same extents included) are each limited
-  to the entries the budget holds (`memory_limit` beyond).
+- **Memory.** The blocks indexed, the matches found (two entries each) and the
+  members of all partial classes (files with the same extents included) are each
+  limited to the entries the budget holds (`memory_limit` beyond). Of one file, at
+  most four times the expected number of blocks and 64 are indexed (`bucket_capped`
+  beyond), so no single file made up to have more picked can fill the index.
 - **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
-  all; more are reported as `bucket_capped`.
+  all (`bucket_capped` beyond).
 - **Changes during a run.** A file that changes or vanishes during lookups
   loses its matches; others keep theirs, also if it was read for them.
 
 #### Integration
 
-1. Sample every content at least `--min-size` long whose compatibility has a
-   possible destination among them, as its block hashes are read: only data
-   spans; holes are recorded as block counts, never hashed.
+1. Pick from every content whose compatibility has a possible destination among
+   them, as its block hashes are read: only data spans; holes are recorded as block
+   counts, never hashed.
 2. Contents whose digests turn out equal are one to the matcher: all but one of
    them are taken out of the index.
 3. Compare. Lookups go a window of 256 blocks at a time (one `GET_CSUMS` call, or
@@ -726,8 +737,9 @@ rewritten ones matters as much as a long run.
 A file whose layout can't be read, or whose marker is no longer the admitted one
 then, leaves every class, whole-file ones too.
 
-Whole-file classes stay in the same model as an exact special case (no
-sampling, no minimum size). Retirement is counted per allocation, so a
+Whole-file classes stay in the same model as an exact special case. They need no
+index, and holes count as equal in them, so sparse copies stay whole however
+short their pieces of data are. Retirement is counted per allocation, so a
 twice-stated equality never double-counts.
 
 ### Equal checksums are taken for equal data
@@ -740,8 +752,8 @@ which costs a failed group, never data (P1).
   blocks all have equal checksums. Files that differ in one block have a chance
   of 2^-32. A home directory with 4.8M files over 2 KiB had 8·10^8 same-size
   pairs, so it can expect 0.2 false matches at the very most. Partial matching
-  also compares the blocks that differ between near-copies: 16 TiB of them make
-  about one false match.
+  also compares the blocks where near-copies start to differ, two for each match:
+  a false one then makes the match a block too long.
 - **By structure.** That chance assumes unrelated bytes. A format that ends in its
   own CRC32C defeats it: data followed by its CRC has the same CRC whatever the
   data, so files that differ only within such a block can have equal csums every
@@ -999,7 +1011,7 @@ Coverage says whether everything in scope was examined under the declared
 policy: the options, so partial matching in root mode unless `--whole-files`,
 even when the memory budget left it off. The rule: a limit reason makes it
 `limited`; any warning-level diagnostic emitted before apply (walk, scan, plan,
-or the startup choice of sampling) makes it `incomplete`, except
+or partial matching being off for lack of memory) makes it `incomplete`, except
 `exclude_unreached`; an interrupted scan adds `interrupted` to those reasons.
 Info-level diagnostics that aren't limits, startup
 warnings (`run_started.warnings`) and apply outcomes don't affect it; when
@@ -1057,14 +1069,14 @@ every run until the file changes or the cache is deleted.
   kind:
   - **Block hashes**: the native csums of blocks that can only be hashed by
     reading them (compressed, nodatasum, missing stored csum), of files that
-    partial matching samples. They replace reads only: each run still asks for
+    partial matching indexes. They replace reads only: each run still asks for
     the file's structure and brackets with the marker, so the matcher sees the
     same sequence. A run keeps up to 256 MiB of them in memory, and of one file
     at most a quarter of what other files have left. (When it runs short, which
     files get it depends on timing. That changes how much is read, not what is
     found.) Files past that are read again when needed, in every run.
   - **Fingerprints**: the digest of a file's block hash sequence, of files that
-    are only compared whole (short files, `--whole-files`, unprivileged mode).
+    are only compared whole (`--whole-files`, unprivileged mode).
 - **Unusable files.** A BLAKE3 trailer catches corruption. A file that is
   corrupt, of another format version (older or newer), or made for another
   checksum algorithm or sector size (`btrfstune --csum` changes it under the same
@@ -1090,14 +1102,14 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
 - The default human output doesn't grow with the filesystem: lists are capped,
   with a count of what was left out; `-v` and `--json` give everything.
 - The human output starts with a status block (mode, scope, policies, cache,
-  sampling) and warns about conditions that change what apply can do, such
+  matching) and warns about conditions that change what apply can do, such
   as qgroups being enabled (each dedupe has an accounting cost) or a
   read-only mount in scope. Progress goes to stderr; filenames are printed
   with control characters escaped.
 - JSONL: one object per line; stdout carries nothing else. Integers are
   exact JSON numbers, not decimal strings: jq ≥1.7 and Python keep u64
   exactly, and strings would make every consumer convert.
-- Routine info-level skips (inline files, symlinks, …) are counted per reason
+- Routine info-level skips (symlinks, NOCOW files, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
   `-v` each is an event of its own, which the walk notes until it is over.
 - A missing `run_finished` means the outcome is unknown. Apply
@@ -1117,8 +1129,9 @@ state across runs.
 ## Testing
 
 - **Host unit and property tests** cover the planner (against an independent
-  simulator in `tests/plan`: fixed point, retirement), the matcher (sampling
-  determinism, caps, decoys), the cache format (bounded parsing,
+  simulator in `tests/plan`: fixed point, retirement), the matcher (equal
+  stretches have an indexed block in common, matches are sound and maximal, caps,
+  independence of order), the cache format (bounded parsing,
   corruption), native csums (known answers), struct layouts and the renderers
   (golden output in `src/events/testdata`).
 - **VM tests** (`tests/vm`, run by `scripts/check`): a pinned kernel under KVM
@@ -1149,6 +1162,18 @@ state across runs.
 
 ## Rejected alternatives
 
+- *A least total per pair of files* instead of a least length per range, so that
+  equal blocks between scattered rewrites count: on two real filesystems, with no
+  least size for whole files either, it made 6 to 22 times as many groups for 5 to
+  16% more space. It needed a sample of all
+  blocks, rules for how large a gap to compare across, and sets of matches
+  joined into classes. Such classes did worse than pairs on sets of near-copies, as large
+  classes run into the planner's limit on layouts.
+- *Counting all checksums first*, to leave out allocations with a block found
+  nowhere else, which can't be freed: it would discard 80 to 90% of the data, but the index ignores
+  data without a partner already, in one pass and with less memory.
+- *A least size for allocations*: it rules out compressed data, whose extents
+  are at most 128 KiB, and depends on how data happened to be written.
 - *`--filesystem`, for every subvolume, mounted or not*: it needed a private copy
   of a mount, a second way to name files, and a listing of subvolumes to say what
   was missed. Mounting the top level does the same in the open.

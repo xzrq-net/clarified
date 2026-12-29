@@ -1,5 +1,5 @@
-//! The memory partial matching may use (docs/design.md "Sampling policy and
-//! memory").
+//! The memory partial matching may use (docs/design.md "Nominate",
+//! Memory).
 
 use std::path::Path;
 

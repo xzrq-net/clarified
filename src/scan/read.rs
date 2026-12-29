@@ -14,7 +14,6 @@ use super::{
     BlockHashes, Digest, Fingerprint, Pass, Phase, Problem, ScanError, Scanner, Stage, pool,
 };
 use crate::cache::FileFingerprint;
-use crate::csum::Checksum;
 use crate::extent::{self, FileInfo, HashSpan, Matcher, Sample, Sampler};
 use crate::plan;
 use crate::walk;
@@ -32,8 +31,6 @@ pub(super) struct Sampling {
     /// order of their first files' inodes. Matcher file `i` is `contents[i]`.
     pub contents: Vec<u32>,
     pub matcher: Matcher,
-    /// The csum of a block of zeros.
-    pub zero: Checksum,
 }
 
 /// Block hashes that were had for a content, for blocks without a stored csum.
@@ -143,7 +140,7 @@ impl<'a> Scanner<'a> {
         };
         let sampled = sampling.as_ref().map_or(0, |s| s.contents.len());
         hashed.known.resize_with(sampled, || None);
-        let options = (sampling.as_ref()).map(|s| (s.options, s.zero));
+        let options = sampling.as_ref().map(|s| s.options);
         let work = |batch: &[Item]| -> Vec<(Item, Outcome<'a>)> {
             let read = |&item| read_content(files, contents, item, options, &cancelled);
             batch.iter().map(|item| (*item, read(item))).collect()
@@ -238,7 +235,7 @@ fn read_content<'a>(
     files: &Files<'a>,
     contents: &Contents,
     item: Item,
-    options: Option<(extent::Options, Checksum)>,
+    options: Option<extent::Options>,
     cancelled: &AtomicBool,
 ) -> Outcome<'a> {
     let mut outcome = Outcome::default();
@@ -294,7 +291,7 @@ fn read_file<'a>(
     row: &Row,
     fd: BorrowedFd<'_>,
     item: Item,
-    options: Option<(extent::Options, Checksum)>,
+    options: Option<extent::Options>,
     cached: Option<&'a BlockHashes>,
     cancelled: &AtomicBool,
     outcome: &mut Outcome<'a>,
@@ -304,13 +301,13 @@ fn read_file<'a>(
     let data = data_spans(files, row, fd)?;
     let mut sequence = item.digest.then(SequenceHasher::new);
     let mut sampler = item.sample.map(|i| {
-        let (options, zero) = options.expect("sampling has options");
+        let options = options.expect("sampling has options");
         let file = FileInfo {
             id: plan::FileId(i as usize),
             size,
             compat: files.compat(row.file, survey.nodatasum),
         };
-        (Sampler::new(file, options), zero)
+        Sampler::new(file, options)
     });
     let mut blocks = Blocks::new(fd, size, survey.nodatasum, &files.fs).knowing(cached);
     if sampler.is_some() {
@@ -323,8 +320,8 @@ fn read_file<'a>(
             if let Some(sequence) = &mut sequence {
                 sequence.push(&hash);
             }
-            if let Some((sampler, zero)) = &mut sampler {
-                sampler.push(matcher_hash(*zero, hash));
+            if let Some(sampler) = &mut sampler {
+                sampler.push(matcher_hash(hash));
             }
         },
     );
@@ -337,7 +334,7 @@ fn read_file<'a>(
     Ok(Read {
         file: row.file,
         digest: sequence.map(SequenceHasher::finish),
-        sample: sampler.map(|(sampler, _)| sampler.finish()),
+        sample: sampler.map(Sampler::finish),
         known: (read.map(|hashes| Known::Read(row.file, survey.nodatasum, hashes)))
             .or(cached.filter(|_| hit).map(Known::Cached)),
         costly,
@@ -367,11 +364,10 @@ fn data_spans(files: &Files<'_>, row: &Row, fd: BorrowedFd<'_>) -> Result<Vec<Sp
     Ok(layout.data_spans(end))
 }
 
-/// `hash` in the matcher's terms: written zeros apart from other data.
-pub(super) fn matcher_hash(zero: Checksum, hash: BlockHash) -> HashSpan {
+/// `hash` in the matcher's terms.
+pub(super) fn matcher_hash(hash: BlockHash) -> HashSpan {
     let (hash, blocks) = match hash {
         BlockHash::Unwritten(blocks) => (extent::BlockHash::Unwritten, blocks),
-        BlockHash::Data(sum) if sum == zero => (extent::BlockHash::Zero, 1),
         BlockHash::Data(sum) => (extent::BlockHash::Data(sum), 1),
     };
     HashSpan { hash, blocks }

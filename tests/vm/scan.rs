@@ -1547,13 +1547,11 @@ fn files_amplified_by_reflinks_are_skipped() {
     assert_eq!(s.scan.stats.fingerprinted, 0);
 }
 
-/// Extent-level matching with every block indexed.
+/// Partial matching, with room for any index.
 pub fn with_extents(hook: Option<fn(Stage, &Tree, Place)>) -> Options {
     Options {
-        extent: Some(scan::ExtentOptions {
-            min_size: 128 << 10,
-            max_entries: 1 << 20,
-        }),
+        min_size: 128 << 10,
+        index_entries: Some(1 << 20),
         hook,
         ..Options::default()
     }
@@ -1655,7 +1653,8 @@ fn a_file_changed_after_matching_leaves_its_classes() {
 }
 
 /// One copy with many reflinks (one group of identical copies) and many
-/// files holding the same range among other data: one run of all the copies.
+/// files holding the same range among other data: a run for each but the first
+/// with that, and with the one before it.
 #[test]
 fn many_copies_of_one_range_keep_the_model_linear() {
     let fs = Btrfs::new();
@@ -1673,8 +1672,13 @@ fn many_copies_of_one_range_keep_the_model_linear() {
     }
     fs.sync();
     let s = scan_with(&fs, &["."], with_extents(None));
-    let members: usize = s.scan.model.equal.iter().map(|r| r.members.len()).sum();
-    assert_eq!((s.scan.model.equal.len(), members), (1, 105));
+    let members = |r: &plan::EqualRun| r.members.len();
+    let runs: Vec<usize> = s.scan.model.equal.iter().map(members).collect();
+    // The reflinks count as the copy that they share.
+    let with_reflinks = runs.iter().filter(|&&n| n == 34).count();
+    let (contents, linked) = (73, runs.len());
+    assert!((contents - 1..4 * contents).contains(&linked), "{linked}");
+    assert!(with_reflinks >= 1 && runs.iter().all(|n| [2, 34].contains(n)));
     // The reflinked copies' allocation is retired onto one of the others.
     let mut reflinks: Vec<String> = (0..32).map(|i| format!("hub{i}")).collect();
     reflinks.push("hub".into());
@@ -1707,8 +1711,7 @@ impl scan::Observer for Passes {
 }
 
 /// Progress ends at its total in every pass, whatever comes of the files:
-/// unique, equal, shared already, left out, too short or too long to match
-/// partially, or only partly equal. (Comparing has none: how much there will
+/// unique, equal, shared already, left out, too short, or only partly equal. (Comparing has none: how much there will
 /// be isn't known.)
 #[test]
 fn every_pass_ends_at_its_total() {
@@ -1763,8 +1766,8 @@ fn every_pass_ends_at_its_total() {
     let files: Vec<u64> = passes.0.iter().map(|p| p.1.files).collect();
     assert_eq!(files[..2], [12, 1]);
     assert!(files[2] >= 3, "{files:?}");
-    // Those equal to another, or in part.
-    assert_eq!(files[3], 7);
+    // Those of 128 KiB or more, which are all equal to another in part.
+    assert_eq!(files[3], 5);
     for (phase, pass) in passes.0 {
         assert_eq!(
             (pass.files, pass.bytes),

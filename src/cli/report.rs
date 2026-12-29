@@ -470,8 +470,8 @@ fn notice(reason: ReasonCode, severity: Severity, count: u64, message: String) -
 }
 
 /// Partial matching's coverage losses (warnings, so coverage is
-/// incomplete), limits and failure. Sampling itself is no loss: coverage is
-/// relative to the declared policy.
+/// incomplete), limits and failure. An index coarser than `--min-size` is
+/// no loss: coverage is relative to the stretch reported.
 fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     if let Some(problem) = &report.failed {
@@ -492,12 +492,10 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             Severity::Warning,
             c.memory_blocks_dropped,
             format!(
-                "partial matching: {} sampled blocks not indexed: the index is full \
-                 (this run's memory budget holds {} entries, at 1 in {}); {missed}. \
-                 A larger memory budget would index them",
-                c.memory_blocks_dropped,
-                report.options.max_entries,
-                report.policy.modulus()
+                "partial matching: {} blocks not indexed: the index is full (this \
+                 run's memory budget holds {} entries); {missed}. A larger memory budget \
+                 would index them",
+                c.memory_blocks_dropped, report.index_entries
             ),
         ));
     }
@@ -513,18 +511,6 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             ),
         ));
     }
-    if report.classes_over_budget != 0 {
-        out.push(notice(
-            ReasonCode::MemoryLimit,
-            Severity::Warning,
-            report.classes_over_budget,
-            format!(
-                "partial matching: {} sets of equal ranges, in files with many snapshots \
-                 or reflinks, did not fit this run's memory budget and were left out",
-                report.classes_over_budget
-            ),
-        ));
-    }
     // Policy limits (coverage `limited`, exit 0): what every run with this
     // policy leaves, not something to fix.
     let hot = c.common_blocks_dropped;
@@ -534,8 +520,9 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             Severity::Info,
             hot,
             format!(
-                "partial matching: {hot} sampled blocks of very common content not indexed \
-                 (more than {} places share it, or more than {} in one file); {missed}",
+                "partial matching: {hot} blocks not indexed: their content is very common \
+                 (in more than {} places, or more than {} in one file), or made up to fill \
+                 the index; {missed}",
                 extent::BUCKET_CAP,
                 extent::PER_FILE_CAP
             ),
@@ -553,15 +540,16 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
             ),
         ));
     }
-    if c.matches_dropped != 0 {
+    let matches = c.matches_dropped + report.matches_over_budget;
+    if matches != 0 {
         out.push(notice(
             ReasonCode::MemoryLimit,
             Severity::Warning,
-            c.matches_dropped,
+            matches,
             format!(
-                "partial matching: {} matches or sets of equal ranges left out or cut \
-                 short: they didn't fit this run's memory budget",
-                c.matches_dropped,
+                "partial matching: {matches} matches or comparisons left out: this run's \
+                 memory budget had no room for them (matches take more the more snapshots \
+                 and reflinks their files have)"
             ),
         ));
     }
@@ -582,16 +570,16 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         return SamplingSummary::Stopped;
     };
     SamplingSummary::Completed {
-        modulus: report.policy.modulus(),
+        stretch: report.stretch,
         files: report.files,
         mirrors: report.mirrors,
         indexed: c.indexed_blocks,
-        classes: report.classes,
+        matches: c.matches,
         bucket_dropped: c.common_blocks_dropped,
         memory_dropped: c.memory_blocks_dropped,
         work_skipped: c.diagonals_cut_short,
         layouts_dropped: report.layouts_over_budget,
-        classes_dropped: report.classes_over_budget,
+        matches_dropped: c.matches_dropped + report.matches_over_budget,
         bytes_read: scan.stats.extent_bytes_read,
     }
 }
@@ -1201,7 +1189,7 @@ mod tests {
             },
             policies: Policies {
                 whole_files: true,
-                min_size: 0,
+                min_size: 128 << 10,
                 cross_owner: false,
             },
             cache: Cache::Disabled,
@@ -1599,11 +1587,8 @@ mod tests {
     #[test]
     fn unfinished_matching_is_a_limit_or_memory_loss() {
         let report = scan::SamplingReport {
-            options: scan::ExtentOptions {
-                min_size: 128 << 10,
-                max_entries: 1024,
-            },
-            policy: clarified::extent::SamplingPolicy::new(1).unwrap(),
+            index_entries: 1024,
+            stretch: 128 << 10,
             files: 2,
             mirrors: 0,
             coverage: Some(clarified::extent::Coverage {
@@ -1613,8 +1598,7 @@ mod tests {
             }),
             failed: None,
             layouts_over_budget: 0,
-            classes_over_budget: 0,
-            classes: 0,
+            matches_over_budget: 1,
         };
         let found: Vec<(ReasonCode, Severity, u64)> = sampling_diagnostics(&report)
             .into_iter()
@@ -1625,7 +1609,7 @@ mod tests {
             "{found:?}"
         );
         assert!(
-            found.contains(&(ReasonCode::MemoryLimit, Severity::Warning, 2)),
+            found.contains(&(ReasonCode::MemoryLimit, Severity::Warning, 3)),
             "{found:?}"
         );
         let coverage = Completeness::of(found.iter().map(|f| f.0).collect());
@@ -1749,7 +1733,6 @@ mod tests {
         let mut start = started(true);
         start.intent = Intent::ReportOnly;
         start.policies.whole_files = false;
-        start.policies.min_size = 128 << 10;
         start.sampling = Sampling::Enabled {
             bucket_limit: 1,
             per_file_limit: 1,

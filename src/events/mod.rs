@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 7;
+pub const SCHEMA_VERSION: u64 = 8;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -106,6 +106,7 @@ pub struct Subvolume {
 pub struct Policies {
     /// Effective policy: must be true in unprivileged mode.
     pub whole_files: bool,
+    /// The shortest match, of files or ranges.
     pub min_size: u64,
     pub cross_owner: bool,
 }
@@ -422,18 +423,19 @@ pub enum SamplingSummary {
     /// matcher failed (an `error` diagnostic says so). No partial matches.
     Stopped,
     Completed {
-        /// One in this many block hashes was indexed.
-        modulus: u64,
+        /// Of every stretch of data this long, in bytes, a block was indexed:
+        /// shorter matches can be missed. At least `min_size`.
+        stretch: u64,
         /// Files streamed through the matcher.
         files: u64,
         /// Files with exactly another's extents (a snapshot's unchanged
         /// copy, a reflink), matched through that one.
         mirrors: u64,
-        /// Sampled block hashes indexed.
+        /// Blocks indexed.
         indexed: u64,
-        /// Classes of equal ranges found.
-        classes: u64,
-        /// Sampled blocks not indexed: over a hot bucket's or a file's
+        /// Pairs of equal ranges found.
+        matches: u64,
+        /// Blocks not indexed: over a hot bucket's or a file's
         /// limit (`bucket_capped`, info), and over the memory budget
         /// (`memory_limit`, warning). Pairs of files sharing a block but not
         /// compared further: over the work limit (`work_limit`, info).
@@ -443,9 +445,9 @@ pub enum SamplingSummary {
         /// Files left out because their extents didn't fit the memory
         /// budget (`memory_limit`).
         layouts_dropped: u64,
-        /// Classes left out because their members, with the mirrors, didn't
-        /// fit the memory budget (`memory_limit`).
-        classes_dropped: u64,
+        /// Matches, and comparisons that could have found more, that the memory
+        /// budget had no room for (`memory_limit`).
+        matches_dropped: u64,
         /// Bytes read to hash blocks without a usable stored checksum.
         bytes_read: u64,
     },

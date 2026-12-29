@@ -124,7 +124,13 @@ fn covered_files_are_not_changed() {
     };
     let hidden = ["t/self", "t/over", "t/moved/deep"];
     let before = hidden.map(extents);
-    let args = ["--apply", "--json", "--no-cache", &p(&fs, "t")];
+    let args = [
+        "--apply",
+        "--json",
+        "--no-cache",
+        "--min-size=4K",
+        &p(&fs, "t"),
+    ];
     let out = clarified(&args);
     let after = hidden.map(extents);
     let shared = extents("t/z/self") == extents("t/z/visible");
@@ -641,15 +647,20 @@ fn files_without_a_counterpart_are_dropped() {
     fs.write("tiny2", b"y");
     fs.sync();
     next_tick();
-    let kept = |cross_owner, extent| {
+    let kept = |cross_owner, min_size, index_entries| {
         let options = Options {
             cross_owner,
-            extent,
+            min_size,
+            index_entries,
             ..Options::default()
         };
         let s = scan_with(&fs, &["."], options);
         let inline = ["tiny1", "tiny2"].map(|name| (name.to_owned(), Code::Inline));
-        assert_eq!(s.file_diagnostics(), inline);
+        // Those too short to matter are left alone without a word.
+        assert_eq!(
+            s.file_diagnostics(),
+            if min_size == 0 { &inline[..] } else { &[] }
+        );
         assert_eq!(s.scan.stats.considered, 10);
         let files = s.scan.inventory.files();
         let names: Vec<_> = files
@@ -657,11 +668,12 @@ fn files_without_a_counterpart_are_dropped() {
             .collect();
         names
     };
-    assert_eq!(kept(false, None), ["z", "a"]);
-    assert_eq!(kept(true, None), ["z", "m", "a", "k"]);
-    let extent = scan::ExtentOptions {
-        min_size: 40 * BLOCK_USIZE as u64,
-        max_entries: 1 << 16,
-    };
-    assert_eq!(kept(false, Some(extent)), ["z", "a", "long"]);
+    assert_eq!(kept(false, 0, None), ["z", "a"]);
+    assert_eq!(kept(true, 0, None), ["z", "m", "a", "k"]);
+    let blocks = |n: usize| (n * BLOCK_USIZE) as u64;
+    assert_eq!(kept(true, blocks(5), None), ["m", "k"]);
+    assert_eq!(kept(false, blocks(40), None), [""; 0]);
+    let entries = Some(1 << 16);
+    assert_eq!(kept(false, blocks(40), entries), ["long"]);
+    assert_eq!(kept(false, 0, entries).len(), 6);
 }

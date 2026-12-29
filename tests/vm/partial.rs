@@ -146,7 +146,7 @@ fn shifted_vm_images_share_their_common_range() {
     assert!(text.contains("whole-file and partial matching"), "{text}");
     assert!(
         text.contains(
-            "matching    ranges where two files share 128 KiB or more, at any block-aligned offset"
+            "matching    files and ranges of 128 KiB or more, at any block-aligned offset"
         ),
         "{text}"
     );
@@ -371,22 +371,22 @@ fn holes_and_preallocated_ranges_never_become_references() {
     assert!(json(&fs, &["--apply"], 0).candidates().is_empty());
 }
 
-/// A file of one block repeated, and files that start with a run of the
-/// same block: the hash bucket overflows its per-file limit. The run stays
+/// A file of two blocks repeated, and files that start with a run of the
+/// same: they overflow the index's per-file limit. The run stays
 /// quick, reports the limit (coverage limited, exit 0), and changes no
 /// content.
 #[test]
 fn periodic_and_hot_content_is_bounded_and_reported() {
     let fs = Btrfs::new();
-    let block = random_bytes(860, BLOCK_USIZE);
-    let periodic: Vec<u8> = block.repeat(16 * MIB / BLOCK_USIZE);
+    let blocks = random_bytes(860, 2 * BLOCK_USIZE);
+    let periodic: Vec<u8> = blocks.repeat(8 * MIB / BLOCK_USIZE);
     write_pieces(
         &fs,
         "periodic",
         &periodic.chunks(4 * MIB).collect::<Vec<_>>(),
     );
     for i in 0..32 {
-        let mut data = block.repeat(64);
+        let mut data = blocks.repeat(32);
         data.extend(random_bytes(861 + i, 256 << 10));
         fs.write(&format!("hot{i}"), &data);
     }
@@ -444,11 +444,11 @@ fn a_crafted_crc32c_collision_in_a_range_is_refused() {
 }
 
 /// `b` holds 1 MiB of `a` at another offset. `--min-size` above that finds
-/// nothing, below it finds it; `--whole-files` finds nothing; sizes that
-/// aren't block multiples, zero, or combined with --whole-files are usage
-/// errors (exit 2).
+/// nothing, below it finds it; `--whole-files` finds only the copy of `a`, up
+/// to its size; sizes that aren't block multiples, or zero, are usage errors
+/// (exit 2).
 #[test]
-fn whole_files_and_min_size_shape_partial_matching() {
+fn whole_files_and_min_size_shape_matching() {
     let fs = Btrfs::new();
     let a = random_bytes(880, 4 * MIB);
     write_pieces(&fs, "a", &[&a[..MIB], &a[MIB..2 * MIB], &a[2 * MIB..]]);
@@ -467,8 +467,15 @@ fn whole_files_and_min_size_shape_partial_matching() {
     assert_eq!(found(&["--min-size", "512K"]), MIB as u64);
     assert_eq!(found(&["--min-size", "1M"]), MIB as u64);
     assert_eq!(found(&["--min-size", "2M"]), 0);
-    let whole = json(&fs, &["--whole-files"], 0);
-    assert!(whole.candidates().is_empty());
+    write_pieces(&fs, "copy", &[&a]);
+    fs.sync();
+    assert_eq!(found(&["--whole-files"]), 4 * MIB as u64);
+    assert_eq!(
+        found(&["--whole-files", "--min-size", "4M"]),
+        4 * MIB as u64
+    );
+    assert_eq!(found(&["--whole-files", "--min-size", "8M"]), 0);
+    assert_eq!(found(&["--min-size", "8M"]), 0);
     let mid = json(&fs, &["--min-size", "512k"], 0);
     assert_eq!(mid.started()["policies"]["min_size"], 512 << 10);
     assert_eq!(mid.started()["policies"]["whole_files"], false);
@@ -480,10 +487,6 @@ fn whole_files_and_min_size_shape_partial_matching() {
         ),
         (&["--min-size", "0"][..], "must be positive"),
         (&["--min-size", "1.5M"][..], "K, M or G"),
-        (
-            &["--whole-files", "--min-size", "1M"][..],
-            "cannot be used with",
-        ),
     ] {
         let out = run_on(&fs, args);
         assert_eq!(out.code(), 2, "{args:?}: {}", out.stderr);
@@ -515,10 +518,17 @@ fn unprivileged_runs_match_whole_files_only() {
     assert_eq!(stream.started()["sampling"]["status"], "disabled");
     assert_eq!(stream.finished()["sampling"]["status"], "disabled");
     // The whole-file copy is planned; the shifted image is not.
-    for (dst, _, src, _, len) in actions(&stream) {
+    let planned = actions(&stream);
+    assert!(!planned.is_empty());
+    for (dst, _, src, _, len) in planned {
         assert!(!dst.ends_with(b"vm2.img") && !src.ends_with(b"vm2.img"));
         assert_eq!(len, 4 * MIB as u64);
     }
+    let longer = ["--json", "--min-size=8M"].map(OsStr::new);
+    let out = output(user_command(
+        &[&longer[..], &[fs.root().as_os_str()]].concat(),
+    ));
+    assert!(Stream::parse(&out).candidates().is_empty());
     let human = output(user_command(&[fs.root().as_os_str()]));
     assert!(
         human.text().contains("partial matching needs root"),
@@ -613,25 +623,25 @@ fn identical_layouts_are_matched_once_and_redirected_together() {
     assert!(json(&fs, &["--apply"], 0).candidates().is_empty());
 }
 
-/// The sample is as fine as the run's memory allows for the data to match:
-/// copies of it in snapshots, holes and preallocated space don't count.
+/// The index is as fine as `--min-size` asks and memory allows for the data to
+/// match: copies of it in snapshots, holes and preallocated space don't count.
 #[test]
-fn sampling_fits_the_data_to_the_memory() {
+fn the_index_fits_the_data_to_the_memory() {
     let fs = Btrfs::new();
     fs.subvolume("vol");
     let vm1 = random_bytes(930, 4 * MIB);
     fs.write("vol/vm1.img", &vm1);
     write_pieces(&fs, "vol/vm2.img", &[&random_bytes(931, MIB), &vm1]);
-    let modulus = |entries: u64| {
+    let stretch = |entries: u64| {
         let bytes = entries * clarified::extent::BYTES_PER_ENTRY as u64;
         let stream = json_budget(&fs, &[], bytes);
         assert_eq!(stream.started()["sampling"]["index_entries"], entries);
-        u64_of(&stream.finished()["sampling"]["modulus"])
+        u64_of(&stream.finished()["sampling"]["stretch"]) / BLOCK
     };
-    // 9 MiB: 2304 blocks, in half the entries.
-    let expected = [(4608, 1), (4607, 2), (64, 128)];
-    for (entries, m) in expected {
-        assert_eq!(modulus(entries), m, "{entries} entries");
+    // 9 MiB: 2304 blocks, two of each stretch, in seven eighths of the entries.
+    let expected = [(4096, 32), (168, 32), (160, 33), (64, 83)];
+    for (entries, blocks) in expected {
+        assert_eq!(stretch(entries), blocks, "{entries} entries");
     }
     for n in 0..3 {
         fs.snapshot("vol", &format!("snap{n}"), true);
@@ -647,8 +657,12 @@ fn sampling_fits_the_data_to_the_memory() {
     )
     .unwrap();
     fs.sync();
-    for (entries, m) in expected {
-        assert_eq!(modulus(entries), m, "{entries} entries, with snapshots");
+    for (entries, blocks) in expected {
+        assert_eq!(
+            stretch(entries),
+            blocks,
+            "{entries} entries, with snapshots"
+        );
     }
 }
 
@@ -863,14 +877,15 @@ fn json_budget(fs: &Btrfs, args: &[&str], budget: u64) -> Stream {
     Stream::parse(&out)
 }
 
-/// A class lists every file with a member's extents, so snapshots or reflinks
-/// multiply it: past the memory budget, classes are left out and reported.
+/// A match stands for every file with the extents of its two, so snapshots or
+/// reflinks multiply it: past the memory budget, matches are left out and
+/// reported.
 #[test]
-fn classes_multiplied_by_clones_stay_within_the_memory_budget() {
+fn matches_multiplied_by_clones_stay_within_the_memory_budget() {
     let fs = Btrfs::new();
     let a = random_bytes(960, 4 * MIB);
     let mut b = a.clone();
-    for block in (0..1024).step_by(8) {
+    for block in (0..1024).step_by(64) {
         b[block * BLOCK_USIZE] ^= 1;
     }
     fs.write("a", &a);
@@ -885,12 +900,12 @@ fn classes_multiplied_by_clones_stay_within_the_memory_budget() {
         let stream = json_budget(&fs, &[], budget);
         let finished = stream.finished();
         let reasons = finished["coverage"]["reasons"].clone();
-        (u64_of(&finished["sampling"]["classes_dropped"]), reasons)
+        (u64_of(&finished["sampling"]["matches_dropped"]), reasons)
     };
-    // 128 classes of 62 members.
-    assert_eq!(dropped(8192), (0, serde_json::Value::Null));
-    let (classes, reasons) = dropped(4096);
-    assert_eq!(classes, 128 - 4096 / 62);
+    // 16 matches, for 62 files each.
+    assert_eq!(dropped(16 * 62), (0, serde_json::Value::Null));
+    let (matches, reasons) = dropped(8 * 62);
+    assert_eq!(matches, 8);
     assert_eq!(reasons, serde_json::json!(["memory_limit"]));
 }
 
@@ -912,7 +927,7 @@ fn partial_matching_that_cannot_start_leaves_coverage_incomplete() {
     let stream = Stream::parse(&out);
     let started = stream.started();
     assert_eq!(started["policies"]["whole_files"], true, "{started}");
-    assert_eq!(started["policies"]["min_size"], 0, "{started}");
+    assert_eq!(started["policies"]["min_size"], 128 << 10, "{started}");
     assert_eq!(started["sampling"]["status"], "disabled", "{started}");
     let warnings = started["warnings"].as_array().unwrap();
     assert!(
@@ -940,12 +955,11 @@ fn bytes_read(stream: &Stream) -> u64 {
     u64_of(&progress.last().unwrap()["bytes_read"])
 }
 
-/// Production-like sampling: with a small memory budget M > 1 (as for a
-/// big filesystem on a modest machine), a shifted
-/// 16 MiB range is still found (4096 distinct blocks: certain for any
-/// M ≤ 512), retired, and a second run plans nothing.
+/// With an index coarser than `--min-size` (as for a big filesystem on a modest
+/// machine), a shifted 16 MiB range is still found, retired, and a second run
+/// plans nothing.
 #[test]
-fn sampled_matching_finds_long_ranges_and_converges() {
+fn a_coarse_index_finds_long_ranges_and_converges() {
     let fs = Btrfs::new();
     let vm1 = random_bytes(1010, 20 * MIB);
     fs.write("vm1.img", &vm1);
@@ -955,8 +969,8 @@ fn sampled_matching_finds_long_ranges_and_converges() {
     fs.sync();
     let budget = 512 * clarified::extent::BYTES_PER_ENTRY as u64;
     let applied = json_budget(&fs, &["--apply"], budget);
-    let m = u64_of(&applied.finished()["sampling"]["modulus"]);
-    assert_eq!(m, 64);
+    let stretch = u64_of(&applied.finished()["sampling"]["stretch"]);
+    assert!(stretch > 128 << 10, "{stretch}");
     assert_eq!(applied.finished()["coverage"]["status"], "complete");
     // vm2's four 4 MiB pieces of vm1 (its first MiB is vm1's too).
     assert!(
@@ -968,16 +982,20 @@ fn sampled_matching_finds_long_ranges_and_converges() {
     assert!(again.candidates().is_empty(), "{:?}", actions(&again));
 }
 
-/// A class with more distinct copies than the planner compares pairwise is
-/// reported as a limit (exit 0).
+/// More copies of a file than the planner compares pairwise are reported as a
+/// limit (exit 0).
 #[test]
-fn classes_past_pairwise_planning_are_reported_as_a_limit() {
+fn copies_past_pairwise_planning_are_reported_as_a_limit() {
     let fs = Btrfs::new();
-    let range = random_bytes(1020, 128 << 10);
+    let data = random_bytes(1020, 192 << 10);
+    // Each copy is in an allocation that has more data, so all of them stay.
     for i in 0..40 {
-        let mut data = range.clone();
-        data.extend(random_bytes(1021 + i, 64 << 10));
-        fs.write(&format!("f{i}"), &data);
+        let more = [&data[..], &random_bytes(1021 + i, 64 << 10)].concat();
+        let (whole, copy) = (format!("whole{i}"), format!("copy{i}"));
+        fs.write(&whole, &more);
+        fs.write(&copy, b"");
+        fs.sync();
+        clone_range(&fs, &whole, 0, &copy, 0, data.len() as u64);
     }
     fs.sync();
     let report = json(&fs, &[], 0);
@@ -1003,8 +1021,7 @@ fn matching_read(stream: &Stream) -> u64 {
 /// Compressed blocks have no stored csums, so partial matching hashes them
 /// by reading; the cache keeps those hashes per file and content marker.
 /// An unchanged rerun reads nothing; a changed file is read again, alone;
-/// another sampling policy keeps them (they are csums of content, whatever the
-/// policy).
+/// an index of another stretch keeps them (they are csums of content).
 #[test]
 fn hashes_of_compressed_blocks_are_cached_per_file() {
     let fs = Btrfs::with(Config {
@@ -1039,11 +1056,11 @@ fn hashes_of_compressed_blocks_are_cached_per_file() {
     );
     assert!(!changed.candidates().is_empty());
 
-    // Another sampling policy: the block hashes still hold.
-    let budget = 512 * clarified::extent::BYTES_PER_ENTRY as u64;
-    let resampled = json_budget(&fs, &[], budget);
-    assert!(u64_of(&resampled.finished()["sampling"]["modulus"]) > 1);
-    assert_eq!(matching_read(&resampled), 0);
+    // A coarser index: the block hashes still hold.
+    let budget = 64 * clarified::extent::BYTES_PER_ENTRY as u64;
+    let coarser = json_budget(&fs, &[], budget);
+    assert!(u64_of(&coarser.finished()["sampling"]["stretch"]) > 128 << 10);
+    assert_eq!(matching_read(&coarser), 0);
 }
 
 /// Files of one size are fingerprinted whole before they are matched in part:
@@ -1067,18 +1084,8 @@ fn compressed_blocks_are_read_once_for_both_passes() {
     assert_eq!(actions(&second), actions(&first));
 }
 
-/// Whether a diverged clone rewrote `block`: about `per_mille` in 1000,
-/// scattered (a hash of the block, no pattern).
-fn rewritten(seed: u64, per_mille: u64, block: u64) -> bool {
-    let mut x = (seed ^ block.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x % 1000 < per_mille
-}
-
 /// `base.img`, `len` bytes, and `clone.img`: a full copy (allocations of
-/// its own), then blocks [`rewritten`] in place, the way a VM writes to its
+/// its own), then the blocks to `rewrite` in place, the way a VM writes to its
 /// disk after cloning. Returns the number of blocks rewritten.
 fn diverged_clone(fs: &Btrfs, len: usize, rewrite: impl Fn(u64) -> bool, seed: u64) -> u64 {
     const CHUNK: usize = 8 * MIB;
@@ -1112,19 +1119,19 @@ fn planned(stream: &Stream) -> u64 {
     actions(stream).iter().map(|a| a.4).sum()
 }
 
-/// A 256 MiB VM image and a clone of it with `per_mille` in 1000 of its
-/// 4 KiB blocks rewritten, scattered. However short the equal ranges between
-/// rewrites are, the run plans every equal block, retires all of the clone's
+/// A 256 MiB VM image and a clone of it of which one 4 KiB block in 100 was
+/// rewritten: the run plans every equal block, retires all of the clone's
 /// copy, frees that space and changes no content; a second run plans and
 /// reads nothing.
-fn scattered_rewrites_are_matched_across(per_mille: u64, seed: u64) {
+#[test]
+fn a_rewritten_clone_is_matched_between_the_rewrites() {
     const LEN: u64 = 256 * MIB as u64;
     let fs = Btrfs::with(Config {
         image_bytes: 2 << 30,
         ..Config::default()
     });
-    let rewrite = |b| rewritten(seed, per_mille, b);
-    let count = diverged_clone(&fs, LEN as usize, rewrite, seed);
+    let rewrite = |b: u64| b % 100 == 60;
+    let count = diverged_clone(&fs, LEN as usize, rewrite, 1101);
     let hashes = [hash(&fs, "base.img"), hash(&fs, "clone.img")];
     let free_before = free_bytes(&fs);
     let started = Instant::now();
@@ -1159,17 +1166,24 @@ fn scattered_rewrites_are_matched_across(per_mille: u64, seed: u64) {
     assert_eq!(bytes_read(&again), 0, "{case}");
 }
 
+/// Two rewrites closer than `--min-size` leave a range between them that isn't
+/// matched, so the allocation that it is in stays. The others don't.
 #[test]
-fn rewrites_of_one_block_in_a_thousand_are_matched_across() {
-    scattered_rewrites_are_matched_across(1, 1101);
-}
-
-#[test]
-fn rewrites_of_one_block_in_a_hundred_are_matched_across() {
-    scattered_rewrites_are_matched_across(10, 1100);
-}
-
-#[test]
-fn rewrites_of_three_blocks_in_ten_are_matched_across() {
-    scattered_rewrites_are_matched_across(300, 1103);
+fn a_range_too_short_keeps_its_allocation() {
+    let fs = Btrfs::new();
+    let base = random_bytes(1110, 8 * MIB);
+    fs.write("base.img", &base);
+    write_pieces(&fs, "clone.img", &base.chunks(2 * MIB).collect::<Vec<_>>());
+    let clone = OpenOptions::new()
+        .write(true)
+        .open(fs.path("clone.img"))
+        .unwrap();
+    for block in [100, 120] {
+        let data = random_bytes(1111 + block, BLOCK_USIZE);
+        clone.write_all_at(&data, block * BLOCK).unwrap();
+    }
+    fs.sync();
+    assert_eq!(predicted(&json(&fs, &[], 0)), 6 * MIB as u64);
+    let finer = json(&fs, &["--min-size", "64K"], 0);
+    assert_eq!(predicted(&finer), 8 * MIB as u64);
 }

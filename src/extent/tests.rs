@@ -1,5 +1,6 @@
 //! `find` against brute force on small worlds, and one case per rule and
 //! bound of the module docs.
+use super::pick::{Picker, key, most_of};
 use super::*;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,35 +44,39 @@ impl World {
         w
     }
 
-    fn find(&mut self, options: Options) -> (Vec<Candidate>, Coverage) {
+    fn find(&mut self, options: Options) -> (Vec<Match>, Coverage) {
         let infos = self.infos.clone();
         let mut found = Vec::new();
         let coverage = find(&infos, options, self, |c| found.push(c)).unwrap();
-        assert_eq!(coverage.classes, found.len() as u64);
-        self.check(&found);
+        assert_eq!(coverage.matches, found.len() as u64);
+        self.check(&found, coverage.diagonals_cut_short == 0);
         (found, coverage)
     }
 
-    /// Every class is one the planner takes (`EqualRun`), of equal blocks.
-    fn check(&self, found: &[Candidate]) {
+    /// Every match is one the planner takes (`EqualRun`), of equal blocks, and
+    /// if `whole`, can't be longer.
+    fn check(&self, found: &[Match], whole: bool) {
         let infos: BTreeMap<FileId, FileInfo> = self.infos.iter().map(|f| (f.id, *f)).collect();
-        for class in found {
-            let members: Vec<FilePos> = class.members().collect();
-            assert!(members.len() >= 2 && class.len_bytes() > 0);
-            assert_eq!(members.iter().collect::<BTreeSet<_>>().len(), members.len());
-            let first = members[0];
-            for m in &members {
-                let (info, end) = (&infos[&m.file], m.offset + class.len_bytes());
-                assert!(m.offset.is_multiple_of(BLOCK) && end <= info.size);
-                assert!(end == info.size || end.is_multiple_of(BLOCK));
-                assert_eq!(info.compat, infos[&first.file].compat);
-                for i in 0..class.len_bytes().div_ceil(BLOCK) {
-                    let hash =
-                        |p: &FilePos| self.content[p.file.0][(p.offset / BLOCK + i) as usize];
-                    assert_eq!(hash(m), hash(&first));
-                    assert_ne!(hash(m), BlockHash::Unwritten);
-                }
-            }
+        for &Match { a, b, len } in found {
+            assert!(a < b && len > 0);
+            let (x, y) = (&infos[&a.file], &infos[&b.file]);
+            assert_eq!(x.compat, y.compat);
+            let (ends, sizes) = ([a.offset + len, b.offset + len], [x.size, y.size]);
+            assert!(a.offset.is_multiple_of(BLOCK) && b.offset.is_multiple_of(BLOCK));
+            assert!(ends[0] <= sizes[0] && ends[1] <= sizes[1]);
+            assert!(len.is_multiple_of(BLOCK) || ends == sizes);
+            let equal = |i: i64| {
+                let at = |p: FilePos, size| {
+                    let block = u64::try_from((p.offset / BLOCK) as i64 + i).ok()?;
+                    let hash = *self.content[p.file.0].get(block as usize)?;
+                    Some((hash, visible(size, block, BLOCK)))
+                };
+                let (x, y) = (at(a, x.size), at(b, y.size));
+                x == y && x.is_some_and(|x| x.0 != BlockHash::Unwritten)
+            };
+            let blocks = len.div_ceil(BLOCK) as i64;
+            assert!((0..blocks).all(equal));
+            assert!(!whole || !equal(-1) && !equal(blocks));
         }
     }
 }
@@ -119,7 +124,7 @@ fn find<S: Streams>(
     files: &[FileInfo],
     options: Options,
     source: &mut S,
-    emit: impl FnMut(Candidate),
+    emit: impl FnMut(Match),
 ) -> Result<Coverage, Error<S::Error>> {
     let mut matcher = Matcher::new(options)?;
     for &file in files {
@@ -142,40 +147,64 @@ fn sample<S: Streams>(
     Some(sampler.finish())
 }
 
-/// Every block indexed, matches of `min_blocks` blocks up.
+/// Matches of `min_blocks` blocks up, and room for the index they take.
 fn options(min_blocks: u64) -> Options {
     Options {
         block_size: BLOCK,
         min_size: min_blocks * BLOCK,
-        policy: SamplingPolicy::new(1).unwrap(),
+        stretch: stretch(0, min_blocks, 0),
         max_entries: 1 << 20,
     }
 }
 
-/// Block pairs (file, block, file, block), lower first, that share a class.
-fn pairs(found: &[Candidate]) -> BTreeSet<(usize, u64, usize, u64)> {
-    let mut out = BTreeSet::new();
-    for class in found {
-        let members: Vec<FilePos> = class.members().collect();
-        for (i, a) in members.iter().enumerate() {
-            for b in &members[i + 1..] {
-                let (a, b) = (a.min(b), a.max(b));
-                for k in 0..class.len_bytes().div_ceil(BLOCK) {
-                    out.insert((
-                        a.file.0,
-                        a.offset / BLOCK + k,
-                        b.file.0,
-                        b.offset / BLOCK + k,
-                    ));
-                }
-            }
+/// The (key, block) that [`Picker`] picks of a file, one stretch at a time.
+fn picked(file: &[BlockHash], stretch: u64) -> BTreeSet<(u64, u64)> {
+    let mut picker = Picker::new(stretch);
+    let mut picked = BTreeSet::new();
+    for (i, hash) in (0..).zip(file) {
+        match hash {
+            BlockHash::Data(hash) => picked.extend(picker.block(i, *hash)),
+            BlockHash::Unwritten => picker.gap(),
         }
+    }
+    picked
+}
+
+/// What it should pick.
+fn lowest(file: &[BlockHash], stretch: u64) -> BTreeSet<(u64, u64)> {
+    let pair = |i: usize| match (file[i], file[i + 1]) {
+        (BlockHash::Data(a), BlockHash::Data(b)) if a != b => Some((key(a, b), i as u64)),
+        _ => None,
+    };
+    (0..(file.len() + 1).saturating_sub(stretch as usize))
+        .map(|first| first..first + stretch as usize)
+        .filter(|stretch| !file[stretch.clone()].contains(&BlockHash::Unwritten))
+        .filter_map(|stretch| {
+            let pairs = (stretch.start..stretch.end - 1).filter_map(pair);
+            pairs.min_by_key(|&(key, at)| (key, std::cmp::Reverse(at)))
+        })
+        .collect()
+}
+
+/// Block pairs (file, block, file, block), lower first, that are matched.
+fn pairs(found: &[Match]) -> BTreeSet<(usize, u64, usize, u64)> {
+    let mut out = BTreeSet::new();
+    for &Match { a, b, len } in found {
+        let blocks = 0..len.div_ceil(BLOCK);
+        out.extend(blocks.map(|k| {
+            (
+                a.file.0,
+                a.offset / BLOCK + k,
+                b.file.0,
+                b.offset / BLOCK + k,
+            )
+        }));
     }
     out
 }
 
 /// Blocks of file 1 with an equal in file 0.
-fn matched(found: &[Candidate]) -> usize {
+fn matched(found: &[Match]) -> usize {
     let files = |p: &&(usize, u64, usize, u64)| (p.0, p.2) == (0, 1);
     pairs(found)
         .iter()
@@ -188,7 +217,6 @@ fn matched(found: &[Candidate]) -> usize {
 fn any_block() -> impl Strategy<Value = BlockHash> {
     prop_oneof![
         8 => (0..6u32).prop_map(data),
-        1 => Just(BlockHash::Zero),
         1 => Just(BlockHash::Unwritten),
     ]
 }
@@ -208,15 +236,15 @@ fn pieces() -> impl Strategy<Value = Vec<BlockHash>> {
 }
 
 proptest! {
-    /// Whatever the content, caps, sample and failures: classes are equal
-    /// and well formed (`World::check`), work is bounded, and the files'
-    /// order doesn't matter.
+    /// Whatever the content, caps, stretch and failures: matches are equal, whole
+    /// and long enough (`World::check`), work is bounded, and the files' order
+    /// doesn't matter.
     #[test]
-    fn classes_are_sound(
+    fn matches_are_sound(
         files in prop::collection::vec(
             (prop::collection::vec(any_block(), 1..40), 0..2u64, any::<bool>()), 1..6),
         min_blocks in 1..5u64,
-        modulus in 0..3u32,
+        longer in 0..5u64,
         max_entries in prop_oneof![Just(1 << 20), 0..60usize],
         bad_stream in prop::collection::btree_set(0..40usize, 0..3),
         bad_lookup in prop::collection::btree_set(0..40usize, 0..3),
@@ -227,127 +255,129 @@ proptest! {
             info.compat.owner = owned.then_some(1);
         }
         (w.bad_stream, w.bad_lookup) = (bad_stream, bad_lookup);
-        let options = Options {
-            policy: SamplingPolicy::new(1 << modulus).unwrap(),
-            max_entries,
-            ..options(min_blocks)
-        };
+        let mut options = Options { max_entries, ..options(min_blocks) };
+        options.stretch += longer;
         let (found, coverage) = w.find(options);
-        for class in &found {
-            for m in class.members() {
-                prop_assert!(!w.bad_stream.contains(&m.file.0));
+        for m in &found {
+            prop_assert!(m.len >= options.min_size);
+            for file in [m.a.file.0, m.b.file.0] {
+                prop_assert!(!w.bad_stream.contains(&file) && !w.bad_lookup.contains(&file));
             }
         }
         prop_assert!(coverage.steps <= STEPS_PER_BLOCK * coverage.written_blocks);
-        let members: usize = found.iter().map(|c| c.members().count()).sum();
-        prop_assert!(members <= max_entries);
+        prop_assert!(found.len() * ENTRIES_PER_MATCH <= max_entries);
+        prop_assert_eq!(found.iter().collect::<BTreeSet<_>>().len(), found.len());
         w.infos.reverse();
         prop_assert_eq!(w.find(options), (found, coverage));
     }
 
-    /// With every block sampled and no content repeated within a file, two
-    /// files are matched at exactly the offsets where enough blocks are
-    /// equal, and all of those blocks are found.
+    /// The promise of the index: two files with an equal stretch of written
+    /// blocks, wherever it is in each, have the same block of it picked, unless
+    /// it is one block repeated.
     #[test]
-    fn two_files_match_completely(a in pieces(), b in pieces(), min_blocks in 1..12u64) {
-        let mut offsets = BTreeMap::<i64, Vec<_>>::new();
-        for (i, x) in a.iter().enumerate() {
-            for (j, _) in b.iter().enumerate().filter(|(_, y)| *y == x) {
-                let at = offsets.entry(j as i64 - i as i64).or_default();
-                at.push((0, i as u64, 1, j as u64));
-            }
-        }
-        let expected: BTreeSet<_> = (offsets.into_values())
-            .filter(|equal| equal.len() as u64 >= min_blocks)
-            .flatten()
-            .collect();
-        let (found, _) = World::new([a, b]).find(options(min_blocks));
-        prop_assert_eq!(pairs(&found), expected);
-    }
-
-    /// Edited clones: files holding the same block at one position are all
-    /// in one class there, whichever of them were linked.
-    #[test]
-    fn clones_are_closed_into_classes(
-        n in 2..7usize,
-        edits in prop::collection::vec((0..7usize, 0..60u64, 0..4u32), 0..60),
+    fn equal_stretches_have_a_picked_block_in_common(
+        around in prop::array::uniform4(prop::collection::vec(any_block(), 0..12)),
+        shared in prop::collection::vec(0..4u32, 2..40),
+        stretch in 2..12u64,
     ) {
-        let mut clones = vec![blocks(0..60); n];
-        for (file, block, to) in edits {
-            clones[file % n][block as usize] = data(1000 + 4 * block as u32 + to);
-        }
-        let mut expected = BTreeSet::new();
-        for a in 0..n {
-            for b in a + 1..n {
-                let same = (0..60).filter(|&i| clones[a][i] == clones[b][i]);
-                expected.extend(same.map(|i| (a, i as u64, b, i as u64)));
+        let [a, b, c, d] = around;
+        let shared = blocks(shared);
+        let files = [[a, shared.clone(), b].concat(), [c, shared, d].concat()];
+        let picked = files.each_ref().map(|file| picked(file, stretch));
+        let stretch = stretch as usize;
+        for (i, x) in files[0].windows(stretch).enumerate() {
+            for (j, y) in files[1].windows(stretch).enumerate() {
+                if x != y || x.contains(&BlockHash::Unwritten) || x.iter().all(|h| *h == x[0]) {
+                    continue;
+                }
+                let common = picked[0].iter().any(|&(key, at)| {
+                    let within = (at as usize).checked_sub(i).filter(|k| k + 1 < stretch);
+                    within.is_some_and(|k| picked[1].contains(&(key, (j + k) as u64)))
+                });
+                prop_assert!(common, "{i} {j}");
             }
         }
-        let (found, _) = World::new(clones).find(options(1));
+    }
+
+    /// The lowest pair of each stretch is picked, and whatever a longer stretch
+    /// picks, a shorter one does.
+    #[test]
+    fn a_shorter_stretch_only_adds(
+        file in prop::collection::vec(any_block(), 1..60),
+        stretch in 2..12u64,
+        shorter in 2..12u64,
+    ) {
+        let (long, short) = (stretch.max(shorter), stretch.min(shorter));
+        prop_assert_eq!(picked(&file, long), lowest(&file, long));
+        prop_assert!(picked(&file, long).is_subset(&picked(&file, short)));
+    }
+
+    /// With no content repeated within a file, two files are matched in exactly
+    /// the ranges that are long enough.
+    #[test]
+    fn two_files_match_completely(a in pieces(), b in pieces(), min_blocks in 2..12usize) {
+        let mut expected = BTreeSet::new();
+        for i in 0..a.len() {
+            for j in 0..b.len() {
+                let equal = |k: &usize| a.get(i + k) == b.get(j + k) && i + k < a.len();
+                let begins = i == 0 || j == 0 || a[i - 1] != b[j - 1];
+                let len = (0..).take_while(equal).count();
+                if begins && len >= min_blocks {
+                    expected.extend((0..len).map(|k| (0, (i + k) as u64, 1, (j + k) as u64)));
+                }
+            }
+        }
+        let (found, _) = World::new([a, b]).find(options(min_blocks as u64));
         prop_assert_eq!(pairs(&found), expected);
     }
 }
 
-/// A 256 MiB clone with one block in five rewritten and a 4 MiB hot zone of
-/// which one block in fifty is left, at a sample of 1 in 64.
+/// A match ends where the files differ: what follows counts on its own.
 #[test]
-fn a_sampled_clone_is_matched_across_scattered_edits() {
-    let n = 65536;
-    let hot = 30000..31024;
-    let edited = |i: &u32| {
-        if hot.contains(i) {
-            !i.is_multiple_of(50)
-        } else {
-            i.is_multiple_of(5)
-        }
-    };
-    let copy = (0..n).map(|i| if edited(&i) { n + i } else { i });
-    let mut w = World::new([blocks(0..n), blocks(copy)]);
-    let options = Options {
-        policy: SamplingPolicy::new(64).unwrap(),
-        ..options(32)
-    };
-    let (found, coverage) = w.find(options);
-    assert_eq!(matched(&found), (0..n).filter(|i| !edited(i)).count());
-    assert!(coverage.steps <= u64::from(n), "{coverage:?}");
-}
-
-/// A walk crosses `MAX_GAP`, or as much as it has found. (Zeros are never
-/// indexed, so only a walk finds them.)
-#[test]
-fn a_walk_crosses_gaps_in_proportion_to_what_it_found() {
-    let max_gap = (MAX_GAP / BLOCK) as u32;
-    let file = |equal: u32, gap: u32, tag: u32| {
-        let mut file = blocks(0..equal);
-        file.extend(blocks((0..gap).map(|i| tag + i)));
-        file.extend([BlockHash::Zero; 3]);
-        file
-    };
-    for (equal, gap, crossed) in [
-        (5, max_gap, true),
-        (5, max_gap + 1, false),
-        (max_gap + 9, max_gap + 9, true),
-        (max_gap + 9, max_gap + 10, false),
-    ] {
-        for mirrored in [false, true] {
-            let mut files = [file(equal, gap, 1000), file(equal, gap, 2000)];
-            if mirrored {
-                files.iter_mut().for_each(|f| f.reverse());
-            }
-            let (found, _) = World::new(files).find(options(1));
-            let expected = equal as usize + if crossed { 3 } else { 0 };
-            assert_eq!(matched(&found), expected, "{equal} {gap} {mirrored}");
-        }
+fn min_size_is_of_one_range() {
+    let a = blocks(0..64);
+    let mut b = a.clone();
+    b[20] = data(100);
+    b[31] = BlockHash::Unwritten;
+    let mut w = World::new([a, b]);
+    for (min_blocks, expected) in [(10, 62), (11, 52), (21, 32), (33, 0)] {
+        let (found, _) = w.find(options(min_blocks));
+        assert_eq!(matched(&found), expected, "{min_blocks}");
     }
 }
 
+/// An index too small for every stretch of `min_size` finds the longer matches,
+/// and keeps shorter ones that it comes by.
 #[test]
-fn min_size_is_the_total_at_one_offset() {
-    let a = blocks(0..20);
-    let b = blocks((0..20).map(|i| if i % 2 == 0 { i } else { 100 + i }));
-    let mut w = World::new([a, b]);
-    assert_eq!(matched(&w.find(options(10)).0), 10);
-    assert_eq!(w.find(options(11)).0, []);
+fn a_longer_stretch_misses_short_matches_only() {
+    let own = |n: u32| blocks((0..40).map(|i| n + i));
+    let shared = |i: u32, len: u32| blocks((0..len).map(|k| 1000 * i + k));
+    let file = |tag: u32| {
+        let part = |i: u32| {
+            let len = if i.is_multiple_of(2) { 8 } else { 64 };
+            [own(tag + 100 * i), shared(i, len)].concat()
+        };
+        (100..200).flat_map(part).collect::<Vec<_>>()
+    };
+    let options = Options {
+        stretch: 64,
+        ..options(8)
+    };
+    let (found, _) = World::new([file(1 << 20), file(1 << 21)]).find(options);
+    let of = |blocks: u64| found.iter().filter(|m| m.len == blocks * BLOCK).count();
+    assert_eq!(of(64), 50);
+    assert!((1..50).contains(&of(8)), "{}", of(8));
+    assert_eq!(of(64) + of(8), found.len());
+}
+
+/// Zeros, or any one block repeated, are only matched along with others.
+#[test]
+fn a_repeated_block_is_not_indexed() {
+    let run = |before: u32| [blocks([before]), blocks([0; 40]), blocks([before + 1])].concat();
+    let (found, coverage) = World::new([run(1), run(3)]).find(options(32));
+    assert_eq!((found, coverage.indexed_blocks), (vec![], 4));
+    let (found, _) = World::new([run(1), run(1)]).find(options(32));
+    assert_eq!(matched(&found), 42);
 }
 
 #[test]
@@ -355,7 +385,7 @@ fn a_partial_last_block_matches_one_of_its_length() {
     let mut w = World::new([blocks(0..3), blocks(0..3), blocks(0..4)]);
     w.infos[0].size -= 96;
     w.infos[1].size -= 96;
-    let (found, _) = w.find(options(1));
+    let (found, _) = w.find(options(2));
     let tail = (0, 2, 1, 2);
     assert!(pairs(&found).contains(&tail));
     // File 2 continues where they end: its block 2 is a whole one.
@@ -363,47 +393,70 @@ fn a_partial_last_block_matches_one_of_its_length() {
     assert!(pairs(&found).contains(&(0, 1, 2, 1)));
 }
 
+/// Two files as large as they get, one ending in the two blocks that the other
+/// starts with.
 #[test]
 fn holes_match_nothing_and_cost_nothing() {
+    const BLOCKS: u64 = i64::MAX as u64 / BLOCK;
     struct Sparse;
+    impl Sparse {
+        fn data(file: FileId) -> u64 {
+            [BLOCKS - 2, 0][file.0]
+        }
+    }
     impl BlockSource for Sparse {
         type Error = ();
         fn window(
             &mut self,
-            _: FileId,
+            file: FileId,
             window: u64,
             into: &mut Vec<BlockHash>,
         ) -> Result<(), ReadError<()>> {
-            into.resize(WINDOW as usize, BlockHash::Unwritten);
-            if window == 0 {
-                into[0] = data(1);
-            }
+            let first = window * WINDOW;
+            into.extend((first..BLOCKS.min(first + WINDOW)).map(|i| {
+                match i.checked_sub(Sparse::data(file)) {
+                    Some(i @ 0..2) => data(i as u32),
+                    _ => BlockHash::Unwritten,
+                }
+            }));
             Ok(())
         }
     }
     impl Streams for Sparse {
         fn stream(&self, file: FileInfo) -> Option<Vec<HashSpan>> {
-            let spans = [(data(1), 1), (BlockHash::Unwritten, file.size / BLOCK - 1)];
+            let before = Sparse::data(file.id);
+            let holes = |blocks| (BlockHash::Unwritten, blocks);
+            let spans = [
+                holes(before),
+                (data(0), 1),
+                (data(1), 1),
+                holes(BLOCKS - 2 - before),
+            ];
             Some(spans.map(|(hash, blocks)| HashSpan { hash, blocks }).into())
         }
     }
     let files = [0, 1].map(|id| FileInfo {
         id: FileId(id),
-        size: 1 << 52,
+        size: BLOCKS * BLOCK,
         compat: COMPAT,
     });
     let mut found = Vec::new();
-    let coverage = find(&files, options(1), &mut Sparse, |c| found.push(c)).unwrap();
-    assert_eq!((found.len(), found[0].len_bytes()), (1, BLOCK));
-    assert!(coverage.steps < 100, "{coverage:?}");
+    let coverage = find(&files, options(2), &mut Sparse, |m| found.push(m)).unwrap();
+    let at = |file, block| FilePos {
+        file: FileId(file),
+        offset: block * BLOCK,
+    };
+    let (a, b, len) = (at(0, BLOCKS - 2), at(1, 0), 2 * BLOCK);
+    assert_eq!(found, [Match { a, b, len }]);
+    assert!(coverage.steps < 10, "{coverage:?}");
 }
 
 #[test]
 fn incompatible_files_are_not_matched() {
-    let mut w = World::new([blocks([2]), blocks([2]), blocks([2])]);
+    let mut w = World::new(vec![blocks([2, 3]); 3]);
     w.infos[1].compat.owner = Some(1001);
     w.infos[2].compat.nodatasum = true;
-    assert_eq!(w.find(options(1)).0, []);
+    assert_eq!(w.find(options(2)).0, []);
 }
 
 #[test]
@@ -413,7 +466,8 @@ fn a_periodic_file_is_matched_with_itself() {
     let later: BTreeSet<u64> = pairs(&found).iter().map(|p| p.3).collect();
     assert_eq!(later, (32..3200).collect());
     assert!(coverage.common_blocks_dropped > 0);
-    // Nothing repeats at a distance of at least 33 blocks but under 64.
+    // Matches that long would be 3169 blocks or more apart, and only multiples of
+    // 32 are equal.
     assert_eq!(w.find(options(3169)).0, []);
 }
 
@@ -422,7 +476,7 @@ fn a_periodic_file_is_matched_with_itself() {
 #[test]
 fn a_decoy_does_not_hide_a_pair() {
     let copy = || blocks(0..40);
-    let decoy = |tag: u32| blocks((0..40).map(|i| if i == 7 { 7 } else { tag + i }));
+    let decoy = |tag: u32| blocks((0..40).map(|i| if i % 16 == 0 { tag + i } else { i }));
     for at in 0..3 {
         let mut files = vec![copy(), copy()];
         files.insert(at, decoy(1000));
@@ -437,75 +491,65 @@ fn a_decoy_does_not_hide_a_pair() {
 
 #[test]
 fn common_content_is_capped_and_counted() {
-    let mut w = World::new((0..BUCKET_CAP + 10).map(|_| blocks([7])));
-    let (found, coverage) = w.find(options(1));
-    assert_eq!((found.len(), coverage.common_blocks_dropped), (1, 10));
-    assert_eq!(found[0].members().count(), BUCKET_CAP);
-    let (_, coverage) = World::new([blocks([7; 100])]).find(options(1));
-    assert_eq!(coverage.common_blocks_dropped, 100 - PER_FILE_CAP as u64);
+    let mut w = World::new((0..BUCKET_CAP + 10).map(|_| blocks([7, 8])));
+    let (found, coverage) = w.find(options(2));
+    assert_eq!(coverage.common_blocks_dropped, 10);
+    // Each but the first with that and with the one before it.
+    assert_eq!(found.len(), 2 * BUCKET_CAP - 3);
+    let (_, coverage) = World::new([blocks([7, 8].repeat(50))]).find(options(2));
+    let kept = 2 * PER_FILE_CAP as u64;
+    assert_eq!(coverage.common_blocks_dropped, 99 - kept);
 }
 
 #[test]
 fn a_full_index_is_counted() {
-    let options = Options {
+    let full = Options {
         max_entries: 15,
-        ..options(1)
+        ..options(2)
     };
-    let (found, coverage) = World::new([blocks(0..10), blocks(0..10)]).find(options);
+    let (found, coverage) = World::new([blocks(0..10), blocks(0..10)]).find(full);
     assert_eq!(
         (coverage.indexed_blocks, coverage.memory_blocks_dropped),
-        (15, 5)
+        (15, 3)
     );
     // What is indexed still leads to the rest.
     assert_eq!((matched(&found), coverage.matches_dropped), (10, 0));
-    // Ten ranges of one block don't fit in three entries.
-    let alternate = |tag| blocks((0..20).map(|i| if i % 2 == 0 { i } else { tag + i }));
-    let options = Options {
-        max_entries: 3,
-        ..options
-    };
-    let (found, coverage) = World::new([alternate(100), alternate(200)]).find(options);
-    assert_eq!(
-        (found, coverage.matches_dropped),
-        (vec![], 0),
-        "nothing linked"
-    );
-    let options = Options {
-        policy: SamplingPolicy::new(1).unwrap(),
-        max_entries: 22,
-        ..options
-    };
-    // The files' 40 blocks overfill the index, but block 0 of both is in it, and
-    // the ten ranges take 20 entries.
-    let (_, coverage) = World::new([alternate(100), alternate(200)]).find(options);
-    assert_eq!(coverage.matches_dropped, 0);
 }
 
-/// A file sharing one block with each of many others can't cost more than its
-/// allowance.
+#[test]
+fn matches_without_room_are_counted() {
+    let full = Options {
+        max_entries: 10,
+        ..options(4)
+    };
+    let (found, coverage) = World::new(vec![blocks(0..4); 10]).find(full);
+    assert_eq!(coverage.memory_blocks_dropped, 0);
+    assert_eq!((found.len(), coverage.matches_dropped), (5, 12));
+}
+
+/// A file that shares most of its blocks with each of many others can't cost
+/// more than its allowance. (Of a block `3 * i`, copy `i` is the last to have
+/// it, so the file is linked with all of them.)
 #[test]
 fn work_is_bounded_per_file_and_counted() {
-    let len = 64;
-    let shared = |f: u32| blocks((0..len).map(|i| if i == f { i } else { 1000 * (f + 1) + i }));
-    let mut files: Vec<_> = (0..len).map(shared).collect();
-    files.push(blocks(0..len));
-    let (_, coverage) = World::new(files).find(options(1));
-    assert!(coverage.diagonals_cut_short > 0, "{coverage:?}");
-    assert!(coverage.steps <= STEPS_PER_BLOCK * u64::from(len));
-}
-
-/// Nor can one long match that goes on across ever more holes.
-#[test]
-fn work_within_a_match_is_bounded_by_written_blocks() {
-    let mut sparse = blocks(0..300);
-    for i in 0..200 {
-        sparse.extend([BlockHash::Unwritten; 290]);
-        sparse.push(data(1000 + i));
-    }
-    let (found, coverage) = World::new([sparse.clone(), sparse]).find(options(1));
-    let spent = (coverage.steps, coverage.diagonals_cut_short);
-    assert_eq!(spent, (500 * STEPS_PER_BLOCK, 1));
-    assert!(matched(&found) >= 300);
+    let len = 1000;
+    let copy = |f: u32| {
+        let differs = |i: u32| i.is_multiple_of(3) && i < 3 * f;
+        blocks((0..len).map(|i| if differs(i) { len * (f + 1) + i } else { i }))
+    };
+    let mut w = World::new((0..2 * STEPS_PER_BLOCK as u32).map(copy));
+    let (_, before) = w.find(options(2));
+    w = World::new(
+        (0..2 * STEPS_PER_BLOCK as u32)
+            .map(copy)
+            .chain([blocks(0..len)]),
+    );
+    let (_, coverage) = w.find(options(2));
+    assert!(coverage.diagonals_cut_short > before.diagonals_cut_short);
+    assert_eq!(
+        coverage.steps - before.steps,
+        STEPS_PER_BLOCK * u64::from(len)
+    );
 }
 
 #[test]
@@ -519,56 +563,64 @@ fn a_file_that_fails_takes_only_its_own_matches_along() {
         }
         let (found, _) = w.find(options(32));
         let files: BTreeSet<usize> = (found.iter())
-            .flat_map(|c| c.members().map(|m| m.file.0))
+            .flat_map(|m| [m.a.file.0, m.b.file.0])
             .collect();
         assert_eq!(files, BTreeSet::from([0, 2, 3]), "{lookup}");
     }
 }
 
 #[test]
-fn invalid_input_and_fatal_errors_deliver_no_candidates() {
-    let w = || World::new([blocks([2]), blocks([2])]);
+fn invalid_input_and_fatal_errors_deliver_no_matches() {
+    let w = || World::new([blocks([2, 3]), blocks([2, 3])]);
     let input = |infos: &[FileInfo], options| {
         let result = find(infos, options, &mut w(), |_| panic!());
         assert!(matches!(result, Err(Error::Input(_))), "{result:?}");
     };
     let infos = w().infos;
     input(&infos, options(0));
-    input(&[infos[0], infos[0]], options(1));
-    for size in [0, 2 * BLOCK, u64::MAX] {
-        input(&[FileInfo { size, ..infos[0] }], options(1));
+    for (min_size, stretch) in [(100, 2), (BLOCK, 1), (3 * BLOCK, 2)] {
+        let options = Options {
+            min_size,
+            stretch,
+            ..options(2)
+        };
+        input(&infos, options);
+    }
+    input(&[infos[0], infos[0]], options(2));
+    for size in [0, BLOCK, 3 * BLOCK, u64::MAX] {
+        input(&[FileInfo { size, ..infos[0] }], options(2));
     }
     let mut fatal = w();
     fatal.fatal = true;
-    let result = find(&infos, options(1), &mut fatal, |_| panic!());
+    let result = find(&infos, options(2), &mut fatal, |_| panic!());
     assert!(matches!(result, Err(Error::Source("window"))));
 }
 
 #[test]
-fn a_policy_is_sized_to_half_the_budget() {
-    let modulus = |blocks, entries| SamplingPolicy::fitting(blocks, entries).modulus();
-    assert_eq!(modulus(0, 200), 1);
-    assert_eq!(modulus(100, 200), 1);
-    assert_eq!(modulus(101, 200), 2);
-    assert_eq!(modulus(1000, 200), 16);
-    assert_eq!(modulus(u64::MAX, 1), 1 << 63);
-    for modulus in [0, 3] {
-        assert!(SamplingPolicy::new(modulus).is_err());
-    }
+fn a_stretch_is_as_short_as_fits() {
+    assert_eq!(stretch(0, 32, 800), 32);
+    // Two blocks per stretch, in seven eighths of the entries.
+    assert_eq!(stretch(700 * 16, 32, 800), 32);
+    assert_eq!(stretch(700 * 16 + 1, 32, 800), 33);
+    assert_eq!(stretch(700 * 1000, 32, 800), 2000);
+    assert_eq!(stretch(0, 1, 800), 2);
+    assert_eq!(stretch(u64::MAX, 32, 0), u64::MAX);
 }
 
-/// Another sample would need another cache format version.
+/// A change to what is picked shows here.
 #[test]
-fn the_sample_is_fixed() {
-    let policy = SamplingPolicy::new(8).unwrap();
-    let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
-    let sampled: Vec<u32> = (0..64).filter(sampled).collect();
-    assert_eq!(sampled, [6, 29, 33, 38, 43, 49, 51]);
+fn what_is_picked_is_fixed() {
+    let file = blocks(0..64);
+    let picked: BTreeSet<u64> = picked(&file, 8).into_iter().map(|p| p.1).collect();
+    let expected = [
+        0, 6, 7, 10, 15, 16, 18, 20, 27, 28, 33, 38, 39, 41, 48, 49, 50, 55, 62,
+    ];
+    assert_eq!(picked, BTreeSet::from(expected));
 }
 
-/// Peak resident memory per index entry, of two equal files, or with
-/// `SHAPE=edits`, two of which every other block differs: as many ranges are
-/// kept as blocks are equal. Run each alone:
+/// Peak resident memory per index entry, of two equal files with every block
+/// indexed, or with `SHAPE=edits`, two of which every third block differs: as
+/// many matches are kept as fit. Run each alone:
 /// `SHAPE=edits cargo test --release --lib bytes_per_entry -- --ignored --nocapture`.
 #[test]
 #[ignore = "measurement"]
@@ -584,7 +636,7 @@ fn bytes_per_entry_measurement() {
     }
     impl Two {
         fn block(&self, file: FileId, i: u64) -> BlockHash {
-            let differs = self.edits && !i.is_multiple_of(2);
+            let differs = self.edits && i.is_multiple_of(3);
             let tag = if differs { file.0 as u32 + 1 } else { 0 };
             data(i as u32 + (tag << 28))
         }
@@ -611,7 +663,7 @@ fn bytes_per_entry_measurement() {
     });
     let options = Options {
         max_entries: 2 * (4 << 20),
-        ..options(32)
+        ..options(2)
     };
     let before = peak();
     let mut source = Two { edits };
@@ -634,76 +686,24 @@ fn bytes_per_entry_measurement() {
     );
 }
 
-/// Memory for ranges is limited while a match is being walked, too: what fits
-/// is kept.
-#[test]
-fn a_match_of_many_ranges_is_cut_to_the_room_left() {
-    // Zeros aren't indexed: one entry per file leads to 51 ranges.
-    let mut holey = blocks([7]);
-    for _ in 0..50 {
-        holey.extend([BlockHash::Unwritten, BlockHash::Zero]);
-    }
-    let bounded = Options {
-        max_entries: 4,
-        ..options(1)
-    };
-    let (found, coverage) = World::new([holey.clone(), holey]).find(bounded);
-    // Two ranges fit, and their classes, of two members each.
-    assert_eq!((matched(&found), coverage.matches_dropped), (2, 1));
-    assert!(coverage.steps < 10, "{coverage:?}");
-}
-
-/// Each file's last block equals the next one's first, and all are as large as
-/// files get.
-#[test]
-fn positions_in_a_long_chain_of_huge_files_add_up() {
-    let far = (i64::MAX as u64 / BLOCK - 1) as i64;
-    let files: Vec<FileInfo> = (0..5000)
-        .map(|i| FileInfo {
-            id: FileId(i),
-            size: (far as u64 + 1) * BLOCK,
-            compat: COMPAT,
-        })
-        .collect();
-    let matches = (1..files.len())
-        .map(|b| walk::Match {
-            a: b - 1,
-            b,
-            delta: -far,
-            equal: 1,
-            segments: std::iter::once(far as u64..far as u64 + 1).collect(),
-        })
-        .collect();
-    let mut found = Vec::new();
-    let dropped = classes::emit(&files, matches, BLOCK, usize::MAX, |c| found.push(c));
-    assert_eq!(dropped, 0);
-    assert_eq!(found.len(), files.len() - 1);
-    for class in found {
-        let members: Vec<FilePos> = class.members().collect();
-        let [end, start] = members[..] else {
-            panic!("{members:?}")
-        };
-        assert_eq!((end.offset, start.offset), (far as u64 * BLOCK, 0));
-        assert_eq!(end.file.0 + 1, start.file.0);
-    }
-}
-
 /// What a full index drops isn't blamed on memory if a cap drops it anyway,
 /// and a file that fails while it is read leaves no counts.
 #[test]
 fn drops_are_counted_by_their_cause() {
     let full = |n| Options {
         max_entries: n,
-        ..options(1)
+        ..options(2)
     };
-    let mut repeats = blocks([7; 8]);
-    repeats.push(BlockHash::Unwritten);
-    repeats.extend(blocks([7; 50]));
+    let mut repeats = Vec::new();
+    for _ in 0..58 {
+        repeats.extend(blocks([7, 8]));
+        repeats.push(BlockHash::Unwritten);
+    }
     let (_, coverage) = World::new([repeats]).find(full(8));
     let dropped = |c: &Coverage| (c.common_blocks_dropped, c.memory_blocks_dropped);
     assert_eq!(dropped(&coverage), (50, 0));
 
-    let mut w = World::new([blocks(0..8), blocks(0..8)]);
+    let mut w = World::new([blocks(0..9), blocks(0..9)]);
     w.bad_stream.insert(1);
     let (_, coverage) = w.find(full(8));
     assert_eq!(dropped(&coverage), (0, 0));
@@ -714,9 +714,9 @@ fn drops_are_counted_by_their_cause() {
 #[test]
 fn forgotten_files_are_not_matched() {
     let mut w = World::new([blocks(0..40), blocks(20..60), blocks(0..60)]);
-    let mut matcher = Matcher::new(options(1)).unwrap();
+    let mut matcher = Matcher::new(options(2)).unwrap();
     for &file in &w.infos {
-        let sample = sample(&w, file, options(1)).unwrap();
+        let sample = sample(&w, file, options(2)).unwrap();
         matcher.add(sample.unwrap()).unwrap();
     }
     let mut index = matcher.index().unwrap();
@@ -725,7 +725,7 @@ fn forgotten_files_are_not_matched() {
     let coverage = index.find(&mut w, |c| found.push(c)).unwrap();
     assert_eq!(
         (coverage.written_blocks, coverage.indexed_blocks),
-        (100, 100)
+        (100, 98)
     );
     assert_eq!(
         pairs(&found),
@@ -733,38 +733,52 @@ fn forgotten_files_are_not_matched() {
     );
 }
 
-/// A file made of checksums that are all in the sample gets several times its
-/// share of the index, not all of it.
+/// A file made up to have every block picked gets several times its share of
+/// the index, not all of it.
 #[test]
 fn no_file_fills_the_index() {
-    let policy = SamplingPolicy::new(1 << 10).unwrap();
-    let sampled = |v: &u32| policy.samples(Checksum::from_stored(&v.to_le_bytes()));
-    let crafted: Vec<u32> = (0..).filter(sampled).take(2048).collect();
+    let sum = |v: u32| Checksum::from_stored(&v.to_le_bytes());
+    // Every pair's key is a little lower than that of the one before.
+    let (mut crafted, mut last) = (vec![0], u64::MAX);
+    while crafted.len() < 1024 {
+        let from = sum(crafted[crafted.len() - 1]);
+        let next = (0..4000).map(|i| 4000 * crafted.len() as u32 + i);
+        let lower = next.filter(|&v| key(from, sum(v)) < last);
+        let highest = lower.max_by_key(|&v| key(from, sum(v))).unwrap();
+        last = key(from, sum(highest));
+        crafted.push(highest);
+    }
     let options = Options {
-        policy,
-        ..options(1)
+        stretch: 256,
+        ..options(2)
     };
-    let (_, coverage) = World::new([blocks(crafted)]).find(options);
-    assert_eq!(
-        (coverage.indexed_blocks, coverage.memory_blocks_dropped),
-        (4 * 2 + 64, 2048 - 72)
-    );
+    let crafted = blocks(crafted);
+    let most = most_of(1024, 256);
+    // Holes don't earn it more.
+    let holes = vec![BlockHash::Unwritten; 1 << 14];
+    for file in [crafted.clone(), [holes, crafted].concat()] {
+        let (_, coverage) = World::new([file]).find(options);
+        assert_eq!(
+            (coverage.indexed_blocks, coverage.common_blocks_dropped),
+            (most, 1024 - 255 - most)
+        );
+    }
 }
 
 /// Files are sampled once each, under the options they are matched with.
 #[test]
 fn samples_that_contradict_are_refused() {
-    let w = World::new([blocks([1]), blocks([1])]);
+    let w = World::new([blocks([1, 2]), blocks([1, 2])]);
     let sample = |i: usize, options| sample(&w, w.infos[i], options).unwrap().unwrap();
-    let mut matcher = Matcher::new(options(1)).unwrap();
-    assert!(matcher.add(sample(0, options(2))).is_err());
+    let mut matcher = Matcher::new(options(2)).unwrap();
+    assert!(matcher.add(sample(0, options(3))).is_err());
     for i in [1, 0, 1] {
-        assert_eq!(matcher.add(sample(i, options(1))), Ok(()));
+        assert_eq!(matcher.add(sample(i, options(2))), Ok(()));
     }
     assert!(matcher.index().is_err());
 }
 
-/// A file's sampled blocks, whether streaming it fails, whether it is
+/// A file's blocks, whether streaming it fails, whether it is
 /// forgotten later, and when its sample comes.
 type Arrival = (Vec<Option<u32>>, bool, bool, u32);
 
@@ -786,15 +800,15 @@ proptest! {
     fn the_index_does_not_depend_on_the_order_of_samples(
         files in arrivals(),
         max_entries in 0usize..80,
-        rate in prop::sample::select(vec![1u64, 2]),
+        stretch in 2u64..5,
     ) {
         let block = |b: &Option<u32>| b.map_or(BlockHash::Unwritten, data);
         let mut w = World::new(files.iter().map(|f| f.0.iter().map(block).collect()));
         w.bad_stream = (0..files.len()).filter(|&i| files[i].1).collect();
         let options = Options {
             max_entries,
-            policy: SamplingPolicy::new(rate).unwrap(),
-            ..options(1)
+            stretch,
+            ..options(2)
         };
         let gone: BTreeSet<FileId> =
             (0..files.len()).filter(|&i| files[i].2).map(FileId).collect();
@@ -802,20 +816,16 @@ proptest! {
         // The oracle: block by block, in order.
         let (mut kept, mut common, mut no_room) = (Vec::new(), 0, 0);
         for (i, content) in w.content.iter().enumerate() {
-            let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
             // A sample alone has no more room than the index.
             let mut room = max_entries;
             if w.bad_stream.contains(&i) {
                 continue;
             }
-            for (at, value) in files[i].0.iter().enumerate() {
-                let (Some(value), BlockHash::Data(hash)) = (value, content[at]) else {
-                    continue;
-                };
-                if !options.policy.samples(hash) {
-                    continue;
-                }
-                let copies = seen.entry(*value).or_default();
+            let mut blocks: Vec<(u64, u64)> = lowest(content, stretch).into_iter().collect();
+            blocks.sort_unstable_by_key(|&(_, at)| at);
+            for (key, at) in blocks {
+                let copies = seen.entry(key).or_default();
                 if *copies == PER_FILE_CAP {
                     common += 1;
                 } else if room == 0 {
@@ -824,7 +834,7 @@ proptest! {
                     room -= 1;
                     *copies += 1;
                     if kept.len() < max_entries {
-                        kept.push((FileId(i), at as u64));
+                        kept.push((FileId(i), at));
                     } else {
                         no_room += 1;
                     }
@@ -855,26 +865,5 @@ proptest! {
         prop_assert_eq!(shuffled.2.memory_blocks_dropped, no_room);
         prop_assert_eq!(shuffled.2.common_blocks_dropped, common);
         prop_assert_eq!(shuffled, in_order);
-    }
-}
-
-/// Once there is no room for any class, no more are looked for.
-#[test]
-fn classes_end_with_the_room() {
-    let copies = World::new(vec![blocks(0..4); 3]);
-    let matches = || {
-        let one = |b| walk::Match {
-            a: 0,
-            b,
-            delta: 0,
-            equal: 2,
-            segments: vec![0..1, 2..3],
-        };
-        vec![one(1), one(2)]
-    };
-    for (room, classes, dropped) in [(6, 2, 0), (5, 1, 1), (4, 1, 1), (2, 0, 2), (1, 0, 1)] {
-        let mut found = Vec::new();
-        let left_out = classes::emit(&copies.infos, matches(), BLOCK, room, |c| found.push(c));
-        assert_eq!((found.len(), left_out), (classes, dropped), "{room}");
     }
 }

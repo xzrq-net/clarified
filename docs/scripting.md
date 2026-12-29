@@ -48,8 +48,8 @@ The sample outputs are real, from three runs on `/data`, in this order:
 - the report in the [README example](../README.md#example);
 - an apply on a filesystem with a 256 KiB file and three copies of it in
   subvolume `q`, whose qgroup limit refuses every dedupe;
-- a report on a single 256 MiB file of 0xFF bytes, which runs into partial
-  matching's fixed limits.
+- a report on a single 256 MiB file that repeats the same 64 KiB, which runs into
+  partial matching's fixed limits.
 
 **Did the run complete, and did it examine everything?**
 
@@ -156,7 +156,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 {"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
 {"no_source":2}
 {"quota":3}
-{"bucket_capped":65528}
+{"bucket_capped":4087,"no_source":4}
 ```
 
 The first line is from the qgroup run; none of the three runs has a
@@ -167,7 +167,7 @@ counts failed actions, `no_source` counts `unretired` records.
 Limits (`bucket_capped`, `work_limit`, `class_size_limit`,
 `other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
 they show up in `reason_counts` and `coverage.reasons`. Routine info-level
-skips (symlinks, inline files, …) come as one diagnostic per reason (with a
+skips (symlinks, NOCOW files, …) come as one diagnostic per reason (with a
 `count` and no file when there are several); pass `-v` to get one per file.
 
 **What would be shared from where?**

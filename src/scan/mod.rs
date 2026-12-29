@@ -17,10 +17,10 @@
 //!    that, many files at a time. Where they can't be relied on, and in
 //!    unprivileged mode, statx tells all but the survey, which takes opening the
 //!    file (`survey.rs`). Only files that something may be
-//!    found equal to are kept ([`Inventory`]): a whole-file class needs two of
-//!    one size (and one owner, unless `--cross-owner`), partial matching (root
-//!    mode, unless [`Options::extent`] is `None`) a file at least `min_size`
-//!    long.
+//!    found equal to are kept ([`Inventory`]): those of at least
+//!    [`Options::min_size`], and without partial matching (root mode, unless
+//!    [`Options::index_entries`] is `None`) only where two are of one size (and
+//!    one owner, unless `--cross-owner`).
 //!
 //!    Of a size's files (`table.rs`), those that reference the same data are
 //!    one *content*: never told apart until their layouts are read. A group of
@@ -34,9 +34,8 @@
 //!    used instead of reading data.
 //! 4. **Nominate** classes: contents of equal digest, and in root mode, equal
 //!    ranges of any contents sampled, whatever their sizes (`partial.rs`, with
-//!    lookups in `windows.rs`). Whole-file classes stay: they are exact (no
-//!    sampling) and have no minimum size. The planner counts retirement per
-//!    allocation, so equality stated twice is never counted twice.
+//!    lookups in `windows.rs`). Contents of equal digest are one to partial
+//!    matching.
 //! 5. **Model** (`members.rs`, `model.rs`): the layouts of the classes' members,
 //!    with the identity of each allocation; and in root mode the census of each
 //!    allocation that a class touches and that could be retired.
@@ -72,7 +71,7 @@ pub use memo::BlockHashes;
 
 use crate::cache::{FileFingerprint, FileHashes};
 use crate::csum::UnsupportedCsumType;
-use crate::extent::{self, SamplingPolicy};
+use crate::extent;
 use crate::plan;
 use crate::sys::{CsumType, Errno};
 pub use crate::walk::ContentMarker;
@@ -90,9 +89,14 @@ use table::Table;
 pub struct Options {
     /// `--cross-owner`: files of different owners may share data.
     pub cross_owner: bool,
-    /// Extent-level matching (root mode only; ignored otherwise). `None`:
+    /// `--min-size`: the shortest match, whether files or ranges of them, in
+    /// bytes: a multiple of the sector size, or 0 for any. (Parts of a match
+    /// may be planned in shorter pieces.)
+    pub min_size: u64,
+    /// Partial matching (root mode only; ignored otherwise), with an index of
+    /// at most this many entries ([`extent::Options::max_entries`]). `None`:
     /// whole files only (`--whole-files`).
-    pub extent: Option<ExtentOptions>,
+    pub index_entries: Option<usize>,
     /// Test hook, called at each [`Stage`] of each file.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
@@ -104,24 +108,14 @@ pub struct Options {
 #[doc(hidden)]
 pub type Hook = fn(Stage, &walk::Tree, Place);
 
-/// How extent-level matching runs (docs/design.md "Nominate").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExtentOptions {
-    /// `--min-size`: the shortest maximal match considered, in bytes. A
-    /// positive multiple of the sector size. (Parts of a match may be
-    /// planned in shorter pieces.)
-    pub min_size: u64,
-    /// Index entries this run may use ([`extent::Options::max_entries`]).
-    pub max_entries: usize,
-}
-
-/// What extent-level matching did ([`Scan::sampling`]).
+/// What partial matching did ([`Scan::sampling`]).
 #[derive(Clone, Debug)]
 pub struct SamplingReport {
-    /// With the entries that the run could spare the memory for.
-    pub options: ExtentOptions,
-    /// What was indexed: chosen once the files to match are known.
-    pub policy: SamplingPolicy,
+    /// The index's room: what the run could spare the memory for.
+    pub index_entries: usize,
+    /// Of every stretch of data this long, in bytes, a block was indexed:
+    /// chosen once the files to match are known.
+    pub stretch: u64,
     /// Files streamed through the matcher.
     pub files: u64,
     /// Files with exactly another's extents, matched through that one.
@@ -129,34 +123,28 @@ pub struct SamplingReport {
     /// The matcher's accounting; `None` if it didn't finish (cancelled, or
     /// `failed`).
     pub coverage: Option<extent::Coverage>,
-    /// The matcher refused its input, which is a bug: no extent-level
-    /// classes this run.
+    /// The matcher refused its input, which is a bug: no partial
+    /// matches this run.
     pub failed: Option<String>,
     /// Members whose layouts weren't read because their extents would exceed
     /// the memory budget: their files take no part, and coverage is incomplete.
     pub layouts_over_budget: u64,
-    /// Classes left out because, with all files that their members stand for,
-    /// they would exceed the memory budget: coverage is incomplete.
-    pub classes_over_budget: u64,
-    /// Classes of equal ranges the matcher found.
-    pub classes: u64,
+    /// Matches left out because, with all files that the two stand for, they
+    /// would exceed the memory budget: coverage is incomplete.
+    pub matches_over_budget: u64,
 }
 
 impl SamplingReport {
     fn new(options: &extent::Options) -> SamplingReport {
         SamplingReport {
-            options: ExtentOptions {
-                min_size: options.min_size,
-                max_entries: options.max_entries,
-            },
-            policy: options.policy,
+            index_entries: options.max_entries,
+            stretch: options.stretch * options.block_size,
             files: 0,
             mirrors: 0,
             coverage: None,
             failed: None,
             layouts_over_budget: 0,
-            classes_over_budget: 0,
-            classes: 0,
+            matches_over_budget: 0,
         }
     }
 }
@@ -195,8 +183,8 @@ pub struct Cached<'a> {
 pub struct Scan {
     /// The files that took part; reopens them for apply.
     pub inventory: Inventory,
-    /// The planner's input. Its files are the members of its runs: whole-file
-    /// classes and extent-level classes (with mirrors).
+    /// The planner's input. Its files are the members of its runs: equal
+    /// files, and partial matches (with mirrors).
     pub model: plan::Model,
     /// Model file `i` is inventory file `files[i]`.
     pub files: Vec<walk::FileId>,
@@ -205,7 +193,7 @@ pub struct Scan {
     /// Model file `i`'s content marker, which its runs rest on (apply's
     /// preflight compares it).
     pub markers: Vec<ContentMarker>,
-    /// What extent-level matching did, if it ran.
+    /// What partial matching did, if it ran.
     pub sampling: Option<SamplingReport>,
     /// What took reading file data to find out: for the cache. Empty without
     /// one.
@@ -528,7 +516,7 @@ pub enum Code {
 pub enum ScanError {
     /// The filesystem's data csum algorithm isn't one this tool computes.
     UnsupportedCsum(UnsupportedCsumType),
-    /// [`ExtentOptions::min_size`] isn't a positive multiple of the sector
+    /// [`Options::min_size`] isn't a multiple of the sector
     /// size.
     MinSize { min_size: u64, sector_size: u32 },
     /// No thread could be started to walk or to scan files.
@@ -564,7 +552,7 @@ pub const TRANSIENT_FDS: usize = crate::THREADS * walk::TRANSIENT_FDS;
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
 /// fingerprints and nominates classes of equal content (whole
-/// files, and in root mode with [`Options::extent`] equal ranges) and
+/// files, and with [`Options::index_entries`] equal ranges) and
 /// models them for the planner. The scan runs the walk itself, so it sees
 /// every file there is in scope. Reads credentials from the calling thread,
 /// like the walk.
@@ -581,18 +569,15 @@ pub fn scan_with(
     cached: Option<&Cached<'_>>,
     observer: &mut dyn Observer,
 ) -> Result<Scan, ScanError> {
-    // Extent-level matching needs root mode's extent items and census.
-    let extent_options = options.extent.filter(|_| scope.mode().is_root());
-    if let Some(x) = extent_options {
-        let sector_size = scope.fs_info().sectorsize;
-        if x.min_size == 0 || !x.min_size.is_multiple_of(u64::from(sector_size)) {
-            return Err(ScanError::MinSize {
-                min_size: x.min_size,
-                sector_size,
-            });
-        }
-    }
+    // Partial matching needs root mode's extent items and census.
+    let index_entries = options.index_entries.filter(|_| scope.mode().is_root());
     let fs = *scope.fs_info();
+    if !options.min_size.is_multiple_of(u64::from(fs.sectorsize)) {
+        return Err(ScanError::MinSize {
+            min_size: options.min_size,
+            sector_size: fs.sectorsize,
+        });
+    }
     if let CsumType::Other(id) = fs.csum_type {
         return Err(ScanError::UnsupportedCsum(UnsupportedCsumType(id)));
     }
@@ -605,7 +590,8 @@ pub fn scan_with(
     let listing = control.walk(walk)?;
     let worth = Worth {
         cross_owner: options.cross_owner,
-        partial_from: extent_options.map(|x| x.min_size),
+        min_size: options.min_size,
+        partial: index_entries.is_some(),
         all: false,
     };
     let (inventory, surveys) = control.admit(
@@ -620,7 +606,7 @@ pub fn scan_with(
         fs,
         root,
         options,
-        partial_from: worth.partial_from,
+        partial: worth.partial,
         cached,
         hash_room: files::HashRoom::new(),
     };
@@ -641,7 +627,7 @@ pub fn scan_with(
         matcher_problem: None,
         stats,
     };
-    let found = scanner.found(surveys, extent_options)?;
+    let found = scanner.found(surveys, index_entries)?;
     let Scanner {
         mut diagnostics,
         unmodelled,
@@ -696,7 +682,8 @@ pub fn admitted(
     let listing = control.walk(walk)?;
     let worth = Worth {
         cross_owner: true,
-        partial_from: None,
+        min_size: 0,
+        partial: false,
         all: true,
     };
     let (inventory, _) = control.admit(listing, worth, None, None)?;
@@ -809,7 +796,7 @@ impl Scanner<'_> {
     fn found(
         &mut self,
         surveys: Vec<Surveyed>,
-        extent_options: Option<ExtentOptions>,
+        index_entries: Option<usize>,
     ) -> Result<Classes, ScanError> {
         let mut found = Classes::default();
         if self.cancel_now() {
@@ -823,11 +810,9 @@ impl Scanner<'_> {
         }
         let contents = table.into_contents(files, &mut self.unmodelled);
 
-        let budget = |x: ExtentOptions| x.max_entries.saturating_mul(extent::BYTES_PER_ENTRY);
-        let mut sampling = extent_options.map(|x| {
+        let mut sampling = index_entries.map(|most| {
             let held = files.inventory.bytes() + contents.bytes();
-            let max_entries = index_entries(x.max_entries, held);
-            self.sampling(&contents, ExtentOptions { max_entries, ..x })
+            self.sampling(&contents, entries_beside(most, held))
         });
         let hashed = self.read(&contents, sampling.as_mut())?;
         let mut whole = Vec::new();
@@ -849,7 +834,7 @@ impl Scanner<'_> {
 
         let members = members::members(files, &contents, &whole, &partial);
         drop(contents);
-        let budget = extent_options.map_or(0, budget);
+        let budget = index_entries.map_or(0, |n| n.saturating_mul(extent::BYTES_PER_ENTRY));
         let since = SeenSince::now(files.inventory.scope().fs_fd(), files.fs.generation);
         let (mut members, over_budget) = self.layouts(members, budget)?;
         if self.cancelled {
@@ -877,7 +862,7 @@ impl Scanner<'_> {
         let mut runs = whole;
         if let Some(report) = &mut found.sampling {
             report.layouts_over_budget = over_budget;
-            let mut room = report.options.max_entries;
+            let mut room = report.index_entries;
             for mut run in partial {
                 let useful = present(&mut run)
                     && (run.members.iter()).any(|&(id, _)| files.role(id) == plan::Role::Both);
@@ -890,7 +875,7 @@ impl Scanner<'_> {
                             room = left;
                             runs.push(run);
                         }
-                        None => report.classes_over_budget += 1,
+                        None => report.matches_over_budget += 1,
                     }
                 }
             }
@@ -971,7 +956,7 @@ impl Scanner<'_> {
 /// The entries that partial matching's index may have, of the `most` that the
 /// memory budget allows: fewer if the run already holds more than that budget
 /// again, but at least a quarter, as it can't do with none.
-fn index_entries(most: usize, held: usize) -> usize {
+fn entries_beside(most: usize, held: usize) -> usize {
     let budget = most.saturating_mul(extent::BYTES_PER_ENTRY);
     let left = budget.saturating_mul(2).saturating_sub(held);
     (left / extent::BYTES_PER_ENTRY).clamp(most.div_ceil(4), most)
@@ -984,11 +969,11 @@ mod tests {
     #[test]
     fn the_index_gives_way_to_what_the_run_holds() {
         let budget = 1000 * extent::BYTES_PER_ENTRY;
-        assert_eq!(index_entries(1000, 0), 1000);
-        assert_eq!(index_entries(1000, budget), 1000);
-        assert_eq!(index_entries(1000, budget + budget / 2), 500);
-        assert_eq!(index_entries(1000, 2 * budget), 250);
-        assert_eq!(index_entries(1000, usize::MAX), 250);
-        assert_eq!(index_entries(1, usize::MAX), 1);
+        assert_eq!(entries_beside(1000, 0), 1000);
+        assert_eq!(entries_beside(1000, budget), 1000);
+        assert_eq!(entries_beside(1000, budget + budget / 2), 500);
+        assert_eq!(entries_beside(1000, 2 * budget), 250);
+        assert_eq!(entries_beside(1000, usize::MAX), 250);
+        assert_eq!(entries_beside(1, usize::MAX), 1);
     }
 }

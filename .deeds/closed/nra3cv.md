@@ -61,6 +61,14 @@ Halving it doubles the index: 176 M entries at 16 KiB on the SSD, or 14 GB at to
 
 Exhaustive oracle on small files (few distinct blocks, holes, partial EOF): every equal run of at least W blocks has an index entry in common, except runs of one repeated block. The existing planner simulator stays. Bump the cache format version and the schema's description of `sampling`.
 
-## For you
+## As built
 
-- [ ] Go ahead? The default stays 128 KiB, and files below it would no longer be deduped.
+- Equal files stay whole, sparse ones too: holes count as equal in them. Splitting them at holes would have left sparse copies alone without partial matching.
+- W has no special case for 1: the shortest stretch is two blocks, so `--min-size 4K` indexes stretches of 8 KiB and says so.
+- W doesn't only double: it is as long as it takes to fill 7/8 of the index. What a longer stretch picks, a shorter one picks too.
+- A partial last block isn't picked, only matched.
+- In code and docs, W is the *stretch*.
+
+## Log
+
+- 2026-12-29 clarified: Implemented and reviewed. On today's data the default plans 14,475 groups for 25.95 GiB in 10 s on the SSD (the old matcher: 314,139, 30.08, 72 s) and 13,291 for 32.58 GiB on the HDD.

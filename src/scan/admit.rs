@@ -26,8 +26,10 @@ pub(super) type Surveyed = Option<Result<Survey, Problem>>;
 pub(super) struct Worth {
     /// Whatever its owner, a file may equal any other of its size.
     pub cross_owner: bool,
-    /// Partial matching looks at files from this size.
-    pub partial_from: Option<u64>,
+    /// A shorter file can't be part of a match.
+    pub min_size: u64,
+    /// Partial matching looks at files whatever others there are.
+    pub partial: bool,
     /// Test hook: all that may take part.
     pub all: bool,
 }
@@ -150,7 +152,8 @@ impl Control<'_> {
         .map_err(ScanError::Thread)
     }
 
-    /// Keeps `found` if it may take part and has data that can be shared.
+    /// Keeps `found` if it may take part and has enough data that can be
+    /// shared.
     fn take(
         &mut self,
         tree: &Tree,
@@ -168,6 +171,10 @@ impl Control<'_> {
         let size = found.marker().size;
         self.stats.considered += 1;
         self.stats.considered_bytes = self.stats.considered_bytes.saturating_add(size);
+        if !worth.all && size < worth.min_size {
+            kept.observe(found.identity, found.marker());
+            return;
+        }
         // Of other problems, the file's use has to show whether they matter.
         let inline = (survey.as_ref())
             .and_then(|survey| survey.as_ref().err())
@@ -208,7 +215,7 @@ impl Kept<'_> {
         by_size.sort_unstable();
         let mut keep = vec![worth.all; self.files.len()];
         for set in by_size.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            if set.len() >= 2 || worth.partial_from.is_some_and(|from| set[0].0 >= from) {
+            if set.len() >= 2 || worth.partial {
                 set.iter().for_each(|&(.., i)| keep[i as usize] = true);
             }
         }

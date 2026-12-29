@@ -29,8 +29,7 @@
   (`the_index_does_not_depend_on_the_order_of_samples`).
 - Prefer rules that follow from how btrfs frees space to heuristics whose
   constants need trials.
-- When the matcher's rules or caps change, or the meaning of anything cached,
-  bump the cache format version (`src/cache/format.rs`). When a reason code's
+- When the meaning of anything cached changes, bump the cache format version (`src/cache/format.rs`). When a reason code's
   spelling or meaning changes, bump `SCHEMA_VERSION` (`src/events/mod.rs`).
 
 ## Map

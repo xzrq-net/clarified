@@ -202,9 +202,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         },
         scope: events::Scope { paths, exclusions },
         policies: Policies {
-            // Whole files have no minimum size.
             whole_files: !partial,
-            min_size: if partial { min_size } else { 0 },
+            min_size,
             cross_owner: args.cross_owner,
         },
         cache: cache.status.clone(),
@@ -229,18 +228,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     stream.emit(Event::RunStarted(started))?;
     let options = scan::Options {
         cross_owner: args.cross_owner,
-        extent: partial.then_some(scan::ExtentOptions {
-            min_size,
-            max_entries: usize::try_from(index_entries).unwrap_or(usize::MAX),
-        }),
-        ..scan::Options::default()
+        min_size,
+        index_entries: partial.then_some(usize::try_from(index_entries).unwrap_or(usize::MAX)),
+        #[cfg(feature = "vm-tests")]
+        hook: test_hooks::scan_hook(),
     };
-    #[cfg_attr(not(feature = "vm-tests"), allow(unused_mut))]
-    let mut options = options;
-    #[cfg(feature = "vm-tests")]
-    {
-        options.hook = test_hooks::scan_hook();
-    }
     let mut observer = ScanObserver {
         stream: &mut stream,
         root,

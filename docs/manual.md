@@ -44,6 +44,7 @@ data elsewhere. A *source* is only read.
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
 | NOCOW (`chattr +C`), which includes every swapfile | skipped: sharing makes later in-place writes copy-on-write, which is what the flag prevents | |
+| shorter than `--min-size` (128 KiB) | skipped: many small files free little for what they take | `--min-size` |
 | inline data | skipped | |
 | owner not mapped by an ID-mapped mount or the user namespace | skipped | |
 | `--exclude`d | never read | |
@@ -90,9 +91,9 @@ Even a report writes its cache and a lock file, and:
   writes back all dirty data on the filesystem;
 - files that are compared are opened. That writes back their dirty pages, breaks
   a write lease on them (such a file is left out of the run), and without root,
-  can update the atime of other users' files. The only file of its size isn't
-  opened, unless it is itself a PATH or partial matching looks at it (as root,
-  from `--min-size` up).
+  can update the atime of other users' files. Files shorter than `--min-size`
+  aren't opened, nor is the only one of its size unless partial matching looks at
+  it, but a file that is itself a PATH always is.
 
 ## Root and unprivileged modes
 
@@ -110,18 +111,36 @@ can't be destinations, and after `--apply` freed space is reported as unknown.
 ## Partial matching
 
 As root, clarified also finds equal ranges inside files, at any block-aligned
-offset: VM images, container layers, appended logs. Two files match if they
-share at least `--min-size` (a multiple of the block size) at one offset from
-each other. Blocks that differ in between don't matter, so a VM image and its
-long-diverged copy still match.
+offset: VM images, container layers, appended logs. A range has to be at least
+`--min-size` long without a difference in it. An extent is freed if such ranges
+cover all of it that is in use, so a VM image and a copy of it that has since
+changed in places still share the extents without changes, and those where the
+changes are far enough apart.
 
-It indexes the block checksums of the files it matches, or a sample of them if
-they don't fit its memory budget (a quarter of RAM, or of the cgroup's
-`memory.max` if lower; the rest of the program needs memory besides, about 100
+`--min-size` (a multiple of the block size) goes for whole files, too: shorter
+ones are left alone. It is the one knob for how hard to look. Halving it doubles
+the index that partial matching needs, and finds more, shorter matches, each of
+which frees less for the time it takes to apply.
+
+The index has to fit a memory budget of a quarter of RAM, or of the cgroup's
+`memory.max` if lower. (The rest of the program needs memory besides, about 100
 bytes per file, and up to 200 for a while after the walk; on trees of many
-millions of files that leaves less for the index). When it samples, the output
-ends with a `sampled` line: matches much shorter than it says can be missed, and
-so can longer ones of data that is repeated often.
+millions of files that leaves less for the index.) If there is too much data for
+it, the index gets coarser, and the output ends with a line saying which matches
+can be missed: those shorter than it says, though not files that are equal as a
+whole. (At a `--min-size` of one block it always says two, as the index holds
+pairs of blocks.)
+
+It also misses:
+
+- ranges that are one block repeated, such as zeros, and nothing else;
+- pieces of data shorter than `--min-size` between holes, even if the holes are equal too (files
+  equal as a whole do match, holes and all);
+- some of the matches among more than two copies that differ in places: at each
+  indexed block, a copy is compared with only two of the others. The next run may
+  find more;
+- some repeats of data found in more than 8 places of a file or 4096 in all, and
+  repeats within a file that are closer together than `--min-size`.
 
 A retirement may add one piece per full 128 KiB to the part of a file that it
 redirects, as compression would. `--whole-files` avoids most of that,
@@ -175,8 +194,8 @@ one in a container with a `/var/cache` of its own. Such runs waste work at worst
 
 ## Known limitations
 
-- **Partial matching is probabilistic** when it samples, and crafted content can
-  evade it (costing savings, never safety).
+- **Partial matching doesn't find everything**: see [above](#partial-matching).
+  Crafted content can evade it (costing savings, never safety).
 - **Different data can have equal checksums**, crafted or by accident of its
   format. The kernel notices, so it costs only savings: such files show up as
   `different` on every run, and can keep real copies of one of them from being

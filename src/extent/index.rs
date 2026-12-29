@@ -1,30 +1,24 @@
-//! The sampled index: which blocks share a hash, and the diagonals to walk.
-use super::policy::first_bytes;
+//! The index: which picked blocks share a key, and the diagonals to walk.
+use super::pick::{self, Picker};
 use super::*;
 use std::collections::HashMap;
 
-/// Which blocks may be linked: equal hash and visible length, in files that
-/// may be paired. (Of a hash longer than 8 bytes, the first 8: walks compare
-/// all of it.)
-fn key(compat: Compat, len: u64, hash: Checksum) -> u128 {
+/// Which picked blocks may be linked: those of equal key, in files that may be
+/// paired.
+fn key(compat: Compat, picked: u64) -> u128 {
     let files = u64::from(compat.owner.unwrap_or(0))
         | u64::from(compat.owner.is_some()) << 32
         | u64::from(compat.nodatasum) << 33;
-    u128::from(first_bytes(hash)) << 64 | u128::from(files | len << 34)
+    u128::from(picked) << 64 | u128::from(files)
 }
-
-/// Block sizes that a [`key`] has room for, well above btrfs's.
-const MAX_BLOCK_SIZE: u64 = 1 << 20;
 
 /// One file's blocks, being sampled from its hash sequence.
 pub struct Sampler {
-    file: FileInfo,
     options: Options,
     at: u64,
+    picker: Picker,
     /// Blocks sampled per key, up to [`PER_FILE_CAP`].
-    seen: HashMap<u128, u64>,
-    /// How many more may be sampled.
-    room: u64,
+    seen: HashMap<u128, usize>,
     problem: Option<InvalidInput>,
     sample: Sample,
 }
@@ -42,13 +36,11 @@ pub struct Sample {
 
 impl Sampler {
     pub fn new(file: FileInfo, options: Options) -> Sampler {
-        let blocks = file.size.div_ceil(options.block_size);
         Sampler {
-            file,
             options,
             at: 0,
+            picker: Picker::new(options.stretch),
             seen: HashMap::new(),
-            room: (options.policy.most_of(blocks)).min(options.max_entries as u64),
             problem: None,
             sample: Sample {
                 file,
@@ -63,62 +55,51 @@ impl Sampler {
 
     /// Takes the hashes that follow in the file.
     pub fn push(&mut self, span: HashSpan) {
-        let blocks = self.file.size.div_ceil(self.options.block_size);
-        if span.blocks > blocks - self.at {
+        let (size, block_size) = (self.sample.file.size, self.options.block_size);
+        if span.blocks > size.div_ceil(block_size) - self.at {
             self.problem = Some(InvalidInput("block stream exceeds EOF"));
         }
         if self.problem.is_some() || span.blocks == 0 {
             return;
         }
-        let first = self.at;
-        self.at += span.blocks;
-        if span.hash != BlockHash::Unwritten {
-            self.sample.written += span.blocks;
-        }
+        let blocks = self.at..self.at + span.blocks;
+        self.at = blocks.end;
         let BlockHash::Data(hash) = span.hash else {
+            self.picker.gap();
             return;
         };
-        if !self.options.policy.samples(hash) {
-            return;
-        }
-        let partial = visible(self.file.size, self.at - 1, self.options.block_size)
-            != self.options.block_size;
-        let full = span.blocks - u64::from(partial);
-        self.insert(hash, first, full);
-        if partial {
-            self.insert(hash, self.at - 1, 1);
+        let before = self.sample.written;
+        self.sample.written += span.blocks;
+        // A partial last block isn't picked: a match of `min_size` has a
+        // stretch of whole ones.
+        for block in blocks.start..blocks.end.min(size / block_size) {
+            if let Some((key, at)) = self.picker.block(block, hash) {
+                let written = before + (block - blocks.start) + 1;
+                self.insert(key, at, written);
+            }
         }
     }
 
-    /// Samples `count` blocks from `first`, all of one hash and visible
-    /// length.
-    fn insert(&mut self, hash: Checksum, first: u64, count: u64) {
-        if count == 0 {
-            return;
-        }
-        let len = visible(self.file.size, first, self.options.block_size);
-        let key = key(self.file.compat, len, hash);
+    /// Samples `block`, picked after `written` written blocks.
+    fn insert(&mut self, picked: u64, block: u64, written: u64) {
+        let key = key(self.sample.file.compat, picked);
         let seen = self.seen.get(&key).copied().unwrap_or(0);
-        let wanted = count.min(PER_FILE_CAP as u64 - seen);
-        let taken = wanted.min(self.room);
-        if taken > 0 {
-            self.seen.insert(key, seen + taken);
-            self.room -= taken;
+        let sampled = self.sample.blocks.len();
+        if seen == PER_FILE_CAP || sampled as u64 >= pick::most_of(written, self.options.stretch) {
+            self.sample.common_dropped += 1;
+        } else if sampled >= self.options.max_entries {
+            self.sample.memory_dropped += 1;
+        } else {
+            self.seen.insert(key, seen + 1);
+            self.sample.blocks.push((key, block));
         }
-        let sample = &mut self.sample;
-        // Block by block, those after the first without room have none either.
-        match taken == wanted {
-            true => sample.common_dropped += count - taken,
-            false => sample.memory_dropped += count - taken,
-        }
-        (sample.blocks).extend((first..first + taken).map(|block| (key, block)));
     }
 
     /// The sample, once the hashes have reached EOF.
     pub fn finish(self) -> Result<Sample, InvalidInput> {
         match self.problem {
             Some(problem) => Err(problem),
-            None if self.at != self.file.size.div_ceil(self.options.block_size) => {
+            None if self.at != self.sample.file.size.div_ceil(self.options.block_size) => {
                 Err(InvalidInput("block stream ends before EOF"))
             }
             None => Ok(self.sample),
@@ -134,7 +115,7 @@ struct Occurrence {
     block: u64,
 }
 
-/// Block `block` of file `a` has the hash of block `block + delta` of file
+/// Block `block` of file `a` has the key of block `block + delta` of file
 /// `b`, the later file (or the later block of the same file). Files are
 /// positions in id order. Sorted, seeds of one diagonal are adjacent and in
 /// block order, and so are the diagonals of one `b`.
@@ -164,11 +145,16 @@ pub struct Matcher {
 
 impl Matcher {
     pub fn new(options: Options) -> Result<Matcher, InvalidInput> {
-        if !options.block_size.is_power_of_two() || options.block_size > MAX_BLOCK_SIZE {
+        if !options.block_size.is_power_of_two() {
             return Err(InvalidInput("unsupported block size"));
         }
-        if options.min_size == 0 {
-            return Err(InvalidInput("min_size must be nonzero"));
+        if options.min_size == 0 || !options.min_size.is_multiple_of(options.block_size) {
+            return Err(InvalidInput(
+                "min_size must be a positive multiple of the block size",
+            ));
+        }
+        if options.stretch < pick::stretch(0, options.min_size / options.block_size, 0) {
+            return Err(InvalidInput("the stretch is shorter than a match"));
         }
         Ok(Matcher {
             options,
@@ -304,13 +290,12 @@ impl Index {
         blocks
     }
 
-    /// Finds the classes of equal ranges, looking up blocks in `source`.
-    /// They come in a deterministic order, after all lookups; none do on an
-    /// error.
+    /// Finds equal ranges, looking up blocks in `source`. They come in a
+    /// deterministic order, after all lookups; none do on an error.
     pub fn find<S: BlockSource>(
         self,
         source: &mut S,
-        mut emit: impl FnMut(Candidate),
+        mut emit: impl FnMut(Match),
     ) -> Result<Coverage, Error<S::Error>> {
         let Index {
             options,
@@ -324,15 +309,19 @@ impl Index {
         occurrences.sort_unstable();
         let seeds = seeds(&occurrences, options, &mut coverage);
         drop(occurrences);
-        let matches = walk::walk_all(&files, &written, seeds, options, source, &mut coverage)?;
-        let room = options.max_entries;
-        let mut classes = 0;
-        let dropped = classes::emit(&files, matches, options.block_size, room, |candidate| {
-            classes += 1;
-            emit(candidate);
-        });
-        coverage.classes = classes;
-        coverage.matches_dropped += dropped;
+        let runs = walk::walk_all(&files, &written, seeds, options, source, &mut coverage)?;
+        coverage.matches = runs.len() as u64;
+        for run in runs {
+            let at = |file: u32, block: u64| FilePos {
+                file: files[file as usize].id,
+                offset: block * options.block_size,
+            };
+            emit(Match {
+                a: at(run.a, run.start),
+                b: at(run.b, run.start.wrapping_add_signed(run.delta)),
+                len: walk::bytes(&files[run.a as usize], options.block_size, &run),
+            });
+        }
         Ok(coverage)
     }
 }

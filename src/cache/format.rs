@@ -1,4 +1,4 @@
-//! The cache file, format version 7. All integers are little endian, without
+//! The cache file, format version 8. All integers are little endian, without
 //! padding.
 //!
 //! - Header, 76 bytes: magic\[16\], version:u32, csum_type:u32,
@@ -29,7 +29,7 @@ use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const HEADER: usize = 76;
 const FINGERPRINT: usize = 93;
 const HASHES: usize = 78;

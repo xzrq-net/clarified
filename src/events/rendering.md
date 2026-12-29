@@ -78,12 +78,11 @@ Human output
   it says the allocations remain present and the cause is unknown; it does
   not infer a race.
 * Skip summaries count `kind: skip` diagnostics (inline files only if
-  verbose: they are routine, tiny and can't be shared); general reason counts
+  verbose: they can't be shared); general reason counts
   may also include notices and failures and are not all labelled as skips. A
   run whose scan was interrupted says so instead of "nothing to dedupe".
-* The `sampled` line, at the end and only when not every block was indexed, shows
-  how much data there is per sampled block on average. It gives no odds: they
-  depend on the data.
+* The line on a coarser index, at the end and only when it is coarser than
+  `--min-size` asks (for lack of memory, or as it takes at least two blocks), says how short a match has to be to be missed.
 * Byte quantities use IEC units with at most one decimal, calculated using
   integer arithmetic; lower bounds round downward. Notices give sizes in IEC
   units too; JSON fields carry the exact counts.

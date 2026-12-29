@@ -17,8 +17,8 @@ pub(super) struct Files<'a> {
     pub fs: FsInfo,
     pub root: bool,
     pub options: Options,
-    /// Partial matching looks at files from this size, if at any.
-    pub partial_from: Option<u64>,
+    /// Partial matching looks at every file, whatever others there are.
+    pub partial: bool,
     /// `None` if there is no cache: nothing is kept for one either.
     pub cached: Option<&'a Cached<'a>>,
     pub hash_room: HashRoom,
@@ -140,11 +140,6 @@ impl<'a> Files<'a> {
         let cached: &'a Cached<'a> = self.cached?;
         let hint = *cached.hashes.get(&record.identity)?;
         ((hint.marker, hint.nodatasum) == (self.marker(id), nodatasum)).then_some(&hint.hashes)
-    }
-
-    /// Whether partial matching looks at files of `size` bytes.
-    pub fn matches_partially(&self, size: u64) -> bool {
-        (self.partial_from).is_some_and(|from| size >= from)
     }
 
     /// Opens admitted file `id` again, if its content marker is still the same.

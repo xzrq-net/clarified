@@ -32,7 +32,7 @@ fn started() -> RunStarted {
         },
         policies: Policies {
             whole_files: true,
-            min_size: 0,
+            min_size: 131_072,
             cross_owner: false,
         },
         cache: Cache::Ready {
@@ -550,16 +550,16 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     };
     finish.reason_counts.clear();
     finish.sampling = SamplingSummary::Completed {
-        modulus: 1,
+        stretch: 131_072,
         files: 4,
         mirrors: 0,
         indexed: 1000,
-        classes: 2,
+        matches: 2,
         bucket_dropped: 0,
         memory_dropped: 0,
         work_skipped: 0,
         layouts_dropped: 0,
-        classes_dropped: 0,
+        matches_dropped: 0,
         bytes_read: 0,
     };
     let events = [
@@ -573,7 +573,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-"matching    ranges where two files share 128 KiB or more, at any block-aligned offset\n\
+            "matching    files and ranges of 128 KiB or more, at any block-aligned offset\n\
              scope"
         ),
         "{out}"
@@ -1732,26 +1732,25 @@ fn unretired_data_is_checked() {
     rejected(&late[..8]);
 }
 
-/// The sampling line says which matches can be missed; without sampling there
-/// is none.
+/// An index coarser than `--min-size` is told of, with what that can miss.
 #[test]
-fn sampling_states_what_can_be_missed() {
-    let text = |sampled| {
+fn a_coarse_index_states_what_can_be_missed() {
+    let text = |indexed| {
         let mut start = started();
         start.intent = Intent::ReportOnly;
         partial(&mut start);
         let mut finish = report_only_finish();
         finish.sampling = SamplingSummary::Completed {
-            modulus: sampled,
+            stretch: indexed,
             files: 1,
             mirrors: 0,
             indexed: 1,
-            classes: 0,
+            matches: 0,
             bucket_dropped: 0,
             memory_dropped: 0,
             work_skipped: 0,
             layouts_dropped: 0,
-            classes_dropped: 0,
+            matches_dropped: 0,
             bytes_read: 0,
         };
         human_output(
@@ -1760,10 +1759,9 @@ fn sampling_states_what_can_be_missed() {
         )
         .0
     };
-    let line = "sampled 1 in 512 blocks, to fit memory: matches much shorter than 2 MiB can be \
-                missed";
-    assert!(text(512).contains(line));
-    assert!(!text(1).contains("sampled"));
+    let line = "the index is coarser than --min-size: matches shorter than 256 KiB can be missed\n";
+    assert!(text(256 << 10).contains(line));
+    assert!(!text(128 << 10).contains("the index"));
 }
 
 /// The finish of a report-only run that found nothing.

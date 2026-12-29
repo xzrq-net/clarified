@@ -535,7 +535,7 @@ fn apply_retires_copies_and_a_second_run_plans_nothing() {
 #[test]
 fn odd_filenames_round_trip_and_are_escaped() {
     let fs = Btrfs::new();
-    let data = random_bytes(104, 16 * BLOCK_USIZE);
+    let data = random_bytes(104, 32 * BLOCK_USIZE);
     let names: [&[u8]; 4] = [
         b"plain",
         b"bad-\xff\xfe-utf8",
@@ -859,7 +859,7 @@ fn exclude_is_honored() {
 #[test]
 fn usage_errors_and_a_held_lock() {
     let fs = Btrfs::new();
-    fs.write("a", &random_bytes(110, 8 * BLOCK_USIZE));
+    fs.write("a", &random_bytes(110, 32 * BLOCK_USIZE));
     let usage: [&[&str]; 4] = [
         &[],
         &["--no-such-flag", "."],
@@ -935,7 +935,7 @@ fn usage_errors_and_a_held_lock() {
 fn failed_groups_exit_3() {
     let fs = Btrfs::new();
     fs.subvolume("q");
-    let data = random_bytes(111, 16 * BLOCK_USIZE);
+    let data = random_bytes(111, 32 * BLOCK_USIZE);
     for name in ["q/a", "q/b", "q/c"] {
         fs.write(name, &data);
     }
@@ -984,7 +984,7 @@ fn failed_groups_exit_3() {
 #[test]
 fn a_failed_commit_after_apply_is_fatal() {
     let fs = Btrfs::new();
-    let data = random_bytes(112, 16 * BLOCK_USIZE);
+    let data = random_bytes(112, 32 * BLOCK_USIZE);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
@@ -1245,7 +1245,7 @@ fn copies_held_by_immutable_files_explain_why_nothing_is_planned() {
 #[test]
 fn reflinked_copies_are_already_shared() {
     let fs = Btrfs::new();
-    fs.write("a", &random_bytes(116, 16 * BLOCK_USIZE));
+    fs.write("a", &random_bytes(116, 32 * BLOCK_USIZE));
     fs.reflink("a", "b");
     fs.sync();
     let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
@@ -1254,12 +1254,12 @@ fn reflinked_copies_are_already_shared() {
     let unretired = stream.of_type("unretired");
     assert_eq!(unretired.len(), 1);
     assert_eq!(unretired[0]["reason"], "already_shared");
-    assert_eq!(u64_of(&unretired[0]["bytes"]["bytes"]), 16 * BLOCK);
+    assert_eq!(u64_of(&unretired[0]["bytes"]["bytes"]), 32 * BLOCK);
     let human = clarified(&[fs.root()]);
     assert!(
         human.text().contains(
             "plan: nothing to dedupe\n\
-             already shared: 1 set of equal files (64 KiB of copies that take no extra space)\n"
+             already shared: 1 set of equal files (128 KiB of copies that take no extra space)\n"
         ),
         "{}",
         human.text()
@@ -1273,7 +1273,7 @@ fn unprivileged_reflinked_copies_are_already_shared() {
     let fs = Btrfs::new();
     fs.mkdir("u");
     fs.chown("u", USER, USER);
-    fs.write("u/a", &random_bytes(118, 16 * BLOCK_USIZE));
+    fs.write("u/a", &random_bytes(118, 32 * BLOCK_USIZE));
     fs.reflink("u/a", "u/b");
     fs.chown("u/a", USER, USER);
     fs.chown("u/b", USER, USER);
@@ -1308,7 +1308,7 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
             ..Config::default()
         });
         fs.subvolume("vol");
-        let data = compressible_bytes(16 * BLOCK_USIZE);
+        let data = compressible_bytes(32 * BLOCK_USIZE);
         for name in ["vol/a", "vol/b"] {
             fs.write(name, &data);
         }
@@ -1413,8 +1413,8 @@ fn a_file_in_use_is_left_out() {
     fs.write("a", &data);
     fs.write("b", &data);
     // Same size as `twin`, so the whole-file pass surveys it.
-    fs.write("live.log", &random_bytes(120, 8 * BLOCK_USIZE));
-    fs.write("twin", &random_bytes(121, 8 * BLOCK_USIZE));
+    fs.write("live.log", &random_bytes(120, 32 * BLOCK_USIZE));
+    fs.write("twin", &random_bytes(121, 32 * BLOCK_USIZE));
     fs.sync();
     let live = fs.path("live.log");
     let mut command = command(&[
@@ -1515,7 +1515,8 @@ fn unreadable_metadata_is_an_error() {
     rustix::fs::setxattr(&victim, "user.mark", &mark, rustix::fs::XattrFlags::empty()).unwrap();
     fs.corrupt_metadata(&mark);
 
-    let out = clarified(&["--json".as_ref(), fs.root().as_os_str()]);
+    let options = ["--json", "--min-size", "4K"].map(OsStr::new);
+    let out = clarified(&[&options[..], &[fs.root().as_os_str()]].concat());
     assert_eq!(out.code(), 3, "{}", out.stderr);
     let stream = Stream::parse(&out);
     let counts = &stream.finished()["reason_counts"];

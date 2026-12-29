@@ -40,7 +40,7 @@ pub struct Human<O, E> {
     intent: Intent,
     mode: Mode,
     whole_files: bool,
-    block_size: u64,
+    min_size: u64,
     plan_shown: bool,
     progress_active: bool,
     last_progress: Option<Progress>,
@@ -134,7 +134,7 @@ impl<O: Write, E: Write> Human<O, E> {
             intent: Intent::ReportOnly,
             mode: Mode::Root,
             whole_files: false,
-            block_size: 0,
+            min_size: 0,
             plan_shown: false,
             progress_active: false,
             last_progress: None,
@@ -180,7 +180,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.intent = start.intent;
                 self.mode = start.mode;
                 self.whole_files = start.policies.whole_files;
-                self.block_size = start.filesystem.block_size;
+                self.min_size = start.policies.min_size;
                 self.status(start)?;
             }
             Event::Progress(progress) => {
@@ -867,14 +867,13 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             _ => {}
         }
-        if let SamplingSummary::Completed { modulus, .. } = finish.sampling
-            && modulus != 1
+        if let SamplingSummary::Completed { stretch, .. } = finish.sampling
+            && stretch > self.min_size
         {
             writeln!(
                 self.stdout,
-                "sampled 1 in {modulus} blocks, to fit memory: matches much shorter than {} \
-                 can be missed",
-                bytes(modulus.saturating_mul(self.block_size))
+                "the index is coarser than --min-size: matches shorter than {} can be missed",
+                bytes(stretch)
             )?;
         }
         match &finish.coverage {
@@ -946,26 +945,32 @@ impl<O: Write, E: Write> Human<O, E> {
                 "            (partial matching needs root: allocations can't be observed)"
             )?;
         }
-        if !start.policies.whole_files {
+        writeln!(
+            self.stdout,
+            "matching    {} of {} or more{}",
+            match start.policies.whole_files {
+                true => "files",
+                false => "files and ranges",
+            },
+            bytes(start.policies.min_size),
+            match start.policies.whole_files {
+                true => "",
+                false => ", at any block-aligned offset",
+            }
+        )?;
+        if let Sampling::Enabled { memory_budget, .. } = &start.sampling
+            && self.options.verbose
+        {
             writeln!(
                 self.stdout,
-                "matching    ranges where two files share {} or more, at any block-aligned offset",
-                bytes(start.policies.min_size)
+                "            index memory: at most {} ({})",
+                bytes(memory_budget.bytes),
+                match memory_budget.source {
+                    BudgetSource::Ram => "a quarter of physical memory",
+                    BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
+                    BudgetSource::Bound => "its fixed bound",
+                }
             )?;
-            if let Sampling::Enabled { memory_budget, .. } = &start.sampling
-                && self.options.verbose
-            {
-                writeln!(
-                    self.stdout,
-                    "            index memory: at most {} ({})",
-                    bytes(memory_budget.bytes),
-                    match memory_budget.source {
-                        BudgetSource::Ram => "a quarter of physical memory",
-                        BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
-                        BudgetSource::Bound => "its fixed bound",
-                    }
-                )?;
-            }
         }
         for (index, path) in start.scope.paths.iter().enumerate() {
             let label = if index == 0 { "scope" } else { "" };

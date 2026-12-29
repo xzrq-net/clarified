@@ -32,9 +32,8 @@ impl fmt::Display for Cancelled {
 
 /// Block hashes of a window, packed: walks can come back to millions.
 struct Packed {
-    /// Per block, whether it is data, and if not, whether written zeros.
+    /// Per block, whether it is data.
     data: [u64; WORDS],
-    zero: [u64; WORDS],
     /// The csums of the blocks that are data.
     csums: Box<[u8]>,
 }
@@ -43,22 +42,16 @@ const WORDS: usize = WINDOW as usize / 64;
 
 impl Packed {
     fn new(hashes: &[BlockHash]) -> Packed {
-        let (mut data, mut zero) = ([0; WORDS], [0; WORDS]);
+        let mut data = [0; WORDS];
         let mut csums = Vec::new();
         for (i, hash) in hashes.iter().enumerate() {
-            let (word, bit) = (i / 64, 1 << (i % 64));
-            match hash {
-                BlockHash::Data(sum) => {
-                    data[word] |= bit;
-                    csums.extend(sum.as_bytes());
-                }
-                BlockHash::Zero => zero[word] |= bit,
-                BlockHash::Unwritten => {}
+            if let BlockHash::Data(sum) = hash {
+                data[i / 64] |= 1 << (i % 64);
+                csums.extend(sum.as_bytes());
             }
         }
         Packed {
             data,
-            zero,
             csums: csums.into(),
         }
     }
@@ -70,12 +63,9 @@ impl Packed {
             .csums
             .chunks_exact((self.csums.len() / count.max(1)).max(1));
         into.extend((0..blocks).map(|i| {
-            let (word, bit) = (i / 64, 1 << (i % 64));
-            if self.data[word] & bit != 0 {
+            if self.data[i / 64] & 1 << (i % 64) != 0 {
                 let sum = csums.next().expect("one per block of data");
                 BlockHash::Data(Checksum::from_stored(sum))
-            } else if self.zero[word] & bit != 0 {
-                BlockHash::Zero
             } else {
                 BlockHash::Unwritten
             }
@@ -138,9 +128,8 @@ impl Windows {
 pub(super) struct Source<'s, 'a> {
     scanner: &'s mut Scanner<'a>,
     contents: &'s Contents,
-    /// [`super::read::Sampling::contents`] and `zero`.
+    /// [`super::read::Sampling::contents`].
     sampled: &'s [u32],
-    zero: Checksum,
     /// Per matcher file, the equal contents that it stands for.
     stands_for: &'s [&'s [u32]],
     known: &'s [Option<Known<'a>>],
@@ -157,7 +146,6 @@ impl<'s, 'a> Source<'s, 'a> {
         scanner: &'s mut Scanner<'a>,
         contents: &'s Contents,
         sampled: &'s [u32],
-        zero: Checksum,
         stands_for: &'s [&'s [u32]],
         known: &'s [Option<Known<'a>>],
     ) -> Self {
@@ -165,7 +153,6 @@ impl<'s, 'a> Source<'s, 'a> {
             scanner,
             contents,
             sampled,
-            zero,
             stands_for,
             known,
             windows: Windows::new(CACHE_BYTES),
@@ -244,7 +231,7 @@ impl<'s, 'a> Source<'s, 'a> {
             span.start = span.start.max(start);
             let mut at = ((span.start - start) / block) as usize;
             blocks.span(span, &mut |hash| {
-                let run = matcher_hash(self.zero, hash);
+                let run = matcher_hash(hash);
                 let next = at + run.blocks as usize;
                 into[at..next].fill(run.hash);
                 at = next;
@@ -307,7 +294,7 @@ impl BlockSource for Source<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extent::{self, FileInfo, HashSpan, Matcher, Sampler, SamplingPolicy};
+    use crate::extent::{self, FileInfo, HashSpan, Matcher, Sampler};
     use crate::plan::Compat;
 
     #[test]
@@ -315,8 +302,7 @@ mod tests {
         for width in [4, 8, 32] {
             let hashes: Vec<BlockHash> = (0..WINDOW)
                 .map(|i| match i % 5 {
-                    0 => BlockHash::Unwritten,
-                    1 => BlockHash::Zero,
+                    0 | 1 => BlockHash::Unwritten,
                     _ => BlockHash::Data(Checksum::from_stored(&vec![i as u8; width])),
                 })
                 .collect();
@@ -330,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_windows_used_last_are_kept() {
-        let window = || Packed::new(&[BlockHash::Zero]);
+        let window = || Packed::new(&[BlockHash::Unwritten]);
         let mut windows = Windows::new(3 * window().bytes() + 1);
         for i in 0..3 {
             windows.insert((0, i), window());
@@ -388,7 +374,7 @@ mod tests {
         let options = extent::Options {
             block_size: 4096,
             min_size: 128 << 10,
-            policy: SamplingPolicy::new(if blocks > 256 { 64 } else { 4 }).unwrap(),
+            stretch: if blocks > 256 { 128 } else { 32 },
             max_entries: 1 << 24,
         };
         let mut matcher = Matcher::new(options).unwrap();
@@ -416,12 +402,12 @@ mod tests {
             lookups: 0,
             fills: 0,
         };
-        let mut classes = 0;
+        let mut matches = 0;
         let index = matcher.index().unwrap();
-        let coverage = index.find(&mut fake, |_| classes += 1).unwrap();
+        let coverage = index.find(&mut fake, |_| matches += 1).unwrap();
         assert!(
-            classes * 100 >= pairs * 99,
-            "{classes} of {pairs} pairs found"
+            matches * 100 >= pairs * 99,
+            "{matches} of {pairs} pairs found"
         );
         assert!(fake.fills <= fake.lookups);
         fake.fills as f64 / coverage.steps as f64

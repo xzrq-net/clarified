@@ -411,3 +411,31 @@ there. Two went.
   that pairs such files fails its call on every run, and a file that collides with real copies can keep them
   from being deduped. As only the scan teaches the cache anything now, it is saved
   before planning. Format 7.
+
+## 2026-12-29 matches have a least length
+
+`--min-size` used to bound the *total* of what two files had equal at one offset,
+in however short pieces, and whole files had no minimum. Most groups were tiny and
+freed next to nothing. Now it is the least length of a match, be it a file
+or a range without a difference in it. Files under 128 KiB are left alone by default.
+
+- **Index.** It took a sample of all blocks. Now it takes one of every stretch of
+  `--min-size`, picked by content, so that no match that long depends on chance.
+  Where memory is short the stretch grows, and the output says so.
+- **Gone**: walking across differences, totals per offset, joining matches into
+  classes, and the special case for zeros.
+- **Kept as they were**: equal files as one content, the caps, the planner.
+- `--min-size` also goes for `--whole-files` and unprivileged runs.
+- Schema 8: `sampling` has `stretch`, `matches` and `matches_dropped` for
+  `modulus`, `classes` and `classes_dropped`. Cache format 8.
+
+Report only, warm metadata: `/`, `/home` and `/nix` of a workstation on NVMe, and
+300 GiB of root backups on a disk array.
+
+| | NVMe: groups | GiB | s | disks: groups | GiB | s |
+|---|---|---|---|---|---|---|
+| before | 314,139 | 30.08 | 72 | 74,263 | 34.06 | 65 |
+| `--min-size 16K` | 93,969 | 28.71 | 30 | 44,240 | 38.10 | 27 |
+| 128K | 14,475 | 25.95 | 10 | 13,291 | 32.58 | 10 |
+
+(On the disks, the time before is from another day, with colder caches.)

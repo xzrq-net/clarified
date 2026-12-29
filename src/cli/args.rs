@@ -41,7 +41,7 @@ pub struct Args {
     /// List everything, not just the largest items.
     ///
     /// That is every pair of files or group, and every skipped file with its
-    /// reason. In JSONL, routine skips (symlinks, inline files, …) come per
+    /// reason. In JSONL, routine skips (symlinks, NOCOW files, …) come per
     /// file instead of as one count per reason.
     #[arg(short, long)]
     pub verbose: bool,
@@ -72,13 +72,13 @@ pub struct Args {
     #[arg(long)]
     pub whole_files: bool,
 
-    /// The least two files must share to match partially (default 128K).
+    /// The shortest match (default 128K): smaller files, and shorter equal
+    /// ranges inside files, are left alone.
     ///
     /// K, M and G mean KiB, MiB and GiB; it must be a multiple of the
-    /// filesystem's block size. What two files share is counted at one offset
-    /// between them and need not be in one piece: rewritten blocks may lie
-    /// between. Smaller finds more and takes more time.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "whole_files")]
+    /// filesystem's block size. Smaller finds more, and takes more time and
+    /// memory.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub min_size: Option<u64>,
 }
 
@@ -137,12 +137,12 @@ mod tests {
     }
 
     #[test]
-    fn whole_files_and_min_size_conflict() {
+    fn min_size_applies_to_whole_files_too() {
         use clap::Parser;
         let parsed = Args::try_parse_from(["clarified", "--min-size", "64K", "/x"]).unwrap();
         assert_eq!(parsed.min_size, Some(64 << 10));
         let both = Args::try_parse_from(["clarified", "--whole-files", "--min-size", "64K", "/x"]);
-        assert!(both.is_err());
+        assert_eq!(both.unwrap().min_size, Some(64 << 10));
         let zero = Args::try_parse_from(["clarified", "--min-size", "0", "/x"]);
         assert_eq!(zero.unwrap_err().exit_code(), 2);
     }

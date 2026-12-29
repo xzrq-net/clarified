@@ -12,6 +12,7 @@ use crate::fixture::{self, Btrfs, run};
 
 pub fn apply(scope: &Path) -> Command {
     command(&[
+        std::ffi::OsStr::new("--min-size=4K"),
         std::ffi::OsStr::new("--apply"),
         std::ffi::OsStr::new("--json"),
         std::ffi::OsStr::new("--no-cache"),

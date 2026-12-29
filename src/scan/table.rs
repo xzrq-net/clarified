@@ -42,8 +42,8 @@ pub(super) struct Table {
 }
 
 impl Table {
-    /// The files of candidate sets worth comparing, and those long enough for
-    /// partial matching. Sets without a possible destination are
+    /// The files of candidate sets worth comparing, and for partial matching
+    /// those of all. Sets without a possible destination are
     /// [`Unmodelled`]. Nothing is read.
     pub fn new(files: &Files<'_>, unmodelled: &mut Vec<Unmodelled>) -> Table {
         let mut candidates: Vec<(u64, u32, walk::FileId)> = (files.inventory.files())
@@ -74,7 +74,7 @@ impl Table {
                     compared: Compared::Size,
                 });
             }
-            if compared || files.matches_partially(size) {
+            if compared || files.partial {
                 let start = table.rows.len();
                 (table.rows).extend(ids().map(|file| Row { file, seen: None }));
                 table.sets.push(Set {

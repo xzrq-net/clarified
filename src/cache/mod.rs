@@ -56,8 +56,7 @@ pub struct FileFingerprint {
 
 /// A file's block hashes that partial matching could only get by reading it
 /// ([`BlockHashes`]), as of `marker` and its `NODATASUM` flag: native
-/// csums of content, so independent of the sampling policy and
-/// `--min-size`. Hold while the marker does.
+/// csums of content, so independent of `--min-size` and of how much is indexed. Hold while the marker does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHashes {
     pub identity: Identity,

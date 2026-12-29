@@ -34,7 +34,7 @@ one of which is mostly the other shifted by 32 MiB.
 clarified 0.1.0 — REPORT ONLY: nothing is changed (pass --apply to dedupe)
 filesystem  4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6 (crc32c)
 mode        root: whole-file and partial matching
-matching    ranges where two files share 128 KiB or more, at any block-aligned offset
+matching    files and ranges of 128 KiB or more, at any block-aligned offset
 scope       /data
 cache       /var/cache/clarified/4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6.cache (0 entries)
 subvolume   5      /data
@@ -75,8 +75,8 @@ or can't be read, are skipped and reported, and don't stop the rest.
 ## What it leaves alone
 
 clarified uses immutable files only as sources, by default never pairs files of
-different owners, skips NOCOW files (which swapfiles are), and doesn't cross
-mounts. It never deletes, hardlinks or defragments anything, and doesn't
+different owners, skips NOCOW files (which swapfiles are) and files shorter than
+`--min-size` (128 KiB), and doesn't cross mounts. It never deletes, hardlinks or defragments anything, and doesn't
 recompress or punch holes. The [manual](docs/manual.md#what-may-be-modified) has
 the full list, and the side effects.
 
@@ -85,7 +85,7 @@ the full list, and the side effects.
 | `--apply` | perform the dedupe (default: report only) |
 | `--exclude PATH` | leave a file or subtree out; repeatable; must exist |
 | `--whole-files` | identical files only, no ranges |
-| `--min-size SIZE` | the least two files must share to match partially (default `128K`; `K`, `M` and `G` are binary) |
+| `--min-size SIZE` | the shortest file or range to match (default `128K`; `K`, `M` and `G` are binary); smaller finds more, and takes more time and memory |
 | `--cross-owner` | share data between files of different owners, too, which shows each that the other has the same |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |

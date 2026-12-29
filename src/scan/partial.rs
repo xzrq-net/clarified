@@ -1,11 +1,11 @@
 //! Partial matching, root mode only (docs/design.md "Nominate":
 //! extent-level): what the scan samples for the matcher of [`crate::extent`],
-//! and what becomes of the classes that it finds.
+//! and what becomes of the matches that it finds.
 //!
 //! The matcher sees one file per content: files with the same extents (a
 //! snapshot's unchanged copy, a reflink) were never told apart, and of contents
-//! whose digests turned out equal, all but one are taken out again. A class
-//! then stands for all files of its members' contents, at the same offsets.
+//! whose digests turned out equal, all but one are taken out again. A match
+//! then stands for all files of its two contents, at the same offsets.
 
 use std::collections::HashSet;
 
@@ -15,51 +15,51 @@ use super::model::{ModelFile, Run};
 use super::read::{Known, Sampling};
 use super::table::{Contents, seen};
 use super::windows::{Cancelled, Source};
-use super::{ExtentOptions, SamplingReport, Scanner};
-use crate::csum;
-use crate::extent::{self, Matcher, SamplingPolicy};
+use super::{SamplingReport, Scanner};
+use crate::extent::{self, Match, Matcher};
 use crate::plan::{self, Compat, Role};
 use crate::walk;
+use std::ops::Range;
 
 impl<'a> Scanner<'a> {
-    /// What to sample: the contents at least `--min-size` long, of
+    /// What to sample, for an index of `max_entries`: the contents of
     /// compatibilities with a possible destination among them.
-    pub(super) fn sampling(&self, contents: &Contents, options: ExtentOptions) -> Sampling {
+    pub(super) fn sampling(&self, contents: &Contents, max_entries: usize) -> Sampling {
         let files = self.files;
         let first = |c: u32| contents.rows_of(c as usize)[0];
         let compat = |c: u32| files.compat(first(c).file, seen(&first(c)).nodatasum);
-        let long = (0..contents.contents.len() as u32)
-            .filter(|&c| files.matches_partially(files.marker(first(c).file).size));
-        let useful: HashSet<Compat> = (long.clone())
+        let all = 0..contents.contents.len() as u32;
+        let useful: HashSet<Compat> = (all.clone())
             .filter(|&c| {
                 let mut ids = contents.files(c as usize);
                 ids.any(|id| files.role(id) == Role::Both)
             })
             .map(compat)
             .collect();
-        let mut sampled: Vec<u32> = long.filter(|&c| useful.contains(&compat(c))).collect();
-        sampled.sort_unstable_by_key(|&c| files.inventory.file(first(c).file).identity);
+        let mut sampled: Vec<u32> = all.filter(|&c| useful.contains(&compat(c))).collect();
+        // Which files are compared depends on their order. That of the walk, which
+        // also decides which is a content's first, must not show.
+        let identity = |id| files.inventory.file(id).identity;
+        sampled.sort_by_cached_key(|&c| contents.files(c as usize).map(identity).min());
 
         let block = files.block();
         let data = |&c: &u32| contents.survey(c as usize).outline.data / block;
         let blocks = sampled.iter().map(data).fold(0, u64::saturating_add);
+        let min_size = files.options.min_size.max(block);
         let options = extent::Options {
             block_size: block,
-            min_size: options.min_size,
-            policy: SamplingPolicy::fitting(blocks, options.max_entries),
-            max_entries: options.max_entries,
+            min_size,
+            stretch: extent::stretch(blocks, min_size / block, max_entries),
+            max_entries,
         };
-        let zeros = vec![0; block as usize];
         Sampling {
             options,
             contents: sampled,
             matcher: Matcher::new(options).expect("scan checks the sizes first"),
-            zero: csum::compute(files.fs.csum_type, &zeros)
-                .expect("scan checks the csum type first"),
         }
     }
 
-    /// The classes that the matcher finds in what was sampled, as files.
+    /// The matches in what was sampled, as files.
     /// `equal` are sets of contents whose digests are equal.
     pub(super) fn partial(
         &mut self,
@@ -72,7 +72,6 @@ impl<'a> Scanner<'a> {
             options,
             contents: sampled,
             matcher,
-            zero,
         } = sampling;
         let mut report = SamplingReport::new(&options);
         report.files = self.stats.extent_files;
@@ -99,8 +98,8 @@ impl<'a> Scanner<'a> {
 
         self.stats.pass = None;
         let mut found = Vec::new();
-        let mut source = Source::new(self, contents, &sampled, zero, &stands_for, known);
-        match index.find(&mut source, |class| found.push(class)) {
+        let mut source = Source::new(self, contents, &sampled, &stands_for, known);
+        match index.find(&mut source, |m| found.push(m)) {
             Ok(coverage) => report.coverage = Some(coverage),
             Err(extent::Error::Source(Cancelled)) => return (Vec::new(), report),
             Err(extent::Error::Input(problem)) => {
@@ -108,10 +107,8 @@ impl<'a> Scanner<'a> {
                 return (Vec::new(), report);
             }
         }
-        report.classes = found.len() as u64;
-
-        // The matcher bounds its classes' members; the files that they stand
-        // for multiply them.
+        // The matcher bounds its matches; the files that they stand for
+        // multiply them.
         let mut room = options.max_entries;
         let files = |i: usize| stands(i).flat_map(|content| contents.files(content));
         let count = |i: usize| {
@@ -120,22 +117,23 @@ impl<'a> Scanner<'a> {
                 .sum::<usize>()
         };
         let mut runs = Vec::new();
-        for class in found {
-            let mut all = class.members().flat_map(|m| files(m.file.0));
+        for Match { a, b, len } in found {
+            let ends = [a, b];
+            let mut all = ends.iter().flat_map(|m| files(m.file.0));
             if !all.any(|file| self.files.role(file) == Role::Both) {
                 continue;
             }
-            let members = class.members().map(|m| count(m.file.0)).sum();
+            let members = ends.iter().map(|m| count(m.file.0)).sum();
             let Some(left) = room.checked_sub(members) else {
-                report.classes_over_budget += 1;
+                report.matches_over_budget += 1;
                 continue;
             };
             room = left;
             runs.push(Run {
-                members: (class.members())
+                members: (ends.iter())
                     .flat_map(|m| files(m.file.0).map(move |file| (file, m.offset)))
                     .collect(),
-                len: class.len_bytes(),
+                len,
             });
         }
         (runs, report)
@@ -225,12 +223,27 @@ fn push(pieces: &mut Vec<Piece>, piece: Piece) {
 
 /// `run` without the ranges where every member references the same bytes
 /// already: nothing can be retired there. `member` gives the members, whose
-/// `allocations` are identified.
+/// `allocations` are identified. Each piece lists all members, so take no more
+/// than there is room for.
 pub(super) fn unshared<'m>(
     run: Run,
     allocations: &'m Allocations,
     member: impl Fn(walk::FileId) -> &'m ModelFile,
-) -> Vec<Run> {
+) -> impl Iterator<Item = Run> {
+    let ranges = unshared_ranges(&run, allocations, member);
+    ranges.into_iter().map(move |range| Run {
+        members: (run.members.iter())
+            .map(|&(file, offset)| (file, offset + range.start))
+            .collect(),
+        len: range.end - range.start,
+    })
+}
+
+fn unshared_ranges<'m>(
+    run: &Run,
+    allocations: &'m Allocations,
+    member: impl Fn(walk::FileId) -> &'m ModelFile,
+) -> Vec<Range<u64>> {
     // Where the members so far all reference the same.
     let mut shared: Vec<Piece> = Vec::new();
     let mut work = 0;
@@ -266,11 +279,14 @@ pub(super) fn unshared<'m>(
         // If it takes too long, the run stays whole: the planner finds nothing
         // to retire in what is shared, either.
         if both.is_empty() || work > CUT_WORK {
-            return vec![run];
+            return vec![Range {
+                start: 0,
+                end: run.len,
+            }];
         }
         shared = both;
     }
-    let mut slices = Vec::new();
+    let mut ranges = Vec::new();
     let mut at = 0;
     let end = Piece {
         start: run.len,
@@ -280,16 +296,11 @@ pub(super) fn unshared<'m>(
     };
     for piece in shared.into_iter().chain([end]) {
         if at < piece.start {
-            slices.push(Run {
-                members: (run.members.iter())
-                    .map(|&(file, offset)| (file, offset + at))
-                    .collect(),
-                len: piece.start - at,
-            });
+            ranges.push(at..piece.start);
         }
         at = piece.end;
     }
-    slices
+    ranges
 }
 
 #[cfg(test)]
@@ -374,7 +385,7 @@ mod tests {
                 .collect(),
             len,
         };
-        (unshared(run, &allocations(), |file| &files[file.index()]).into_iter())
+        (unshared(run, &allocations(), |file| &files[file.index()]))
             .map(|run| (run.members.iter().map(|m| m.1).collect(), run.len))
             .collect()
     }

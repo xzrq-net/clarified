@@ -121,7 +121,7 @@ fn mounting_the_top_level_reaches_unmounted_subvolumes() {
     for subvol in ["@", "@home"] {
         fs.subvolume(subvol);
     }
-    let data = random_bytes(901, 16 * BLOCK_USIZE);
+    let data = random_bytes(901, 32 * BLOCK_USIZE);
     fs.write("@/a", &data);
     fs.write("@home/b", &data);
     fs.sync();
@@ -143,7 +143,7 @@ fn mounts_below_a_path_are_not_crossed() {
     fs.subvolume("@");
     fs.subvolume("@data");
     fs.mkdir("@/x");
-    let data = random_bytes(931, 16 * BLOCK_USIZE);
+    let data = random_bytes(931, 32 * BLOCK_USIZE);
     fs.write("@/a", &data);
     fs.write("@data/b", &data);
     fs.sync();
@@ -171,7 +171,7 @@ fn mounts_below_a_path_are_not_crossed() {
 fn readonly_path_mount_makes_everything_source_only() {
     let fs = Btrfs::new();
     fs.subvolume("a");
-    let data = random_bytes(961, 16 * BLOCK_USIZE);
+    let data = random_bytes(961, 32 * BLOCK_USIZE);
     fs.write("a/x", &data);
     fs.write("a/y", &data);
     fs.sync();
@@ -201,8 +201,8 @@ fn readonly_path_mount_makes_everything_source_only() {
 #[test]
 fn idmapped_mounts_never_pair_different_owners() {
     let fs = Btrfs::new();
-    let x = random_bytes(971, 16 * BLOCK_USIZE);
-    let y = random_bytes(972, 16 * BLOCK_USIZE);
+    let x = random_bytes(971, 32 * BLOCK_USIZE);
+    let y = random_bytes(972, 32 * BLOCK_USIZE);
     for (rel, data, uid) in [
         ("p1", &x, 1000),
         ("p2", &x, 1001),
@@ -252,8 +252,8 @@ fn idmapped_mounts_never_pair_different_owners() {
 #[test]
 fn idmapped_mounts_pair_files_of_one_mapped_owner() {
     let fs = Btrfs::new();
-    let x = random_bytes(974, 16 * BLOCK_USIZE);
-    let y = random_bytes(975, 16 * BLOCK_USIZE);
+    let x = random_bytes(974, 32 * BLOCK_USIZE);
+    let y = random_bytes(975, 32 * BLOCK_USIZE);
     for (rel, data, uid) in [
         ("p1", &x, 1000),
         ("p2", &x, 1001),
@@ -300,7 +300,7 @@ fn idmapped_mounts_pair_files_of_one_mapped_owner() {
 #[test]
 fn nobody_is_an_owner_unless_it_stands_for_unmapped_ones() {
     let fs = Btrfs::new();
-    let data = random_bytes(973, 16 * BLOCK_USIZE);
+    let data = random_bytes(973, 32 * BLOCK_USIZE);
     for (rel, uid) in [("a", 65534), ("b", 65534), ("c", 1000)] {
         fs.write(rel, &data);
         fs.chown(rel, uid, uid);
@@ -334,7 +334,7 @@ fn readonly_mounts_elsewhere_do_not_matter() {
     let fs = Btrfs::new();
     fs.subvolume("@data");
     fs.mkdir("kept");
-    let data = random_bytes(981, 16 * BLOCK_USIZE);
+    let data = random_bytes(981, 32 * BLOCK_USIZE);
     fs.write("@data/a", &data);
     fs.write("kept/b", &data);
     fs.sync();

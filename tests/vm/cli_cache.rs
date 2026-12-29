@@ -452,7 +452,7 @@ fn an_unusable_cache_is_started_over() {
     // Also when a run learns nothing new (uncompressed data): the dead file is
     // replaced so later runs don't keep reading and warning about it.
     let plain = Btrfs::new();
-    plain.write("a", &random_bytes(211, 8 * BLOCK_USIZE));
+    plain.write("a", &random_bytes(211, 32 * BLOCK_USIZE));
     plain.sync();
     let plain_path = cache_after_a_run(&plain);
     fs::write(&plain_path, &older).unwrap();
@@ -599,7 +599,7 @@ fn a_file_size_limit_costs_the_cache_and_rules_out_apply() {
     }
     fs.sync();
     let limited = |args: &[&str]| {
-        let args = args.iter().map(OsStr::new);
+        let args = args.iter().chain(&["--min-size", "8K"]).map(OsStr::new);
         let run = command(&args.chain([fs.root().as_os_str()]).collect::<Vec<_>>());
         let mut limited = Command::new("prlimit");
         limited

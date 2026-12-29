@@ -1,54 +1,52 @@
-//! Finds equal ranges across files from their block hashes: a sampled index
-//! nominates pairs of files at an offset, and comparing them block by block
-//! settles which ranges are equal. (As far as the hashes go: the kernel
-//! compares content.)
+//! Finds equal ranges across files from their block hashes: an index nominates
+//! pairs of files at an offset, and comparing them block by block settles which
+//! ranges are equal. (As far as the hashes go: the kernel compares content.)
 //!
-//! 1. **Index** ([`Sampler`], [`Matcher`], [`Index`]). Of the blocks holding data, a
-//!    fixed 1-in-M sample of the *hashes* is indexed, so two copies of a block
-//!    are both in the sample or both not. Files are sampled on their own, in
-//!    any order or thread, and collected in any order: if not all fits, the
-//!    files with the lowest ids get the room. Blocks of equal hash and length
-//!    in files that may be paired form a bucket. At most [`PER_FILE_CAP`]
-//!    blocks of a file and [`BUCKET_CAP`] in all are kept per bucket. Each is
-//!    linked to the bucket's first block and to the one before it. A link
-//!    nominates a *diagonal*: two files at one offset from each other.
-//! 2. **Walk** ([`Index::find`]). Each diagonal is compared block by block in
-//!    both directions from its links. A walk goes on across blocks that differ
-//!    (rewritten, or holes) until more of them in a row than fill
-//!    [`MAX_GAP`], and than the diagonal has equal blocks so far. The equal
-//!    ranges are kept, however short, if they add up to `min_size`.
-//! 3. **Close** (`classes`). Equality is transitive, but the planner pairs
-//!    ranges only within a class: ranges connected by matches become one, as
-//!    long as each file has one position in it. Its largest matches decide
-//!    which; a match at any other offset is a class of two.
+//! 1. **Index** ([`Sampler`], [`Matcher`], [`Index`]). Of every stretch of
+//!    written blocks, wherever it starts, one is picked by content alone
+//!    (`pick`): the first of the two neighbours whose hashes mix to the lowest
+//!    *key*. Ranges that have an equal stretch have the same block of it in the
+//!    index.
+//!    A stretch is as long as the shortest match, or longer to fit memory
+//!    ([`stretch`]). Files are sampled on their own, in any order or thread, and
+//!    collected in any order: if not all fits, the files with the lowest ids get
+//!    the room. Blocks of equal key in files that may be paired form a bucket.
+//!    At most [`PER_FILE_CAP`] blocks of a file and [`BUCKET_CAP`] in all are
+//!    kept per bucket. Each is linked to the bucket's first block and to the
+//!    one before it. A link nominates a *diagonal*: two files at one offset from
+//!    each other.
+//! 2. **Walk** ([`Index::find`]). From each link, the two files are compared
+//!    block by block in both directions for as long as they are equal. What
+//!    comes to `min_size` is a [`Match`].
 //!
-//! What is missed, beyond ranges none of whose blocks are in the sample:
+//! What is missed:
 //!
+//! - Matches shorter than a stretch, where that is longer than `min_size`:
+//!   they are found if one of their blocks is picked anyway.
+//! - Matches of one repeated block, such as zeros, and nothing else (but a
+//!   file's partial last block).
 //! - Copies in a large bucket that differ from both blocks they are linked to
-//!   while equal to a third, everywhere they are sampled.
-//! - Equal ranges behind a longer gap, with no sampled block of their own.
-//! - Shorter totals than `min_size`, and offsets that aren't whole blocks.
+//!   while equal to a third, in every bucket that they share.
+//! - Offsets that aren't whole blocks.
 //! - Content repeating within a file at a shorter distance than `min_size`.
-//!   At a longer one, each repeat is matched with the next only, which
-//!   retires no allocation that holds several.
-//! - Pairs connected only through a match that is a class of two.
+//!   At a longer one, each repeat is matched with the one before it and with the
+//!   first, and at most [`PER_FILE_CAP`] of them are indexed.
+//! - Data shorter than `min_size` between holes, though the holes are equal.
 //! - What the caps and the bounds on work and memory drop ([`Coverage`]).
 //!
-//! The first depends on which copies share a bucket, which deduping changes,
+//! The third (large buckets) depends on which copies share a bucket, which deduping changes,
 //! so a later run may find more in such a set.
 //!
 //! Work: at most [`STEPS_PER_BLOCK`] comparisons per written block of a file,
 //! charged to the later file of a pair, whose other pairs may go without.
-//! Memory: `max_entries` bounds the indexed blocks, twice the ranges kept, and
-//! the members of all classes, each.
+//! Memory: `max_entries` bounds the indexed blocks, and twice the matches.
 
-mod classes;
 mod index;
-mod policy;
+mod pick;
 mod walk;
 
 pub use index::{Index, Matcher, Sample, Sampler};
-pub use policy::{BYTES_PER_ENTRY, SamplingPolicy};
+pub use pick::stretch;
 
 use crate::csum::Checksum;
 use crate::plan::{Compat, FileId, FilePos};
@@ -56,13 +54,18 @@ use std::fmt;
 
 /// Blocks linked per bucket.
 pub const BUCKET_CAP: usize = 4096;
-/// Blocks of one hash indexed per file.
+/// Blocks of one key indexed per file.
 pub const PER_FILE_CAP: usize = 8;
-/// A walk always goes on across this many bytes in a row that aren't equal.
-pub const MAX_GAP: u64 = 128 << 10;
 /// Comparisons allowed per written block of the later file of each pair: as
 /// many whole candidates to compare it with.
 pub const STEPS_PER_BLOCK: u64 = 32;
+/// Memory per entry (`max_entries` is enforced): an indexed block, at 32
+/// bytes, and its two links, at 24 each. ([`Sampler`] takes up to 100 per block
+/// it samples, for one file, and 16 per block of a stretch if the content was made
+/// up for that.)
+pub const BYTES_PER_ENTRY: usize = 80;
+/// Entries that a match counts as: its 40 bytes come beside the links.
+const ENTRIES_PER_MATCH: usize = 2;
 
 /// How many bytes of a file of `size` bytes block `block` holds.
 fn visible(size: u64, block: u64, block_size: u64) -> u64 {
@@ -72,8 +75,6 @@ fn visible(size: u64, block: u64, block_size: u64) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockHash {
     Data(Checksum),
-    /// Written zeros, normalized consistently by the producer, including EOF.
-    Zero,
     /// Holes or preallocation: never matched.
     Unwritten,
 }
@@ -126,30 +127,22 @@ pub trait BlockSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub block_size: u64,
-    /// Two files are matched at an offset if the equal ranges there add up to
-    /// this many bytes; each may be shorter. Nonzero, not necessarily block
-    /// aligned.
+    /// The least bytes in a match: a positive multiple of the block size.
     pub min_size: u64,
-    pub policy: SamplingPolicy,
-    /// Bounds the indexed blocks, twice the ranges kept, and the members of
-    /// all classes, each.
+    /// Of every this many written blocks in a row, one is indexed
+    /// ([`stretch`]).
+    pub stretch: u64,
+    /// Bounds the indexed blocks, and twice the matches.
     pub max_entries: usize,
 }
 
-/// Ranges with equal block hashes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Candidate {
-    members: Vec<FilePos>,
-    len: u64,
-}
-
-impl Candidate {
-    pub fn members(&self) -> impl Iterator<Item = FilePos> + '_ {
-        self.members.iter().copied()
-    }
-    pub fn len_bytes(&self) -> u64 {
-        self.len
-    }
+/// Two ranges with equal block hashes: `len` bytes from `a` and from `b`, which
+/// is in a file of higher id, or further on in the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Match {
+    pub a: FilePos,
+    pub b: FilePos,
+    pub len: u64,
 }
 
 /// What [`Index::find`] did, and what its bounds made it leave out.
@@ -157,20 +150,21 @@ impl Candidate {
 pub struct Coverage {
     pub written_blocks: u64,
     pub indexed_blocks: u64,
-    /// Sampled blocks not indexed or linked because their content is too
-    /// common ([`PER_FILE_CAP`], [`BUCKET_CAP`]).
+    /// Picked blocks not indexed or linked because their content is too
+    /// common ([`PER_FILE_CAP`], [`BUCKET_CAP`]), or made up to have far more
+    /// picked than its share.
     pub common_blocks_dropped: u64,
-    /// Sampled blocks not indexed because the index was full.
+    /// Picked blocks not indexed because the index was full.
     pub memory_blocks_dropped: u64,
     /// Block comparisons made.
     pub steps: u64,
     /// Diagonals not walked, or not to their end, because their file's
     /// allowance was spent.
     pub diagonals_cut_short: u64,
-    /// Diagonals or classes that didn't fit in memory, or not whole; at least
-    /// this many, as classes are no longer looked for once none fits.
+    /// Diagonals not walked, or not to their end, because no more matches fit
+    /// in memory.
     pub matches_dropped: u64,
-    pub classes: u64,
+    pub matches: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 7. Recipes:
+`run_started.schema_version`, currently 8. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -112,7 +112,7 @@ Fields in serialization order:
 
 * `intent`: `report_only` or `apply`; `mode`: `root` or `unprivileged`.
 * `filesystem`: `uuid`, `checksum` strings, and `block_size` (the sector
-  size, a power of two: the block of checksums, sampling and alignment).
+  size, a power of two: the block of checksums, matching and alignment).
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
@@ -121,9 +121,7 @@ Fields in serialization order:
   `memory_limit` warning in `run_started.warnings` says the memory budget
   can't hold any index. Such a run still declared partial matching, so a
   `memory_limit` diagnostic makes its coverage incomplete. `min_size` is the
-  least two files must share at one offset for partial matching to match
-  them, in however many pieces (`--min-size`); 0 with
-  whole files.
+  shortest file or range of one that is matched (`--min-size`).
 * `cache`: one of
   - `status: disabled` (`--no-cache`);
   - `status: ready` with `location` (the cache file) and `entries` (records
@@ -211,8 +209,8 @@ describe the plan and precede operations. Each record is one of:
 
 Every allocation that still has equal data in another once the plan is done
 is listed, including one others were retired onto. An allocation is never
-both unretired and a candidate's, nor unretired twice. Only data with a
-same-size counterpart among the candidates is listed.
+both unretired and a candidate's, nor unretired twice. Only data found
+equal to other data in scope is listed.
 
 `files` are the candidate files referencing it once the plan is done (as
 simulated, not observed), or the set's files. `blocker` is the file the
@@ -311,21 +309,23 @@ predicted allocation bytes.
 * `sampling`: what partial matching did. `status: disabled` exactly when
   `run_started.sampling` is; `stopped` when it was enabled but didn't finish
   (interrupted, or failed: a diagnostic with reason `error` says so), so no
-  partial match was planned; else `completed` with counters and `modulus` (one
-  in this many block hashes was indexed). The ones that
+  partial match was planned; else `completed` with counters and `stretch`, in
+  bytes: of every stretch of data this long, wherever it starts, a block was
+  indexed, so matches of ranges shorter than that can be missed. It is `policies.min_size` (but at least
+  two blocks), or more if the memory budget needs it. The counters that
   measure loss, with the reason that reports it:
 
   | field | meaning | reported as |
   |---|---|---|
-  | `bucket_dropped` | sampled blocks not indexed: over a hash's limits | `bucket_capped` (limit) |
-  | `memory_dropped` | sampled blocks not indexed: over the memory budget | `memory_limit` |
-  | `classes_dropped` | sets of equal ranges that, with every file sharing their extents, didn't fit the memory budget | `memory_limit` |
+  | `bucket_dropped` | blocks picked for the index, but over its limits for equal ones, or (content made up to fill the index) for one file | `bucket_capped` (limit) |
+  | `memory_dropped` | blocks picked for the index, but over the memory budget | `memory_limit` |
+  | `matches_dropped` | matches, and comparisons that could have found more, that the memory budget had no room for (a match takes some for every file sharing the extents of its two) | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
   | `work_skipped` | comparisons of two files at one relative offset cut short: work limit | `work_limit` (limit) |
 
   The rest describe the work done: `files` (files read and streamed through the
   matcher), `mirrors` (files with exactly another's extents, matched through
-  that one), `indexed` (sampled hashes indexed), `classes` (sets of equal ranges
+  that one), `indexed` (blocks indexed), `matches` (pairs of equal ranges
   found), `bytes_read` (read to hash blocks without a usable stored checksum:
   mostly compressed or `NODATASUM` data).
 
@@ -336,8 +336,8 @@ Coverage
 `reasons` list, or `status: limited` and a nonempty `reasons` list of limits
 only. It says whether everything in scope was examined under the declared
 policy (the options: partial matching in root mode unless `--whole-files`);
-it doesn't claim to find every possible duplicate. Sampling itself is not a
-coverage loss. The rule:
+it doesn't claim to find every possible duplicate. A `stretch` longer than
+`min_size` is not a coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
   nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`, `amplified`), and in
@@ -409,15 +409,15 @@ its file.
 
 #### Scan (per file, per allocation, filesystem)
 
-Files that have nothing to be compared with (the only one of its size, and too
-short for partial matching) are dropped without being opened (unless they are a
-PATH), and what would have gone wrong is not reported.
+Files that can't be part of a match (shorter than `--min-size`, or without partial
+matching, the only one of their size and owner) are dropped without being opened
+(unless they are a PATH), and what would have gone wrong is not reported.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
 | `vanished` | skip | info | none | The file was deleted or replaced before it could be read. |
 | `changed` | skip | info | none | The file changed during the scan: it is in use, so it is left out. |
-| `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
+| `inline` | skip | info | none | Inline data. Dedupe would copy it rather than share it, so it is left out. Rare, as such files are nearly always shorter than `--min-size`, and dropped for that without a word. |
 | `unsupported` | skip | warning | incomplete | An extent encoding clarified doesn't support; the file is left out. |
 | `amplified` | skip | info | **limited** | The file's logical data spans far more than its disk footprint, so it wasn't read. |
 | `io_error` | notice | warning | incomplete | Data or metadata couldn't be read (EIO: a damaged block or failing disk). The file, or the part a walk couldn't enter, is left out; the rest of the run is unaffected. Also from the walk. |
@@ -430,7 +430,7 @@ PATH), and what would have gone wrong is not reported.
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
 | `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index, files' extents or the matches found didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
-| `bucket_capped` | notice | info | **limited** | Sampled blocks of very common content weren't indexed (over the bucket or per-file cap). This is a fixed policy cap. |
+| `bucket_capped` | notice | info | **limited** | Blocks of very common content weren't indexed (over the bucket or per-file cap), or of content made up to fill the index. This is a fixed policy cap. |
 | `work_limit` | notice | info | **limited** | `count` comparisons of two files at one relative offset were cut short: one of the files had already been compared for 32 times its data. This is a fixed policy cap. |
 | `error` | notice | warning | incomplete | Partial matching failed (a bug); only whole files were matched. `run_finished.sampling.status` is `stopped`. |
 
