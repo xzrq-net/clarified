@@ -15,36 +15,52 @@ use super::state::State;
 /// Answers for one state of the plan.
 pub(super) struct Holding<'a> {
     st: &'a State,
-    /// Per file asked about, its use for each allocation.
-    uses: RefCell<HashMap<usize, HashMap<usize, Use>>>,
+    /// The files asked about.
+    files: RefCell<HashMap<usize, Asked>>,
+}
+
+/// What of a file the answers rest on, and those given.
+struct Asked {
+    /// Per allocation it references, the blocks that do.
+    refs: HashMap<usize, Vec<(u64, u64)>>,
+    /// Per allocation it has equal data for.
+    uses: HashMap<usize, Use>,
+    /// Per allocation to retire and source.
+    allowed: HashMap<(usize, usize), bool>,
 }
 
 /// What use a file has for an allocation.
-#[derive(Clone, Copy, Default)]
 struct Use {
-    /// It has a reference already.
-    held: bool,
-    /// The blocks it references or has equal data for.
+    /// How much of the allocation it could reference at once, in blocks: at
+    /// most as much as it has equal data for, nor more than `own`.
     blocks: u64,
+    /// Its blocks that are equal to some of the allocation's: sorted, disjoint
+    /// ranges.
+    own: Vec<(u64, u64)>,
 }
 
 impl<'a> Holding<'a> {
     pub fn new(st: &'a State) -> Holding<'a> {
         Holding {
             st,
-            uses: RefCell::default(),
+            files: RefCell::default(),
         }
     }
 
     /// Whether file `d` may reference allocation `source` so that allocation
     /// `x` can be retired:
     ///
-    /// - `source` is identified, and none of it is preallocated, as a reference from elsewhere makes
-    ///   later writes there copy-on-write: its owner would lose the space it
-    ///   reserved;
+    /// - `source` is identified, and none of it is preallocated, as a reference
+    ///   from elsewhere makes later writes there copy-on-write: its owner would
+    ///   lose the space it reserved;
     /// - `d` references `source` already; or no more of it would lie unused, if
-    ///   only `d` were left to hold it, than retiring `x` frees. What `d` can
-    ///   use is all that it has equal data for, whatever is retired now.
+    ///   only `d` were left to hold it, than its share of what retiring `x`
+    ///   frees: the part of `d`'s references to `x` that it has equal data for.
+    ///   What `d` can use is all that is equal, whatever is retired now.
+    ///
+    /// So sources that each serve another part of `x` together waste no more
+    /// than it frees. (Where they could serve the same part, they may waste more:
+    /// ruling that out would make each choice depend on the others.)
     ///
     /// Sizes that aren't known don't count against a source. (Nor does all of
     /// a compressed one that is used in part, since that is compared by its
@@ -57,26 +73,42 @@ impl<'a> Holding<'a> {
         let (Some(size), Some(freed)) = (allocs[source].disk_bytes, allocs[x].disk_bytes) else {
             return true;
         };
-        // Mostly, copies are as large as each other.
-        if size <= freed {
-            return true;
-        }
-        let used = self.of(d, source);
-        used.held || size.saturating_sub(used.blocks.saturating_mul(self.st.block_size)) <= freed
-    }
-
-    fn of(&self, d: usize, source: usize) -> Use {
-        let mut uses = self.uses.borrow_mut();
-        let of_file = uses.entry(d).or_insert_with(|| uses_of(self.st, d));
-        of_file.get(&source).copied().unwrap_or_default()
+        let mut files = self.files.borrow_mut();
+        let file = files.entry(d).or_insert_with(|| Asked::new(self.st, d));
+        *(file.allowed.entry((x, source))).or_insert_with(|| {
+            if file.refs.contains_key(&source) {
+                return true;
+            }
+            let (Some(used), Some(refs)) = (file.uses.get(&source), file.refs.get(&x)) else {
+                return false;
+            };
+            let waste = size.saturating_sub(used.blocks.saturating_mul(self.st.block_size));
+            let (of, served) = (blocks(refs), common(refs, &used.own));
+            u128::from(waste) * u128::from(of) <= u128::from(freed) * u128::from(served)
+        })
     }
 }
 
-/// File `d`'s use for each allocation that it references or has equal data for.
+impl Asked {
+    fn new(st: &State, d: usize) -> Asked {
+        let mut refs: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
+        for seg in &st.files[d].segs {
+            refs.entry(seg.alloc)
+                .or_default()
+                .push((seg.start, seg.end()));
+        }
+        Asked {
+            refs,
+            uses: uses_of(st, d),
+            allowed: HashMap::new(),
+        }
+    }
+}
+
+/// File `d`'s use for each allocation that it has equal data for.
 fn uses_of(st: &State, d: usize) -> HashMap<usize, Use> {
-    let mut ranges: Vec<(usize, u64, u64)> = (st.files[d].segs.iter())
-        .map(|s| (s.alloc, s.alloc_off, s.alloc_off + s.len))
-        .collect();
+    // Per allocation, ranges of its blocks and the file's that are equal.
+    let mut ranges: HashMap<usize, [Vec<(u64, u64)>; 2]> = HashMap::new();
     let mut edges = Vec::new();
     st.edges[d].overlapping(0, u64::MAX, &mut edges);
     let compat = st.files[d].compat;
@@ -86,24 +118,53 @@ fn uses_of(st: &State, d: usize) -> HashMap<usize, Use> {
         let first = segs.partition_point(|s| s.end() <= from);
         for s in segs[first..].iter().take_while(|s| s.start < to) {
             if s.kind == ExtentKind::Data {
-                let off = |block: u64| s.alloc_off + (block - s.start);
-                ranges.push((s.alloc, off(s.start.max(from)), off(s.end().min(to))));
+                let (start, end) = (s.start.max(from), s.end().min(to));
+                let [theirs, own] = ranges.entry(s.alloc).or_default();
+                theirs.push((
+                    s.alloc_off + (start - s.start),
+                    s.alloc_off + (end - s.start),
+                ));
+                own.push((e.start + (start - from), e.start + (end - from)));
             }
         }
     }
+    (ranges.into_iter())
+        .map(|(alloc, equal)| {
+            let [theirs, own] = equal.map(merged);
+            let blocks = blocks(&theirs).min(blocks(&own));
+            (alloc, Use { blocks, own })
+        })
+        .collect()
+}
+
+fn blocks(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|(start, end)| end - start).sum()
+}
+
+/// How many blocks `a` and `b`, both sorted and disjoint, have in common.
+fn common(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    let mut blocks = 0;
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        blocks += x.1.min(y.1).saturating_sub(x.0.max(y.0));
+        if x.1 <= y.1 {
+            a.next()
+        } else {
+            b.next()
+        };
+    }
+    blocks
+}
+
+/// The union of `ranges`: sorted and disjoint.
+fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut uses: HashMap<usize, Use> = HashMap::new();
-    for of_one in ranges.chunk_by(|a, b| a.0 == b.0) {
-        let (mut blocks, mut reach) = (0, 0);
-        for &(_, start, end) in of_one {
-            blocks += end.saturating_sub(start.max(reach));
-            reach = reach.max(end);
+    ranges.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
         }
-        let held = false;
-        uses.insert(of_one[0].0, Use { held, blocks });
-    }
-    for seg in &st.files[d].segs {
-        uses.entry(seg.alloc).or_default().held = true;
-    }
-    uses
+        joins
+    });
+    ranges
 }

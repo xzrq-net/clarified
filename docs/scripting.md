@@ -100,7 +100,7 @@ jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 - `pending_retired_bytes` is freed once the btrfs cleaner finishes dropping
   deleted subvolumes.
 - `groups_failed` counts groups that went wrong; `groups_skipped` those whose
-  files changed after the scan (not failures); `groups_stopped` those an
+  files changed after the scan or proved different (not failures); `groups_stopped` those an
   interrupted or stopped run didn't finish (not failures).
 
 **What failed, and why?**

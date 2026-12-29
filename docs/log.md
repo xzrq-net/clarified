@@ -359,6 +359,7 @@ counting one end only: what a retirement frees, but not what its sources cost.
   say why. Unreadable metadata is no longer taken for a deleted file. The chance
   of finding a match is no longer estimated.
 - **Cache.** Rejections expire. Digests that no later run asks for aren't kept.
+  Format 6.
 - **Limits.** Apply doesn't start under an `RLIMIT_FSIZE`; it used to compare
   each call with it.
 - **`--include-nocow`** is gone, and with it the reading of `/proc/swaps`. Its only

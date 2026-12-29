@@ -861,8 +861,12 @@ rule 8, and root-only deferral (rule 3).
      allocation holds on to all of it, and counts in full towards a quota. So a
      file takes a source that it doesn't reference yet only if, were it the last
      to hold that, no more of it would lie unused than the retirement frees.
+     If it has only a part of what is retired, it may leave only as large a part
+     of that unused, so several sources share what is freed.
      What the file has equal data for counts as used: a copy in many small
-     allocations can still move onto one large one, piece by piece.
+     allocations can still move onto one large one, piece by piece. An apply
+     that stops or fails in between leaves the rest of that unused until a later
+     run goes on.
    - **Reservations.** An allocation of which some is preallocated is no source,
      for anyone. Its owner can write to the rest in place only while nobody else
      references any of it (`btrfs_cross_ref_exist`, by way of

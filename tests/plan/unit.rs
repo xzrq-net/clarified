@@ -172,6 +172,39 @@ fn a_file_does_not_hold_on_to_more_than_it_frees() {
 }
 
 #[test]
+fn what_all_sources_waste_counts_together() {
+    // Two blocks from two allocations, with two blocks unused in each. (Blocks
+    // large enough that another piece is no obstacle.)
+    let mut w = World::with_block_size(65536);
+    let one = w.plain(&[1, 3, 4]);
+    let two = w.plain(&[2, 5, 6]);
+    let small = w.plain(&[1, 2]);
+    let a = w.rw(3, &[data(0, 3, one, 0)]);
+    let b = w.rw(3, &[data(0, 3, two, 0)]);
+    let f = w.rw(2, &[data(0, 2, small, 0)]);
+    w.equal(a, 0, f, 0, 1);
+    w.equal(b, 0, f, 1, 1);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    assert!(unretired(&p).contains(&(small.0, Obstacle::UnfitSource)));
+}
+
+#[test]
+fn a_block_has_a_use_for_one_copy_only() {
+    // The large allocation has F's block three times, but F can share one.
+    let mut w = World::default();
+    let large = w.plain(&[1, 1, 1, 2]);
+    let small = w.plain(&[1]);
+    let s = w.rw(4, &[data(0, 4, large, 0)]);
+    let f = w.rw(1, &[data(0, 1, small, 0)]);
+    for copy in 0..3 {
+        w.equal(s, copy, f, 0, 1);
+    }
+    let p = check(&w);
+    assert!(!retired(&p).contains(&(0, small.0)));
+}
+
+#[test]
 fn what_a_file_has_equal_data_for_is_no_waste() {
     // G is a copy of S in four allocations: each frees only a quarter of S's,
     // but G has a use for all of it.

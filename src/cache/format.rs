@@ -1,4 +1,4 @@
-//! The cache file, format version 5. All integers are little endian, without
+//! The cache file, format version 6. All integers are little endian, without
 //! padding.
 //!
 //! - Header, 84 bytes: magic\[16\], version:u32, csum_type:u32,
@@ -17,8 +17,9 @@
 //! Identity: subvol:u64, ino:u64, generation:u32. Marker: size:u64, then
 //! mtime and ctime as sec:i64, nsec:u32.
 //!
-//! A file has a fingerprint or block hashes, not both. The version changes with this layout and with what a record means: the
-//! fingerprint's or block hashes' definition, or when one expires.
+//! A file has a fingerprint or block hashes, not both. The version changes with
+//! this layout and with what a record means: the fingerprint's or block hashes'
+//! definition, or when one expires.
 
 use std::io::{self, Write};
 
@@ -31,7 +32,7 @@ use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const HEADER: usize = 84;
 const FINGERPRINT: usize = 93;
 const REJECTION: usize = 136;

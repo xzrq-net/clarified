@@ -122,7 +122,8 @@ they don't fit its memory budget (a quarter of RAM, or of the cgroup's
 `memory.max` if lower; the rest of the program needs memory besides, about 100
 bytes per file, and up to 200 for a while after the walk; on trees of many
 millions of files that leaves less for the index). When it samples, the output
-ends with a `sampled` line that tells how short matches have to be to be missed.
+ends with a `sampled` line: matches much shorter than it says can be missed, and
+so can longer ones of data that is repeated often.
 
 A retirement may add one piece per full 128 KiB to the part of a file that it
 redirects, as compression would. `--whole-files` avoids most of that,

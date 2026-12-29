@@ -15,9 +15,9 @@ fn bounded(bs: u64, blocks: u64, was: u64, now: u64) -> bool {
 }
 
 /// Whether file `d` may take allocation `y` as a source to retire `x`: it is
-/// identified, none of it is preallocated, and `d` holds it already or, if only `d` were left to
-/// hold it, no more would lie unused than `x` takes up. `sources` are `d`'s, by
-/// block.
+/// identified, none of it is preallocated, and `d` holds it already or, if only
+/// `d` were left to hold it, no more would lie unused than `x` takes up, times
+/// the part of `d`'s blocks in `x` that `y` has. `sources` are `d`'s, by block.
 fn may_hold(
     model: &Model,
     maps: &[Vec<Block>],
@@ -40,11 +40,19 @@ fn may_hold(
     if maps[d].iter().any(|b| alloc_of(*b) == Some(y)) {
         return true;
     }
-    let used: HashSet<u64> = (sources.iter().flatten())
+    // Each block of the file can be put to one use, and so can each of `y`.
+    let has = |i: usize| sources[i].iter().any(|s| s.0 == y);
+    let own = (0..sources.len()).filter(|&i| has(i)).count();
+    let theirs: HashSet<u64> = (sources.iter().flatten())
         .filter(|s| s.0 == y)
         .map(|s| s.1)
         .collect();
-    held <= freed + used.len() as u64 * model.block_size
+    let used = own.min(theirs.len()) as u64 * model.block_size;
+    let of: Vec<usize> = (0..maps[d].len())
+        .filter(|&i| alloc_of(maps[d][i]) == Some(x))
+        .collect();
+    let served = of.iter().filter(|&&i| has(i)).count();
+    u128::from(held.saturating_sub(used)) * of.len() as u128 <= u128::from(freed) * served as u128
 }
 
 /// Whether retiring `x` frees more than a tree block for each file that
