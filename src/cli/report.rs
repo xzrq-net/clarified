@@ -8,7 +8,7 @@ use clarified::apply::{
     Retirement as Observed, Stop,
 };
 use clarified::events::{
-    self, Access, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
+    self, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
     Completeness, Completion, Diagnostic, DiagnosticKind, Equality, Estimate, Event, EventPath,
     File, FileRange, GroupOutcome, Identity, Intent, Interruption, Mode, ObservedBytes, Operation,
     Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary, Severity,
@@ -235,21 +235,19 @@ pub fn reason_code(reason: Reason) -> ReasonCode {
         Reason::Immutable => ReasonCode::Immutable,
         Reason::AppendOnly => ReasonCode::AppendOnly,
         Reason::Verity => ReasonCode::Verity,
-        Reason::ReadonlySubvolume => ReasonCode::ReadonlySubvolume,
         Reason::ReadonlyMount => ReasonCode::ReadonlyMount,
         Reason::NotWritable => ReasonCode::NotWritable,
         Reason::UnknownOwner => ReasonCode::UnknownOwner,
     }
 }
 
-/// The reason that limits `reasons` most under `policy`, if any limits it
+/// The reason that limits a role most among `reasons`, if any limits it
 /// below source-and-destination (first in [`Reason`] order on ties).
-fn limiting(reasons: walk::Reasons, policy: walk::Policy) -> Option<Reason> {
+fn limiting(reasons: walk::Reasons) -> Option<Reason> {
     let mut found: Option<Reason> = None;
     for reason in reasons.iter() {
-        let limit = reason.limit(policy);
-        if limit < Some(Role::SourceAndDestination) && found.is_none_or(|f| limit < f.limit(policy))
-        {
+        let limit = reason.limit();
+        if limit < Some(Role::SourceAndDestination) && found.is_none_or(|f| limit < f.limit()) {
             found = Some(reason);
         }
     }
@@ -335,7 +333,7 @@ fn scan_diagnostic(scan: &Scan, d: &scan::Diagnostic) -> Diagnostic {
 /// A file the scan left out, as an event.
 pub fn left_out(tree: &walk::Tree, left: &scan::Left) -> Diagnostic {
     let other = other_owner(tree.scope().mode().is_root(), left.uid);
-    let (reason, severity, text) = left_out_reason(left, tree.policy(), other);
+    let (reason, severity, text) = left_out_reason(left, other);
     Diagnostic {
         reason,
         severity,
@@ -358,13 +356,12 @@ pub fn left_out(tree: &walk::Tree, left: &scan::Left) -> Diagnostic {
 /// file is another user's, in unprivileged mode.
 pub fn left_out_reason(
     left: &scan::Left,
-    policy: walk::Policy,
     other_owner: bool,
 ) -> (ReasonCode, Severity, &'static str) {
     use scan::Code;
     match left.code {
         Code::Ineligible(reasons) => {
-            let reason = limiting(reasons, policy).expect("an ineligible file has a reason");
+            let reason = limiting(reasons).expect("an ineligible file has a reason");
             ineligible(reason, other_owner)
         }
         Code::Vanished => (
@@ -418,7 +415,6 @@ fn ineligible(reason: Reason, other_owner: bool) -> (ReasonCode, Severity, &'sta
         Reason::Immutable
         | Reason::AppendOnly
         | Reason::Verity
-        | Reason::ReadonlySubvolume
         | Reason::ReadonlyMount
         | Reason::NotWritable => unreachable!("leaves a file the role of a source"),
     };
@@ -601,31 +597,11 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
     }
 }
 
-/// A subvolume as the walk entered it. If that was through a read-only
-/// mount, no flag waives it (the kernel refuses with `EROFS`).
-pub fn subvolume(s: &walk::Subvolume, policy: walk::Policy) -> Subvolume {
-    let subvolume = match s.readonly {
-        Some(false) => None,
-        Some(true) => Some(ReasonCode::ReadonlySubvolume),
-        None => Some(ReasonCode::Error),
-    };
-    let mut reasons: Vec<ReasonCode> = if policy.modify_readonly {
-        Vec::new()
-    } else {
-        subvolume.into_iter().collect()
-    };
-    if s.readonly_mount {
-        reasons.insert(0, ReasonCode::ReadonlyMount);
-    }
-    let access = if reasons.is_empty() {
-        Access::SourceAndDestination
-    } else {
-        Access::SourceOnly { reasons }
-    };
+/// A subvolume the walk entered.
+pub fn subvolume(s: &walk::Subvolume) -> Subvolume {
     Subvolume {
         id: s.id,
         location: EventPath(s.path.clone()),
-        access,
     }
 }
 
@@ -703,12 +679,11 @@ pub fn unretired<E>(
 /// A planner's unretired allocation.
 fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
     let root = scan.inventory.scope().mode().is_root();
-    let policy = scan.inventory.policy();
     let file = |f: plan::FileId| walk_file(scan, scan.files[f.0]);
     let (reason, detail, blocker) = match u.obstacle {
         Obstacle::SourceOnly { file: f } => {
             let record = scan.inventory.file(scan.files[f.0]);
-            let why = limiting(record.reasons, policy).map(reason_code);
+            let why = limiting(record.reasons).map(reason_code);
             (ReasonCode::SourceOnly, why, Some(file(f)))
         }
         Obstacle::Prealloc { file: f } => (ReasonCode::Preallocated, None, Some(file(f))),
@@ -850,14 +825,14 @@ fn errno_reason(errno: Errno) -> ReasonCode {
 }
 
 /// Why preflight cancelled a group, and the errno if one caused it.
-fn mismatch_reason(m: Mismatch, policy: walk::Policy) -> (ReasonCode, Option<Errno>) {
+fn mismatch_reason(m: Mismatch) -> (ReasonCode, Option<Errno>) {
     let reason = match m {
         Mismatch::Vanished(_) => ReasonCode::Vanished,
         Mismatch::Replaced(_) => ReasonCode::Replaced,
         Mismatch::Changed(_) => ReasonCode::Changed,
         Mismatch::Owner(_) => ReasonCode::OwnerChanged,
         Mismatch::Role { reasons, .. } => {
-            limiting(reasons, policy).map_or(ReasonCode::Changed, reason_code)
+            limiting(reasons).map_or(ReasonCode::Changed, reason_code)
         }
         Mismatch::Mapping(_) => ReasonCode::Remapped,
         Mismatch::Shared(_) => ReasonCode::Shared,
@@ -881,7 +856,6 @@ fn action_outcome(
     result: &ActionResult,
     state: GroupState,
     stop: Option<Stop>,
-    policy: walk::Policy,
 ) -> ActionOutcome {
     let (deduped, unknown) = (result.deduped, result.uncertain);
     let remapped = deduped != 0 || unknown != 0;
@@ -901,7 +875,7 @@ fn action_outcome(
             (Outcome::Skipped, Some(reason), None)
         }
         GroupState::Cancelled(mismatch) => {
-            let (reason, errno) = mismatch_reason(mismatch, policy);
+            let (reason, errno) = mismatch_reason(mismatch);
             (Outcome::Skipped, Some(reason), errno)
         }
         GroupState::Completed | GroupState::Stopped(_) => match result.outcome {
@@ -987,15 +961,11 @@ fn retirement(observed: Observed, root: bool) -> Retirement {
 
 /// One terminal operation per plan group, including groups the run never
 /// reached (all actions skipped).
-pub fn operations(
-    applied: &Applied,
-    policy: walk::Policy,
-    root: bool,
-) -> impl Iterator<Item = Operation> {
+pub fn operations(applied: &Applied, root: bool) -> impl Iterator<Item = Operation> {
     (applied.groups.iter().enumerate()).map(move |(g, result): (usize, &GroupResult)| Operation {
         group_id: group_id(g),
         actions: (result.actions.iter().enumerate())
-            .map(|(i, a)| action_outcome(i as u64, a, result.state, applied.stopped, policy))
+            .map(|(i, a)| action_outcome(i as u64, a, result.state, applied.stopped))
             .collect(),
         retirement: retirement(result.retirement, root),
     })
@@ -1233,7 +1203,6 @@ mod tests {
             policies: Policies {
                 whole_files: true,
                 min_size: 0,
-                modify_readonly: false,
                 cross_owner: false,
             },
             cache: Cache::Disabled,
@@ -1314,9 +1283,7 @@ mod tests {
             commit_failed: None,
             rejections: Vec::new(),
         };
-        let operation = operations(&applied, walk::Policy::default(), root)
-            .next()
-            .unwrap();
+        let operation = operations(&applied, root).next().unwrap();
         let action = operation.actions[0].clone();
         let completion = match stop {
             None => Completion::Completed,

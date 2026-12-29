@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::Value;
-
 use crate::cli::{Output, Stream, clarified, command, output, physical, u64_of};
 use crate::fixture::{self, BLOCK_USIZE, Btrfs, random_bytes, run};
 
@@ -105,12 +103,12 @@ fn json(args: &[&OsStr]) -> Stream {
     Stream::parse(&out)
 }
 
-/// `id` → (location, access) of every `subvolume` record.
-fn subvolumes(stream: &Stream) -> BTreeMap<u64, (String, Value)> {
+/// `id` → location of every `subvolume` record.
+fn subvolumes(stream: &Stream) -> BTreeMap<u64, String> {
     (stream.of_type("subvolume").iter())
         .map(|s| {
             let location = s["location"]["path"].as_str().unwrap().to_owned();
-            (u64_of(&s["id"]), (location, s["access"].clone()))
+            (u64_of(&s["id"]), location)
         })
         .collect()
 }
@@ -341,13 +339,6 @@ fn readonly_mounts_elsewhere_do_not_matter() {
     assert!(fs::write(kept.path("probe"), b"").is_err(), "not read-only");
 
     let applied = json(&[OsStr::new("--apply"), fs.root().as_os_str()]);
-    for (id, (_, access)) in subvolumes(&applied) {
-        assert_eq!(
-            access,
-            serde_json::json!({"role": "source_and_destination"}),
-            "subvolume {id}"
-        );
-    }
     assert_eq!(applied.candidates().len(), 1);
     assert_eq!(applied.finished()["totals"]["groups_failed"], 0);
     assert_eq!(physical(&fs, "@data/a"), physical(&fs, "kept/b"));
@@ -428,27 +419,19 @@ fn refuse_syscall(nr: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// PATHs on a writable and a read-only mount: each subvolume's access is
-/// that of the mount it was entered through.
+/// Each subvolume is reported at the place the walk entered it, whichever mount
+/// that was through.
 #[test]
-fn subvolumes_report_the_mount_they_were_entered_through() {
+fn subvolumes_are_reported_where_they_were_entered() {
     let fs = Btrfs::new();
-    fs.subvolume("rw");
-    fs.subvolume("ro");
-    fs.write("rw/f", b"f");
-    fs.write("ro/f", b"f");
+    for subvol in ["a", "b"] {
+        fs.subvolume(subvol);
+        fs.write(&format!("{subvol}/f"), b"f");
+    }
     fs.sync();
-    let ro = Mount::subvol_with(&fs, "ro", ",ro");
-    let rw = fs.path("rw");
-    let out = clarified(&[OsStr::new("--json"), rw.as_os_str(), ro.0.as_os_str()]);
-    assert_eq!(out.code(), 0, "{}", out.stderr);
-    let found = subvolumes(&Stream::parse(&out));
-    assert_eq!(
-        found[&subvol_id(&rw)].1,
-        serde_json::json!({"role": "source_and_destination"})
-    );
-    assert_eq!(
-        found[&subvol_id(&ro.0)].1,
-        serde_json::json!({"role": "source_only", "reasons": ["readonly_mount"]})
-    );
+    let b = Mount::subvol_with(&fs, "b", ",ro");
+    let a = fs.path("a");
+    let found = subvolumes(&json(&[a.as_os_str(), b.0.as_os_str()]));
+    let expected = [&a, &b.0].map(|path| (subvol_id(path), to_str(path).to_owned()));
+    assert_eq!(found, BTreeMap::from(expected));
 }

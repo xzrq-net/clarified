@@ -40,31 +40,32 @@ cache       /var/cache/clarified/4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6.cache (0 e
 subvolume   5      /data
 subvolume   256    /data/home
 subvolume   257    /data/images
-subvolume   258    /data/snap-before  read-only: source only
+subvolume   258    /data/snap-before
 
 scanned 16 files, 944 MiB
-plan: 2 file pairs in 3 groups would retire an estimated 168 MiB (168 MiB of file data)
+plan: 8 file pairs in 6 groups would retire an estimated 264 MiB (360 MiB of file data)
   /data/images/vm2.img ← /data/images/vm1.img   160 MiB, estimated retirement 160 MiB
       128–288 MiB ← 96–256 MiB
   /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
+  /data/home/alice/old3-copy.bin at 0 B ← /data/home/alice/old3.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
+  /data/home/alice/old2-copy.bin at 0 B ← /data/home/alice/old2.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
+  /data/home/alice/old1-copy.bin at 0 B ← /data/home/alice/old1.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
 not retired, though equal data exists:
-  192 MiB in 6 allocations: also referenced by source-only files (read-only subvolume)
   184 MiB duplicated, in 2 allocations (256 MiB on disk): part of each has no usable copy elsewhere
 ```
 
 `A ← B` means that A will use B's copy of the data, and to *retire* is to free
 an extent on disk. A *group* is the work that retires one extent. An extent is
 freed whole, with any part of it that files no longer use, so more can be freed
-than is remapped. The 192 MiB are duplicates
-that the snapshot holds on to: redirecting the other references would free
-nothing. So with rotating snapshots, dedupe new data before the next snapshot
-captures it. The 184 MiB are in two extents of the images that also hold data
+than is remapped. It takes redirecting every reference to it, so the `old`
+copies are redirected in the snapshot too ("1 more range"); that keeps its
+contents, and it stays read-only. The 184 MiB are in two extents of the images that also hold data
 found nowhere else, so they can't be freed.
 
 After `--apply`, clarified checks what was really freed:
 
 ```
-done: 3 groups applied, 168 MiB deduped, 168 MiB retired
+done: 6 groups applied, 360 MiB deduped, 264 MiB retired
 ```
 
 The output stays a page or two however large the filesystem; `-v` lists
@@ -73,8 +74,7 @@ or can't be read, are skipped and reported, and don't stop the rest.
 
 ## What it leaves alone
 
-By default clarified uses files in read-only snapshots and immutable files only
-as sources, never pairs files of different owners, skips NOCOW files
+clarified uses immutable files only as sources, by default never pairs files of different owners, skips NOCOW files
 (which swapfiles are), and doesn't cross mounts. It never deletes, hardlinks or
 defragments anything, and doesn't recompress or punch holes. The
 [manual](docs/manual.md#what-may-be-modified) has the full list, and the side
@@ -86,7 +86,7 @@ effects.
 | `--exclude PATH` | leave a file or subtree out; repeatable; must exist |
 | `--whole-files` | identical files only, no ranges |
 | `--min-size SIZE` | the least two files must share to match partially (default `128K`; `K`, `M` and `G` are binary) |
-| `--modify-readonly`, `--cross-owner` | lift [a default restriction](docs/manual.md#options-that-lift-a-restriction) |
+| `--cross-owner` | share data between files of different owners, too, which shows each that the other has the same |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |
 

@@ -30,7 +30,6 @@ mod file;
 mod fs_info;
 mod logical_ino;
 mod mount;
-mod subvol;
 mod tree_search;
 pub mod uapi;
 
@@ -54,7 +53,6 @@ pub use file::{
 pub use fs_info::{CsumType, FsInfo, fs_info};
 pub use logical_ino::{ExtentRef, LogicalIno, logical_ino_v2};
 pub use mount::{MountInfo, Superblock, mount_info, mounted_on};
-pub use subvol::{SubvolInfo, subvol_info};
 pub use tree_search::{
     ExtentItem, ExtentPtr, FileExtentItem, FileExtentKind, InodeItem, Key, SearchItem, TreeSearch,
     tree_search,

@@ -6,7 +6,7 @@ scope       /data
 cache       /var/cache/clarified/11111111-2222-3333-4444-555555555555 (12 entries)
 warning     qgroups enabled; each dedupe has an accounting cost
 subvolume   256    /data/vm
-subvolume   257    /data/.snapshots/base  read-only: source only
+subvolume   257    /data/.snapshots/base
 
 scanned 2 files, 256 KiB (256 KiB read)
 plan: 1 group to retire an estimated 64 KiB (128 KiB of file data)

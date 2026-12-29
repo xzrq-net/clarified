@@ -481,29 +481,6 @@ fn destination_grown_after_preflight_leaves_the_tail_uncertain() {
     assert_eq!(dst_extents[0].1, 4 * BLOCK, "{dst_extents:?}");
 }
 
-#[test]
-fn readonly_subvolume_flipped_before_preflight() {
-    let fs = Btrfs::new();
-    fs.subvolume("sv");
-    copies(&fs, "sv/", 11, 8);
-    fs.sync();
-    let p = Planned::new(&fs, &["sv"]);
-    let sv = fs.path("sv");
-    assert_cancelled(
-        &p,
-        |_, _| {
-            drop(run(
-                "btrfs",
-                &["property", "set", "-ts", sv.to_str().unwrap(), "ro", "true"],
-            ))
-        },
-        |_, _, dst| Mismatch::Role {
-            file: dst,
-            reasons: [Reason::ReadonlySubvolume].into_iter().collect(),
-        },
-    );
-}
-
 /// Attribute changes bump ctime, so preflight sees them as a change of
 /// content first.
 #[test]

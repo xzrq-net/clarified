@@ -77,7 +77,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 jq -c 'select(.type == "run_finished") | .totals.predicted_retired_bytes' run.jsonl
 ```
 ```json
-{"bytes":176160768,"basis":"allocation"}
+{"bytes":276824064,"basis":"allocation"}
 ```
 
 If coverage is limited or incomplete, this is a lower bound on what is there
@@ -154,7 +154,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 ```
 ```json
 {"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
-{"source_only":6,"no_source":2}
+{"no_source":2}
 {"quota":3}
 {"bucket_capped":65528}
 ```
@@ -162,7 +162,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 The first line is from the qgroup run; none of the three runs has a
 warning-level diagnostic. The `reason_counts` lines are one per run.
 `reason_counts` also counts reasons that are not diagnostics: `quota` here
-counts failed actions, `source_only` and `no_source` count `unretired` records.
+counts failed actions, `no_source` counts `unretired` records.
 
 Limits (`bucket_capped`, `work_limit`, `class_size_limit`,
 `other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
@@ -178,6 +178,12 @@ jq -r 'select(.type == "candidate") | .actions[]
 ```
 ```
 /data/images/vm2.img 268435456+33554432 <- /data/images/vm1.img 234881024
+/data/home/alice/old3-copy.bin 0+33554432 <- /data/home/alice/old3.bin 0
+/data/snap-before/alice/old3-copy.bin 0+33554432 <- /data/home/alice/old3.bin 0
+/data/home/alice/old2-copy.bin 0+33554432 <- /data/home/alice/old2.bin 0
+/data/snap-before/alice/old2-copy.bin 0+33554432 <- /data/home/alice/old2.bin 0
+/data/home/alice/old1-copy.bin 0+33554432 <- /data/home/alice/old1.bin 0
+/data/snap-before/alice/old1-copy.bin 0+33554432 <- /data/home/alice/old1.bin 0
 /data/home/alice/notes-backup.bin 0+8388608 <- /data/home/alice/notes.bin 0
 /data/images/vm2.img 134217728+33554432 <- /data/images/vm1.img 100663296
 /data/images/vm2.img 167772160+100663296 <- /data/images/vm1.img 134217728
@@ -191,7 +197,7 @@ jq -cn '[inputs | select(.type == "unretired")] | group_by(.reason)
          duplicated: (map(.duplicated_bytes // 0) | add)})' run.jsonl
 ```
 ```json
-[{"reason":"no_source","records":2,"bytes":268435456,"duplicated":192937984},{"reason":"source_only","records":6,"bytes":201326592,"duplicated":201326592}]
+[{"reason":"no_source","records":2,"bytes":268435456,"duplicated":192937984}]
 ```
 
 `bytes` is the allocations' size on disk (root mode), or file data;

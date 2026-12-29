@@ -670,22 +670,19 @@ fn unprivileged_dedupes_only_own_files() {
     );
 }
 
-/// A file in a read-only snapshot is only a source, even when it is the
-/// only possible destination; `--modify-readonly` lets it be one.
+/// Files in a read-only snapshot are redirected like any others, and it stays
+/// read-only: what it promises is its contents.
 #[test]
-fn readonly_snapshot_is_source_only_unless_opted_in() {
+fn copies_in_a_readonly_snapshot_are_redirected_too() {
     let fs = Btrfs::new();
     fs.subvolume("vol");
     let data = random_bytes(106, 64 * BLOCK_USIZE);
     fs.write("vol/x", &data);
-    fs.snapshot("vol", "snap", true);
-    fs::remove_file(fs.path("vol/x")).unwrap();
-    // The snapshot's copy is now its allocation's only reference; this one
-    // can't be a destination (immutable), so only the snapshot's could.
     fs.write("vol/y", &data);
-    fs.chattr("vol/y", "+i");
+    fs.snapshot("vol", "snap", true);
     fs.sync();
-    let snap_before = state(&fs.path("snap/x"));
+    let names = ["vol/x", "vol/y", "snap/x", "snap/y"];
+    let before = names.map(|name| state(&fs.path(name)).content);
 
     let out = clarified(&[
         OsStr::new("--apply"),
@@ -694,59 +691,17 @@ fn readonly_snapshot_is_source_only_unless_opted_in() {
     ]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
-    assert!(stream.candidates().is_empty(), "{:?}", stream.pairs());
-    let subvolumes = stream.of_type("subvolume");
-    let snap = (subvolumes.iter())
-        .find(|s| s["location"]["path"] == fs.path("snap").to_str().unwrap())
-        .unwrap();
+    assert_eq!(stream.operations().len(), 1);
     assert_eq!(
-        snap["access"],
-        serde_json::json!({"role": "source_only", "reasons": ["readonly_subvolume"]})
+        stream.finished()["totals"]["retired_bytes"],
+        serde_json::json!({"status": "known", "bytes": 64 * BLOCK})
     );
-    // Neither file could be a destination, so they were never read, only
-    // reported as same-size files not compared.
-    let unretired = stream.of_type("unretired");
-    assert_eq!(unretired.len(), 1, "{unretired:?}");
-    assert_eq!(unretired[0]["reason"], "no_destination");
-    assert_eq!(unretired[0]["equality"], "size_only");
-    assert_eq!(unretired[0]["files"].as_array().unwrap().len(), 2);
-    for progress in stream.of_type("progress") {
-        assert_eq!(progress["bytes_read"], 0, "{progress}");
+    for name in &names[1..] {
+        assert_eq!(physical(&fs, name), physical(&fs, names[0]), "{name}");
     }
-    assert_eq!(u64_of(&stream.finished()["totals"]["candidate_bytes"]), 0);
-    assert_eq!(state(&fs.path("snap/x")), snap_before);
-    let human = clarified(&[fs.root()]);
-    assert!(
-        human.text().contains("read-only: source only"),
-        "{}",
-        human.text()
-    );
-    assert!(
-        human.text().contains(
-            "not compared: 1 set of same-size files (2 files): \
-             none may be a destination (source-only, preallocated or shared)\n"
-        ),
-        "{}",
-        human.text()
-    );
-
-    let out = clarified(&[
-        OsStr::new("--apply"),
-        OsStr::new("--json"),
-        OsStr::new("--modify-readonly"),
-        fs.root().as_os_str(),
-    ]);
-    assert_eq!(out.code(), 0, "{}", out.stderr);
-    let stream = Stream::parse(&out);
-    assert_eq!(
-        stream.pairs(),
-        BTreeSet::from([pair(&fs, "snap/x", "vol/y")])
-    );
-    assert_eq!(stream.started()["policies"]["modify_readonly"], true);
-    assert_eq!(stream.operations()[0]["actions"][0]["outcome"], "ok");
-    assert_eq!(physical(&fs, "snap/x"), physical(&fs, "vol/y"));
-    assert_eq!(state(&fs.path("snap/x")).content, snap_before.content);
-    fs.chattr("vol/y", "-i");
+    assert_eq!(names.map(|name| state(&fs.path(name)).content), before);
+    let refused = fs::write(fs.path("snap/z"), b"").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
 }
 
 /// Files of different owners are never paired unless `--cross-owner`.
@@ -1226,20 +1181,28 @@ fn a_second_signal_kills() {
     }
 }
 
-/// Copies that a read-only snapshot taken afterwards also holds: nothing is
-/// retirable, and the run says why, per allocation and in a summary.
+/// Copies that immutable files also hold: nothing is retirable, and the run
+/// says why, per allocation and in a summary.
 #[test]
-fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
+fn copies_held_by_immutable_files_explain_why_nothing_is_planned() {
     let fs = Btrfs::new();
-    fs.subvolume("vol");
     let data = random_bytes(115, 64 * BLOCK_USIZE);
-    for name in ["vol/one", "vol/two", "vol/three"] {
+    fs.mkdir("held");
+    for name in ["one", "two", "three"] {
         fs.write(name, &data);
+        fs.reflink(name, &format!("held/{name}"));
     }
-    fs.snapshot("vol", "snap", true);
     fs.sync();
+    let flag = |flag| ["held/one", "held/two", "held/three"].map(|f| fs.chattr(f, flag));
+    flag("+i");
+    let run = |args: &[&str]| {
+        let mut args: Vec<_> = args.iter().map(OsStr::new).collect();
+        args.push(fs.root().as_os_str());
+        clarified(&args)
+    };
+    let (out, human, verbose) = (run(&["--json"]), run(&[]), run(&["-v"]));
+    flag("-i"); // lets the fixture clean up
 
-    let out = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
     assert!(stream.candidates().is_empty());
@@ -1248,35 +1211,33 @@ fn copies_held_by_a_snapshot_explain_why_nothing_is_planned() {
     let mut blockers = BTreeSet::new();
     for u in &unretired {
         assert_eq!(u["reason"], "source_only", "{u}");
-        assert_eq!(u["detail"], "readonly_subvolume");
+        assert_eq!(u["detail"], "immutable");
         assert_eq!(u["equality"], "csum");
         assert_eq!(u["bytes"]["basis"], "allocation");
         assert_eq!(u64_of(&u["bytes"]["bytes"]), 64 * BLOCK);
         assert_eq!(u64_of(&u["allocation"]["disk_num_bytes"]), 64 * BLOCK);
         blockers.insert(path_bytes(&u["blocker"]));
     }
-    let snapshot_copies: BTreeSet<_> = ["snap/one", "snap/two", "snap/three"]
+    let held: BTreeSet<_> = ["held/one", "held/two", "held/three"]
         .iter()
         .map(|f| bytes_of(&fs.path(f)))
         .collect();
-    assert_eq!(blockers, snapshot_copies);
+    assert_eq!(blockers, held);
     assert_eq!(stream.finished()["reason_counts"]["source_only"], 3);
     for progress in stream.of_type("progress") {
         assert_eq!(progress["bytes_read"], 0, "{progress}");
     }
 
-    let human = clarified(&[fs.root()]);
     let text = human.text();
     assert!(
         text.contains(concat!(
             "plan: nothing to dedupe\n",
             "not retired, though equal data exists:\n",
-            "  768 KiB in 3 allocations: also referenced by source-only files (read-only subvolume)\n",
+            "  768 KiB in 3 allocations: also referenced by source-only files (immutable)\n",
         )),
         "{text}"
     );
-    let verbose = clarified(&[OsStr::new("-v"), fs.root().as_os_str()]);
-    let because = format!("held by {}", fs.path("snap/two").display());
+    let because = format!("held by {}", fs.path("held/two").display());
     assert!(verbose.text().contains(&because), "{}", verbose.text());
 }
 

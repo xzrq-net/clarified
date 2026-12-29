@@ -128,8 +128,8 @@ In priority order. Each is a promise the tests check.
     authorizes the inode, so a later rename out of scope does not revoke it (see
     Walk and scope, Scope is evaluated when an entry is reached).
   - Excluded paths and files on a read-only walked mount are never
-    destinations. Read-only subvolumes are not either, unless
-    `--modify-readonly` is given. Two limits: excludes are looked for between a
+    destinations. Files in read-only subvolumes are (see Walk and scope,
+    Roles). Two limits: excludes are looked for between a
     file and the root of the mount it was reached through, so a bind mount of a
     subtree stands on its own; and roles are checked once per group just before
     its calls, not atomically with them.
@@ -297,8 +297,6 @@ otherwise. There is no read-everything fallback mode.
   encode (root, inode, generation) and do not validate ancestry (`export.c:79`).
   Generation 0 matches any, and the inode can be of any type: so a handle is
   always opened with `O_PATH`, and what it leads to is checked with statx.
-- `BTRFS_IOC_GET_SUBVOL_INFO` is unprivileged and reports read-only
-  subvolumes.
 - A file extent item's generation is the transaction that wrote the data.
   Clones, dedupes and snapshots copy it with the item, and relocation keeps it.
   So two items that agree on it and on the disk range reference the same data,
@@ -552,9 +550,14 @@ that far.
   - immutable, append-only and fs-verity files;
   - files reached through a read-only walked mount (no override: the kernel
     refuses with `EROFS`);
-  - files in read-only subvolumes (unless `--modify-readonly`);
   - unprivileged mode: files not owned by and not writable by the user, and
     files with shared or preallocated data †.
+- **Read-only subvolumes** don't limit a role. The flag promises contents, and
+  dedupe doesn't change those: the kernel refuses writes, reflinks and
+  defragmentation there, but lets dedupes through on purpose
+  (`reflink.c:848`). The flag and the UUIDs that incremental sends go by stay,
+  too. The kernel keeps a dedupe and a send of the same subvolume apart: the later of
+  the two gets `EAGAIN`.
 - **Pair compatibility:** source and destination must agree on `NODATASUM` †,
   and must have the same owner unless `--cross-owner` is given. `NODATASUM`
   without NOCOW (files created under `-o nodatasum`) is invisible to
@@ -876,8 +879,7 @@ rule 8, and root-only deferral (rule 3).
      inode references the allocation in n subvolumes, retiring it has to free
      more than n - 1 tree blocks. That is counted per allocation, though
      allocations referenced from one tree block share the cost: it errs towards
-     leaving snapshots alone. It takes writable snapshots or
-     `--modify-readonly` to matter at all.
+     leaving snapshots alone.
    - **Fragmentation bound** (`src/plan/fragmentation.rs`). For each
      destination file, the blocks that reference the allocation being retired
      may end up in one more piece per full 128 KiB of them. That is what an
@@ -941,7 +943,7 @@ empty) and the rules.
      Re-read both sides' extent mappings. In root mode, re-run the census; in
      unprivileged mode, re-check that destinations show no `SHARED` or
      `UNWRITTEN`. Re-check the content marker, the owner and the role
-     attributes (NOCOW, immutable, append-only, verity, subvolume read-only,
+     attributes (NOCOW, immutable, append-only, verity,
      the file's own mount read-only, unprivileged write access). Renaming,
      chmod or chattr bumps ctime, so they cancel the group as `changed`, even
      in root mode; a rename of a parent directory does not. Any mismatch
@@ -1181,8 +1183,11 @@ state across runs.
 - *Telling covered files by the full paths of mount points*: a rename of a
   directory above one changes its path during the walk, and a mount over it
   hides it.
-- *`--reference PATH` for source-only material*: read-only snapshots cover
-  the common case. It can be added if a real use appears.
+- *`--reference PATH` for source-only material*: a read-only bind mount given as
+  PATH does it.
+- *Leaving read-only subvolumes alone*, with an option to change that: most of
+  what snapshots hold on to can only be freed by redirecting them too, so on a
+  filesystem of backups the tool did nothing without the option.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the
   interface.
 - *`--cache PATH` / `--rebuild-cache`*: a cache path flag would be a misuse

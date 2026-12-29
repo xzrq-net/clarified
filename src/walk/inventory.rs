@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::FileType;
 
-use super::classify::{Policy, Reasons, Role};
+use super::classify::{Reasons, Role};
 use super::look::open_file;
 use super::scope::Scope;
 use super::tree::{Place, Subvolume, Tree, identify};
@@ -120,8 +120,8 @@ pub struct FileRecord {
     /// The owner, as the mount it was reached through maps it.
     pub uid: u32,
     pub role: Role,
-    /// What limited the role, including reasons the policy waived. Checks that
-    /// could not lower the role further are skipped.
+    /// What limited the role. Checks that could not lower it further are
+    /// skipped.
     pub reasons: Reasons,
     place: Place,
     marker: PackedMarker,
@@ -244,11 +244,6 @@ impl Inventory {
     /// [`Tree::scope`].
     pub fn scope(&self) -> &Scope {
         self.tree.scope()
-    }
-
-    /// [`Tree::policy`].
-    pub fn policy(&self) -> Policy {
-        self.tree.policy()
     }
 
     /// [`Tree::subvolumes`].

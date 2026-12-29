@@ -39,7 +39,6 @@ pub enum Reason {
     Verity,
     /// In a read-only subvolume, e.g. a `-r` snapshot. FIDEDUPERANGE would
     /// not refuse it (fs/btrfs/reflink.c:848).
-    ReadonlySubvolume,
     /// Reached through a read-only mount (FIDEDUPERANGE fails with `EROFS`).
     ReadonlyMount,
     /// Unprivileged mode: neither owned by nor writable for the user
@@ -55,7 +54,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Reason; 11] = [
+    const ALL: [Reason; 10] = [
         Reason::Excluded,
         Reason::Nocow,
         Reason::Unreadable,
@@ -63,7 +62,6 @@ impl Reason {
         Reason::Immutable,
         Reason::AppendOnly,
         Reason::Verity,
-        Reason::ReadonlySubvolume,
         Reason::ReadonlyMount,
         Reason::NotWritable,
         Reason::UnknownOwner,
@@ -78,18 +76,16 @@ impl Reason {
             Reason::Immutable => "immutable",
             Reason::AppendOnly => "append_only",
             Reason::Verity => "verity",
-            Reason::ReadonlySubvolume => "readonly_subvolume",
             Reason::ReadonlyMount => "readonly_mount",
             Reason::NotWritable => "not_writable",
             Reason::UnknownOwner => "unknown_owner",
         }
     }
 
-    /// The most permissive role a file with this reason can have, after
-    /// `policy`'s opt-ins; `None` if it takes no part.
-    pub fn limit(self, policy: Policy) -> Option<Role> {
+    /// The most permissive role a file with this reason can have; `None` if it
+    /// takes no part.
+    pub fn limit(self) -> Option<Role> {
         match self {
-            Reason::ReadonlySubvolume if policy.modify_readonly => Some(Role::SourceAndDestination),
             Reason::Excluded
             | Reason::Nocow
             | Reason::Unreadable
@@ -98,7 +94,6 @@ impl Reason {
             Reason::Immutable
             | Reason::AppendOnly
             | Reason::Verity
-            | Reason::ReadonlySubvolume
             | Reason::ReadonlyMount
             | Reason::NotWritable => Some(Role::SourceOnly),
         }
@@ -126,11 +121,11 @@ impl Reasons {
         Reason::ALL.into_iter().filter(move |&r| self.contains(r))
     }
 
-    /// The role these reasons leave a file under `policy`: the most
-    /// restrictive limit among them.
-    pub fn role(self, policy: Policy) -> Option<Role> {
+    /// The role these reasons leave a file: the most restrictive limit among
+    /// them.
+    pub fn role(self) -> Option<Role> {
         self.iter()
-            .map(|reason| reason.limit(policy))
+            .map(Reason::limit)
             .min()
             .unwrap_or(Some(Role::SourceAndDestination))
     }
@@ -152,12 +147,6 @@ impl FromIterator<Reason> for Reasons {
         }
         reasons
     }
-}
-
-/// The user's opt-ins that widen roles (`--modify-readonly`). Pair-level opt-ins (`--cross-owner`) are not here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Policy {
-    pub modify_readonly: bool,
 }
 
 /// What an inode says of itself that bears on its role.
@@ -199,8 +188,6 @@ pub struct Facts {
     /// The owner, as the mount it was reached through maps it.
     pub uid: u32,
     pub attributes: Attributes,
-    /// Of the subvolume it is in.
-    pub readonly_subvolume: bool,
     /// Of the mount it was reached through.
     pub readonly_mount: bool,
 }
@@ -208,7 +195,6 @@ pub struct Facts {
 /// What a run classifies files by.
 #[derive(Debug, Default)]
 pub struct Rules {
-    pub(super) policy: Policy,
     pub(super) unprivileged: bool,
     pub(super) euid: u32,
     /// The uid of [`Reason::UnknownOwner`], if there can be unmapped owners.
@@ -241,7 +227,6 @@ impl Rules {
             (immutable, Reason::Immutable),
             (append_only, Reason::AppendOnly),
             (verity, Reason::Verity),
-            (facts.readonly_subvolume, Reason::ReadonlySubvolume),
             (facts.readonly_mount, Reason::ReadonlyMount),
             (self.unmapped_uid == Some(facts.uid), Reason::UnknownOwner),
         ]
@@ -272,7 +257,6 @@ mod tests {
             key: (256, 257),
             uid: 1000,
             attributes,
-            readonly_subvolume: false,
             readonly_mount: false,
         }
     }
@@ -353,53 +337,27 @@ mod tests {
         let other = Facts {
             key: (256, 300),
             uid: 65534,
-            readonly_subvolume: true,
             readonly_mount: true,
             ..plain
         };
-        let all = [
-            Reason::ReadonlySubvolume,
-            Reason::ReadonlyMount,
-            Reason::UnknownOwner,
-        ];
-        assert_eq!(of(other), all);
+        assert_eq!(of(other), [Reason::ReadonlyMount, Reason::UnknownOwner]);
     }
 
     #[test]
     fn role_is_the_most_restrictive_limit() {
-        let strict = Policy::default();
         let none = Reasons::default();
-        assert_eq!(none.role(strict), Some(Role::SourceAndDestination));
+        assert_eq!(none.role(), Some(Role::SourceAndDestination));
 
-        let ro: Reasons = [Reason::ReadonlySubvolume, Reason::Immutable]
+        let ro: Reasons = [Reason::ReadonlyMount, Reason::Immutable]
             .into_iter()
             .collect();
-        assert_eq!(ro.role(strict), Some(Role::SourceOnly));
+        assert_eq!(ro.role(), Some(Role::SourceOnly));
 
         let nocow_ro: Reasons = [Reason::Nocow, Reason::ReadonlyMount].into_iter().collect();
-        assert_eq!(nocow_ro.role(strict), None);
+        assert_eq!(nocow_ro.role(), None);
         assert_eq!(
             nocow_ro.iter().collect::<Vec<_>>(),
             [Reason::Nocow, Reason::ReadonlyMount]
         );
-    }
-
-    #[test]
-    fn opt_ins_waive_only_their_reason() {
-        let policy = Policy {
-            modify_readonly: true,
-        };
-        let ro_subvol: Reasons = [Reason::ReadonlySubvolume].into_iter().collect();
-        assert_eq!(ro_subvol.role(policy), Some(Role::SourceAndDestination));
-
-        // --modify-readonly covers subvolumes, not mounts or other owners.
-        for reason in [
-            Reason::ReadonlyMount,
-            Reason::NotWritable,
-            Reason::Immutable,
-        ] {
-            let reasons: Reasons = [Reason::ReadonlySubvolume, reason].into_iter().collect();
-            assert_eq!(reasons.role(policy), Some(Role::SourceOnly), "{reason:?}");
-        }
     }
 }

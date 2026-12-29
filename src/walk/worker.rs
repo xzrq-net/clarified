@@ -6,9 +6,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use rustix::fs::{FileType, RawDir};
 
@@ -23,7 +23,7 @@ use super::scope::Scope;
 use super::tree::{DirId, Name, Place};
 use super::{Errno, InodeKey};
 use crate::sys::uapi::BTRFS_EMPTY_SUBVOL_DIR_OBJECTID;
-use crate::sys::{self, Pin, Stat};
+use crate::sys::{Pin, Stat};
 
 /// Bytes of entries listed at a time: some hundreds.
 const LIST: usize = 16 << 10;
@@ -46,33 +46,17 @@ pub(super) struct Shared<'a, 'f> {
     pub full: AtomicBool,
     /// Directories entered.
     pub visited: Mutex<HashSet<InodeKey>>,
-    pub subvolumes: Mutex<HashMap<u64, Arc<Subvol>>>,
+    pub subvolumes: Mutex<HashMap<u64, Subvol>>,
     /// [`super::Walk::hooked`].
     #[cfg(feature = "vm-tests")]
     pub hook: Option<&'a super::ListedHook>,
 }
 
 impl Shared<'_, '_> {
-    /// The subvolume `id`, which `fd` is in.
-    fn subvol(&self, id: u64, fd: BorrowedFd<'_>) -> Arc<Subvol> {
-        let subvol = {
-            let mut subvolumes = lock(&self.subvolumes);
-            let index = subvolumes.len() as u32;
-            let new = || {
-                Arc::new(Subvol {
-                    index,
-                    id,
-                    readonly: OnceLock::new(),
-                })
-            };
-            Arc::clone(subvolumes.entry(id).or_insert_with(new))
-        };
-        subvol.readonly.get_or_init(|| {
-            let info = sys::subvol_info(fd)?;
-            assert_eq!(info.tree_id, id, "GET_SUBVOL_INFO vs statx");
-            Ok(info.readonly())
-        });
-        subvol
+    fn subvol(&self, id: u64) -> Subvol {
+        let mut subvolumes = lock(&self.subvolumes);
+        let index = subvolumes.len() as u32;
+        *subvolumes.entry(id).or_insert(Subvol { index, id })
     }
 }
 
@@ -85,19 +69,11 @@ fn claim(count: &AtomicUsize, n: usize, limit: usize) -> (usize, usize) {
 }
 
 /// A subvolume, for the files in it.
+#[derive(Clone, Copy)]
 pub(super) struct Subvol {
     /// In the order they were come by.
     pub index: u32,
     pub id: u64,
-    /// Whether it is read-only: asked by the first thread to enter it.
-    pub readonly: OnceLock<sys::Result<bool>>,
-}
-
-impl Subvol {
-    /// Fails closed: unknown counts as read-only.
-    fn is_readonly(&self) -> bool {
-        !matches!(self.readonly.get(), Some(Ok(false)))
-    }
 }
 
 pub(super) enum Job<'f> {
@@ -113,7 +89,7 @@ struct Opened<'f> {
     /// 1 for a root.
     depth: usize,
     root: u32,
-    subvol: Arc<Subvol>,
+    subvol: Subvol,
     /// Declared after `dir`, which is closed first.
     _slot: Slot<'f>,
 }
@@ -214,14 +190,14 @@ pub(super) struct Worker<'a, 'f> {
 }
 
 /// Where an entry is, that is being looked at.
-struct Here<'x> {
+struct Here {
     dir: DirId,
     root: u32,
-    subvol: &'x Subvol,
+    subvol: Subvol,
     number: u32,
 }
 
-impl Here<'_> {
+impl Here {
     fn at(&self) -> At {
         At {
             dir: self.dir,
@@ -240,11 +216,11 @@ impl Here<'_> {
 }
 
 impl Opened<'_> {
-    fn entry(&self, number: u32) -> Here<'_> {
+    fn entry(&self, number: u32) -> Here {
         Here {
             dir: self.id,
             root: self.root,
-            subvol: &self.subvol,
+            subvol: self.subvol,
             number,
         }
     }
@@ -363,7 +339,7 @@ impl<'a, 'f> Worker<'a, 'f> {
     }
 
     /// Takes down what an entry turned out to be, other than a directory.
-    fn take(&mut self, here: &Here<'_>, look: Look, name: &[u8], stored: Name) {
+    fn take(&mut self, here: &Here, look: Look, name: &[u8], stored: Name) {
         match look {
             Look::Link(_) | Look::File(_) if !self.claim_file(here.dir) => {}
             Look::Link(ino) => self.out.files.links().push(here.link(stored, ino)),
@@ -375,7 +351,7 @@ impl<'a, 'f> Worker<'a, 'f> {
     }
 
     /// Unprivileged: takes down a regular file.
-    fn take_file(&mut self, here: &Here<'_>, file: FileLook, name: &[u8], stored: Name) {
+    fn take_file(&mut self, here: &Here, file: FileLook, name: &[u8], stored: Name) {
         let FileLook {
             stat,
             identity,
@@ -383,18 +359,17 @@ impl<'a, 'f> Worker<'a, 'f> {
             denied,
             error,
         } = file;
-        let (scope, policy) = (self.shared.scope, self.shared.rules.policy);
+        let scope = self.shared.scope;
         let key = (identity.subvol, identity.ino);
         let mut reasons = self.shared.rules.reasons(&Facts {
             key,
             uid: stat.uid,
             attributes,
-            readonly_subvolume: here.subvol.is_readonly(),
             readonly_mount: scope.roots()[here.root as usize].readonly_mount(),
         });
         // What the rest rules out already isn't also denied.
         if let Some(denied) = denied
-            && denied.limit(policy) < reasons.role(policy)
+            && denied.limit() < reasons.role()
         {
             reasons.insert(denied);
             if let Some(errno) = error {
@@ -424,10 +399,10 @@ impl<'a, 'f> Worker<'a, 'f> {
         // As it was resolved, if not: for its path, and place in the order.
         let stat = pin.as_ref().map_or(root.stat, |pin| *pin.stat());
         let subvol = stat.subvol.expect("resolved roots have subvolume ids");
-        let subvol = self.shared.subvol(subvol, root.fd.as_fd());
+        let subvol = self.shared.subvol(subvol);
         let no_name = Name::store(&mut self.out.names, b"");
         let number = u32::try_from(index).expect("fewer PATHs than fds");
-        let Some(id) = self.push_dir(None, number, number, &subvol, stat.ino, no_name) else {
+        let Some(id) = self.push_dir(None, number, number, subvol, stat.ino, no_name) else {
             return;
         };
         let pin = match pin {
@@ -439,7 +414,7 @@ impl<'a, 'f> Worker<'a, 'f> {
             let here = Here {
                 dir: id,
                 root: number,
-                subvol: &subvol,
+                subvol,
                 number: 0,
             };
             let look = self.shared.rules.look_at(&pin);
@@ -509,15 +484,15 @@ impl<'a, 'f> Worker<'a, 'f> {
         };
         drop(pin);
         let subvol = if subvol == parent.subvol.id {
-            Arc::clone(&parent.subvol)
+            parent.subvol
         } else {
-            shared.subvol(subvol, fd.as_fd())
+            shared.subvol(subvol)
         };
         let id = self.push_dir(
             Some(parent.id),
             at.entry,
             parent.root,
-            &subvol,
+            subvol,
             stat.ino,
             stored,
         );
@@ -559,7 +534,7 @@ impl<'a, 'f> Worker<'a, 'f> {
         parent: Option<DirId>,
         number: u32,
         root: u32,
-        subvol: &Subvol,
+        subvol: Subvol,
         ino: u64,
         name: Name,
     ) -> Option<DirId> {
@@ -640,7 +615,9 @@ impl<'a, 'f> Worker<'a, 'f> {
         }
         #[cfg(feature = "vm-tests")]
         if let Some(hook) = self.shared.hook {
-            hook(&sys::fd_path(opened.dir.fd.as_fd()).expect("an open directory has a path"));
+            hook(
+                &crate::sys::fd_path(opened.dir.fd.as_fd()).expect("an open directory has a path"),
+            );
         }
         if !ahead.entries.is_empty() {
             self.stack.push(Frame { opened, ahead });
@@ -651,7 +628,7 @@ impl<'a, 'f> Worker<'a, 'f> {
     /// are `ahead`.
     fn take_listed(
         &mut self,
-        here: &Here<'_>,
+        here: &Here,
         name: &CStr,
         listed: FileType,
         ino: u64,

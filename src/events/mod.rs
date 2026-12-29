@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 6;
+pub const SCHEMA_VERSION: u64 = 7;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -100,14 +100,6 @@ pub struct Subvolume {
     pub id: u64,
     /// Where the walk entered it.
     pub location: EventPath,
-    pub access: Access,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "role", rename_all = "snake_case")]
-pub enum Access {
-    SourceAndDestination,
-    SourceOnly { reasons: Vec<ReasonCode> },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -115,7 +107,6 @@ pub struct Policies {
     /// Effective policy: must be true in unprivileged mode.
     pub whole_files: bool,
     pub min_size: u64,
-    pub modify_readonly: bool,
     pub cross_owner: bool,
 }
 
@@ -639,7 +630,7 @@ reason_codes! {
     MountPoint => "mount_point", Excluded => "excluded", NestedRoot => "nested_root",
     TooDeep => "too_deep", Revisited => "revisited", Vanished => "vanished",
     PermissionDenied => "permission_denied", ExcludeUnreached => "exclude_unreached",
-    Error => "error", ReadonlySubvolume => "readonly_subvolume",
+    Error => "error",
     ReadonlyMount => "readonly_mount", Immutable => "immutable",
     AppendOnly => "append_only", Nocow => "nocow",
     Inline => "inline", Preallocated => "preallocated",
@@ -708,7 +699,6 @@ impl ReasonCode {
                 | ReasonCode::Immutable
                 | ReasonCode::AppendOnly
                 | ReasonCode::Verity
-                | ReasonCode::ReadonlySubvolume
                 | ReasonCode::ReadonlyMount
                 | ReasonCode::NotWritable
         )

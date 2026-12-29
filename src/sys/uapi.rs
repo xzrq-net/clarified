@@ -295,50 +295,6 @@ pub const BTRFS_IOC_LOGICAL_INO_V2: Opcode =
     opcode::read_write::<BtrfsIoctlLogicalInoArgs>(BTRFS_IOCTL_MAGIC, 59);
 
 // ---------------------------------------------------------------------------
-// BTRFS_IOC_GET_SUBVOL_INFO (include/uapi/linux/btrfs.h:798-801, :867-920, :1247)
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BtrfsIoctlTimespec {
-    pub sec: u64,
-    pub nsec: u32,
-}
-layout!(BtrfsIoctlTimespec, size 16, sec @ 0, nsec @ 8);
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct BtrfsIoctlGetSubvolInfoArgs {
-    pub treeid: u64,
-    pub name: [u8; 256],
-    pub parent_id: u64,
-    pub dirid: u64,
-    pub generation: u64,
-    pub flags: u64,
-    pub uuid: [u8; 16],
-    pub parent_uuid: [u8; 16],
-    pub received_uuid: [u8; 16],
-    pub ctransid: u64,
-    pub otransid: u64,
-    pub stransid: u64,
-    pub rtransid: u64,
-    pub ctime: BtrfsIoctlTimespec,
-    pub otime: BtrfsIoctlTimespec,
-    pub stime: BtrfsIoctlTimespec,
-    pub rtime: BtrfsIoctlTimespec,
-    pub reserved: [u64; 8],
-}
-layout!(BtrfsIoctlGetSubvolInfoArgs, size 504,
-    treeid @ 0, name @ 8, parent_id @ 264, dirid @ 272, generation @ 280,
-    flags @ 288, uuid @ 296, parent_uuid @ 312, received_uuid @ 328,
-    ctransid @ 344, otransid @ 352, stransid @ 360, rtransid @ 368,
-    ctime @ 376, otime @ 392, stime @ 408, rtime @ 424, reserved @ 440);
-
-/// `include/uapi/linux/btrfs_tree.h:922`, in the root item flags.
-pub const BTRFS_ROOT_SUBVOL_RDONLY: u64 = 1 << 0;
-pub const BTRFS_IOC_GET_SUBVOL_INFO: Opcode =
-    opcode::read::<BtrfsIoctlGetSubvolInfoArgs>(BTRFS_IOCTL_MAGIC, 60);
-
-// ---------------------------------------------------------------------------
 // name_to_handle_at / open_by_handle_at (include/linux/fs.h:1298,
 // include/linux/exportfs.h:15, include/uapi/linux/fcntl.h:186)
 
@@ -509,6 +465,5 @@ mod tests {
         assert_eq!(BTRFS_IOC_GET_CSUMS, 0xC020_9442);
         assert_eq!(BTRFS_IOC_TREE_SEARCH_V2, 0xC070_9411);
         assert_eq!(BTRFS_IOC_LOGICAL_INO_V2, 0xC038_943B);
-        assert_eq!(BTRFS_IOC_GET_SUBVOL_INFO, 0x81F8_943C);
     }
 }

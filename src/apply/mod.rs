@@ -6,9 +6,9 @@
 //! 1. **Preflight** (`preflight`): reopen every source and destination
 //!    (by handle in root mode, by re-walking the admission path otherwise),
 //!    compare each file's size, mtime and ctime with the scan's content
-//!    marker and its owner with the walk's, classify it again under the
-//!    walk's policy (immutable, append-only, NOCOW, read-only subvolume or
-//!    mount, writable), and re-read both sides' mappings: every range must
+//!    marker and its owner with the walk's, classify it again by the
+//!    walk's rules (immutable, append-only, NOCOW, read-only mount,
+//!    writable), and re-read both sides' mappings: every range must
 //!    map what the plan's actions expect, which for later rounds includes
 //!    sharing created by earlier ones. Root mode also re-takes the census of
 //!    the allocation to retire, which must list exactly the group's

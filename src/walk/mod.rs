@@ -65,7 +65,7 @@ use std::{io, panic, thread};
 
 use rustix::fs::{OFlags, ResolveFlags};
 
-pub use classify::{Attributes, Facts, Policy, Reason, Reasons, Role, Rules};
+pub use classify::{Attributes, Facts, Reason, Reasons, Role, Rules};
 pub use diag::{Code, Diagnostic, Severity};
 pub use inventory::{ContentMarker, FileId, FileRecord, Found, Identity, Inventory, Reopen};
 pub use listing::Listing;
@@ -188,7 +188,7 @@ impl Walk {
     /// # Panics
     ///
     /// If the budget leaves no fd for the root directory.
-    pub fn new(scope: Scope, policy: Policy, fd_budget: usize) -> Walk {
+    pub fn new(scope: Scope, fd_budget: usize) -> Walk {
         let reserved = scope.held_fds() + TRANSIENT_FDS;
         assert!(
             fd_budget > reserved,
@@ -211,7 +211,6 @@ impl Walk {
             })
         });
         let rules = Rules {
-            policy,
             unprivileged: !scope.mode().is_root(),
             euid: geteuid(),
             unmapped_uid,

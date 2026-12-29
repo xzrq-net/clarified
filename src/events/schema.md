@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 6. Recipes:
+`run_started.schema_version`, currently 7. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -101,7 +101,7 @@ Fields in serialization order:
 |---|---|
 | `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
 | `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `pass`, `allocations`, `cache_hits`, `groups_done` |
-| `subvolume` | `id`, `location`, `access` |
+| `subvolume` | `id`, `location` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
 | `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker` |
@@ -116,8 +116,7 @@ Fields in serialization order:
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
-* `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
-  `cross_owner`. `whole_files` is false exactly when partial
+* `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`. `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`, unless a
   `memory_limit` warning in `run_started.warnings` says the memory budget
   can't hold any index. Such a run still declared partial matching, so a
@@ -176,10 +175,7 @@ may take part. `cache_hits` counts cached hints used instead of reading data;
 
 One per subvolume the walk entered, once the walk is over, in the order of the
 paths they were entered at (ids are unique within a run): `id`, `location` (a
-path object: where the walk entered it), `access`, as of there (another PATH on
-another mount can reach the same subvolume later). Access has
-`role: source_and_destination`, or `role: source_only` plus a nonempty `reasons`
-list.
+path object: where the walk entered it).
 
 ### `diagnostic`
 
@@ -301,7 +297,7 @@ predicted allocation bytes.
 * `reason_counts`: reason code → count, over each diagnostic (by its
   `count`, so aggregated and `-v` skips count alike), each `unretired`
   record, and each operation action with a reason (including `ok` actions
-  with `changed`). Startup warnings, subvolume access reasons and
+  with `changed`). Startup warnings and
   coverage reasons are not counted. A code that appears in
   several places (`changed` in the scan and in preflight, say) is counted
   under one key.
@@ -371,7 +367,7 @@ particular:
   it (a diagnostic) or all of it (a `run_started` warning, together with a
   diagnostic).
 * `readonly_mount` (a read-only mount; EROFS): the same code whether the
-  cause kept a file from its role (a source-only subvolume, a preflight skip)
+  cause kept a file from its role (a preflight skip)
   or made a dedupe call fail. The record says which (a `skip` diagnostic, or
   an action's `outcome`); `reason_counts` adds them all.
 * `already_shared` (the copies reference the same extents: nothing to do)
@@ -454,14 +450,6 @@ PATH), and what would have gone wrong is not reported.
 | `verification_incomplete` | notice | **error** | none | Syncing the filesystem after apply, before verification, failed (`errno` set): the dedupe calls' outcomes stand, but the space freed is unknown and the filesystem needs a look. `completion` is `fatal_error`. |
 | `verification_incomplete` | notice | warning | none | Observing the allocations of `count` groups failed with `errno`, so whether they were freed is unknown. No effect on the exit code. |
 
-### `subvolume.access.reasons` (`role: source_only`)
-
-| code | meaning |
-|---|---|
-| `readonly_mount` | The walk entered the subvolume through a read-only mount (its PATH's), so the kernel would refuse with EROFS. Always listed first. `--modify-readonly` does not waive it. |
-| `readonly_subvolume` | The subvolume is read-only (a `-r` snapshot, say). `--modify-readonly` waives it. |
-| `error` | The subvolume's read-only flag couldn't be read, so it is treated as source-only. `--modify-readonly` waives it, like `readonly_subvolume`. |
-
 ### `unretired.reason`
 
 Planner reasons (one allocation in root mode, one file's data when
@@ -476,7 +464,7 @@ unprivileged):
 | `shared` | Unprivileged: FIEMAP shows the data shared with something unknown, so whether deduping frees anything can't be established. Also used for a set of files compared by size only, where every possible destination shows FIEMAP `SHARED`. |
 | `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). |
 | `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
-| `metadata` | The same file references this data in several writable snapshots (or read-only ones, with `--modify-readonly`), and the metadata they would no longer share is as large as the data. |
+| `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share is as large as the data. |
 | `fragmentation` | Every block has a source, but no choice of sources keeps a destination within the fragmentation bound. |
 | `error` | The planner treated the allocation's census as malformed (zero disk bytes, or inconsistent input). A bug, and an `error` diagnostic accompanies it. |
 
@@ -499,7 +487,6 @@ apply).
 | `immutable` | The file has the immutable attribute. |
 | `append_only` | The file has the append-only attribute. |
 | `verity` | The file has fs-verity enabled. |
-| `readonly_subvolume` | The file is in a read-only subvolume (`--modify-readonly` waives this). |
 | `readonly_mount` | The file was reached through a read-only mount. |
 | `not_writable` | Unprivileged: the file is neither owned by nor writable for you. |
 
@@ -535,7 +522,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `allocation_changed` | skipped | Preflight, root: an allocation the group names was freed or reused. Rerun. |
 | `census_changed` | skipped | Preflight, root: the allocation to retire has new references (a new reflink or snapshot). Rerun. |
 | `census_unknown` | skipped | Preflight, root: the allocation's references couldn't all be listed. |
-| `nocow`, `immutable`, `append_only`, `verity`, `readonly_subvolume`, `readonly_mount`, `not_writable` | skipped | Preflight re-classified a file and it can no longer take its role (an attribute was set since the scan). The code is the limiting attribute. |
+| `nocow`, `immutable`, `append_only`, `verity`, `readonly_mount`, `not_writable` | skipped | Preflight re-classified a file and it can no longer take its role (an attribute was set since the scan). The code is the limiting attribute. |
 
 When a group is cancelled in preflight, every action in the group gets the
 same reason and `errno`.

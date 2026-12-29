@@ -44,7 +44,6 @@ pub(super) fn count(n: u64, singular: &str, plural: &str) -> String {
 pub(super) fn reason(code: ReasonCode) -> String {
     use ReasonCode::*;
     let text = match code {
-        ReadonlySubvolume => "read-only subvolume",
         ReadonlyMount => "read-only mount",
         Unprivileged => "unprivileged mode",
         VerificationIncomplete => "verification incomplete",

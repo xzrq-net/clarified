@@ -40,8 +40,7 @@ data elsewhere. A *source* is only read.
 
 | file | role | override |
 |---|---|---|
-| reached by walking your PATHs | source and destination | |
-| in a read-only subvolume (snapshot) | source only | `--modify-readonly` |
+| reached by walking your PATHs, in read-only snapshots too | source and destination | |
 | immutable, append-only or fs-verity | source only | |
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
@@ -50,6 +49,9 @@ data elsewhere. A *source* is only read.
 | owner not mapped by an ID-mapped mount or the user namespace | skipped | |
 | `--exclude`d | never read | |
 
+- Read-only snapshots stay read-only, with the same contents, and still work as
+  either end or the parent of an incremental `btrfs send`. To leave them as they are,
+  `--exclude` them; what only they still hold can't be freed then.
 - If PATH itself is on a read-only mount, every file is source only.
 - The walk crosses subvolumes but not mounts, and doesn't follow symlinks below
   your PATHs. What is mounted below a PATH, even a single file, takes a PATH of
@@ -65,22 +67,14 @@ data elsewhere. A *source* is only read.
 - An interrupted run or a crash leaves each range pointing at either its old
   copy or an identical one.
 
-### Options that lift a restriction
-
-- **`--modify-readonly`**: the kernel allows deduping into a read-only
-  subvolume, so clarified doesn't make it writable. Contents stay intact, but
-  extents, inode items and the subvolume's generation are rewritten, so
-  incremental sends from it change. A dedupe into a subvolume and a `btrfs send`
-  of it exclude each other: whichever comes second fails. clarified then skips
-  the rest of the group; a failed send has to be started again.
-- **`--cross-owner`**: an owner can see that a file's data is shared, so that
-  someone else has the same.
-
 ### Side effects
 
-A deduped destination keeps its mtime and ctime, but its inode is rewritten:
-incremental `btrfs send` can see it as changed, and the NFS change attribute is
-bumped. Writers to either file block while a call (at most 16 MiB) compares.
+A deduped destination keeps its mtime and ctime, but its extents and inode item
+are rewritten: incremental `btrfs send` can see it as changed, and the NFS change
+attribute is bumped. A dedupe into a subvolume and a `btrfs send` of it exclude
+each other, and whichever comes second fails: clarified skips the group until
+another run, but a send that fails to start has to be started again, so don't
+schedule the two together. Writers to either file block while a call (at most 16 MiB) compares.
 With quotas, a limit can refuse a dedupe, and a file counts in full towards its
 subvolume's referenced data whatever it shares. Simple quotas (`btrfs quota enable
 -s`) charge shared data to the subvolume it was first written in, for as long as
@@ -190,8 +184,7 @@ one in a container with a `/var/cache` of its own. Such runs waste work at worst
   can still be deduped, and one moved in, even from an excluded directory, can
   be included.
 - **Owners and roles are checked just before each group, not atomically with the
-  kernel call.** A file made immutable or a subvolume made
-  read-only in between can still be a destination.
+  kernel call.** A file made immutable in between can still be a destination.
 - **`--exclude` is only looked for between a PATH and the root of the mount it is
   on.** If a subtree of an excluded tree is bind-mounted elsewhere and you give
   that mount as PATH, its files can be destinations.

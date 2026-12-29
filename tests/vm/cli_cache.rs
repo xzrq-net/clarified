@@ -162,8 +162,7 @@ fn files_with_stored_checksums_need_no_cache() {
     }
 }
 
-/// Copies pinned by a read-only snapshot can't be retired. A second run
-/// reuses what the first one read of the three files; the snapshot's copies
+/// A second run reuses what the first one read of the three files; the snapshot's copies
 /// (laid out exactly like them) are never read, and have no cache records of
 /// their own.
 #[test]
@@ -180,13 +179,6 @@ fn snapshot_copies_need_no_cache_records() {
         let stream = json(&fs, &[], 0);
         assert_eq!(reads(&stream), expected, "run {run}");
         assert_eq!(stream.finished()["cache"]["entries"], 3);
-        assert!(stream.candidates().is_empty());
-        let unretired = stream.of_type("unretired");
-        assert_eq!(unretired.len(), 3 * data.len() / COMPRESSED);
-        for u in unretired {
-            assert_eq!(u["reason"], "source_only");
-            assert_eq!(u["equality"], "csum");
-        }
     }
 }
 

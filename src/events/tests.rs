@@ -33,7 +33,6 @@ fn started() -> RunStarted {
         policies: Policies {
             whole_files: true,
             min_size: 0,
-            modify_readonly: false,
             cross_owner: false,
         },
         cache: Cache::Ready {
@@ -53,14 +52,10 @@ fn subvolumes() -> [Event; 2] {
         Event::Subvolume(Subvolume {
             id: 256,
             location: path(b"/data/vm"),
-            access: Access::SourceAndDestination,
         }),
         Event::Subvolume(Subvolume {
             id: 257,
             location: path(b"/data/.snapshots/base"),
-            access: Access::SourceOnly {
-                reasons: vec![ReasonCode::ReadonlySubvolume],
-            },
         }),
     ]
 }
@@ -1024,7 +1019,6 @@ fn all_external_human_strings_are_escaped() {
     let subvolume = Event::Subvolume(Subvolume {
         id: 300,
         location: path(hostile.as_bytes()),
-        access: Access::SourceAndDestination,
     });
     let (out, err) = human_output(
         &[
@@ -1296,14 +1290,6 @@ fn unknowns_and_policy_constraints_cannot_be_reported_as_complete() {
     start.mode = Mode::Unprivileged;
     start.policies.whole_files = false;
     rejected(&[Event::RunStarted(start)]);
-    rejected(&[
-        Event::RunStarted(started()),
-        Event::Subvolume(Subvolume {
-            id: 257,
-            location: path(b"/x"),
-            access: Access::SourceOnly { reasons: vec![] },
-        }),
-    ]);
     let [vm, _] = subvolumes();
     rejected(&[Event::RunStarted(started()), vm.clone(), vm]);
     let mut events = example();
@@ -1571,7 +1557,7 @@ fn truncated_run_never_gets_an_implicit_finish() {
 fn unretired_example() -> Unretired {
     Unretired {
         reason: ReasonCode::SourceOnly,
-        detail: Some(ReasonCode::ReadonlySubvolume),
+        detail: Some(ReasonCode::Immutable),
         equality: Equality::Csum,
         allocation: Some(Allocation {
             disk_bytenr: 2_097_152,
@@ -1655,7 +1641,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         out.ends_with(concat!(
             "plan: nothing to dedupe\n",
             "not retired, though equal data exists:\n",
-            "  128 KiB in 1 allocation: also referenced by source-only files (read-only subvolume)\n",
+            "  128 KiB in 1 allocation: also referenced by source-only files (immutable)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
             "cache: 14 entries saved; dropped 1 not seen for 30 days, 2 oldest, to fit 1 GiB\n",
@@ -1675,7 +1661,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     );
     let json = json_output(&events);
     assert!(json.contains(
-        r#""type":"unretired","reason":"source_only","detail":"readonly_subvolume","equality":"csum""#
+        r#""type":"unretired","reason":"source_only","detail":"immutable","equality":"csum""#
     ));
     assert!(json.contains(r#""reason":"no_destination","detail":null,"equality":"size_only""#));
 }
@@ -1935,20 +1921,16 @@ fn predicted_total_is_the_candidates_sum() {
 }
 
 #[test]
-fn many_read_only_subvolumes_collapse_unless_verbose() {
+fn many_subvolumes_collapse_unless_verbose() {
     let mut events = vec![Event::RunStarted(started())];
     events.push(Event::Subvolume(Subvolume {
         id: 256,
         location: path(b"/data/vm"),
-        access: Access::SourceAndDestination,
     }));
     for i in 0..100u64 {
         events.push(Event::Subvolume(Subvolume {
             id: 300 + i,
             location: path(format!("/data/.snapshots/{}", i + 1).as_bytes()),
-            access: Access::SourceOnly {
-                reasons: vec![ReasonCode::ReadonlySubvolume],
-            },
         }));
     }
     let mut finish = finished();
@@ -1963,17 +1945,13 @@ fn many_read_only_subvolumes_collapse_unless_verbose() {
     start.intent = Intent::ReportOnly;
     events.push(Event::RunFinished(finish));
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("subvolume   256    /data/vm\n"), "{out}");
     assert!(
-        out.contains(
-            "subvolumes  100 read-only, source only: /data/.snapshots/1 … \
-             /data/.snapshots/100 (-v lists them)\n"
-        ),
+        out.contains("subvolumes  101: /data/vm … /data/.snapshots/100 (-v lists them)\n"),
         "{out}"
     );
-    assert_eq!(out.matches("subvolume").count(), 2, "{out}");
+    assert_eq!(out.matches("subvolume").count(), 1, "{out}");
     let (out, _) = human_output(&events, true);
-    assert_eq!(out.matches("read-only: source only").count(), 100, "{out}");
+    assert_eq!(out.matches("subvolume ").count(), 101, "{out}");
 }
 
 #[test]
@@ -1997,7 +1975,7 @@ fn verbose_unretired_lists_each_file_set_once() {
     let (out, _) = human_output(&events, true);
     assert!(
         out.contains(
-            "  8 MiB in 64 allocations: also referenced by source-only files (read-only subvolume)\n\
+            "  8 MiB in 64 allocations: also referenced by source-only files (immutable)\n\
              \x20   /data/vm/a, /data/.snapshots/base/a  8 MiB in 64 allocations, held by \
              /data/.snapshots/base/a\n"
         ),
@@ -2135,21 +2113,10 @@ fn large_run(n: u64) -> Vec<Event> {
     partial(&mut start);
     let mut events = vec![Event::RunStarted(start)];
     for i in 0..n {
-        for (id, access) in [
-            (2 * i + 1000, Access::SourceAndDestination),
-            (
-                2 * i + 1001,
-                Access::SourceOnly {
-                    reasons: vec![ReasonCode::ReadonlySubvolume],
-                },
-            ),
-        ] {
-            events.push(Event::Subvolume(Subvolume {
-                id,
-                location: path(format!("/data/sub{id}").as_bytes()),
-                access,
-            }));
-        }
+        events.push(Event::Subvolume(Subvolume {
+            id: i + 1000,
+            location: path(format!("/data/sub{i}").as_bytes()),
+        }));
         let mut unreadable = skip();
         unreadable.reason = ReasonCode::IoError;
         unreadable.severity = Severity::Warning;
@@ -2231,8 +2198,7 @@ fn the_default_output_does_not_grow_with_the_filesystem() {
     assert_eq!(small, large, "{out}{err}");
     assert!(large < 80, "{large} lines:\n{out}{err}");
     for line in [
-        "subvolumes  200: /data/sub1000 … /data/sub1398 (-v lists them)",
-        "subvolumes  200 read-only, source only: /data/sub1001 … /data/sub1399 (-v lists them)",
+        "subvolumes  200: /data/sub0 … /data/sub199 (-v lists them)",
         "  … and 190 more pairs of files (-v for all)",
         "  /data/dst1-0 at 0 B ← /data/.snapshots/base/disk.img at 0 B and 199 more ranges   \
          25 MiB, estimated retirement 64 KiB",

@@ -80,7 +80,7 @@ fn open(ctx: &Context<'_>, file: FileId, needs: Role) -> Result<OwnedFd, Mismatc
     // Admission decided the most a file may do; attributes since can only
     // narrow it.
     let reasons = classify(ctx, record.identity, fd.as_fd(), &stat).map_err(error)?;
-    if Some(record.role).min(reasons.role(inventory.policy())) < Some(needs) {
+    if Some(record.role).min(reasons.role()) < Some(needs) {
         return Err(Mismatch::Role { file, reasons });
     }
     Ok(fd)
@@ -100,7 +100,6 @@ fn classify(
         key: (identity.subvol, identity.ino),
         uid: stat.uid,
         attributes: Attributes::of_stat(stat, Some(sys::inode_flags(fd)?)),
-        readonly_subvolume: sys::subvol_info(fd)?.readonly(),
         readonly_mount: mount.contains(StatVfsMountFlags::RDONLY),
     });
     if !rules.may_write(fd, stat.uid)? {

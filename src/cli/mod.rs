@@ -181,9 +181,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // From here on a signal stops the run cleanly: the scan polls for it
     // between files, apply before each call.
     signals::install();
-    let policy = walk::Policy {
-        modify_readonly: args.modify_readonly,
-    };
     let started = RunStarted {
         schema_version: events::SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -208,7 +205,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             // Whole files have no minimum size.
             whole_files: !partial,
             min_size: if partial { min_size } else { 0 },
-            modify_readonly: args.modify_readonly,
             cross_owner: args.cross_owner,
         },
         cache: cache.status.clone(),
@@ -232,7 +228,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     };
     stream.emit(Event::RunStarted(started))?;
     let options = scan::Options {
-        policy,
         cross_owner: args.cross_owner,
         extent: partial.then_some(scan::ExtentOptions {
             min_size,
@@ -248,7 +243,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     }
     let mut observer = ScanObserver {
         stream: &mut stream,
-        policy,
         root,
         verbose: args.verbose,
         routine: report::Routine::default(),
@@ -362,7 +356,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
                 for unverified in report::unverified(&applied) {
                     stream.emit(Event::Diagnostic(unverified))?;
                 }
-                for operation in report::operations(&applied, policy, root) {
+                for operation in report::operations(&applied, root) {
                     stream.emit(Event::Operation(operation))?;
                 }
                 match applied.stopped {
@@ -408,7 +402,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
 /// or when output fails.
 struct ScanObserver<'a> {
     stream: &'a mut Stream,
-    policy: walk::Policy,
     root: bool,
     /// Routine skips are reported per file (as they happen), else counted.
     verbose: bool,
@@ -457,7 +450,7 @@ impl ScanObserver<'_> {
 
 impl scan::Observer for ScanObserver<'_> {
     fn subvolume(&mut self, subvolume: &walk::Subvolume) {
-        let event = Event::Subvolume(report::subvolume(subvolume, self.policy));
+        let event = Event::Subvolume(report::subvolume(subvolume));
         self.emit(event);
     }
 
@@ -507,7 +500,7 @@ impl scan::Observer for ScanObserver<'_> {
 
     fn left_out(&mut self, tree: &walk::Tree, left: &scan::Left) -> bool {
         let other = report::other_owner(self.root, left.uid);
-        let (reason, severity, _) = report::left_out_reason(left, self.policy, other);
+        let (reason, severity, _) = report::left_out_reason(left, other);
         // Warnings are kept.
         severity != events::Severity::Info
             || !self.routine_of(reason, || report::left_out(tree, left))

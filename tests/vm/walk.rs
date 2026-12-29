@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use clarified::scan::{self, admitted};
 use clarified::sys::statx;
 use clarified::walk::{
-    Code, Event, FileId, Inventory, Policy, Reason, Reasons, Reopen, Role, Scope, ScopeError,
-    Subvolume, TRANSIENT_FDS, Walk, default_fd_budget,
+    Code, Event, FileId, Inventory, Reason, Reasons, Reopen, Role, Scope, ScopeError, Subvolume,
+    TRANSIENT_FDS, Walk, default_fd_budget,
 };
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -98,17 +98,11 @@ fn reasons(list: &[Reason]) -> Reasons {
 /// the default budget.
 /// Of what was written before the current clock tick, so that in root mode,
 /// inode items tell all, NOCOW too.
-fn walk_with(
-    fs: &Btrfs,
-    paths: &[&str],
-    excludes: &[&str],
-    policy: Policy,
-    dir_levels: Option<usize>,
-) -> Walked {
+fn walk_with(fs: &Btrfs, paths: &[&str], excludes: &[&str], dir_levels: Option<usize>) -> Walked {
     next_tick();
     let scope = resolve(fs, paths, excludes).unwrap();
     let budget = dir_levels.map_or_else(default_fd_budget, |levels| budget_for(&scope, levels));
-    collect(fs, Walk::new(scope, policy, budget))
+    collect(fs, Walk::new(scope, budget))
 }
 
 /// The fds with which a walk of `scope` goes through this many levels, and no
@@ -143,7 +137,7 @@ fn collect(fs: &Btrfs, walk: Walk) -> Walked {
         let path = rel(&mnt, &inventory.tree().path(left.place));
         match left.code {
             scan::Code::Ineligible(reasons) => {
-                assert_eq!(reasons.role(inventory.policy()), None);
+                assert_eq!(reasons.role(), None);
                 let previous = files.insert(path, (None, reasons));
                 assert!(previous.is_none(), "admitted, too");
             }
@@ -160,7 +154,7 @@ fn collect(fs: &Btrfs, walk: Walk) -> Walked {
 }
 
 fn walk(fs: &Btrfs, paths: &[&str]) -> Walked {
-    walk_with(fs, paths, &[], Policy::default(), None)
+    walk_with(fs, paths, &[], None)
 }
 
 fn resolve(fs: &Btrfs, paths: &[&str], excludes: &[&str]) -> Result<Scope, ScopeError> {
@@ -336,7 +330,7 @@ fn mounts_are_not_crossed() {
 }
 
 #[test]
-fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
+fn subvolumes_are_crossed_and_readonly_snapshots_take_part() {
     let fs = Btrfs::new();
     fs.subvolume("sv");
     fs.write("sv/f", b"f");
@@ -347,7 +341,6 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
 
     let walked = walk(&fs, &["."]);
     let none = Reasons::default();
-    let ro = reasons(&[Reason::ReadonlySubvolume]);
     // A snapshot holds an empty placeholder where a nested subvolume was.
     assert_eq!(
         walked.paths(),
@@ -356,7 +349,7 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
     assert_eq!(walked.role("sv/f"), (BOTH, none));
     assert_eq!(walked.role("sv/inner/g"), (BOTH, none));
     assert_eq!(walked.role("rw/f"), (BOTH, none));
-    assert_eq!(walked.role("ro/f"), (SOURCE_ONLY, ro));
+    assert_eq!(walked.role("ro/f"), (BOTH, none));
     assert!(walked.diagnostics().is_empty());
     // The placeholder: inode 2, and no subvolume id from statx (its inode
     // ops have no getattr), which is how the walk recognizes it.
@@ -372,14 +365,6 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
         walked.inventory.find(ro_f.subvol, ro_f.ino),
         Some(walked.id("ro/f"))
     );
-    // A file given as a PATH gets its subvolume checked too.
-    assert_eq!(walk(&fs, &["ro/f"]).role("ro/f"), (SOURCE_ONLY, ro));
-
-    let policy = Policy {
-        modify_readonly: true,
-    };
-    let walked = walk_with(&fs, &["."], &[], policy, None);
-    assert_eq!(walked.role("ro/f"), (BOTH, ro));
 }
 
 #[test]
@@ -419,7 +404,7 @@ fn directories_beyond_the_fd_budget_are_skipped_with_a_diagnostic() {
         fs.mkdir(&dir);
     }
     // Budget 3: t, t/d1, t/d1/d2 are open at once; t/d1/d2/d3 is too deep.
-    let walked = walk_with(&fs, &["t"], &[], Policy::default(), Some(3));
+    let walked = walk_with(&fs, &["t"], &[], Some(3));
     assert_eq!(walked.paths(), [&b"t/d1/d2/f3"[..], b"t/d1/f2", b"t/f1"]);
     assert_eq!(walked.diagnostics(), [(Code::TooDeep, &b"t/d1/d2/d3"[..])]);
 
@@ -428,7 +413,7 @@ fn directories_beyond_the_fd_budget_are_skipped_with_a_diagnostic() {
     let deep: String = (0..levels).map(|_| "d/").collect();
     fs::create_dir_all(fs.path(&format!("deep/{deep}"))).unwrap();
     fs.write(&format!("deep/{deep}f"), b"too deep");
-    let walked = walk_with(&fs, &["deep"], &[], Policy::default(), Some(levels));
+    let walked = walk_with(&fs, &["deep"], &[], Some(levels));
     assert!(walked.paths().is_empty());
     let too_deep: String = (0..levels).map(|_| "/d").collect();
     assert_eq!(
@@ -622,7 +607,7 @@ fn excludes_remove_subtrees_and_files() {
     fs.mkdir("elsewhere");
 
     let excludes = ["t/skipdir", "t/skipfile", "elsewhere"];
-    let walked = walk_with(&fs, &["t"], &excludes, Policy::default(), None);
+    let walked = walk_with(&fs, &["t"], &excludes, None);
     assert_eq!(walked.paths(), [&b"t/keep"[..], b"t/skipfile"]);
     // The exclusion follows the inode: every link of it is out.
     assert_eq!(
@@ -708,7 +693,7 @@ fn scope_errors() {
     // An exclude on another filesystem excludes nothing, and says so.
     other.mkdir("x");
     let scope = Scope::resolve(&[fs.path(".")], &[other.path("x")]).unwrap();
-    let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let walk = Walk::new(scope, default_fd_budget());
     let (_, diagnostics, _) = admitted(walk).unwrap();
     let unreached: Vec<_> = (diagnostics.into_iter())
         .filter(|d| d.code == Code::ExcludeUnreached)
@@ -738,11 +723,7 @@ fn magic_links_name_what_they_link_to() {
         &["--bind", over.to_str().unwrap(), d.to_str().unwrap()],
     );
 
-    let walk = Walk::new(
-        resolve(&dir).unwrap(),
-        Policy::default(),
-        default_fd_budget(),
-    );
+    let walk = Walk::new(resolve(&dir).unwrap(), default_fd_budget());
     let (inventory, ..) = admitted(walk).unwrap();
     let files: Vec<u64> = inventory.files().map(|(_, f)| f.identity.ino).collect();
     assert_eq!(files, [ino]);
@@ -790,7 +771,7 @@ fn cloned_filesystems_stay_apart() {
     assert!(matches!(err, Err(ScopeError::OtherFilesystem { .. })));
 
     let scope = Scope::resolve(&[a.path(".")], &[b.path("x")]).unwrap();
-    let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let walk = Walk::new(scope, default_fd_budget());
     let (inventory, diagnostics, left) = admitted(walk).unwrap();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(inventory.len(), 1);
@@ -914,7 +895,7 @@ fn directories_are_walked_once() {
 
     let scope = resolve(&fs, &["t"], &[]).unwrap();
     let (a, moved) = (fs.path("t/a"), fs.path("t/z/a"));
-    let walk = Walk::new(scope, Policy::default(), default_fd_budget())
+    let walk = Walk::new(scope, default_fd_budget())
         .threads(1)
         // Inside t/a: move it under t/z, which is still ahead.
         .hooked(move |dir| {
@@ -1059,7 +1040,7 @@ fn a_walk_can_be_ended_early() {
     for threads in [1, 8] {
         let scope = resolve(&fs, &["."], &[]).unwrap();
         // Directories take so long that the walk can't end by itself.
-        let walk = Walk::new(scope, Policy::default(), default_fd_budget())
+        let walk = Walk::new(scope, default_fd_budget())
             .threads(threads)
             .hooked(|_| std::thread::sleep(Duration::from_millis(200)));
         let start = Instant::now();
@@ -1253,7 +1234,7 @@ fn threads_change_nothing() {
         let walk = |levels: Option<usize>, threads| {
             let scope = resolve(&fs, &paths, &excludes).unwrap();
             let budget = levels.map_or_else(default_fd_budget, |l| budget_for(&scope, l));
-            outcome(Walk::new(scope, Policy::default(), budget).threads(threads))
+            outcome(Walk::new(scope, budget).threads(threads))
         };
         // 90 cuts "deep" short; it leaves the threads 74 slots or more. 64
         // leaves the most threads that take part one each.
@@ -1302,11 +1283,9 @@ fn walks_stay_within_the_fd_budget() {
         let budget = budget_for(&scope, levels);
         let most = std::sync::Arc::new(AtomicUsize::new(0));
         let (seen, open) = (most.clone(), open.clone());
-        let walk = Walk::new(scope, Policy::default(), budget)
-            .threads(threads)
-            .hooked(move |_| {
-                seen.fetch_max(open(), SeqCst);
-            });
+        let walk = Walk::new(scope, budget).threads(threads).hooked(move |_| {
+            seen.fetch_max(open(), SeqCst);
+        });
         let walked = collect(&fs, walk);
         // t, i, and the levels in it.
         let too_deep = if levels < 102 { 2 * 8 } else { 0 };
@@ -1330,7 +1309,7 @@ fn a_full_inventory_ends_the_walk() {
     }
     let limited = |files| {
         let scope = resolve(&fs, &["t"], &[]).unwrap();
-        let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+        let walk = Walk::new(scope, default_fd_budget());
         collect(&fs, walk.limited(files))
     };
     let walked = limited(4);

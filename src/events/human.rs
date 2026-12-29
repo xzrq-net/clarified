@@ -25,7 +25,7 @@ pub struct HumanOptions {
 const SHOWN: usize = 10;
 /// The same for ranges within one pair.
 const SHOWN_RANGES: usize = 4;
-/// The same for subvolumes: more of one kind are summed up in a line.
+/// The same for subvolumes: more are summed up in a line.
 const SHOWN_SUBVOLUMES: usize = 5;
 
 /// Status, scan summary, plan and results on stdout; diagnostics and optional
@@ -73,7 +73,7 @@ pub struct Human<O, E> {
     file_pairs: BTreeSet<FilePair>,
     /// Subvolumes not yet shown (unless verbose, that waits for the scan's end):
     /// (id, location, why source only).
-    subvolumes: Vec<(u64, String, Option<String>)>,
+    subvolumes: Vec<(u64, String)>,
     /// Groups the run stopped before finishing, and how many of those had
     /// remapped part of their data.
     stopped_groups: u64,
@@ -225,18 +225,8 @@ impl<O: Write, E: Write> Human<O, E> {
                 }
             }
             Event::Subvolume(subvolume) => {
-                let why = match &subvolume.access {
-                    Access::SourceAndDestination => None,
-                    Access::SourceOnly { reasons } => {
-                        let each = reasons.iter().map(|&code| match code {
-                            ReasonCode::ReadonlySubvolume => "read-only".to_owned(),
-                            code => reason(code),
-                        });
-                        Some(each.collect::<Vec<_>>().join(", "))
-                    }
-                };
                 let location = subvolume.location.to_string();
-                self.subvolumes.push((subvolume.id, location, why));
+                self.subvolumes.push((subvolume.id, location));
                 if self.options.verbose {
                     self.clear_progress()?;
                     self.flush_subvolumes()?;
@@ -421,31 +411,22 @@ impl<O: Write, E: Write> Human<O, E> {
         });
     }
 
-    /// Shows the subvolumes held back, those that may be destinations first:
-    /// each if verbose or if there are few, else one summary line per kind.
+    /// Shows the subvolumes held back.
     fn flush_subvolumes(&mut self) -> io::Result<()> {
-        let mut by_why: BTreeMap<Option<String>, Vec<(u64, String)>> = BTreeMap::new();
-        for (id, location, why) in self.subvolumes.drain(..) {
-            by_why.entry(why).or_default().push((id, location));
-        }
-        for (why, held) in by_why {
-            if self.options.verbose || held.len() <= SHOWN_SUBVOLUMES {
-                let why = why.map_or(String::new(), |why| format!("  {why}: source only"));
-                for (id, location) in &held {
-                    writeln!(self.stdout, "subvolume   {id:<6} {location}{why}")?;
-                }
-                continue;
+        let held = std::mem::take(&mut self.subvolumes);
+        if self.options.verbose || held.len() <= SHOWN_SUBVOLUMES {
+            for (id, location) in &held {
+                writeln!(self.stdout, "subvolume   {id:<6} {location}")?;
             }
-            writeln!(
-                self.stdout,
-                "subvolumes  {}{}: {} … {} (-v lists them)",
-                held.len(),
-                why.map_or(String::new(), |why| format!(" {why}, source only")),
-                held[0].1,
-                held[held.len() - 1].1
-            )?;
+            return Ok(());
         }
-        Ok(())
+        writeln!(
+            self.stdout,
+            "subvolumes  {}: {} … {} (-v lists them)",
+            held.len(),
+            held[0].1,
+            held[held.len() - 1].1
+        )
     }
 
     fn plan(&mut self) -> io::Result<()> {
@@ -994,9 +975,6 @@ impl<O: Write, E: Write> Human<O, E> {
             writeln!(self.stdout, "            excluded {exclusion}")?;
         }
         let mut exceptions = Vec::new();
-        if start.policies.modify_readonly {
-            exceptions.push("modify-readonly (read-only subvolumes may be destinations)");
-        }
         if start.policies.cross_owner {
             exceptions.push("cross-owner (sharing may disclose equal content)");
         }

@@ -116,9 +116,6 @@ impl Checker {
                     self.subvolumes.insert(subvolume.id),
                     "subvolume reported twice",
                 )?;
-                if let Access::SourceOnly { reasons } = &subvolume.access {
-                    require(!reasons.is_empty(), "source-only scope needs a reason")?;
-                }
             }
             Event::Unretired(unretired) => {
                 require(!self.applying, "unretired data after operations began")?;

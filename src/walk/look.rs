@@ -120,10 +120,9 @@ impl Rules {
             key: (identity.subvol, identity.ino),
             uid: stat.uid,
             attributes,
-            readonly_subvolume: false,
             readonly_mount: false,
         };
-        let role = self.reasons(&itself).role(self.policy);
+        let role = self.reasons(&itself).role();
         let (mut denied, mut error) = (None, None);
         if role.is_some() {
             match self.may_read(pin) {

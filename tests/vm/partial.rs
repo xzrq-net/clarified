@@ -655,20 +655,25 @@ fn sampling_fits_the_data_to_the_memory() {
     }
 }
 
-/// Both copies of the range are also referenced by a read-only snapshot, so
-/// neither can be retired: they are reported unretired.
+/// Both copies of the range are also referenced by immutable files, so neither can be retired: they are reported unretired.
 #[test]
-fn a_range_pinned_by_a_read_only_snapshot_is_explained() {
+fn a_range_held_by_immutable_files_is_explained() {
     let fs = Btrfs::new();
-    fs.subvolume("vol");
     let vm1 = random_bytes(950, 4 * MIB);
-    fs.write("vol/vm1.img", &vm1);
-    write_pieces(&fs, "vol/vm2.img", &[&random_bytes(951, MIB), &vm1]);
+    fs.write("vm1.img", &vm1);
+    write_pieces(&fs, "vm2.img", &[&random_bytes(951, MIB), &vm1]);
     fs.sync();
-    fs.snapshot("vol", "snap", true);
+    for name in ["vm1.img", "vm2.img"] {
+        let held = format!("held-{name}");
+        fs.reflink(name, &held);
+        fs.chattr(&held, "+i");
+    }
     fs.sync();
 
     let report = json(&fs, &[], 0);
+    for held in ["held-vm1.img", "held-vm2.img"] {
+        fs.chattr(held, "-i"); // lets the fixture clean up
+    }
     assert!(report.candidates().is_empty());
     let last = report.of_type("progress");
     assert_eq!(
@@ -683,7 +688,7 @@ fn a_range_pinned_by_a_read_only_snapshot_is_explained() {
     assert!(!pinned.is_empty(), "{unretired:?}");
     for u in pinned {
         assert_eq!(u["equality"], "csum", "{u}");
-        assert_eq!(u["detail"], "readonly_subvolume", "{u}");
+        assert_eq!(u["detail"], "immutable", "{u}");
     }
 }
 

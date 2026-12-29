@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rustix::fs::{FileType, OFlags};
 
-use super::classify::{Policy, Rules};
+use super::classify::Rules;
 use super::look::Dir;
 use super::scope::{Root, Scope};
 use super::{Identity, InodeKey, PIN, STRICT};
@@ -83,12 +83,6 @@ pub struct Subvolume {
     /// The first directory in it, in walk order: its root directory, or the
     /// PATH argument inside it.
     pub path: Vec<u8>,
-    /// Whether it is read-only (`None`: `GET_SUBVOL_INFO` failed, and it is
-    /// treated as read-only).
-    pub readonly: Option<bool>,
-    /// That is reached through a read-only mount
-    /// ([`super::Reason::ReadonlyMount`]).
-    pub readonly_mount: bool,
 }
 
 /// See the module docs.
@@ -127,11 +121,6 @@ impl Tree {
     /// again by the same.
     pub(crate) fn rules(&self) -> &Rules {
         &self.rules
-    }
-
-    /// The role opt-ins files are classified with.
-    pub fn policy(&self) -> Policy {
-        self.rules.policy
     }
 
     /// The subvolumes the walk entered, in walk order.
@@ -195,19 +184,6 @@ impl Tree {
 
     pub(super) fn root(&self, dir: DirId) -> &Root {
         &self.scope.roots()[self.dir(dir).root as usize]
-    }
-
-    /// Index of the subvolume that the files of `dir` are in.
-    pub(super) fn subvol_of(&self, dir: DirId) -> u32 {
-        self.dir(dir).subvol
-    }
-
-    /// What `place` says of the role of a file there: whether its subvolume
-    /// and its mount are read-only. Fails closed: unknown counts as read-only.
-    pub(super) fn readonly(&self, place: Place) -> (bool, bool) {
-        let subvolume = &self.subvolumes[self.subvol_of(place.dir) as usize];
-        let mount = self.root_of(place).readonly_mount();
-        (subvolume.readonly.unwrap_or(true), mount)
     }
 
     /// Root mode: the directory that `place` is in, wherever it is now, for

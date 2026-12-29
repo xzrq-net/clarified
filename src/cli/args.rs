@@ -50,12 +50,6 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub exclude: Vec<PathBuf>,
 
-    /// Also modify files in read-only subvolumes (snapshots).
-    ///
-    /// Their contents stay, but their extents and inode items change.
-    #[arg(long)]
-    pub modify_readonly: bool,
-
     /// Also share data between files of different owners.
     ///
     /// Each owner can then observe that someone else has identical content.

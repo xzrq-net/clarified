@@ -159,7 +159,7 @@ impl Control<'_> {
         worth: Worth,
         kept: &mut Kept<'_>,
     ) {
-        let Some(role) = found.reasons.role(tree.policy()) else {
+        let Some(role) = found.reasons.role() else {
             kept.observe(found.identity, found.marker());
             let problem = Code::Ineligible(found.reasons).into();
             self.leave_out(tree, Left::of(&found, problem));
@@ -337,7 +337,7 @@ fn look_at_items(
             }
             let found = by_item(tree, &batch[index], subvol, &inode);
             // Without a role or data, it is dropped whatever its extents.
-            let wanted = inode.size != 0 && found.reasons.role(tree.policy()).is_some();
+            let wanted = inode.size != 0 && found.reasons.role().is_some();
             current = Some(Current {
                 index,
                 found,

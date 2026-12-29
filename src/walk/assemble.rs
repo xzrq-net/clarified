@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use super::Place;
 use super::classify::Rules;
 use super::diag::Diagnostic;
 use super::listing::{Files, Listing};
@@ -11,12 +12,11 @@ use super::notes::{At, Notes, Problem};
 use super::scope::Scope;
 use super::tree::{DirId, DirNode, Subvolume, Tree};
 use super::worker::{DirRecord, Output, Subvol};
-use super::{Code, Place};
 
 pub(super) struct Walked {
     pub outputs: Vec<Output>,
     /// By [`Subvol::index`].
-    pub subvolumes: Vec<Arc<Subvol>>,
+    pub subvolumes: Vec<Subvol>,
     /// The walk went through everything.
     pub complete: bool,
 }
@@ -74,20 +74,6 @@ pub(super) fn assemble(
     };
     let mut files = None;
     let mut excluded = Vec::new();
-    for &(dir, i) in &by_entry {
-        let readonly = subvolumes[i].readonly.get();
-        if let Some(Err(errno)) = readonly {
-            // Before anything else in it, as the sort is stable.
-            notes.problems.push(Problem {
-                at: At { dir, entry: 0 },
-                code: Code::Error,
-                name: Vec::new(),
-                errno: Some(*errno),
-                owner: None,
-                file: None,
-            });
-        }
-    }
     for output in outputs {
         let Output {
             names: own_names,
@@ -151,12 +137,9 @@ pub(super) fn assemble(
     let mut tree = Tree::new(scope, rules, dirs.collect(), names);
     for &(dir, i) in &by_entry {
         let subvolume = &subvolumes[i];
-        let readonly = subvolume.readonly.get().expect("asked as it was entered");
         tree.push_subvolume(Subvolume {
             id: subvolume.id,
             path: tree.path_in(dir, b""),
-            readonly: readonly.as_ref().ok().copied(),
-            readonly_mount: tree.root(dir).readonly_mount(),
         });
         notes.entered.push(dir);
     }

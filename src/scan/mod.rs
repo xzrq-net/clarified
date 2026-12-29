@@ -90,8 +90,6 @@ use table::Table;
 /// The user's opt-ins.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    /// Role opt-ins (`--modify-readonly`).
-    pub policy: walk::Policy,
     /// `--cross-owner`: files of different owners may share data.
     pub cross_owner: bool,
     /// Extent-level matching (root mode only; ignored otherwise). `None`:
@@ -605,7 +603,7 @@ pub fn scan_with(
     }
     let root = scope.mode().is_root();
     let mut control = Control::new(observer);
-    let mut walk = Walk::new(scope, options.policy, fd_budget);
+    let mut walk = Walk::new(scope, fd_budget);
     if !control.observer.lists_skipped() {
         walk = walk.counting_skipped();
     }

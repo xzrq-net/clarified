@@ -42,8 +42,7 @@ Human output
   is counted in a line that names `-v`, which lists it
   (`the_default_output_does_not_grow_with_the_filesystem`).
 * Status first, then, once the scan is done, the subvolumes (one line each if
-  verbose or if at most five have the same access, else one summary line for
-  them), then a scan summary and plan before the first apply-phase progress, operation or finish, then results.
+  verbose or if there are at most five, else one summary line), then a scan summary and plan before the first apply-phase progress, operation or finish, then results.
   Report-only has no apply results. Complete/zero/default status lines are
   omitted.
 * The plan line counts file pairs as well as groups where the two differ

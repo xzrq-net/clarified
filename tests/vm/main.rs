@@ -21,6 +21,5 @@ mod logical_ino;
 mod mounts;
 mod partial;
 mod scan;
-mod subvol;
 mod tree_search;
 mod walk;

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clarified::scan::{self, Code, Options, Phase, Stage, Stats, admitted};
 use clarified::sys::{self, statx};
-use clarified::walk::{self, Place, Policy, Reason, Reasons, Scope, Tree, Walk, default_fd_budget};
+use clarified::walk::{self, Place, Reason, Reasons, Scope, Tree, Walk, default_fd_budget};
 use rustix::io::Errno;
 
 use crate::cli::{Stream, clarified};
@@ -102,7 +102,7 @@ fn covered_files_take_no_part() {
 
     // An exclude that only a covered name leads to is never reached.
     let scope = Scope::resolve(&[fs.path("t")], &[fs.path("t/self")]).unwrap();
-    let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+    let walk = Walk::new(scope, default_fd_budget());
     let (inventory, diagnostics, _) = admitted(walk).unwrap();
     assert_eq!(inventory.len(), 2);
     let unreached = |d: &&walk::Diagnostic| d.code == walk::Code::ExcludeUnreached;
@@ -167,7 +167,7 @@ fn covered_files_are_found_from_a_chroot() {
             assert_eq!(sys::mounted_on(mnt_id), Ok(None));
             let scope = Scope::resolve(&["/t"], &[] as &[&str]).unwrap();
             assert!(scope.mode().is_root());
-            admitted(Walk::new(scope, Policy::default(), default_fd_budget())).unwrap()
+            admitted(Walk::new(scope, default_fd_budget())).unwrap()
         });
         thread.join().unwrap()
     });
@@ -284,7 +284,7 @@ fn a_file_replaced_after_it_is_listed_is_not_opened() {
             let scope = Scope::resolve(&[fs.path("t")], &[] as &[PathBuf]).unwrap();
             let victim = fs.path("t/victim");
             let (listed, replace) = (victim.clone(), *replace);
-            let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+            let walk = Walk::new(scope, default_fd_budget());
             let walk = walk.hooked(move |_| {
                 fs::remove_file(&listed).unwrap();
                 replace(&listed);

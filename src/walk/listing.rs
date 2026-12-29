@@ -265,13 +265,11 @@ impl Tree {
         uid: u32,
         attributes: Attributes,
     ) -> Reasons {
-        let (readonly_subvolume, readonly_mount) = self.readonly(place);
         self.rules().reasons(&Facts {
             key,
             uid,
             attributes,
-            readonly_subvolume,
-            readonly_mount,
+            readonly_mount: self.root_of(place).readonly_mount(),
         })
     }
 

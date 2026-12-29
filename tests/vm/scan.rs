@@ -751,25 +751,23 @@ fn inline_files_take_no_role() {
 #[test]
 fn source_only_files_join_classes_but_are_never_retired() {
     let fs = Btrfs::new();
-    fs.subvolume("sv");
     let data = random_bytes(17, 4 * BLOCK_USIZE);
-    fs.write("sv/a", &data);
-    fs.snapshot("sv", "ro", true);
+    fs.write("a", &data);
+    fs.reflink("a", "held");
+    fs.chattr("held", "+i");
     fs.write("b", &data);
     fs.sync();
     let s = scan(&fs, &["."]);
-    // sv/a and ro/a share their allocation (one fingerprint, identical
+    fs.chattr("held", "-i"); // lets the fixture clean up
+    // a and held share their allocation (one fingerprint, identical
     // layout); b is an independent copy.
-    assert_eq!(s.classes(), strings(&[&["b", "ro/a", "sv/a"]]));
-    assert_eq!(s.scan.model.files[s.file("ro/a").0].role, Role::SourceOnly);
-    // The snapshot's reference pins the shared allocation, so b goes.
+    assert_eq!(s.classes(), strings(&[&["a", "b", "held"]]));
+    assert_eq!(s.scan.model.files[s.file("held").0].role, Role::SourceOnly);
+    // The immutable file's reference pins the shared allocation, so b goes.
     let planned = s.planned();
     assert_eq!(planned.len(), 1);
     let (dst, src) = &planned[0][0];
-    assert!(
-        dst == "b" && (src == "ro/a" || src == "sv/a"),
-        "{planned:?}"
-    );
+    assert!(dst == "b" && (src == "a" || src == "held"), "{planned:?}");
 }
 
 #[test]
@@ -1113,13 +1111,13 @@ fn census_gaps_are_reported() {
     let data = random_bytes(30, 4 * BLOCK_USIZE);
     fs.write("victim", &data);
     fs.write("twin", &data);
-    // A read-only snapshot's copy: its allocation can't be retired.
-    fs.subvolume("sv");
-    fs.write("sv/c", &data);
-    fs.snapshot("sv", "ro", true);
+    // An immutable copy: its allocation can't be retired.
+    fs.write("held", &data);
+    fs.chattr("held", "+i");
     fs.sync();
     let s = scan_with(&fs, &["."], with_hook(move_victim_to_fresh));
-    assert_eq!(s.classes(), strings(&[&["ro/c", "sv/c", "twin", "victim"]]));
+    fs.chattr("held", "-i"); // lets the fixture clean up
+    assert_eq!(s.classes(), strings(&[&["held", "twin", "victim"]]));
     let victim_alloc = s.scan.model.files[s.file("victim").0].extents[0].alloc;
     assert_eq!(
         s.scan.diagnostics,
