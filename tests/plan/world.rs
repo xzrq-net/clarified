@@ -25,6 +25,7 @@ pub enum Kind {
     /// Lists the extents and one that doesn't exist.
     Stale,
     Unknown,
+    Unidentified,
     /// Unprivileged assertion.
     Asserted,
 }
@@ -107,6 +108,7 @@ impl World {
                     Census::Listed(listed)
                 }
                 Kind::Unknown => Census::Unknown,
+                Kind::Unidentified => Census::Unidentified,
                 Kind::Asserted => Census::AssertedUnshared,
             };
         }
@@ -118,7 +120,7 @@ impl World {
     pub fn complete(&self, x: usize, maps: &[Vec<Block>]) -> bool {
         match self.census[x] {
             Kind::Complete => true,
-            Kind::Outside | Kind::Stale | Kind::Unknown => false,
+            Kind::Outside | Kind::Stale | Kind::Unknown | Kind::Unidentified => false,
             Kind::Asserted => {
                 let holders = maps
                     .iter()

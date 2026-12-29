@@ -64,8 +64,8 @@ pub(super) struct Draft {
 /// How the model's files use an allocation.
 #[derive(Clone, Copy, Default)]
 struct Use {
-    /// Extents of them that reference it.
-    extents: usize,
+    /// Some extent of them references it.
+    referenced: bool,
     /// Some run has data of it.
     in_run: bool,
     /// Some reference to it can't be redirected: it is preallocated, or in a
@@ -180,7 +180,7 @@ fn uses(files: &[(walk::FileId, ModelFile)], runs: &[EqualRun], rows: usize) -> 
         for (e, &row) in file.layout.extents.iter().zip(&file.rows) {
             let first = merged.partition_point(|&(_, end)| end <= e.offset);
             let used = &mut uses[row as usize];
-            used.extents += 1;
+            used.referenced = true;
             used.in_run |= merged.get(first).is_some_and(|&(start, _)| start < e.end());
             used.held |= e.prealloc || file.role != Role::Both;
         }
@@ -228,9 +228,8 @@ fn pairings(
 }
 
 /// Root mode: the files' extents, and the allocations they reference, in
-/// address order. Of one that wasn't identified, extents may have seen
-/// different allocations at one address: each gets an allocation of its own,
-/// so that they aren't taken to share data.
+/// address order. What is at the address of one that wasn't identified may
+/// differ between its extents, so the plan leaves it alone.
 fn add_extent_items(
     built: &mut Built,
     files: &[(walk::FileId, ModelFile)],
@@ -239,11 +238,11 @@ fn add_extent_items(
     census: Vec<References>,
 ) {
     let mut census = census.into_iter();
-    // Per row, the id for the next extent that references it.
-    let mut ids: Vec<usize> = Vec::with_capacity(uses.len());
+    // Per row.
+    let mut ids: Vec<AllocId> = Vec::with_capacity(uses.len());
     for (row, used) in (0..).zip(uses) {
-        ids.push(built.allocations.len());
-        if used.extents == 0 {
+        ids.push(AllocId(built.allocations.len()));
+        if !used.referenced {
             continue;
         }
         let allocation = allocations.get(row);
@@ -260,16 +259,14 @@ fn add_extent_items(
             built.census_not_taken += 1;
             Census::Unknown
         };
-        let copies = match allocation.generation {
-            Ok(_) => 1,
-            Err(_) => used.extents,
-        };
-        let modelled = plan::Allocation {
+        built.model.allocations.push(plan::Allocation {
             disk_bytes: Some(allocation.addr.disk_num_bytes),
-            census,
-        };
-        (built.model.allocations).extend(std::iter::repeat_n(modelled, copies));
-        (built.allocations).extend(std::iter::repeat_n(identity, copies));
+            census: match allocation.generation {
+                Ok(_) => census,
+                Err(_) => Census::Unidentified,
+            },
+        });
+        built.allocations.push(identity);
     }
     for (_, file) in files {
         let extents = (file.layout.extents.iter().zip(&file.rows))
@@ -277,14 +274,11 @@ fn add_extent_items(
                 let Place::Item { offset, .. } = e.place else {
                     unreachable!("root mode layouts are extent items");
                 };
-                let id = &mut ids[row as usize];
-                let alloc = AllocId(*id);
-                *id += usize::from(allocations.get(row).generation.is_err());
                 Extent {
                     offset: e.offset,
                     len: e.len,
                     kind: kind(e.prealloc),
-                    alloc,
+                    alloc: ids[row as usize],
                     alloc_offset: offset,
                 }
             })
@@ -370,10 +364,21 @@ mod tests {
     use crate::scan::layout;
     use crate::sys::Timestamp;
 
-    /// Two files that saw something at one address share an allocation if it
-    /// is known to be the same, and else have one each.
+    fn empty() -> Built {
+        Built {
+            model: Model::default(),
+            files: Vec::new(),
+            allocations: Vec::new(),
+            markers: Vec::new(),
+            census_not_taken: 0,
+            census_gaps: Vec::new(),
+        }
+    }
+
+    /// What wasn't identified is modelled as such, whether or not a census of it
+    /// was worth taking.
     #[test]
-    fn only_an_identified_allocation_is_shared() {
+    fn unidentified_allocations_are_told_apart() {
         let addr = |disk_bytenr| AllocAddr {
             disk_bytenr,
             disk_num_bytes: 8192,
@@ -427,31 +432,23 @@ mod tests {
         assert_eq!(draft.retirable(), [0, 1]);
         let refs = vec![CensusRef::Outside];
         let census = vec![Ok(refs.clone()), Err(CensusGap::Reallocated)];
-        let mut built = Built {
-            model: Model::default(),
-            files: Vec::new(),
-            allocations: Vec::new(),
-            markers: Vec::new(),
-            census_not_taken: 0,
-            census_gaps: Vec::new(),
-        };
+        let mut built = empty();
         add_extent_items(&mut built, &files, &draft.uses, &allocations, census);
         let allocs = |i: usize| -> Vec<usize> {
             let extents = built.model.files[i].extents.iter();
             extents.map(|e| e.alloc.0).collect()
         };
-        assert_eq!((allocs(0), allocs(1)), (vec![0, 1], vec![0, 2]));
+        assert_eq!((allocs(0), allocs(1)), (vec![0, 1], vec![0, 1]));
         let censuses: Vec<_> = built.model.allocations.iter().map(|a| &a.census).collect();
-        assert_eq!(
-            censuses,
-            [&Census::Listed(refs), &Census::Unknown, &Census::Unknown]
-        );
-        // Told once.
+        assert_eq!(censuses, [&Census::Listed(refs), &Census::Unidentified]);
         assert_eq!(built.census_gaps.len(), 1);
 
         // A source keeps what it references.
         let files = [(ids[0], file(Role::Both)), (ids[1], file(Role::SourceOnly))];
         let draft = Draft::new(&files, run, &allocations);
         assert!(draft.retirable().is_empty());
+        let mut built = empty();
+        add_extent_items(&mut built, &files, &draft.uses, &allocations, Vec::new());
+        assert_eq!(built.model.allocations[1].census, Census::Unidentified);
     }
 }

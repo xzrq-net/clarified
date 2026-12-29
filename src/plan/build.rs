@@ -70,7 +70,7 @@ pub(super) fn build_edges(
     files: &[bool],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let standing = |a: &AllocState| match (a.preallocated, a.complete()) {
+    let standing = |a: &AllocState| match (a.unfit, a.complete()) {
         (true, _) => Standing::Unusable,
         (_, false) => Standing::Held,
         _ => Standing::Free,
@@ -131,7 +131,9 @@ fn segments(model: &Model, f: &File) -> Result<Vec<Seg>, (Option<usize>, &'stati
 fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> Vec<AllocState> {
     // Per allocation, (file, extent offset) of every model extent naming it.
     let mut named: Vec<Vec<(usize, u64)>> = vec![Vec::new(); model.allocations.len()];
-    let mut preallocated = vec![false; model.allocations.len()];
+    let mut unfit: Vec<bool> = (model.allocations.iter())
+        .map(|a| a.census == Census::Unidentified)
+        .collect();
     // Allocations named by a dropped file: their references are unknown.
     let mut tainted = vec![false; model.allocations.len()];
     for (f, file) in model.files.iter().enumerate() {
@@ -139,7 +141,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
             if let Some(refs) = named.get_mut(e.alloc.0) {
                 refs.push((f, e.offset));
                 tainted[e.alloc.0] |= dropped[f];
-                preallocated[e.alloc.0] |= e.kind == ExtentKind::Prealloc;
+                unfit[e.alloc.0] |= e.kind == ExtentKind::Prealloc;
             }
         }
     }
@@ -157,7 +159,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
                 return AllocState {
                     disk_bytes: None,
                     shortfall: Some(Shortfall::Malformed),
-                    preallocated: preallocated[a],
+                    unfit: unfit[a],
                     asserted_unshared: false,
                 };
             }
@@ -170,7 +172,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
             AllocState {
                 disk_bytes: alloc.disk_bytes,
                 shortfall,
-                preallocated: preallocated[a],
+                unfit: unfit[a],
                 asserted_unshared: alloc.census == Census::AssertedUnshared,
             }
         })
@@ -193,7 +195,7 @@ fn census_shortfall(alloc: &Allocation, refs: &[(usize, u64)]) -> Option<Shortfa
             census.sort();
             (census != refs).then_some(Shortfall::Mismatch)
         }
-        Census::Unknown => Some(Shortfall::Unknown),
+        Census::Unknown | Census::Unidentified => Some(Shortfall::Unknown),
         Census::AssertedUnshared => {
             let one_file = refs.windows(2).all(|w| w[0].0 == w[1].0);
             (!one_file).then_some(Shortfall::Shared)

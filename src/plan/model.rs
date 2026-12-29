@@ -124,6 +124,9 @@ pub enum Census {
     /// No usable census: truncated, `ENOENT`, or not taken. Never retired; may
     /// still be a source.
     Unknown,
+    /// Root mode: it isn't known to be one allocation that all its extents
+    /// reference, nor what else does. Neither retired nor a source.
+    Unidentified,
     /// Unprivileged mode, where no census exists: the builder asserts that
     /// nothing outside the one file referencing this synthetic allocation
     /// shares its data, because FIEMAP reported no `SHARED` extent. The

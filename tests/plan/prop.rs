@@ -119,6 +119,7 @@ fn census_kind(c: u64) -> Kind {
         1 => Kind::Stale,
         2 => Kind::Unknown,
         3 | 4 => Kind::Asserted,
+        5 => Kind::Unidentified,
         _ => Kind::Complete,
     }
 }

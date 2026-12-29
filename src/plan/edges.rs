@@ -101,7 +101,7 @@ pub(super) enum Standing {
     Free,
     /// No round can retire it: using it costs nothing.
     Held,
-    /// Never a source ([`AllocState::preallocated`](super::state::AllocState)).
+    /// Never a source ([`AllocState::unfit`](super::state::AllocState)).
     Unusable,
 }
 

@@ -39,7 +39,7 @@ impl<'a> Holding<'a> {
     /// Whether file `d` may reference allocation `source` so that allocation
     /// `x` can be retired:
     ///
-    /// - none of `source` is preallocated, as a reference from elsewhere makes
+    /// - `source` is identified, and none of it is preallocated, as a reference from elsewhere makes
     ///   later writes there copy-on-write: its owner would lose the space it
     ///   reserved;
     /// - `d` references `source` already; or no more of it would lie unused, if
@@ -51,7 +51,7 @@ impl<'a> Holding<'a> {
     /// size on disk.)
     pub fn allows(&self, d: usize, x: usize, source: usize) -> bool {
         let allocs = &self.st.allocs;
-        if allocs[source].preallocated {
+        if allocs[source].unfit {
             return false;
         }
         let (Some(size), Some(freed)) = (allocs[source].disk_bytes, allocs[x].disk_bytes) else {

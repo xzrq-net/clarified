@@ -791,9 +791,9 @@ The extent item's *generation*, the transaction that allocated it, tells
 
 B may be the running transaction, not only a committed one, so files written
 right before the scan's own sync are identified. An item that is newer, or
-missing, leaves the address *unidentified*: every extent there gets an allocation
-of its own in the model, with an unknown census. Such extents are never taken to
-share data, nor is any of them retired. That a filesystem was mounted once
+missing, leaves the address *unidentified*: its extents may have seen different
+allocations there. The planner neither retires such an allocation nor takes it as
+a source. That a filesystem was mounted once
 throughout is given, as the scope holds it.
 
 This rests on btrfs accounting for its space correctly, as its own data does. It
@@ -815,7 +815,7 @@ Unprivileged mode models each file's data as one allocation of its own, of
 unknown disk size; hence rule 1's whole-file condition, logical bytes in
 rule 8, and root-only deferral (rule 3).
 
-**Census input.** An allocation's census is one of three forms:
+**Census input.** An allocation's census is one of four forms:
 
 - `Listed`: root mode. The `LOGICAL_INO_V2` refs, resolved to (file, offset)
   or `Outside`. The planner derives completeness itself: the list must match
@@ -826,9 +826,10 @@ rule 8, and root-only deferral (rule 3).
   `pending`. Deleted subvolumes the cleaner hasn't started on still appear as
   `Outside`, so their allocations are not planned (the safe direction).
 - `Unknown`: the census was truncated or returned `ENOENT`, the allocation
-  wasn't identified or changed meanwhile, or the census wasn't taken because a
+  changed meanwhile, or the census wasn't taken because a
   reference can't be redirected anyway; in unprivileged mode, FIEMAP shows
   `SHARED` or `UNWRITTEN` somewhere in the file.
+- `Unidentified`: root mode (see Allocation identity).
 - `AssertedUnshared`: unprivileged mode, when FIEMAP shows neither anywhere
   in the file. Once a planned remap shares such an allocation, later rounds
   no longer treat it as complete.
@@ -859,9 +860,9 @@ rule 8, and root-only deferral (rule 3).
    - **Whole sources** (`src/plan/holding.rs`). A file's first reference to an
      allocation holds on to all of it, and counts in full towards a quota. So a
      file takes a source that it doesn't reference yet only if, were it the last
-     to hold that, no more of it would lie unused than the retirement frees. What the file has equal data
-     for counts as used: a copy in many small allocations can still move onto
-     one large one, piece by piece.
+     to hold that, no more of it would lie unused than the retirement frees.
+     What the file has equal data for counts as used: a copy in many small
+     allocations can still move onto one large one, piece by piece.
    - **Reservations.** An allocation of which some is preallocated is no source,
      for anyone. Its owner can write to the rest in place only while nobody else
      references any of it (`btrfs_cross_ref_exist`, by way of

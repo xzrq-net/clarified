@@ -474,7 +474,7 @@ unprivileged):
 | `census_unknown` | The references couldn't all be established (root: an unknown census; either mode: the census doesn't match the model). |
 | `shared` | Unprivileged: FIEMAP shows the data shared with something unknown, so whether deduping frees anything can't be established. Also used for a set of files compared by size only, where every possible destination shows FIEMAP `SHARED`. |
 | `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). |
-| `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
+| `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
 | `metadata` | The same file references this data in several writable snapshots (or read-only ones, with `--modify-readonly`), and the metadata they would no longer share is as large as the data. |
 | `fragmentation` | Every block has a source, but no choice of sources keeps a destination within the fragmentation bound. |
 | `error` | The planner treated the allocation's census as malformed (zero disk bytes, or inconsistent input). A bug, and an `error` diagnostic accompanies it. |

@@ -1130,7 +1130,7 @@ fn census_gaps_are_reported() {
     );
     assert_eq!(
         s.scan.model.allocations[victim_alloc.0].census,
-        Census::Unknown
+        Census::Unidentified
     );
     assert_eq!(s.scan.stats.census_not_taken, 1);
 }
@@ -1195,7 +1195,7 @@ fn reuse_address(dir: &Path) {
 
 /// An address freed and allocated again while layouts are read, or once they
 /// all are, before the extent tree is asked: files that saw different
-/// allocations there aren't taken to share data, or the new one for the old.
+/// allocations there aren't paired, nor is the new one taken for the old.
 #[test]
 fn reused_addresses_are_not_taken_for_one_allocation() {
     fn parent(tree: &Tree, place: Place) -> PathBuf {
@@ -1263,14 +1263,13 @@ fn reused_addresses_are_not_taken_for_one_allocation() {
             "{:?}",
             s.scan.diagnostics
         );
-        assert_eq!(s.census("t/victim", 0), &Census::Unknown);
+        assert_eq!(s.census("t/victim", 0), &Census::Unidentified);
         let late = s.scan.allocations[extent("t/late").alloc.0];
-        assert_ne!(extent("t/late").alloc, extent("t/victim").alloc);
         assert_eq!(late == victim, late_sees_it, "{late:?}");
-        // Neither is a destination: what its space is, isn't known.
-        for group in s.planned() {
-            assert!(group.iter().all(|(dst, _)| dst != "t/victim"));
-            assert!(!late_sees_it || group.iter().all(|(dst, _)| dst != "t/late"));
+        // They are left alone: what their space is, isn't known.
+        for (dst, src) in s.planned().iter().flatten() {
+            assert!(![dst, src].contains(&&"t/victim".to_owned()));
+            assert!(!late_sees_it || ![dst, src].contains(&&"t/late".to_owned()));
         }
     }
 }
@@ -1379,12 +1378,12 @@ fn every_allocation_gets_its_own_census() {
                 ]
             );
             if i < EACH / 2 {
-                assert_eq!(of("moved"), &Census::Unknown);
+                assert_eq!(of("moved"), &Census::Unidentified);
             } else {
                 // The extent tree may still have it: with no reference, which
                 // isn't what the model has.
                 let none = Census::Listed(Vec::new());
-                assert!([&Census::Unknown, &none].contains(&of("moved")));
+                assert!([&Census::Unidentified, &Census::Unknown, &none].contains(&of("moved")));
             }
         }
     }

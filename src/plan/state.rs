@@ -85,11 +85,12 @@ pub(super) struct AllocState {
     /// Why the census doesn't account for exactly the model's references;
     /// `None` when it does.
     pub shortfall: Option<Shortfall>,
-    /// Some of it is preallocated space, not yet written: then its owner can
-    /// still write there in place, as long as nobody else references any of it
-    /// (`can_nocow_file_extent`, fs/btrfs/inode.c). Such references are never
-    /// redirected, so this doesn't change.
-    pub preallocated: bool,
+    /// Never a source, as it isn't identified (`Census::Unidentified`), or some of it is preallocated
+    /// space, not yet written: then its owner can still write there in place,
+    /// as long as nobody else references any of it (`can_nocow_file_extent`,
+    /// fs/btrfs/inode.c). Such references are never redirected, so this doesn't
+    /// change.
+    pub unfit: bool,
     /// Completeness rests on the unprivileged assertion, which only holds
     /// while one file references the allocation.
     pub asserted_unshared: bool,

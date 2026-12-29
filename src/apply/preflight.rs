@@ -175,16 +175,13 @@ fn mappings_root(
     }
 
     // The allocations are the planned ones (not freed, not reallocated at
-    // the same address). Sources the scan couldn't identify by generation
-    // are checked by mapping only.
+    // the same address).
     let mut sources: Vec<AllocId> = group.actions.iter().map(|a| a.src_alloc).collect();
     sources.sort();
     sources.dedup();
     for alloc in sources {
         let (key, generation) = extent_key(ctx, alloc);
-        if let Some(generation) = generation
-            && layout::generation(fs, key).map_err(error(None))? != Some(generation)
-        {
+        if generation.is_none() || layout::generation(fs, key).map_err(error(None))? != generation {
             return Err(Mismatch::Allocation(alloc));
         }
     }

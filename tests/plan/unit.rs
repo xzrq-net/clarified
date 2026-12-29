@@ -115,6 +115,19 @@ fn a_partly_preallocated_allocation_is_no_source() {
 }
 
 #[test]
+fn nor_is_one_that_is_not_identified() {
+    let mut w = World::default();
+    let x = w.alloc(&[1, 2], Some(2 * B), Kind::Unidentified);
+    let y = w.plain(&[1, 2]);
+    let f = w.rw(2, &[data(0, 2, x, 0)]);
+    let g = w.rw(2, &[data(0, 2, y, 0)]);
+    w.whole(f, g);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    assert!(unretired(&p).contains(&(y.0, Obstacle::UnfitSource)));
+}
+
+#[test]
 fn nor_is_one_preallocated_past_eof() {
     // F's X goes on past EOF, unwritten; F2's X2 doesn't, and is the source.
     let mut w = World::default();

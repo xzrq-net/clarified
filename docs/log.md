@@ -343,6 +343,8 @@ counting one end only: what a retirement frees, but not what its sources cost.
   that is partly preallocated: a reference from elsewhere ends the owner's right
   to write there in place, and on a full filesystem a write to space reserved
   with `fallocate` then failed with `ENOSPC` (reproduced in a VM).
+  Allocations that couldn't be identified are no sources either now: the rule
+  can't tell whether they are partly preallocated.
 - **Leaves.** Redirecting the same inode in n subvolumes unshares up to n − 1
   metadata leaves, so the group has to free more than those.
 - **Fragmentation** has one bound now. There was a second, by which a file's
@@ -366,8 +368,9 @@ counting one end only: what a retirement frees, but not what its sources cost.
   outcomes.
 
 On a workstation's NVMe filesystem (`/`, `/home` and `/nix`), the holding rule
-costs 0.1 of 54.8 GiB predicted. On a part of a disk array it costs 0.007 of
-0.830 GiB, and dead space kept by sources goes from 0.041 to 0.001 GiB.
+costs 0.07 of 54.77 GiB predicted, and a run takes the same 100 s as before. On a
+part of a disk array it costs 0.007 of 0.830 GiB, and dead space kept by sources
+goes from 0.041 to 0.001 GiB.
 
 Not graded for lack of data: the number of threads on disk arrays, and the rule
 for leaves on real trees (by default it takes nine writable snapshots of a file

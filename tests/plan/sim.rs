@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use clarified::plan::{Action, Model, Plan, Role, plan};
+use clarified::plan::{Action, Census, Model, Plan, Role, plan};
 
 use crate::world::{Block, World, alloc_of, block_maps};
 
@@ -14,8 +14,8 @@ fn bounded(bs: u64, blocks: u64, was: u64, now: u64) -> bool {
     now <= was || (now - was) * 128 * 1024 <= blocks * bs
 }
 
-/// Whether file `d` may take allocation `y` as a source to retire `x`: none of
-/// it is preallocated, and `d` holds it already or, if only `d` were left to
+/// Whether file `d` may take allocation `y` as a source to retire `x`: it is
+/// identified, none of it is preallocated, and `d` holds it already or, if only `d` were left to
 /// hold it, no more would lie unused than `x` takes up. `sources` are `d`'s, by
 /// block.
 fn may_hold(
@@ -26,6 +26,9 @@ fn may_hold(
     x: usize,
     y: usize,
 ) -> bool {
+    if model.allocations[y].census == Census::Unidentified {
+        return false;
+    }
     let unwritten = |b: &Block| matches!(b, Block::Prealloc(a, _) if *a == y);
     if maps.iter().flatten().any(unwritten) {
         return false;
