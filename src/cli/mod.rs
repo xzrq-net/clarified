@@ -182,7 +182,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // between files, apply before each call.
     signals::install();
     let policy = walk::Policy {
-        include_nocow: args.include_nocow,
         modify_readonly: args.modify_readonly,
     };
     let started = RunStarted {
@@ -211,7 +210,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             min_size: if partial { min_size } else { 0 },
             modify_readonly: args.modify_readonly,
             cross_owner: args.cross_owner,
-            include_nocow: args.include_nocow,
         },
         cache: cache.status.clone(),
         sampling: if partial {

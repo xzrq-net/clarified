@@ -90,7 +90,7 @@ use table::Table;
 /// The user's opt-ins.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    /// Role opt-ins (`--include-nocow`, `--modify-readonly`).
+    /// Role opt-ins (`--modify-readonly`).
     pub policy: walk::Policy,
     /// `--cross-owner`: files of different owners may share data.
     pub cross_owner: bool,

@@ -223,10 +223,10 @@ pub(super) struct Outline {
     /// file extent item: the transaction that wrote the data, which clones and
     /// snapshots keep.
     ///
-    /// Root mode files with data csums and equal keys have the same content,
-    /// as they reference the same bytes: btrfs never overwrites data that has
-    /// csums in place (`can_nocow_file_extent`, fs/btrfs/inode.c:1878-1897).
-    /// A preallocated range is written in place, but that turns its item into
+    /// Root mode files with equal keys have the same content, as they reference
+    /// the same bytes: btrfs never overwrites the data of files that aren't
+    /// NOCOW in place, and those take no part (`can_nocow_file_extent`,
+    /// fs/btrfs/inode.c:1819). A preallocated range is written in place, but that turns its item into
     /// a regular one, and shared prealloc is copied instead (the same
     /// function's cross-reference check). Data written to a freed address
     /// later comes with a later generation. (Only a balance can move data of

@@ -98,9 +98,7 @@ fn survey(files: &Files<'_>, id: walk::FileId) -> Result<Survey, Problem> {
     };
     let flags =
         sys::inode_flags(fd).map_err(|errno| ineligible(Reason::Unclassified, Some(errno)))?;
-    if Attributes::of_stat(&stat, Some(flags)).nocow
-        && Reason::Nocow.limit(files.inventory.policy()).is_none()
-    {
+    if Attributes::of_stat(&stat, Some(flags)).nocow {
         return Err(ineligible(Reason::Nocow, None));
     }
     let block = files.block();

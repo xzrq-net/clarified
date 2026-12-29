@@ -99,9 +99,8 @@ impl Table {
         };
         // Rows of files left out are overwritten with those that follow.
         let mut kept = 0;
-        // Files whose data can't change while they reference it, and which
-        // reference the same, are equal ([`Outline::key`]).
-        let key = |s: &Survey| (files.root && !s.nodatasum).then_some(s.outline.key);
+        // Files that reference the same are equal ([`Outline::key`]).
+        let key = |s: &Survey| files.root.then_some(s.outline.key);
         for set in sets {
             let start = kept;
             for i in set.rows {
@@ -252,18 +251,14 @@ fn destination(files: &Files<'_>, row: &Row) -> bool {
 /// are no destinations anyway.)
 fn already_shared(files: &Files<'_>, rows: &[Row]) -> bool {
     let first = seen(&rows[0]);
-    let known = if files.root {
-        !first.nodatasum
-    } else {
-        first.outline.shared && !first.outline.encoded
-    };
+    let known = files.root || (first.outline.shared && !first.outline.encoded);
     known && first.outline.extents > 0 && (rows.iter()).all(|r| seen(r).outline == first.outline)
 }
 
 /// Whether a retirement may come of `rows`, files of one size and
 /// compatibility, `compared` so far: there are two, they aren't all holes, one
-/// is a possible destination, and they don't all reference the same data already. Otherwise
-/// they are [`Unmodelled`], if there is anything to tell.
+/// is a possible destination, and they don't all reference the same data
+/// already. Otherwise they are [`Unmodelled`], if there is anything to tell.
 fn is_worthwhile(
     files: &Files<'_>,
     rows: &[Row],

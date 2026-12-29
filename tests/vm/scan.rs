@@ -666,13 +666,21 @@ fn file_changed_while_fingerprinted_is_left_out() {
 #[test]
 fn a_survey_of_many_files_finds_each_ones_own() {
     let fs = Btrfs::new();
-    let dir = |i: u64| if i.is_multiple_of(3) { "nocow/" } else { "" };
+    let dir = |i: u64| {
+        if i.is_multiple_of(3) {
+            "nodatasum/"
+        } else {
+            ""
+        }
+    };
     let mut expected = Vec::new();
     for vol in ["v1", "v2"] {
         fs.subvolume(vol);
-        fs.mkdir(&format!("{vol}/nocow"));
-        fs.chattr(&format!("{vol}/nocow"), "+C");
-        for i in 0..300u64 {
+        fs.mkdir(&format!("{vol}/nodatasum"));
+    }
+    for (vol, nodatasum) in [("v1", true), ("v1", false), ("v2", true), ("v2", false)] {
+        fs.remount(if nodatasum { "nodatasum" } else { "datasum" });
+        for i in (0..300u64).filter(|i| i.is_multiple_of(3) == nodatasum) {
             // Few sizes are shared by more than a pair; every third pair is one of
             // `NODATASUM` files, every seventh isn't equal.
             let len = (4 + i as usize % 5) * BLOCK_USIZE + i as usize % 250;
@@ -693,16 +701,9 @@ fn a_survey_of_many_files_finds_each_ones_own() {
         }
     }
     fs.sync();
-    let options = Options {
-        policy: walk::Policy {
-            include_nocow: true,
-            ..walk::Policy::default()
-        },
-        ..Options::default()
-    };
     let paths: Vec<PathBuf> = ["v1", "v2"].iter().map(|v| fs.path(v)).collect();
     let scope = Scope::resolve(&paths, &[] as &[PathBuf]).unwrap();
-    let scan = scan::scan(scope, default_fd_budget(), options).unwrap();
+    let scan = scan::scan(scope, default_fd_budget(), Options::default()).unwrap();
     let s = Scanned {
         scan,
         mnt: fs.root().to_owned(),
@@ -726,7 +727,7 @@ fn a_survey_of_many_files_finds_each_ones_own() {
     expected.sort();
     assert_eq!(s.classes(), expected);
     let nodatasum = |rel: &str| s.scan.model.files[s.file(rel).0].compat.nodatasum;
-    assert!(nodatasum("v2/nocow/3a") && !nodatasum("v2/4a"));
+    assert!(nodatasum("v2/nodatasum/3a") && !nodatasum("v2/4a"));
 }
 
 #[test]
@@ -802,9 +803,8 @@ fn huge_sparse_files_cost_only_their_data() {
 }
 
 #[test]
-fn nodatasum_files_never_reuse_digests() {
-    // NODATASUM data can be overwritten in place, so an identical layout
-    // doesn't mean identical bytes over time.
+fn nodatasum_files_with_the_same_extents_are_read_once() {
+    // Only NOCOW lets data be overwritten in place, not the lack of csums.
     let fs = Btrfs::with(Config {
         mount_options: vec!["nodatasum"],
         ..Config::default()
@@ -816,8 +816,8 @@ fn nodatasum_files_never_reuse_digests() {
     fs.sync();
     let s = scan(&fs, &["."]);
     assert_eq!(s.classes(), strings(&[&["a", "b", "c"]]));
-    assert_eq!(s.scan.stats.layout_shortcuts, 0);
-    assert_eq!(s.scan.stats.fingerprint_bytes_read, 3 * data.len() as u64);
+    assert_eq!(s.scan.stats.layout_shortcuts, 1);
+    assert_eq!(s.scan.stats.fingerprint_bytes_read, 2 * data.len() as u64);
 }
 
 #[test]

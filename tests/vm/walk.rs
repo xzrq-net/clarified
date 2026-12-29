@@ -377,7 +377,6 @@ fn subvolumes_are_crossed_and_readonly_snapshots_are_source_only() {
 
     let policy = Policy {
         modify_readonly: true,
-        ..Policy::default()
     };
     let walked = walk_with(&fs, &["."], &[], policy, None);
     assert_eq!(walked.role("ro/f"), (BOTH, ro));
@@ -465,50 +464,15 @@ fn names_are_bytes() {
     assert_eq!(walked.paths(), expected);
 }
 
+/// Swapfiles are, too: btrfs takes no others.
 #[test]
-fn swapfiles_are_neither() {
+fn nocow_files_are_neither() {
     let fs = Btrfs::new();
-    let private = fs.mkdir("private");
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-    let swap = fs.path("private/swap");
-    run(
-        "btrfs",
-        &[
-            "filesystem",
-            "mkswapfile",
-            "--size",
-            "1m",
-            swap.to_str().unwrap(),
-        ],
-    );
-    run("swapon", &[swap.to_str().unwrap()]);
-    struct Swapoff(PathBuf);
-    impl Drop for Swapoff {
-        fn drop(&mut self) {
-            run("swapoff", &[self.0.to_str().unwrap()]);
-        }
-    }
-    let _swapoff = Swapoff(swap);
     fs.write("nocow", b"");
     fs.chattr("nocow", "+C");
     fs.write("nocow", b"data");
-
-    // Swapfiles are NOCOW, but --include-nocow doesn't bring them in.
-    let policy = Policy {
-        include_nocow: true,
-        ..Policy::default()
-    };
-    let walked = walk_with(&fs, &["."], &[], policy, None);
-    let (role, why) = walked.role("private/swap");
-    assert_eq!(role, NEITHER);
-    assert!(why.contains(Reason::Swapfile), "{why:?}");
-    assert_eq!(walked.role("nocow"), (BOTH, reasons(&[Reason::Nocow])));
-
-    // One listed in a directory closed to the user costs their walk nothing.
-    fs.mkdir("u");
-    fs.chown("u", USER, USER);
-    let walked = as_user(USER, USER, || walk(&fs, &["u"]));
-    assert_eq!(walked.diagnostics(), []);
+    let walked = walk(&fs, &["."]);
+    assert_eq!(walked.role("nocow"), (NEITHER, reasons(&[Reason::Nocow])));
 }
 
 /// `FS_IOC_ENABLE_VERITY` with SHA-256 and 4 KiB blocks.

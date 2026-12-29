@@ -229,7 +229,6 @@ pub fn walk_reason(code: walk::Code, errno: Option<Errno>) -> (ReasonCode, &'sta
 pub fn reason_code(reason: Reason) -> ReasonCode {
     match reason {
         Reason::Excluded => ReasonCode::Excluded,
-        Reason::Swapfile => ReasonCode::Swapfile,
         Reason::Nocow => ReasonCode::Nocow,
         Reason::Unreadable => ReasonCode::Unreadable,
         Reason::Unclassified => ReasonCode::Unclassified,
@@ -401,8 +400,7 @@ pub fn left_out_reason(
 fn ineligible(reason: Reason, other_owner: bool) -> (ReasonCode, Severity, &'static str) {
     let (severity, text) = match reason {
         Reason::Excluded => (Severity::Info, "excluded"),
-        Reason::Swapfile => (Severity::Info, "active swapfile"),
-        Reason::Nocow => (Severity::Info, "NOCOW file (--include-nocow includes it)"),
+        Reason::Nocow => (Severity::Info, "NOCOW file"),
         Reason::Unreadable if other_owner => {
             return (
                 ReasonCode::OtherOwnerDenied,
@@ -844,7 +842,6 @@ fn errno_reason(errno: Errno) -> ReasonCode {
     match errno {
         Errno::AGAIN => ReasonCode::SendInProgress,
         Errno::DQUOT => ReasonCode::Quota,
-        Errno::TXTBSY => ReasonCode::Swapfile,
         Errno::IO => ReasonCode::IoError,
         Errno::NOSPC => ReasonCode::NoSpace,
         Errno::ROFS => ReasonCode::ReadonlyMount,
@@ -1238,7 +1235,6 @@ mod tests {
                 min_size: 0,
                 modify_readonly: false,
                 cross_owner: false,
-                include_nocow: false,
             },
             cache: Cache::Disabled,
             sampling: Sampling::Disabled,

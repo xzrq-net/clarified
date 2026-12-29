@@ -117,7 +117,7 @@ Fields in serialization order:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
 * `policies`: effective `whole_files`, `min_size` in bytes, `modify_readonly`,
-  `cross_owner`, `include_nocow`. `whole_files` is false exactly when partial
+  `cross_owner`. `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`, unless a
   `memory_limit` warning in `run_started.warnings` says the memory budget
   can't hold any index. Such a run still declared partial matching, so a
@@ -369,10 +369,9 @@ particular:
 * `memory_limit`: the memory budget cost partial-matching coverage, some of
   it (a diagnostic) or all of it (a `run_started` warning, together with a
   diagnostic).
-* `swapfile` (an active swapfile; ETXTBSY) and `readonly_mount` (a
-  read-only mount; EROFS): the same code whether the cause kept a file from
-  its role (an admission skip, a source-only subvolume, a preflight skip) or
-  made a dedupe call fail. The record says which (a `skip` diagnostic, or
+* `readonly_mount` (a read-only mount; EROFS): the same code whether the
+  cause kept a file from its role (a source-only subvolume, a preflight skip)
+  or made a dedupe call fail. The record says which (a `skip` diagnostic, or
   an action's `outcome`); `reason_counts` adds them all.
 * `already_shared` (the copies reference the same extents: nothing to do)
   is not `shared` (unprivileged: the data shows FIEMAP `SHARED` with
@@ -407,8 +406,7 @@ its file.
 | `other_owner_denied` | skip | info | **limited** | Unprivileged mode: another user's directory is closed to you, or their file isn't readable by you. Expected for the mode; run as root to cover it. |
 | `exclude_unreached` | notice | warning | none | An `--exclude` path was never reached by the walk, so it excluded nothing. Check the argument. |
 | `error` | notice | warning | incomplete | A walk error (`errno` set when known; the message says what failed). It accompanies `unreadable` when the errno isn't EACCES/EPERM. |
-| `swapfile` | skip | info | none | An active swapfile; left out. |
-| `nocow` | skip | info | none | A NOCOW file; left out. `--include-nocow` includes it. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
+| `nocow` | skip | info | none | A NOCOW file; left out. Where it takes opening the file to tell (always without root), only files worth comparing are reported. |
 | `unreadable` | skip | warning | incomplete | Without root: the permissions of a file you own don't let you read it. Either mode: opening a file worth comparing was refused (`errno` set). Fix the permissions. Becomes `other_owner_denied` when it is another user's file in unprivileged mode. |
 | `unclassified` | skip | warning | incomplete | The inode flags of a file worth comparing couldn't be read (`errno` set), so whether it is NOCOW isn't known. |
 | `unknown_owner` | skip | info | none | The mount is ID-mapped, or the user namespace doesn't map every uid, and the owner reads as the overflow uid: it isn't mapped, so the file takes no part. This holds even under `--cross-owner`. |
@@ -520,7 +518,6 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The cache remembers the pairing, so that later runs don't try it again. |
 | `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
-| `swapfile` | error, partial, skipped | ETXTBSY: the file is an active swapfile. |
 | `io_error` | error, partial, skipped | EIO: data couldn't be read, so it couldn't be compared or remapped (a damaged block or failing disk). |
 | `no_space` | error, partial, skipped | ENOSPC. Stops the run. |
 | `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only, or the filesystem went read-only after an error. Stops the run. Without an `errno`, a preflight skip: the file is under a read-only mount. |

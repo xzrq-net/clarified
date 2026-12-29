@@ -12,12 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clarified::scan::{self, Code, Options, Phase, Stage, Stats, admitted};
 use clarified::sys::{self, statx};
-use clarified::walk::{
-    self, Place, Policy, Reason, Reasons, Role, Scope, Tree, Walk, default_fd_budget,
-};
+use clarified::walk::{self, Place, Policy, Reason, Reasons, Scope, Tree, Walk, default_fd_budget};
 use rustix::io::Errno;
 
-use crate::cli::{Stream, clarified, physical};
+use crate::cli::{Stream, clarified};
 use crate::fixture::{
     BLOCK_USIZE, Btrfs, Config, USER, as_user, next_tick, random_bytes, run, take_write_lease,
 };
@@ -495,13 +493,16 @@ fn overwrite_victim(tree: &Tree, place: Place) {
     }
 }
 
-/// Data without csums can change in place: that the extents are the same
-/// doesn't make what is known of the data hold.
+/// What the cache has of a file isn't used once the file is written to, however
+/// late in the scan that is.
 #[test]
-fn nocow_files_overwritten_in_place_are_not_taken_for_what_they_were() {
-    let fs = Btrfs::new();
+fn files_written_to_are_not_taken_for_what_is_cached() {
+    // Without csums, all data has to be read, so that is cached.
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["nodatasum"],
+        ..Config::default()
+    });
     fs.mkdir("d");
-    fs.chattr("d", "+C");
     let data = random_bytes(12, 4 * BLOCK_USIZE);
     for name in ["d/victim", "d/twin", "d/third"] {
         fs.write(name, &data);
@@ -509,10 +510,6 @@ fn nocow_files_overwritten_in_place_are_not_taken_for_what_they_were() {
     fs.sync();
     next_tick();
     let options = |hook| Options {
-        policy: Policy {
-            include_nocow: true,
-            ..Policy::default()
-        },
         hook,
         ..Options::default()
     };
@@ -537,7 +534,6 @@ fn nocow_files_overwritten_in_place_are_not_taken_for_what_they_were() {
     // Before that, but after the sync.
     fs.write("d/victim", &data);
     fs.sync();
-    let blocks = physical(&fs, "d/victim");
     next_tick();
     let first = scan_cached(&fs, options(None), &scan::Cached::default());
     let cached = self::cached(&first.scan.learned);
@@ -550,8 +546,6 @@ fn nocow_files_overwritten_in_place_are_not_taken_for_what_they_were() {
     assert_eq!(s.file_diagnostics(), left_out);
     assert_eq!(s.classes(), others);
     assert_eq!(s.scan.learned.fingerprints, []);
-    fs.sync();
-    assert_eq!(physical(&fs, "d/victim"), blocks, "overwritten in place");
 }
 
 /// A file with a lease on it isn't waited for, and is reported if it matters.
@@ -623,21 +617,6 @@ fn what_opening_a_file_tells_leaves_it_out() {
     assert_eq!(*closed, ("u/closed".into(), ineligible(Reason::Unreadable)));
     assert_eq!(*nocow, ("u/nocow".into(), ineligible(Reason::Nocow)));
     assert_eq!(s.classes(), strings(&[&["u/one", "u/two"]]));
-
-    let include = Options {
-        policy: Policy {
-            include_nocow: true,
-            ..Policy::default()
-        },
-        ..Options::default()
-    };
-    // NODATASUM, as NOCOW implies: never paired with the others.
-    let s = as_user(USER, USER, || scan_with(&fs, &["u"], include));
-    assert_eq!(s.classes(), strings(&[&["u/one", "u/two"]]));
-    let nocow = (s.scan.inventory.files())
-        .find(|(id, _)| s.scan.inventory.path(*id).ends_with(b"/nocow"))
-        .unwrap();
-    assert_eq!(nocow.1.role, Role::SourceAndDestination);
 }
 
 /// Only files that something could equal are kept, in the walk's order.

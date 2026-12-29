@@ -62,13 +62,6 @@ pub struct Args {
     #[arg(long)]
     pub cross_owner: bool,
 
-    /// Also dedupe NOCOW files.
-    ///
-    /// Shared data makes later in-place writes copy-on-write, which fragments
-    /// the files and defeats NOCOW.
-    #[arg(long)]
-    pub include_nocow: bool,
-
     /// Neither read nor write the cache.
     ///
     /// It holds what earlier runs learned, so that unchanged files needn't be

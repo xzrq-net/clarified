@@ -74,9 +74,9 @@ or can't be read, are skipped and reported, and don't stop the rest.
 ## What it leaves alone
 
 By default clarified uses files in read-only snapshots and immutable files only
-as sources, never pairs files of different owners, skips NOCOW files and
-swapfiles, and doesn't cross mounts. It never deletes, hardlinks or defragments
-anything, and doesn't recompress or punch holes. The
+as sources, never pairs files of different owners, skips NOCOW files
+(which swapfiles are), and doesn't cross mounts. It never deletes, hardlinks or
+defragments anything, and doesn't recompress or punch holes. The
 [manual](docs/manual.md#what-may-be-modified) has the full list, and the side
 effects.
 
@@ -86,7 +86,7 @@ effects.
 | `--exclude PATH` | leave a file or subtree out; repeatable; must exist |
 | `--whole-files` | identical files only, no ranges |
 | `--min-size SIZE` | the least two files must share to match partially (default `128K`; `K`, `M` and `G` are binary) |
-| `--modify-readonly`, `--cross-owner`, `--include-nocow` | lift [a default restriction](docs/manual.md#options-that-lift-a-restriction) |
+| `--modify-readonly`, `--cross-owner` | lift [a default restriction](docs/manual.md#options-that-lift-a-restriction) |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |
 

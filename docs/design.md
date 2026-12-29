@@ -105,9 +105,10 @@ filesystems other than btrfs, converting zero-filled data to holes.
   them: one file per content is read and matched, and what is found holds for
   all. Usually that is a single file. The others are its *mirrors*: files of the
   same size whose extent items are identical (same disk addresses *and* item
-  generations), for example a reflink or an untouched snapshot copy. Root mode
-  only: FIEMAP has no generations, and freed addresses are reused. Datasum files
-  only: NOCOW data can be overwritten in place (`can_nocow_file_extent`).
+  generations), for example a reflink or an untouched snapshot copy. Only
+  data of NOCOW files, which take no part, is ever overwritten in place
+  (`can_nocow_file_extent`). Root mode only: FIEMAP has no generations, and freed
+  addresses are reused.
 - **Action / group / round.** An *action* redirects one destination range to
   an equal source range. A *(retirement) group* is the set of actions that
   together redirect every reference to one allocation. The planner plans in
@@ -134,9 +135,8 @@ In priority order. Each is a promise the tests check.
     its calls, not atomically with them.
   - We never open FIFOs, devices or sockets, whatever takes the place of a file
     meanwhile, and the walk below a PATH never follows symlinks, crosses mounts
-    or triggers automounts. (Resolving the PATH arguments, the entries of
-    `/proc/swaps` and the roots of read-only mounts can cross mounts, and so
-    trigger one.)
+    or triggers automounts. (Resolving the PATH arguments and the roots of
+    read-only mounts can cross mounts, and so trigger one.)
   - We avoid atime updates where the kernel allows it (`O_NOATIME` needs
     ownership or `CAP_FOWNER`).
   - Known unavoidable side effects of a successful dedupe, documented in the
@@ -244,7 +244,6 @@ otherwise. There is no read-everything fallback mode.
   - same-inode ranges must not overlap (`remap_range.c:40-100`).
 - Refusals:
   - mismatched `NODATASUM` → `EINVAL` (`reflink.c:862`);
-  - swapfile → `ETXTBSY`;
   - immutable destination → `EPERM`;
   - different superblocks → `EXDEV`;
   - destination mount read-only → `EROFS`;
@@ -540,12 +539,10 @@ that far.
 
 - **No role:**
   - excluded paths;
-  - swapfiles, from `/proc/swaps`, because no inode flag marks them. An active
-    swapfile is always NOCOW, so missing one takes `--include-nocow`, and then
-    apply's `ETXTBSY` skips it. That is why a listed path that doesn't resolve
-    (a directory closed to an unprivileged user) is ignored;
-  - NOCOW files without `--include-nocow` († unless an item tells: `statx`
-    doesn't);
+  - NOCOW files († unless an item tells: `statx` doesn't). Sharing makes the next
+    write to each block COW, which is what the flag is there to prevent. It also
+    marks every swapfile, active or not, and one with shared data can't be
+    activated;
   - inline or unsupported extents †;
   - unreadable files (`unreadable`; another user's in unprivileged mode are
     `other_owner_denied`), files whose owner is unmapped (`unknown_owner`) and
@@ -640,8 +637,8 @@ partial matching's sample, or both.
   unchanged since admission. Multigrain timestamps make this sound for ordinary
   writes. The inode transid is deliberately not part of the marker: tree search
   sees it only after btrfs flushes delayed inode updates, and our own dedupes
-  change it. Known limit: a **direct-I/O overwrite** of a `NODATASUM` file
-  stamps ctime before its data is written (`fs/btrfs/direct-io.c:905`). A
+  change it. Known limit: a **direct-I/O overwrite** stamps ctime
+  before its data is written (`fs/btrfs/direct-io.c:905`). A
   bracket that lands in that window can keep a stale fingerprint. Only files the
   racer can write are affected, and the kernel compare still protects content.
 

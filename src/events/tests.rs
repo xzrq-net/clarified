@@ -35,7 +35,6 @@ fn started() -> RunStarted {
             min_size: 0,
             modify_readonly: false,
             cross_owner: false,
-            include_nocow: false,
         },
         cache: Cache::Ready {
             location: path(b"/var/cache/clarified/11111111-2222-3333-4444-555555555555"),

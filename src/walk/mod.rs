@@ -53,7 +53,6 @@ mod listing;
 mod look;
 mod notes;
 mod scope;
-mod swaps;
 mod tree;
 mod worker;
 
@@ -204,10 +203,6 @@ impl Walk {
                 owner: None,
             });
         };
-        let swapfiles = swaps::active_swapfiles(scope.superblock).unwrap_or_else(|errno| {
-            failed("/proc/swaps", errno);
-            HashSet::new()
-        });
         let owners_mapped = all_uids_mapped() && !scope.roots().iter().any(|r| r.idmapped);
         let unmapped_uid = (!owners_mapped).then(|| {
             overflow_uid().unwrap_or_else(|errno| {
@@ -220,7 +215,6 @@ impl Walk {
             unprivileged: !scope.mode().is_root(),
             euid: geteuid(),
             unmapped_uid,
-            swapfiles,
             excluded: scope.excludes.iter().filter_map(|e| e.key).collect(),
             root_dirs: (scope.roots().iter())
                 .filter(|r| r.is_dir())

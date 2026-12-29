@@ -121,8 +121,7 @@ pub struct FileRecord {
     pub uid: u32,
     pub role: Role,
     /// What limited the role, including reasons the policy waived. Checks that
-    /// could not lower the role further are skipped, and one is made only when
-    /// the file is opened: `Nocow` can be missing where the policy waives it.
+    /// could not lower the role further are skipped.
     pub reasons: Reasons,
     place: Place,
     marker: PackedMarker,

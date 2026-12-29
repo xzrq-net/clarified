@@ -26,10 +26,9 @@ pub enum Role {
 pub enum Reason {
     /// Under `--exclude`, or the excluded file itself.
     Excluded,
-    /// An active swapfile (listed in /proc/swaps).
-    Swapfile,
-    /// `FS_NOCOW_FL`: sharing would make its in-place writes COW. Also implies
-    /// `NODATASUM`, which pairing must match.
+    /// `FS_NOCOW_FL`: sharing would make its in-place writes COW, and a
+    /// swapfile unusable. (Active swapfiles always have it: `btrfs_swap_activate`,
+    /// fs/btrfs/inode.c.)
     Nocow,
     /// The user may not read it.
     Unreadable,
@@ -56,9 +55,8 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Reason; 12] = [
+    const ALL: [Reason; 11] = [
         Reason::Excluded,
-        Reason::Swapfile,
         Reason::Nocow,
         Reason::Unreadable,
         Reason::Unclassified,
@@ -74,7 +72,6 @@ impl Reason {
     pub fn code(self) -> &'static str {
         match self {
             Reason::Excluded => "excluded",
-            Reason::Swapfile => "swapfile",
             Reason::Nocow => "nocow",
             Reason::Unreadable => "unreadable",
             Reason::Unclassified => "unclassified",
@@ -92,10 +89,8 @@ impl Reason {
     /// `policy`'s opt-ins; `None` if it takes no part.
     pub fn limit(self, policy: Policy) -> Option<Role> {
         match self {
-            Reason::Nocow if policy.include_nocow => Some(Role::SourceAndDestination),
             Reason::ReadonlySubvolume if policy.modify_readonly => Some(Role::SourceAndDestination),
             Reason::Excluded
-            | Reason::Swapfile
             | Reason::Nocow
             | Reason::Unreadable
             | Reason::Unclassified
@@ -159,11 +154,9 @@ impl FromIterator<Reason> for Reasons {
     }
 }
 
-/// The user's opt-ins that widen roles (`--include-nocow`,
-/// `--modify-readonly`). Pair-level opt-ins (`--cross-owner`) are not here.
+/// The user's opt-ins that widen roles (`--modify-readonly`). Pair-level opt-ins (`--cross-owner`) are not here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
-    pub include_nocow: bool,
     pub modify_readonly: bool,
 }
 
@@ -220,7 +213,6 @@ pub struct Rules {
     pub(super) euid: u32,
     /// The uid of [`Reason::UnknownOwner`], if there can be unmapped owners.
     pub(super) unmapped_uid: Option<u32>,
-    pub(super) swapfiles: HashSet<InodeKey>,
     pub(super) excluded: HashSet<InodeKey>,
     /// Directory roots, which are walked once, as roots.
     pub(super) root_dirs: HashSet<InodeKey>,
@@ -245,7 +237,6 @@ impl Rules {
         } = facts.attributes;
         [
             (self.excluded.contains(&facts.key), Reason::Excluded),
-            (self.swapfiles.contains(&facts.key), Reason::Swapfile),
             (nocow, Reason::Nocow),
             (immutable, Reason::Immutable),
             (append_only, Reason::AppendOnly),
@@ -353,7 +344,6 @@ mod tests {
     fn rules_name_inodes_and_owners() {
         let rules = Rules {
             unmapped_uid: Some(65534),
-            swapfiles: HashSet::from([(256, 300)]),
             excluded: HashSet::from([(256, 257), (5, 300)]),
             ..Rules::default()
         };
@@ -368,7 +358,6 @@ mod tests {
             ..plain
         };
         let all = [
-            Reason::Swapfile,
             Reason::ReadonlySubvolume,
             Reason::ReadonlyMount,
             Reason::UnknownOwner,
@@ -397,14 +386,11 @@ mod tests {
 
     #[test]
     fn opt_ins_waive_only_their_reason() {
-        let both = Policy {
-            include_nocow: true,
+        let policy = Policy {
             modify_readonly: true,
         };
-        let nocow: Reasons = [Reason::Nocow].into_iter().collect();
-        assert_eq!(nocow.role(both), Some(Role::SourceAndDestination));
         let ro_subvol: Reasons = [Reason::ReadonlySubvolume].into_iter().collect();
-        assert_eq!(ro_subvol.role(both), Some(Role::SourceAndDestination));
+        assert_eq!(ro_subvol.role(policy), Some(Role::SourceAndDestination));
 
         // --modify-readonly covers subvolumes, not mounts or other owners.
         for reason in [
@@ -413,10 +399,7 @@ mod tests {
             Reason::Immutable,
         ] {
             let reasons: Reasons = [Reason::ReadonlySubvolume, reason].into_iter().collect();
-            assert_eq!(reasons.role(both), Some(Role::SourceOnly), "{reason:?}");
+            assert_eq!(reasons.role(policy), Some(Role::SourceOnly), "{reason:?}");
         }
-        // A swapfile stays out even with --include-nocow (swapfiles are NOCOW).
-        let swap: Reasons = [Reason::Nocow, Reason::Swapfile].into_iter().collect();
-        assert_eq!(swap.role(both), None);
     }
 }

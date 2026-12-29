@@ -1000,9 +1000,6 @@ impl<O: Write, E: Write> Human<O, E> {
         if start.policies.cross_owner {
             exceptions.push("cross-owner (sharing may disclose equal content)");
         }
-        if start.policies.include_nocow {
-            exceptions.push("include-nocow (sharing makes later writes COW)");
-        }
         if !exceptions.is_empty() {
             writeln!(self.stdout, "exceptions  {}", exceptions.join("; "))?;
         }

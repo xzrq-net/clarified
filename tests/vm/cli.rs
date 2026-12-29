@@ -790,10 +790,9 @@ fn cross_owner_pairs_are_untouched_unless_opted_in() {
     assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
 }
 
-/// NOCOW files take no part unless `--include-nocow`; each one skipped is
-/// listed with its reason.
+/// NOCOW files take no part; each one skipped is listed with its reason.
 #[test]
-fn nocow_files_are_skipped_unless_included() {
+fn nocow_files_are_skipped() {
     let fs = Btrfs::new();
     let data = random_bytes(108, 32 * BLOCK_USIZE);
     for name in ["a", "b"] {
@@ -832,21 +831,6 @@ fn nocow_files_are_skipped_unless_included() {
         "{}",
         human.text()
     );
-
-    let out = clarified(&[
-        OsStr::new("--apply"),
-        OsStr::new("--json"),
-        OsStr::new("--include-nocow"),
-        fs.root().as_os_str(),
-    ]);
-    assert_eq!(out.code(), 0, "{}", out.stderr);
-    let stream = Stream::parse(&out);
-    assert_eq!(stream.candidates().len(), 1);
-    assert_eq!(stream.operations()[0]["actions"][0]["outcome"], "ok");
-    assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
-    for (name, before) in ["a", "b"].iter().zip(&before) {
-        assert_eq!(state(&fs.path(name)).content, before.content);
-    }
 }
 
 /// Excluded subtrees and files take neither role and keep their layout; a

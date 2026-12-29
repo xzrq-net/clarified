@@ -120,7 +120,6 @@ pub struct Scope {
     pub(super) excludes: Vec<Exclude>,
     fs: FsInfo,
     /// The filesystem instance every root is on.
-    pub(super) superblock: Superblock,
     mode: Mode,
 }
 
@@ -171,7 +170,6 @@ impl Scope {
             roots,
             excludes,
             fs,
-            superblock,
             mode,
         })
     }

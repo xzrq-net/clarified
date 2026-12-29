@@ -117,7 +117,6 @@ pub struct Policies {
     pub min_size: u64,
     pub modify_readonly: bool,
     pub cross_owner: bool,
-    pub include_nocow: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -643,7 +642,7 @@ reason_codes! {
     Error => "error", ReadonlySubvolume => "readonly_subvolume",
     ReadonlyMount => "readonly_mount", Immutable => "immutable",
     AppendOnly => "append_only", Nocow => "nocow",
-    Swapfile => "swapfile", Inline => "inline", Preallocated => "preallocated",
+    Inline => "inline", Preallocated => "preallocated",
     AlreadyShared => "already_shared", Unsupported => "unsupported",
     Changed => "changed", CensusUnknown => "census_unknown", BucketCapped => "bucket_capped",
     MemoryLimit => "memory_limit",

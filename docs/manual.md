@@ -45,8 +45,8 @@ data elsewhere. A *source* is only read.
 | immutable, append-only or fs-verity | source only | |
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
-| NOCOW (`chattr +C`) | skipped | `--include-nocow` |
-| swapfile, inline data | skipped | |
+| NOCOW (`chattr +C`), which includes every swapfile | skipped: sharing makes later in-place writes copy-on-write, which is what the flag prevents | |
+| inline data | skipped | |
 | owner not mapped by an ID-mapped mount or the user namespace | skipped | |
 | `--exclude`d | never read | |
 
@@ -67,15 +67,12 @@ data elsewhere. A *source* is only read.
 
 ### Options that lift a restriction
 
-- **`--include-nocow`**: sharing NOCOW data makes later in-place writes
-  copy-on-write, which defeats the point of NOCOW.
 - **`--modify-readonly`**: the kernel allows deduping into a read-only
   subvolume, so clarified doesn't make it writable. Contents stay intact, but
   extents, inode items and the subvolume's generation are rewritten, so
-  incremental sends from it change. A
-  dedupe into a subvolume and a `btrfs send` of it exclude each other: whichever
-  comes second fails. clarified then skips the rest of the group; a failed send
-  has to be started again.
+  incremental sends from it change. A dedupe into a subvolume and a `btrfs send`
+  of it exclude each other: whichever comes second fails. clarified then skips
+  the rest of the group; a failed send has to be started again.
 - **`--cross-owner`**: an owner can see that a file's data is shared, so that
   someone else has the same.
 
