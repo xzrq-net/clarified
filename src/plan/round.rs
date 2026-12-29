@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use super::edges::Edge;
 use super::fragmentation;
+use super::holding::Holding;
 use super::model::{AllocId, ExtentKind, FileId, Obstacle, Role, Unretired};
 use super::state::{Seg, State};
 
@@ -54,12 +55,14 @@ pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
     // again. (With nothing retired, the fewest pieces pass the bound
     // whenever any choice does.)
     let none_retired = retired.clone();
+    let holding = Some(&Holding::new(st));
     let mut kept: Vec<bool> = (0..st.allocs.len())
         .map(|x| {
             // (By its first reference: a component has all or none.)
             refs[x].first().is_none_or(|&(f, _)| !unsettled[f])
                 || !redirectable(st, x, &refs)
-                || retire_with_fewest_pieces(st, x, &refs[x], &none_retired).is_none()
+                || !worth_its_metadata(st, x, &refs[x])
+                || retire_with_fewest_pieces(st, x, &refs[x], &none_retired, holding).is_none()
         })
         .collect();
     let mut out = Vec::new();
@@ -75,7 +78,7 @@ pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
         if kept[x] {
             continue;
         }
-        match try_retire(st, x, &refs[x], &retired, &kept) {
+        match try_retire(st, x, &refs[x], &retired, &kept, holding) {
             Some(pieces) if worth_deferring(st, x, &refs[x], &pieces, &kept) => deferred.push(x),
             Some(pieces) => retire(x, pieces, &mut kept, &mut retired),
             None => kept[x] = true,
@@ -85,7 +88,7 @@ pub(super) fn plan_round(st: &State, unsettled: &[bool]) -> Vec<Retirement> {
         if kept[x] {
             continue;
         }
-        match try_retire(st, x, &refs[x], &retired, &kept) {
+        match try_retire(st, x, &refs[x], &retired, &kept, holding) {
             Some(pieces) => retire(x, pieces, &mut kept, &mut retired),
             None => kept[x] = true,
         }
@@ -136,6 +139,23 @@ fn redirectable(st: &State, x: usize, refs: &Refs) -> bool {
             .all(|&(d, i)| st.files[d].redirectable(&st.files[d].segs[i]))
 }
 
+/// Whether retiring `x` frees more than the metadata it makes btrfs copy.
+///
+/// Snapshots of a subvolume share the leaves that hold their references until
+/// one of them changes. Redirecting a reference in each, as every retirement
+/// must, leaves each with a leaf of its own. So the same inode in several
+/// subvolumes costs a leaf for every one but the first, unless they had come
+/// apart before, which isn't known here. (Other references to `x`, such as
+/// reflinks, are in leaves that weren't shared.)
+fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)]) -> bool {
+    let mut inodes: Vec<(u64, usize)> = refs.iter().map(|&(f, _)| (st.files[f].inode, f)).collect();
+    inodes.sort_unstable();
+    inodes.dedup();
+    let twins = inodes.windows(2).filter(|w| w[0].0 == w[1].0).count() as u64;
+    let copied = twins.saturating_mul(st.node_size);
+    twins == 0 || st.allocs[x].disk_bytes.is_none_or(|freed| freed > copied)
+}
+
 /// The order in which allocations are tried. Each retirement keeps its
 /// sources for the round, so earlier means more likely to be retired:
 ///
@@ -178,15 +198,16 @@ fn try_retire(
     refs: &[(usize, usize)],
     retired: &[bool],
     kept: &[bool],
+    holding: Option<&Holding>,
 ) -> Option<Vec<Piece>> {
     // Rule 1: every block has a source.
-    let pieces = cover_all(st, x, refs, retired, kept, Prefer::Kept)?;
+    let pieces = cover_all(st, x, refs, retired, kept, holding, Prefer::Kept)?;
     if within_bound(st, refs, &pieces) {
         return Some(pieces);
     }
     // Rule 3: if the cheapest sources fragment too much, the fewest pieces
     // might not.
-    retire_with_fewest_pieces(st, x, refs, retired)
+    retire_with_fewest_pieces(st, x, refs, retired, holding)
 }
 
 fn retire_with_fewest_pieces(
@@ -194,22 +215,35 @@ fn retire_with_fewest_pieces(
     x: usize,
     refs: &[(usize, usize)],
     retired: &[bool],
+    holding: Option<&Holding>,
 ) -> Option<Vec<Piece>> {
-    let pieces = cover_all(st, x, refs, retired, &[], Prefer::FewestPieces)?;
+    let pieces = cover_all(st, x, refs, retired, &[], holding, Prefer::FewestPieces)?;
     within_bound(st, refs, &pieces).then_some(pieces)
 }
 
+/// `holding`: which sources a file may take; any if `None`.
 fn cover_all(
     st: &State,
     x: usize,
     refs: &[(usize, usize)],
     retired: &[bool],
     kept: &[bool],
+    holding: Option<&Holding>,
     prefer: Prefer,
 ) -> Option<Vec<Piece>> {
     let mut pieces = Vec::new();
     for (d, segs) in stretches(st, refs) {
-        pieces.extend(cover(st, d, segs, x, retired, kept, prefer)?);
+        let mut starts = Starts {
+            st,
+            d,
+            segs,
+            x,
+            retired,
+            holding,
+            edges: Vec::new(),
+            memo: BTreeMap::new(),
+        };
+        pieces.extend(cover(&mut starts, kept, prefer)?);
     }
     Some(pieces)
 }
@@ -263,7 +297,7 @@ fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
         .all(|f| fragmentation::acceptable(st.block_size, f.blocks, f.now, f.after))
 }
 
-/// Covers one stretch `segs` of file `d` with source pieces, choosing at
+/// Covers the stretch of `starts` with source pieces, choosing at
 /// each position among the physical pieces that can start there: with
 /// `Prefer::Kept`, only those from allocations that stay anyway if there
 /// are any; then the one reaching furthest (which needs the fewest pieces);
@@ -273,24 +307,8 @@ fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
 /// expansion step is a lookup ([`Starts`]), and the winner's reach bounds
 /// every expansion, so the work is linear in the stretch for a given number
 /// of candidates per position. `None` if some block has no valid source.
-fn cover(
-    st: &State,
-    d: usize,
-    segs: &[Seg],
-    x: usize,
-    retired: &[bool],
-    kept: &[bool],
-    prefer: Prefer,
-) -> Option<Vec<Piece>> {
-    let mut starts = Starts {
-        st,
-        d,
-        segs,
-        x,
-        retired,
-        edges: Vec::new(),
-        memo: BTreeMap::new(),
-    };
+fn cover(starts: &mut Starts, kept: &[bool], prefer: Prefer) -> Option<Vec<Piece>> {
+    let segs = starts.segs;
     let end = segs[segs.len() - 1].end();
     let mut pos = segs[0].start;
     let mut out = Vec::new();
@@ -300,7 +318,7 @@ fn cover(
             firsts.retain(|p| kept[p.src_alloc]);
         }
         let best = (firsts.into_iter())
-            .map(|first| physical_piece(&mut starts, end, first))
+            .map(|first| physical_piece(starts, end, first))
             .min_by_key(|parts| {
                 let reach: u64 = parts.iter().map(|p| p.len).sum();
                 (Reverse(reach), parts[0].src_alloc, parts[0].src_alloc_off)
@@ -321,6 +339,7 @@ struct Starts<'a> {
     segs: &'a [Seg],
     x: usize,
     retired: &'a [bool],
+    holding: Option<&'a Holding<'a>>,
     edges: Vec<Edge>,
     memo: BTreeMap<u64, BTreeMap<(usize, u64), Piece>>,
 }
@@ -332,7 +351,10 @@ impl Starts<'_> {
             let seg = &self.segs[self.segs.partition_point(|s| s.end() <= pos)];
             st.edges[d].covering(pos, &mut self.edges);
             let mut by_bytes: BTreeMap<(usize, u64), Piece> = BTreeMap::new();
-            for p in (self.edges.iter()).filter_map(|e| piece_at(st, d, seg, x, retired, e, pos)) {
+            let allowed = |p: &Piece| self.holding.is_none_or(|h| h.allows(d, x, p.src_alloc));
+            let pieces =
+                (self.edges.iter()).filter_map(|e| piece_at(st, d, seg, x, retired, e, pos));
+            for p in pieces.filter(allowed) {
                 let better = |q: &Piece| {
                     (Reverse(p.len), p.src, p.src_start) < (Reverse(q.len), q.src, q.src_start)
                 };
@@ -418,11 +440,12 @@ fn piece_at(
 /// At the fixed point (`st` after the last round), every allocation still
 /// referenced that has equal content in another allocation, with what keeps
 /// it from being retired: the first of rule 1's conditions it fails, else
-/// the fragmentation bound. (Retired allocations have no references left,
+/// one of rule 3's bounds. (Retired allocations have no references left,
 /// and the one others were retired onto usually holds the only copy now.)
 pub(super) fn unretired(st: &State) -> Vec<Unretired> {
     let refs = st.references();
     let none_retired = vec![false; st.allocs.len()];
+    let holding = Holding::new(st);
     (0..st.allocs.len())
         .filter(|&x| !refs[x].is_empty())
         .map(|x| (x, copied_elsewhere(st, x, &refs[x])))
@@ -442,8 +465,22 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
                 Obstacle::Prealloc { file }
             } else if let Some(shortfall) = st.allocs[x].shortfall {
                 Obstacle::Census(shortfall)
+            } else if !worth_its_metadata(st, x, refs) {
+                Obstacle::Metadata
             } else {
-                match cover_all(st, x, refs, &none_retired, &[], Prefer::FewestPieces) {
+                let cover = |holding| {
+                    cover_all(
+                        st,
+                        x,
+                        refs,
+                        &none_retired,
+                        &[],
+                        holding,
+                        Prefer::FewestPieces,
+                    )
+                };
+                match cover(Some(&holding)) {
+                    None if cover(None).is_some() => Obstacle::UnfitSource,
                     None => Obstacle::NoSource,
                     Some(pieces) => {
                         // Otherwise the last round would have retired it.

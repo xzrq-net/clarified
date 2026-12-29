@@ -133,12 +133,11 @@ fn diverged_copies_retire_whatever_the_divergence() {
 }
 
 #[test]
-fn a_fragmented_source_may_at_most_double_the_pieces() {
+fn a_shredded_source_is_refused_whatever_the_divergence() {
     // The original in 4 KiB allocations: every stretch of the copy would
-    // become one piece per block. That is far too many, unless every stretch
-    // is only two blocks (one block in three rewritten).
-    for (per, label, accepted) in [(1000, "0.1%", false), (10, "10%", false), (3, "33%", true)] {
+    // become one piece per block.
+    for (per, label) in [(1000, "0.1%"), (10, "10%"), (3, "33%")] {
         let (retired, _) = diverged(per, Original::Blocks);
-        assert_eq!(retired != 0, accepted, "{label}");
+        assert_eq!(retired, 0, "{label}");
     }
 }

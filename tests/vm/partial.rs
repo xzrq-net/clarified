@@ -452,7 +452,7 @@ fn a_crafted_crc32c_collision_in_a_range_is_refused_once() {
 fn whole_files_and_min_size_shape_partial_matching() {
     let fs = Btrfs::new();
     let a = random_bytes(880, 4 * MIB);
-    fs.write("a", &a);
+    write_pieces(&fs, "a", &[&a[..MIB], &a[MIB..2 * MIB], &a[2 * MIB..]]);
     write_pieces(
         &fs,
         "b",

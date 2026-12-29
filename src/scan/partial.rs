@@ -350,6 +350,7 @@ mod tests {
         };
         let never = Timestamp { sec: 0, nsec: 0 };
         ModelFile {
+            ino: 257,
             role: Role::Both,
             compat: Compat {
                 owner: None,

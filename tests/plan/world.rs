@@ -68,6 +68,7 @@ impl World {
         World {
             model: Model {
                 block_size: bs,
+                node_size: 4 * B,
                 ..Model::default()
             },
             census: Vec::new(),
@@ -159,6 +160,9 @@ impl World {
             size,
             role,
             compat,
+            // No two are the same file in different snapshots, unless a test
+            // says so.
+            inode: 257 + self.model.files.len() as u64,
             extents,
         });
         FileId(self.model.files.len() - 1)

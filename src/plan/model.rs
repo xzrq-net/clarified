@@ -22,6 +22,8 @@ pub struct AllocId(pub usize);
 pub struct Model {
     /// The filesystem's sector size. A power of two.
     pub block_size: u64,
+    /// The size of a tree block, which is what btrfs copies metadata by.
+    pub node_size: u64,
     /// Admitted files that may take part in dedupe. Files that can be neither
     /// source nor destination are left out; their references show up in the
     /// census as [`CensusRef::Outside`].
@@ -44,6 +46,9 @@ pub struct File {
     pub size: u64,
     pub role: Role,
     pub compat: Compat,
+    /// The inode number. Files that have the same one and reference the same
+    /// allocation are taken for one file in several snapshots.
+    pub inode: u64,
     /// The file's references, in any order, non-overlapping. Gaps are holes.
     /// Extents may extend past `size` (prealloc past EOF); a reference past
     /// EOF can't be redirected, so it pins its allocation.
@@ -200,7 +205,7 @@ pub struct Unretired {
     pub duplicated_bytes: u64,
 }
 
-/// The first condition of rule 1 (or the fragmentation bound of rule 3) an
+/// The first condition of rule 1 (or bound of rule 3) an
 /// unretired allocation fails, checked in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Obstacle {
@@ -211,10 +216,16 @@ pub enum Obstacle {
     Prealloc { file: FileId },
     /// The census doesn't show that the model's references are all of them.
     Census(Shortfall),
+    /// The same file references it in several snapshots, and giving each a leaf
+    /// of metadata of its own would take as much as it frees.
+    Metadata,
     /// Some block has no usable source: it has no equal copies, or they are
     /// holes, preallocated, in incompatible files, or map this same
     /// allocation.
     NoSource,
+    /// Every block has a source, but some only in allocations that are partly
+    /// preallocated, or that a file would hold on to for a small part of them.
+    UnfitSource,
     /// Every block has a source, but no choice of them keeps a destination
     /// file within the fragmentation bound.
     Fragmentation,

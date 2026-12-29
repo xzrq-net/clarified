@@ -77,6 +77,10 @@ pub(super) fn reason(code: ReasonCode) -> String {
         Preallocated => "also referenced as preallocated space",
         ReferencedElsewhere => "also referenced outside the candidates",
         NoSource => "part of each has no usable copy elsewhere",
+        UnfitSource => {
+            "a copy elsewhere is partly preallocated, or a small part of a larger allocation"
+        }
+        Metadata => "sharing in every snapshot would take more metadata than it frees",
         Fragmentation => "sharing would fragment a file too much",
         AlreadyShared => "already shared",
         Shared => {

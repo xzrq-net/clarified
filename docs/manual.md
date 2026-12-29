@@ -16,6 +16,11 @@ Reference for what the [README](../README.md) only touches on.
 - Duplicates stay as long as any snapshot holds them. With rotating snapshots
   (snapper, timeshift), run clarified before the next snapshot captures new
   duplicates.
+- Some duplicates are left alone because sharing them could cost more than it
+  frees: a small file would hold on to a large allocation, a file would end up
+  in too many pieces, a preallocated file would lose the space it reserved, or
+  many writable snapshots would each need metadata of their own. `-v` gives the
+  reason.
 - Files count as equal when their btrfs checksums are. Only the kernel compares
   the contents, just before it shares them, so a report-only run shows what
   should match, not what was compared.

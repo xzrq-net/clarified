@@ -115,6 +115,7 @@ impl Scanner<'_> {
                 match layout {
                     Ok(layout) => {
                         let file_of_model = ModelFile {
+                            ino: files.ino(file),
                             role: files.role(file),
                             compat,
                             marker: files.marker(file),

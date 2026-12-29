@@ -33,6 +33,7 @@ pub(super) struct Built {
 
 /// What a model needs of one of its files.
 pub(super) struct ModelFile {
+    pub ino: u64,
     pub role: Role,
     pub compat: Compat,
     pub marker: ContentMarker,
@@ -135,6 +136,7 @@ impl Draft {
         let mut built = Built {
             model: Model {
                 block_size: block,
+                node_size: u64::from(scope.fs_info().nodesize),
                 files: Vec::with_capacity(files.len()),
                 allocations: Vec::new(),
                 equal: self.equal,
@@ -304,6 +306,7 @@ fn model_file(file: &ModelFile, extents: Vec<Extent>) -> plan::File {
         size: file.marker.size,
         role: file.role,
         compat: file.compat,
+        inode: file.ino,
         extents,
     }
 }
@@ -386,6 +389,7 @@ mod tests {
             },
         ]);
         let file = |role| ModelFile {
+            ino: 257,
             role,
             compat: Compat {
                 owner: None,

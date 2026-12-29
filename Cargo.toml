@@ -35,3 +35,7 @@ vm-tests = []
 name = "vm"
 path = "tests/vm/main.rs"
 required-features = ["vm-tests"]
+
+[profile.test]
+# The planner's property tests take a minute without.
+opt-level = 1

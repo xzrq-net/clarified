@@ -94,6 +94,17 @@ impl EdgeIndex {
     }
 }
 
+/// What an allocation is worth as a source, whatever is retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Standing {
+    /// It may be retired itself.
+    Free,
+    /// No round can retire it: using it costs nothing.
+    Held,
+    /// Never a source ([`AllocState::preallocated`](super::state::AllocState)).
+    Unusable,
+}
+
 /// Per (file, source file, source start - file start): block intervals of
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
@@ -101,13 +112,13 @@ type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 /// Replaces the edges of the `wanted` files, and which of their runs are too
 /// varied to give each member a source in every layout ([`LAYOUTS_MAX`]). A
 /// run's members are all wanted, or none. Dropped files take part in nothing;
-/// malformed runs and rejections are reported in `diags`. `held` allocations
-/// can't be retired by any round.
+/// malformed runs and rejections are reported in `diags`. `standing` is per
+/// allocation.
 pub(super) fn build(
     model: &Model,
     st: &mut State,
     wanted: &[bool],
-    held: &[bool],
+    standing: &[Standing],
     diags: &mut Vec<Diagnostic>,
 ) {
     let files = &st.files;
@@ -161,7 +172,7 @@ pub(super) fn build(
         }
         let mut sparse = 0;
         for part in by_compat.values() {
-            let hubs = Hubs::choose(model.block_size, files, held, part, n);
+            let hubs = Hubs::choose(model.block_size, files, standing, part, n);
             sparse += usize::from(hubs.sparse);
             hubs.link(&mut equal, &rejected, &widened, n);
         }
@@ -259,7 +270,7 @@ impl Hubs {
     fn choose(
         bs: u64,
         files: &[FileState],
-        held: &[bool],
+        standing: &[Standing],
         members: &[(usize, u64)],
         n: u64,
     ) -> Hubs {
@@ -269,7 +280,7 @@ impl Hubs {
         }
         let sparse = twins.len() > LAYOUTS_MAX;
         let layouts = if sparse {
-            let score = |l: &Layout| score(bs, held, l, n);
+            let score = |l: &Layout| score(bs, standing, l, n);
             let first = twins.keys().max_by_key(|l| score(l)).expect("members");
             let second = (twins.keys())
                 .map(|l| (differing_blocks(l, first), l))
@@ -351,15 +362,19 @@ fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
 }
 
 /// How good a hub a layout of an `n`-block run is, larger is better: first
-/// some data in few enough pieces that the fragmentation bound accepts it as a
-/// source for a contiguous destination, then the most written blocks in `held`
-/// allocations, then the most written blocks (a hole or prealloc block can't
-/// be a source), then the lowest layout. Distinct layouts never tie.
-fn score(bs: u64, held: &[bool], l: &Layout, n: u64) -> (bool, u64, u64, Reverse<Layout>) {
-    let usable = !l.is_empty() && fragmentation::acceptable(bs, n, 1, l.len());
-    let in_held = l.iter().filter(|p| held[p.2]).map(|p| p.1).sum();
-    let data = l.iter().map(|p| p.1).sum();
-    (usable, in_held, data, Reverse(l.clone()))
+/// some usable data in few enough pieces that the fragmentation bound accepts
+/// it as a source for a contiguous destination, then the most usable blocks in
+/// held allocations, then the most usable blocks (a hole or prealloc block
+/// can't be a source), then the lowest layout. Distinct layouts never tie.
+fn score(bs: u64, standing: &[Standing], l: &Layout, n: u64) -> (bool, u64, u64, Reverse<Layout>) {
+    let blocks = |wanted: &dyn Fn(Standing) -> bool| -> u64 {
+        let pieces = l.iter().filter(|p| wanted(standing[p.2]));
+        pieces.map(|p| p.1).sum()
+    };
+    let in_held = blocks(&|s| s == Standing::Held);
+    let data = blocks(&|s| s != Standing::Unusable);
+    let few = data > 0 && fragmentation::acceptable(bs, n, 1, l.len());
+    (few, in_held, data, Reverse(l.clone()))
 }
 
 /// Blocks written in both layouts that reference different bytes.

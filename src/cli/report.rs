@@ -727,6 +727,8 @@ fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
         }
         Obstacle::Census(Shortfall::Malformed) => (ReasonCode::Error, None, None),
         Obstacle::NoSource => (ReasonCode::NoSource, None, None),
+        Obstacle::UnfitSource => (ReasonCode::UnfitSource, None, None),
+        Obstacle::Metadata => (ReasonCode::Metadata, None, None),
         Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
     };
     let allocation = match scan.allocations[u.alloc.0] {

@@ -162,6 +162,10 @@ impl<'a> Files<'a> {
     }
 
     /// What file `id` may do in a dedupe.
+    pub fn ino(&self, id: walk::FileId) -> u64 {
+        self.inventory.file(id).identity.ino
+    }
+
     pub fn role(&self, id: walk::FileId) -> Role {
         match self.inventory.file(id).role {
             walk::Role::SourceAndDestination => Role::Both,

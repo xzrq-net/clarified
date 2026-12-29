@@ -655,7 +655,8 @@ reason_codes! {
     RunStopped => "run_stopped", FileSizeLimit => "file_size_limit", NoSpace => "no_space",
     NotAttempted => "not_attempted",
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
-    NoSource => "no_source", Fragmentation => "fragmentation",
+    NoSource => "no_source", UnfitSource => "unfit_source",
+    Metadata => "metadata", Fragmentation => "fragmentation",
     NoDestination => "no_destination", Shared => "shared",
     CacheLocked => "cache_locked",
 

@@ -16,16 +16,21 @@ fn retired(p: &Plan) -> Vec<(u32, usize)> {
 /// Actions in blocks: (src file, src block, dst file, dst block, blocks,
 /// src alloc).
 fn actions(p: &Plan) -> Vec<(usize, u64, usize, u64, u64, usize)> {
+    actions_in(p, B)
+}
+
+/// [`actions`], in blocks of `bs` bytes.
+fn actions_in(p: &Plan, bs: u64) -> Vec<(usize, u64, usize, u64, u64, usize)> {
     p.groups
         .iter()
         .flat_map(|g| &g.actions)
         .map(|a| {
             (
                 a.src.0,
-                a.src_offset / B,
+                a.src_offset / bs,
                 a.dst.0,
-                a.dst_offset / B,
-                a.len.div_ceil(B),
+                a.dst_offset / bs,
+                a.len.div_ceil(bs),
                 a.src_alloc.0,
             )
         })
@@ -88,9 +93,10 @@ fn star_through_a_hub_that_is_retired_takes_two_rounds() {
 }
 
 #[test]
-fn prealloc_sharing_an_allocation_pins_it() {
+fn a_partly_preallocated_allocation_is_no_source() {
     // F wrote 2 blocks of a 4-block preallocation: the unwritten tail
-    // references the same allocation X.
+    // references the same allocation X. Sharing X would cost F the tail's
+    // reservation, and X can't be retired, so G keeps its Y.
     let mut w = World::default();
     let x = w.plain(&[1, 2, 0, 0]);
     let y = w.plain(&[1, 2]);
@@ -98,20 +104,107 @@ fn prealloc_sharing_an_allocation_pins_it() {
     let g = w.rw(4, &[data(0, 2, y, 0)]); // a hole after 2 blocks
     w.whole(f, g);
     let p = check(&w);
-    // X can't be retired (prealloc reference), so G's Y is retired onto X.
-    assert_eq!(retired(&p), [(0, 1)]);
-    assert_eq!(actions(&p), [(0, 0, 1, 0, 2, 0)]);
+    assert_eq!(retired(&p), []);
+    assert_eq!(
+        unretired(&p),
+        [
+            (x.0, Obstacle::Prealloc { file: f }),
+            (y.0, Obstacle::UnfitSource)
+        ]
+    );
 }
 
 #[test]
-fn prealloc_past_eof_pins_its_allocation() {
+fn nor_is_one_preallocated_past_eof() {
+    // F's X goes on past EOF, unwritten; F2's X2 doesn't, and is the source.
     let mut w = World::default();
     let x = w.plain(&[1, 2, 0]);
     let y = w.plain(&[1, 2]);
     let f = w.rw(2, &[data(0, 2, x, 0), prealloc(2, 1, x, 2)]);
     let g = w.rw(2, &[data(0, 2, y, 0)]);
     w.whole(f, g);
-    assert_eq!(retired(&check(&w)), [(0, 1)]);
+    assert_eq!(retired(&check(&w)), []);
+    let x2 = w.plain(&[1, 2]);
+    let f2 = w.rw(2, &[data(0, 2, x2, 0)]);
+    w.class(&[f, g, f2]);
+    let p = check(&w);
+    assert_eq!(p.groups.len(), 1);
+    assert_ne!(p.groups[0].retires, x);
+    assert_ne!(p.groups[0].actions[0].src_alloc, x);
+}
+
+#[test]
+fn a_file_does_not_hold_on_to_more_than_it_frees() {
+    // F's one block is in S's large allocation. Were S deleted, F would keep
+    // all of it, for the one block it saves now.
+    let mut w = World::default();
+    let large = w.plain(&[1, 2, 3, 4]);
+    let small = w.plain(&[1]);
+    let s = w.rw(4, &[data(0, 4, large, 0)]);
+    let f = w.rw(1, &[data(0, 1, small, 0)]);
+    w.equal(s, 0, f, 0, 1);
+    let p = check(&w);
+    assert_eq!(retired(&p), []);
+    assert_eq!(unretired(&p)[0], (large.0, Obstacle::NoSource));
+    assert_eq!(unretired(&p)[1], (small.0, Obstacle::UnfitSource));
+
+    // As much unused as is freed will do.
+    let mut w = World::default();
+    let large = w.plain(&[1, 2, 3, 4]);
+    let small = w.plain(&[1, 2]);
+    let s = w.rw(4, &[data(0, 4, large, 0)]);
+    let f = w.rw(2, &[data(0, 2, small, 0)]);
+    w.equal(s, 0, f, 0, 2);
+    assert_eq!(retired(&check(&w)), [(0, small.0)]);
+}
+
+#[test]
+fn what_a_file_has_equal_data_for_is_no_waste() {
+    // G is a copy of S in four allocations: each frees only a quarter of S's,
+    // but G has a use for all of it.
+    let mut w = World::default();
+    let large = w.plain(&[1, 2, 3, 4]);
+    let small: Vec<_> = (1..=4).map(|c| w.plain(&[c])).collect();
+    let s = w.rw(4, &[data(0, 4, large, 0)]);
+    let g: Vec<_> = (0..).zip(&small).map(|(i, &a)| data(i, 1, a, 0)).collect();
+    let g = w.rw(4, &g);
+    w.census[large.0] = Kind::Outside;
+    w.whole(s, g);
+    assert_eq!(check(&w).groups.len(), 4);
+}
+
+#[test]
+fn a_file_that_holds_an_allocation_may_take_more_of_it() {
+    let mut w = World::default();
+    let large = w.plain(&[1, 2, 3, 4]);
+    let small = w.plain(&[1]);
+    let s = w.rw(4, &[data(0, 4, large, 0)]);
+    let f = w.rw(2, &[data(0, 1, small, 0), data(1, 1, large, 3)]);
+    w.equal(s, 0, f, 0, 1);
+    assert_eq!(retired(&check(&w)), [(0, small.0)]);
+}
+
+#[test]
+fn snapshots_are_not_given_leaves_worth_more_than_the_data() {
+    // The same file in 1 + n writable snapshots, and a copy elsewhere, which
+    // can't be retired. Each snapshot but one gets a leaf of its own.
+    let plan_with = |snapshots: usize| {
+        let mut w = World::default(); // tree blocks as large as 4 data blocks
+        let x = w.plain(&[1; 8]);
+        let y = w.alloc(&[1; 8], Some(8 * B), Kind::Outside);
+        let mut files = vec![w.rw(8, &[data(0, 8, y, 0)])];
+        for _ in 0..=snapshots {
+            let file = w.rw(8, &[data(0, 8, x, 0)]);
+            w.model.files[file.0].inode = 1000;
+            files.push(file);
+        }
+        w.class(&files);
+        check(&w)
+    };
+    assert_eq!(retired(&plan_with(1)), [(0, 0)]);
+    let p = plan_with(2);
+    assert_eq!(retired(&p), []);
+    assert_eq!(unretired(&p)[0], (0, Obstacle::Metadata));
 }
 
 #[test]
@@ -149,7 +242,7 @@ fn bookended_allocation_is_retired_before_the_whole_copy() {
 fn file_referencing_one_allocation_twice() {
     // F = [X][X] (X reflinked twice), G = [YY] holding the same 4 blocks in
     // one allocation. Retiring Y saves 4 blocks, retiring X only 2: Y goes.
-    let mut w = World::default();
+    let mut w = World::with_block_size(64 << 10); // two make an extent
     let x = w.plain(&[1, 2]);
     let y = w.plain(&[1, 2, 1, 2]);
     let f = w.rw(4, &[data(0, 2, x, 0), data(2, 2, x, 0)]);
@@ -157,7 +250,10 @@ fn file_referencing_one_allocation_twice() {
     w.whole(f, g);
     let p = check(&w);
     assert_eq!(retired(&p), [(0, y.0)]);
-    assert_eq!(actions(&p), [(0, 0, 1, 0, 2, 0), (0, 2, 1, 2, 2, 0)]);
+    assert_eq!(
+        actions_in(&p, w.bs()),
+        [(0, 0, 1, 0, 2, 0), (0, 2, 1, 2, 2, 0)]
+    );
 }
 
 #[test]
@@ -189,7 +285,7 @@ fn within_file_reflink_is_already_shared() {
 fn within_file_duplicates_and_overlapping_runs() {
     // F = [X:a][Y:a a], with F[0..2) = F[1..3) overlapping. Y's blocks both
     // take X's one block as a source, in two non-overlapping actions.
-    let mut w = World::default();
+    let mut w = World::with_block_size(64 << 10); // two make an extent
     let x = w.plain(&[5]);
     let y = w.plain(&[5, 5]);
     let f = w.rw(3, &[data(0, 1, x, 0), data(1, 2, y, 0)]);
@@ -197,7 +293,10 @@ fn within_file_duplicates_and_overlapping_runs() {
     w.equal(f, 0, f, 2, 1);
     let p = check(&w);
     assert_eq!(retired(&p), [(0, y.0)]);
-    assert_eq!(actions(&p), [(0, 0, 0, 1, 1, 0), (0, 0, 0, 2, 1, 0)]);
+    assert_eq!(
+        actions_in(&p, w.bs()),
+        [(0, 0, 0, 1, 1, 0), (0, 0, 0, 2, 1, 0)]
+    );
 }
 
 #[test]
@@ -300,21 +399,21 @@ fn unprivileged_fiemap_extents_stay_separate_pieces() {
 }
 
 #[test]
-fn unwritten_extent_in_unprivileged_model_pins_the_file() {
+fn unwritten_extent_in_unprivileged_model_leaves_the_file_out() {
     let mut w = World::default();
     let fa = w.alloc(&[3, 0], None, Kind::Asserted);
     let fb = w.alloc(&[3], None, Kind::Asserted);
     let a = w.rw(1, &[data(0, 1, fa, 0), prealloc(1, 1, fa, 1)]); // UNWRITTEN past EOF
     let b = w.rw(1, &[data(0, 1, fb, 0)]);
     w.whole(a, b);
-    assert_eq!(retired(&check(&w)), [(0, fb.0)]);
+    assert_eq!(retired(&check(&w)), []);
 }
 
 #[test]
 fn rejection_suppresses_exactly_one_range_pairing() {
     // S and D are [a a]. The aligned pairing S[0..2) = D[0..2) was rejected;
     // the shifted pairings still work.
-    let mut w = World::default();
+    let mut w = World::with_block_size(64 << 10); // two make an extent
     let xs = w.plain(&[1, 1]);
     let xd = w.plain(&[1, 1]);
     let s = w.rw(2, &[data(0, 2, xs, 0)]);
@@ -325,12 +424,15 @@ fn rejection_suppresses_exactly_one_range_pairing() {
     w.reject(d, 0, s, 0, 2); // either direction
     let p = check(&w);
     assert_eq!(retired(&p), [(0, xd.0)]);
-    assert_eq!(actions(&p), [(0, 1, 1, 0, 1, 0), (0, 0, 1, 1, 1, 0)]);
+    assert_eq!(
+        actions_in(&p, w.bs()),
+        [(0, 1, 1, 0, 1, 0), (0, 0, 1, 1, 1, 0)]
+    );
 }
 
 #[test]
 fn rejection_moves_dedupe_to_another_source() {
-    let mut w = World::default();
+    let mut w = World::with_block_size(64 << 10); // two make an extent
     let x1 = w.plain(&[1, 2]);
     let x2 = w.plain(&[1, 2]);
     let xd = w.plain(&[1, 2]);
@@ -346,7 +448,7 @@ fn rejection_moves_dedupe_to_another_source() {
     // from S2, splitting D into two pieces, so S2 is retired onto D instead,
     // for the same bytes.
     assert_eq!(retired(&p), [(0, x2.0)]);
-    assert_eq!(actions(&p), [(2, 0, 1, 0, 2, xd.0)]);
+    assert_eq!(actions_in(&p, w.bs()), [(2, 0, 1, 0, 2, xd.0)]);
 }
 
 #[test]
@@ -876,25 +978,18 @@ fn the_surviving_copy_and_unique_data_are_not_unretired() {
 
 #[test]
 fn each_obstacle_is_reported() {
-    // Prealloc in the same allocation; G's Y goes onto X.
+    // Prealloc in the same allocation. G's Y has no source but it.
     let mut w = World::default();
     let x = w.plain(&[1, 2, 0, 0]);
     let y = w.plain(&[1, 2]);
-    let z = w.plain(&[1, 2]);
     let f = w.rw(4, &[data(0, 2, x, 0), prealloc(2, 2, x, 2)]);
     let g = w.rw(4, &[data(0, 2, y, 0)]);
-    // H's Z has an outside reference: it stays too.
-    let h = w.rw(4, &[data(0, 2, z, 0)]);
-    w.census[z.0] = Kind::Outside;
-    w.class(&[f, g, h]);
-    let p = check(&w);
-    assert_eq!(retired(&p), [(0, y.0)]);
-    // X, which Y was retired onto, still has a copy in Z.
+    w.whole(f, g);
     assert_eq!(
-        unretired(&p),
+        unretired(&check(&w)),
         [
             (x.0, Obstacle::Prealloc { file: f }),
-            (z.0, Obstacle::Census(Shortfall::Outside))
+            (y.0, Obstacle::UnfitSource)
         ]
     );
 

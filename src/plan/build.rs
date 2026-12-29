@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use super::edges;
+use super::edges::{self, Standing};
 use super::model::{
-    AllocId, Allocation, Census, CensusRef, Diagnostic, File, FileId, Model, Shortfall,
+    AllocId, Allocation, Census, CensusRef, Diagnostic, ExtentKind, File, FileId, Model, Shortfall,
 };
 use super::state::{AllocState, FileState, ModelError, Seg, State, normalize};
 
@@ -41,12 +41,14 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
             blocks: f.size.div_ceil(bs),
             role: f.role,
             compat: f.compat,
+            inode: f.inode,
             segs,
         });
     }
     let allocs = allocations(model, &dropped, &mut diags);
     let mut state = State {
         block_size: bs,
+        node_size: model.node_size,
         files,
         allocs,
         dropped,
@@ -68,13 +70,19 @@ pub(super) fn build_edges(
     files: &[bool],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut held: Vec<bool> = st.allocs.iter().map(|a| !a.complete()).collect();
+    let standing = |a: &AllocState| match (a.preallocated, a.complete()) {
+        (true, _) => Standing::Unusable,
+        (_, false) => Standing::Held,
+        _ => Standing::Free,
+    };
+    let mut standing: Vec<Standing> = st.allocs.iter().map(standing).collect();
     for file in &st.files {
-        for seg in &file.segs {
-            held[seg.alloc] |= !file.redirectable(seg);
+        for seg in file.segs.iter().filter(|seg| !file.redirectable(seg)) {
+            let standing = &mut standing[seg.alloc];
+            *standing = (*standing).max(Standing::Held);
         }
     }
-    edges::build(model, st, files, &held, diags);
+    edges::build(model, st, files, &standing, diags);
 }
 
 /// The file's extents as normalized segments, or the first problem (with the
@@ -123,6 +131,7 @@ fn segments(model: &Model, f: &File) -> Result<Vec<Seg>, (Option<usize>, &'stati
 fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> Vec<AllocState> {
     // Per allocation, (file, extent offset) of every model extent naming it.
     let mut named: Vec<Vec<(usize, u64)>> = vec![Vec::new(); model.allocations.len()];
+    let mut preallocated = vec![false; model.allocations.len()];
     // Allocations named by a dropped file: their references are unknown.
     let mut tainted = vec![false; model.allocations.len()];
     for (f, file) in model.files.iter().enumerate() {
@@ -130,6 +139,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
             if let Some(refs) = named.get_mut(e.alloc.0) {
                 refs.push((f, e.offset));
                 tainted[e.alloc.0] |= dropped[f];
+                preallocated[e.alloc.0] |= e.kind == ExtentKind::Prealloc;
             }
         }
     }
@@ -147,6 +157,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
                 return AllocState {
                     disk_bytes: None,
                     shortfall: Some(Shortfall::Malformed),
+                    preallocated: preallocated[a],
                     asserted_unshared: false,
                 };
             }
@@ -159,6 +170,7 @@ fn allocations(model: &Model, dropped: &[bool], diags: &mut Vec<Diagnostic>) -> 
             AllocState {
                 disk_bytes: alloc.disk_bytes,
                 shortfall,
+                preallocated: preallocated[a],
                 asserted_unshared: alloc.census == Census::AssertedUnshared,
             }
         })

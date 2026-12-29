@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use clarified::plan::{AllocId, Plan, plan};
 
-use crate::world::{Kind, World, data};
+use crate::world::{B, Kind, World, data};
 
 /// Plans `w` and checks it finished within `limit`.
 fn timed(w: &World, limit: Duration) -> Plan {
@@ -26,7 +26,8 @@ fn many_short_runs_into_one_file() {
     const N: u64 = 40_000;
     let mut w = World::default();
     let content: Vec<u32> = (0..2 * N as u32).collect();
-    let xs = w.plain(&content);
+    // (Compressed, so that D isn't left with more of it than it frees.)
+    let xs = w.alloc(&content, Some(B), Kind::Complete);
     let d_exts: Vec<_> = (0..N)
         .map(|i| data(i, 1, w.plain(&[2 * i as u32]), 0))
         .collect();

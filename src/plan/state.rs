@@ -67,6 +67,7 @@ pub(super) struct FileState {
     pub blocks: u64,
     pub role: Role,
     pub compat: Compat,
+    pub inode: u64,
     /// Sorted, disjoint, maximal. Empty for a dropped file.
     pub segs: Vec<Seg>,
 }
@@ -84,6 +85,11 @@ pub(super) struct AllocState {
     /// Why the census doesn't account for exactly the model's references;
     /// `None` when it does.
     pub shortfall: Option<Shortfall>,
+    /// Some of it is preallocated space, not yet written: then its owner can
+    /// still write there in place, as long as nobody else references any of it
+    /// (`can_nocow_file_extent`, fs/btrfs/inode.c). Such references are never
+    /// redirected, so this doesn't change.
+    pub preallocated: bool,
     /// Completeness rests on the unprivileged assertion, which only holds
     /// while one file references the allocation.
     pub asserted_unshared: bool,
@@ -97,6 +103,7 @@ impl AllocState {
 
 pub(super) struct State {
     pub block_size: u64,
+    pub node_size: u64,
     pub files: Vec<FileState>,
     pub allocs: Vec<AllocState>,
     /// Files left out as malformed (their `segs` are empty).

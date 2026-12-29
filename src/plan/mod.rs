@@ -21,8 +21,11 @@
 //!    fewest-pieces choice is tried. A retirement that would fragment a
 //!    destination file is put off to the end of the round when the
 //!    allocations it would keep are at least as large, so those can be
-//!    retired instead (`round::worth_deferring`). (`round::try_retire`,
-//!    `round::cover`)
+//!    retired instead (`round::worth_deferring`). No file takes a source that
+//!    is partly preallocated, or that it would leave more unused of than is
+//!    freed (`holding`), and nothing is retired that costs snapshots more
+//!    metadata than it frees (`round::worth_its_metadata`).
+//!    (`round::try_retire`, `round::cover`)
 //! 4. Runs only relate whole blocks, or the partial last blocks of files
 //!    with the same length, so actions are block aligned except for a range
 //!    ending at both EOFs. (`edges::check_shape`)
@@ -74,6 +77,7 @@ mod build;
 mod components;
 mod edges;
 mod fragmentation;
+mod holding;
 mod model;
 mod round;
 mod state;

@@ -124,8 +124,10 @@ fn census_kind(c: u64) -> Kind {
 }
 
 fn build(spec: &Spec) -> World {
-    let bs = [4096, 4096, 16384, 65536][usize::from(spec.block_size % 4)];
+    // Of the larger sizes, a few blocks are enough to allow another piece.
+    let bs = [4096, 16384, 65536, 65536][usize::from(spec.block_size % 4)];
     let mut w = World::with_block_size(bs);
+    w.model.node_size = [bs, 4 * bs][usize::from(spec.crowd % 2)];
     for a in &spec.allocs {
         let n = a.content.len() as u64;
         let disk = match a.size % 4 {
@@ -148,7 +150,11 @@ fn build(spec: &Spec) -> World {
         let compat = owner(u32::from(f.other_compat));
         if f.copy % 2 == 0 && i > 0 {
             let (size, exts) = copy_layout(&mut w, usize::from(f.copy / 2) % i, &mut ch);
-            w.file(size, role, compat, &exts);
+            let copy = w.file(size, role, compat, &exts);
+            // The same inode in a snapshot, for one in two.
+            if ch.next().is_multiple_of(2) {
+                w.model.files[copy.0].inode = w.model.files[usize::from(f.copy / 2) % i].inode;
+            }
             continue;
         }
         let mut exts: Vec<Ext> = Vec::new();
@@ -610,7 +616,8 @@ proptest! {
     #[test]
     fn unrelated_parts_are_planned_as_if_alone(a in spec(), mut b in spec()) {
         b.block_size = a.block_size;
-        let (a, b) = (build(&a).model(), build(&b).model());
+        let (a, mut b) = (build(&a).model(), build(&b).model());
+        b.node_size = a.node_size;
         let (alone, both) = (plan(&a).unwrap(), plan(&beside(&a, &b)).unwrap());
         let is_mine = |alloc: AllocId| alloc.0 < a.allocations.len();
         let groups: Vec<_> = (both.groups.into_iter()).filter(|g| is_mine(g.retires)).collect();
@@ -715,6 +722,8 @@ fn generator_exercises_the_planner() {
                 Obstacle::Prealloc { .. } => "unretired: prealloc",
                 Obstacle::Census(_) => "unretired: census",
                 Obstacle::NoSource => "unretired: no source",
+                Obstacle::UnfitSource => "unretired: unfit source",
+                Obstacle::Metadata => "unretired: metadata",
                 Obstacle::Fragmentation => "unretired: fragmentation",
             };
             hit(what, true);

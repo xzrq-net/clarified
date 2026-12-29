@@ -20,9 +20,10 @@ only are in that module's header.
    a sample of the checksums and comparing outwards from each hit. Contents are
    compared once, by the kernel, as it dedupes.
 4. *How it decides.* A pure function goes through the allocations, largest
-   first, and plans each whose references can all move without fragmenting a
-   file beyond a fixed bound. It repeats on the predicted result until nothing
-   is left to do, so that the next run has nothing to do either.
+   first, and plans each whose references can all move without costing more than
+   that frees, in unused data held on to, in fragments or in metadata. It
+   repeats on the predicted result until nothing is left to do, so that the next
+   run has nothing to do either.
 5. *How it acts.* Each group is checked against the filesystem again just before
    its calls. A group that no longer fits is skipped, one that fails midway is
    stopped (what it remapped so far stays, and is harmless), and both are
@@ -92,8 +93,8 @@ filesystems other than btrfs, converting zero-filled data to holes.
   reference holds it, or one to preallocated space or past EOF, or its census
   is incomplete.
 - **Kept allocation.** One that stays this round whatever the planner does:
-  held, not retirable even considered on its own (no source, or over the
-  fragmentation bound), found unretirable earlier in the round, or already used
+  held, not retirable even considered on its own (no source, or only beyond the
+  bounds of rule 3), found unretirable earlier in the round, or already used
   as a source. Sharing from it costs
   nothing, so the planner prefers it as a source.
 - **Class.** A set of pair-compatible members (file, offset) whose content is
@@ -849,7 +850,8 @@ rule 8, and root-only deferral (rule 3).
    - its census is complete;
    - every reference is admitted, a permitted destination and pair-compatible;
    - every reference range is covered by equal runs, with no hole or
-     prealloc range on either side of any action.
+     prealloc range on either side of any action;
+   - its sources pass the bounds of rule 3.
 
    Unprivileged whole-file mode also needs the whole file covered.
 2. No allocation is both retired and used as a source within one round.
@@ -865,14 +867,31 @@ rule 8, and root-only deferral (rule 3).
      kept allocation, then the longest reach.
    - A block can still be remapped in two rounds. Avoiding that in general
      needs lookahead, which is not worth the cost.
+   - **Whole sources** (`src/plan/holding.rs`). A file's first reference to an
+     allocation holds on to all of it, and counts in full towards a quota. So a
+     file takes a source that it doesn't reference yet only if, were it the last
+     to hold that, no more of it would lie unused than the retirement frees. What the file has equal data
+     for counts as used: a copy in many small allocations can still move onto
+     one large one, piece by piece.
+   - **Reservations.** An allocation of which some is preallocated is no source,
+     for anyone. Its owner can write to the rest in place only while nobody else
+     references any of it (`btrfs_cross_ref_exist`, by way of
+     `can_nocow_file_extent`, inode.c); a dedupe would silently cost it the
+     space it reserved.
+   - **Metadata** (`round::worth_its_metadata`). Snapshots share the tree blocks
+     that hold their references, until one is redirected. So where the same
+     inode references the allocation in n subvolumes, retiring it has to free
+     more than n - 1 tree blocks. That is counted per allocation, though
+     allocations referenced from one tree block share the cost: it errs towards
+     leaving snapshots alone. It takes writable snapshots or
+     `--modify-readonly` to matter at all.
    - **Fragmentation bound** (`src/plan/fragmentation.rs`). For each
      destination file, the blocks that reference the allocation being retired
-     may end up in at most twice as many pieces as they are in, or one more
-     per 128 KiB of them, whichever allows more. The second is what an
+     may end up in one more piece per full 128 KiB of them. That is what an
      ordinary compressed copy costs a contiguous file (btrfs's compressed
-     extents are at most 128 KiB); the first lets a file that is already
-     fragmented, such as a database or a diverged clone, become somewhat more
-     so. Together they refuse a source shredded into small allocations.
+     extents are at most 128 KiB). It refuses a source shredded into small
+     allocations, and since what frees less than 128 KiB may add no piece, it
+     can't add up over many rounds either.
      - Pieces are counted *physically*: a run referencing consecutive bytes
        of one allocation is one piece, however many source files supply it.
      - The bound is evaluated before splitting into actions, so splitting

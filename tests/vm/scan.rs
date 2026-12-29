@@ -373,12 +373,12 @@ fn prealloc_inside_and_past_eof() {
     assert_ne!(past[0].3, past[1].3);
     assert_eq!(s.scan.model.files[s.file("past").0].size, 2 * BLOCK);
 
-    // "inside"'s allocation is pinned by its prealloc reference, so the hole
-    // file is retired onto it; one of the other pair is retired.
+    // "inside" would lose the space it reserved if its allocation were shared,
+    // so "holes" keeps its own. One of the other pair is retired: there the
+    // preallocated space is an allocation by itself.
     let plan = s.plan();
     let planned = s.planned();
-    assert_eq!(planned.len(), 2);
-    assert!(planned.contains(&vec![("holes".into(), "inside".into())]));
+    assert_eq!(planned.len(), 1);
     assert!(
         planned.contains(&vec![("past".into(), "plain".into())])
             || planned.contains(&vec![("plain".into(), "past".into())])

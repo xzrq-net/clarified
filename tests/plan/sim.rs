@@ -2,7 +2,7 @@
 //! ground-truth world and checks every rule on the way, using nothing of the
 //! planner but its public types.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use clarified::plan::{Action, Model, Plan, Role, plan};
 
@@ -11,7 +11,48 @@ use crate::world::{Block, World, alloc_of, block_maps};
 /// The fragmentation bound: `blocks` blocks of one file in `was` pieces may
 /// be left in `now`.
 fn bounded(bs: u64, blocks: u64, was: u64, now: u64) -> bool {
-    now <= 2 * was || now - was <= (blocks * bs).div_ceil(128 * 1024)
+    now <= was || (now - was) * 128 * 1024 <= blocks * bs
+}
+
+/// Whether file `d` may take allocation `y` as a source to retire `x`: none of
+/// it is preallocated, and `d` holds it already or, if only `d` were left to
+/// hold it, no more would lie unused than `x` takes up. `sources` are `d`'s, by
+/// block.
+fn may_hold(
+    model: &Model,
+    maps: &[Vec<Block>],
+    sources: &Sources,
+    d: usize,
+    x: usize,
+    y: usize,
+) -> bool {
+    let unwritten = |b: &Block| matches!(b, Block::Prealloc(a, _) if *a == y);
+    if maps.iter().flatten().any(unwritten) {
+        return false;
+    }
+    let size = |a: usize| model.allocations[a].disk_bytes;
+    let (Some(held), Some(freed)) = (size(y), size(x)) else {
+        return true;
+    };
+    if maps[d].iter().any(|b| alloc_of(*b) == Some(y)) {
+        return true;
+    }
+    let used: HashSet<u64> = (sources.iter().flatten())
+        .filter(|s| s.0 == y)
+        .map(|s| s.1)
+        .collect();
+    held <= freed + used.len() as u64 * model.block_size
+}
+
+/// Whether retiring `x` frees more than a tree block for each file that
+/// references it and has the inode number of another that does.
+fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], x: usize) -> bool {
+    let holds = |map: &Vec<Block>| map.iter().any(|b| alloc_of(*b) == Some(x));
+    let holders = (maps.iter().zip(&model.files)).filter(|(map, _)| holds(map));
+    let inodes: Vec<u64> = holders.map(|(_, file)| file.inode).collect();
+    let distinct: HashSet<u64> = inodes.iter().copied().collect();
+    let leaves = (inodes.len() - distinct.len()) as u64;
+    leaves == 0 || (model.allocations[x].disk_bytes).is_none_or(|b| b > leaves * model.node_size)
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -87,22 +128,22 @@ fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
 /// brute force. Empty at a fixed point.
 pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     let model = world.model();
-    let equal = equal_pairs(&model);
-    let rejected = rejected_pairs(&model);
+    let equal = related(&equal_pairs(&model));
+    let rejected = related(&rejected_pairs(&model));
+    let sources: Vec<Sources> = (0..maps.len())
+        .map(|d| sources_of(&model, maps, &equal, &rejected, d, true))
+        .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
-        .filter(|&x| alone_retirable(&model, maps, &equal, &rejected, x))
+        .filter(|&x| alone_retirable(&model, maps, &sources, x))
         .collect()
 }
 
-fn alone_retirable(
-    model: &Model,
-    maps: &[Vec<Block>],
-    equal: &Pairs,
-    rejected: &Pairs,
-    x: usize,
-) -> bool {
+fn alone_retirable(model: &Model, maps: &[Vec<Block>], sources: &[Sources], x: usize) -> bool {
     let bs = model.block_size;
+    if !worth_its_leaves(model, maps, x) {
+        return false;
+    }
     let mut any = false;
     for (d, map) in maps.iter().enumerate() {
         let file = &model.files[d];
@@ -123,11 +164,18 @@ fn alone_retirable(
                 _ => runs.push(vec![i]),
             }
         }
+        if runs.is_empty() {
+            continue;
+        }
+        let mut allowed = sources[d].clone();
+        for of_block in &mut allowed {
+            of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y));
+        }
         let (mut was, mut now) = (0, 0);
         for run in &runs {
             let blocks: Vec<u64> = run.iter().map(|&i| i as u64).collect();
             was += pieces(map, &blocks);
-            match min_pieces(model, maps, equal, rejected, x, d, run) {
+            match min_pieces(&allowed[run[0]..run[0] + run.len()]) {
                 Some(after) => now += after as u64,
                 None => return false,
             }
@@ -140,65 +188,68 @@ fn alone_retirable(
     any
 }
 
-/// The fewest physical source pieces covering dest blocks `run` of file
-/// `d`: a piece is a stretch of blocks each with some valid source, the
-/// sources referencing consecutive bytes of one allocation other than `x`
-/// (from any files). `None` if some block has no source.
-fn min_pieces(
+/// Per block of a file, the bytes (allocation, offset) that some valid source
+/// of it references.
+type Sources = Vec<Vec<(usize, u64)>>;
+
+/// The blocks (file, block) that pairings relate each block to.
+type Related = HashMap<(usize, u64), Vec<(usize, u64)>>;
+
+fn related(pairs: &Pairs) -> Related {
+    let mut out = Related::new();
+    for &(a, a0, b, b0, n) in pairs {
+        for k in 0..n {
+            out.entry((a, a0 + k)).or_default().push((b, b0 + k));
+            out.entry((b, b0 + k)).or_default().push((a, a0 + k));
+        }
+    }
+    out
+}
+
+/// `certain`: leave out sources whose bytes were found different through any
+/// file, not just through the one that references them.
+fn sources_of(
     model: &Model,
     maps: &[Vec<Block>],
-    equal: &Pairs,
-    rejected: &Pairs,
-    x: usize,
+    equal: &Related,
+    rejected: &Related,
     d: usize,
-    run: &[usize],
-) -> Option<usize> {
-    // The bytes (allocation, offset) some valid source of dest block run[k]
-    // references.
-    let sources = |k: usize| -> Vec<(usize, u64)> {
-        let i = run[k] as u64;
-        let mut v = Vec::new();
-        for (s, smap) in maps.iter().enumerate() {
-            if model.files[s].compat != model.files[d].compat {
-                continue;
-            }
-            for (j, &b) in smap.iter().enumerate() {
-                if let Block::Data(y, o) = b
-                    && y != x
-                    && covers(equal, s, j as u64, d, i)
-                {
-                    v.push((y, o));
-                }
-            }
-        }
-        // Bytes found different through one file block are different through
-        // every other that references them.
-        let different = |bytes: (usize, u64)| {
-            maps.iter().enumerate().any(|(s, smap)| {
-                smap.iter().enumerate().any(|(j, &b)| {
-                    matches!(b, Block::Data(y, o) if (y, o) == bytes)
-                        && covers(rejected, s, j as u64, d, i)
-                })
-            })
-        };
-        v.retain(|&bytes| !different(bytes));
-        v
+    certain: bool,
+) -> Sources {
+    let of = |related: &Related, i: u64| related.get(&(d, i)).cloned().unwrap_or_default();
+    let bytes = |&(s, j): &(usize, u64)| match maps[s].get(j as usize) {
+        Some(&Block::Data(y, o)) => Some((y, o)),
+        _ => None,
     };
-    let all: Vec<Vec<(usize, u64)>> = (0..run.len()).map(sources).collect();
-    // best[k]: fewest pieces covering run[..k].
-    let mut best = vec![usize::MAX; run.len() + 1];
+    let sources = |i: u64| -> Vec<(usize, u64)> {
+        let mut from = of(equal, i);
+        from.retain(|&(s, _)| model.files[s].compat == model.files[d].compat);
+        let bad: HashSet<(usize, u64)> = of(rejected, i).into_iter().collect();
+        from.retain(|block| !bad.contains(block));
+        let bad: HashSet<(usize, u64)> = bad.iter().filter_map(bytes).collect();
+        let good = |b: &(usize, u64)| !certain || !bad.contains(b);
+        let found: HashSet<(usize, u64)> = from.iter().filter_map(bytes).filter(good).collect();
+        found.into_iter().collect()
+    };
+    (0..maps[d].len() as u64).map(sources).collect()
+}
+
+/// The fewest physical source pieces covering adjacent blocks with the sources
+/// `all`: a piece is a stretch of blocks each with some valid source, the
+/// sources referencing consecutive bytes of one allocation (from any files).
+/// `None` if some block has no source.
+fn min_pieces(all: &[Vec<(usize, u64)>]) -> Option<usize> {
+    // best[k]: fewest pieces covering the first k blocks.
+    let mut best = vec![usize::MAX; all.len() + 1];
     best[0] = 0;
-    for k in 0..run.len() {
+    for k in 0..all.len() {
         if best[k] == usize::MAX {
             continue;
         }
         for &(y, o) in &all[k] {
             // Extend the piece over adjacent blocks with the next bytes.
             let mut end = k + 1;
-            while end < run.len()
-                && run[end] == run[end - 1] + 1
-                && all[end].contains(&(y, o + (end - k) as u64))
-            {
+            while end < all.len() && all[end].contains(&(y, o + (end - k) as u64)) {
                 end += 1;
             }
             for e in k + 1..=end {
@@ -206,7 +257,7 @@ fn min_pieces(
             }
         }
     }
-    (best[run.len()] != usize::MAX).then_some(best[run.len()])
+    (best[all.len()] != usize::MAX).then_some(best[all.len()])
 }
 
 pub struct Simulated {
@@ -223,6 +274,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
     let original = block_maps(model);
     let equal = equal_pairs(model);
     let rejected = rejected_pairs(model);
+    let (equal_to, rejected_from) = (related(&equal), related(&rejected));
     let mut cur = original.clone();
     let mut retired_ever = HashSet::new();
     let mut remapped_ever = HashSet::new();
@@ -241,6 +293,8 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             return Err("an allocation retired twice in a round".into());
         }
         let mut remapped = HashSet::new();
+        // Per destination file.
+        let mut sources: HashMap<usize, Sources> = HashMap::new();
         for g in round {
             let x = g.retires.0;
             let ctx = |msg: String| format!("round {} group retiring {x}: {msg}", g.round);
@@ -259,6 +313,25 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             }
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
+            }
+            if !worth_its_leaves(model, &before, x) {
+                return Err(ctx("costs snapshots more metadata than it frees".into()));
+            }
+            let mut takes: Vec<(usize, usize)> = (g.actions.iter())
+                .map(|a| (a.dst.0, a.src_alloc.0))
+                .collect();
+            takes.sort();
+            takes.dedup();
+            for takes in takes.chunk_by(|a, b| a.0 == b.0) {
+                let d = takes[0].0;
+                let sources = (sources.entry(d)).or_insert_with(|| {
+                    sources_of(model, &before, &equal_to, &rejected_from, d, false)
+                });
+                for &(_, y) in takes {
+                    if !may_hold(model, &before, sources, d, x, y) {
+                        return Err(ctx(format!("file {d} takes hold of allocation {y}")));
+                    }
+                }
             }
             for a in &g.actions {
                 let blocks = check_action(world, &before, &equal, &rejected, &retired, x, a)
