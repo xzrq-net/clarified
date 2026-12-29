@@ -1524,17 +1524,28 @@ fn a_damaged_block_does_not_stop_the_run() {
 fn routine_skips_are_aggregated_unless_verbose() {
     let fs = Btrfs::new();
     fs.write("a", b"x");
-    for i in 0..3 {
-        std::os::unix::fs::symlink("a", fs.path(&format!("link{i}"))).unwrap();
+    // In many directories, which several threads walk.
+    for i in 0..300 {
+        fs.mkdir(&format!("d{i}"));
+        std::os::unix::fs::symlink("a", fs.path(&format!("d{i}/link"))).unwrap();
     }
+    crate::walk::mkfifo(&fs.path("d7/fifo"));
     let quiet = Stream::parse(&clarified(&[OsStr::new("--json"), fs.root().as_os_str()]));
     let symlinks: Vec<&Value> = (quiet.diagnostics().into_iter())
         .filter(|d| d["reason"] == "symlink")
         .collect();
     assert_eq!(symlinks.len(), 1, "{symlinks:?}");
-    assert_eq!(symlinks[0]["count"], 3);
+    assert_eq!(symlinks[0]["count"], 300);
     assert_eq!(symlinks[0]["file"], Value::Null);
-    assert_eq!(quiet.finished()["reason_counts"]["symlink"], 3);
+    assert_eq!(quiet.finished()["reason_counts"]["symlink"], 300);
+    // A single one can be named.
+    let fifos: Vec<&Value> = (quiet.diagnostics().into_iter())
+        .filter(|d| d["reason"] == "fifo")
+        .collect();
+    assert_eq!(fifos.len(), 1, "{fifos:?}");
+    assert_eq!(fifos[0]["count"], 1);
+    let fifo = fs.path("d7/fifo");
+    assert_eq!(fifos[0]["file"]["path"], fifo.to_str().unwrap());
     let verbose = Stream::parse(&clarified(&[
         OsStr::new("--json"),
         OsStr::new("-v"),
@@ -1543,6 +1554,6 @@ fn routine_skips_are_aggregated_unless_verbose() {
     let each = (verbose.diagnostics().into_iter())
         .filter(|d| d["reason"] == "symlink" && !d["file"].is_null())
         .count();
-    assert_eq!(each, 3);
-    assert_eq!(verbose.finished()["reason_counts"]["symlink"], 3);
+    assert_eq!(each, 300);
+    assert_eq!(verbose.finished()["reason_counts"]["symlink"], 300);
 }

@@ -24,6 +24,9 @@
   property tests at a high case count (`PROPTEST_CASES`). Keep the oracles
   independent of the code under test, and the planner independent of walk order
   (`retirements_ignore_walk_order`).
+- Threads may finish in any order, and nothing they find may show it: not in the
+  walk (`threads_change_nothing`), nor in the matcher
+  (`the_index_does_not_depend_on_the_order_of_samples`).
 - Prefer rules that follow from how btrfs frees space to heuristics whose
   constants need trials.
 - When the matcher's rules or caps change, or the meaning of anything cached,
@@ -34,8 +37,8 @@
 
 `sys` (ioctls), `mode` (root or not) → `walk` (scope, names of files, rules for
 roles) → `scan` (admission with the survey, one read of each content, classes,
-layouts, model), using `extent` (pure matcher), `layout` (readers of inode and
-extent items) and `csum` → `plan` (pure planner;
+layouts, allocations, census, model), using `extent` (pure matcher), `layout`
+(readers of inode and extent items) and `csum` → `plan` (pure planner;
 `tests/plan` has an independent simulator) → `apply` (preflight, dedupe,
 verify). `cache` and `lock` hold state across runs. `events` defines the output
 and its renderers.

@@ -13,7 +13,7 @@ use super::{Identity, InodeKey, PIN, STRICT};
 use crate::sys::{self, BtrfsFid, Errno, FileHandle, Pin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DirId(u32);
+pub(super) struct DirId(pub u32);
 
 /// A name stored in the tree's arena (one allocation for all names):
 /// its start, shifted left 8 bits, and its length (a directory entry's
@@ -23,6 +23,23 @@ pub(super) struct DirId(u32);
 pub(super) struct Name(u64);
 
 impl Name {
+    /// Appends `name` to `arena`.
+    pub fn store(arena: &mut Vec<u8>, name: &[u8]) -> Name {
+        let len = u8::try_from(name.len()).expect("a file name has at most NAME_MAX bytes");
+        let stored = Name((arena.len() as u64) << 8 | u64::from(len));
+        arena.extend_from_slice(name);
+        stored
+    }
+
+    /// The same, once its arena has `base` bytes before it.
+    pub fn after(self, base: usize) -> Name {
+        Name(self.0 + ((base as u64) << 8))
+    }
+
+    pub fn of(self, arena: &[u8]) -> &[u8] {
+        &arena[self.start()..self.start() + self.len()]
+    }
+
     fn start(self) -> usize {
         (self.0 >> 8) as usize
     }
@@ -36,37 +53,39 @@ impl Name {
     }
 }
 
-/// Where the walk came by a file: a directory, and a name in it. Places are
-/// ordered as the walk came by them, since it stores each name as it does.
+/// Where the walk came by a file: a directory, and a name in it. Places are in
+/// *walk order*: that of their directories, then as those list them. Directories
+/// are numbered in the order of the PATHs they are under, each before those in
+/// it, which come in the order it lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Place {
-    /// Empty for a PATH argument that is itself a file. Those have a directory
-    /// each, numbered in their order.
-    pub(super) name: Name,
     pub(super) dir: DirId,
+    /// Empty for a PATH argument that is itself a file. Those have a directory
+    /// each. Names of one directory are stored in the order it lists them.
+    pub(super) name: Name,
 }
 
 /// A directory on an admission path. Roots have no parent and no name.
-struct DirNode {
-    parent: Option<DirId>,
-    root: u32,
+pub(super) struct DirNode {
+    pub parent: Option<DirId>,
+    pub root: u32,
     /// Index of its subvolume in [`Tree::subvolumes`].
-    subvol: u32,
-    name: Name,
-    ino: u64,
+    pub subvol: u32,
+    pub name: Name,
+    pub ino: u64,
 }
 
-/// A subvolume the walk entered, as first reached.
+/// A subvolume the walk entered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subvolume {
     pub id: u64,
-    /// Where the walk first entered it: its root directory, or the PATH
-    /// argument inside it.
+    /// The first directory in it, in walk order: its root directory, or the
+    /// PATH argument inside it.
     pub path: Vec<u8>,
     /// Whether it is read-only (`None`: `GET_SUBVOL_INFO` failed, and it is
     /// treated as read-only).
     pub readonly: Option<bool>,
-    /// It was entered through a read-only mount
+    /// That is reached through a read-only mount
     /// ([`super::Reason::ReadonlyMount`]).
     pub readonly_mount: bool,
 }
@@ -75,18 +94,21 @@ pub struct Subvolume {
 pub struct Tree {
     scope: Scope,
     rules: Arc<Rules>,
+    /// By [`DirId`].
     dirs: Vec<DirNode>,
     names: Vec<u8>,
     subvolumes: Vec<Subvolume>,
 }
 
 impl Tree {
-    pub(super) fn new(scope: Scope, rules: Arc<Rules>) -> Tree {
+    /// Of what the walk went through ([`Tree::push_subvolume`] adds the
+    /// subvolumes).
+    pub(super) fn new(scope: Scope, rules: Arc<Rules>, dirs: Vec<DirNode>, names: Vec<u8>) -> Tree {
         Tree {
             scope,
             rules,
-            dirs: Vec::new(),
-            names: Vec::new(),
+            dirs,
+            names,
             subvolumes: Vec::new(),
         }
     }
@@ -111,60 +133,13 @@ impl Tree {
         self.rules.policy
     }
 
-    /// The subvolumes the walk entered, in the order it entered them.
+    /// The subvolumes the walk entered, in walk order.
     pub fn subvolumes(&self) -> &[Subvolume] {
         &self.subvolumes
     }
 
-    /// Returns its index.
-    pub(super) fn push_subvolume(&mut self, subvolume: Subvolume) -> u32 {
+    pub(super) fn push_subvolume(&mut self, subvolume: Subvolume) {
         self.subvolumes.push(subvolume);
-        u32::try_from(self.subvolumes.len() - 1).expect("fewer subvolumes than directories")
-    }
-
-    pub(super) fn dir_count(&self) -> usize {
-        self.dirs.len()
-    }
-
-    /// Adds the directory `(subvol, ino)`, or the stand-in for that of a file
-    /// root; `subvol` is an index.
-    pub(super) fn push_dir(
-        &mut self,
-        parent: Option<DirId>,
-        root: usize,
-        subvol: u32,
-        ino: u64,
-        name: &[u8],
-    ) -> DirId {
-        let id = DirId(u32::try_from(self.dirs.len()).expect("fewer than 2^32 directories"));
-        let name = self.store_name(name);
-        self.dirs.push(DirNode {
-            parent,
-            root: u32::try_from(root).expect("fewer PATHs than fds"),
-            subvol,
-            name,
-            ino,
-        });
-        id
-    }
-
-    /// The place of `name` in `dir`, after all places so far.
-    pub(super) fn push_place(&mut self, dir: DirId, name: &[u8]) -> Place {
-        let name = self.store_name(name);
-        Place { name, dir }
-    }
-
-    fn store_name(&mut self, name: &[u8]) -> Name {
-        let len = u8::try_from(name.len()).expect("a file name has at most NAME_MAX bytes");
-        let stored = Name((self.names.len() as u64) << 8 | u64::from(len));
-        self.names.extend_from_slice(name);
-        stored
-    }
-
-    /// The walk is done: trims what was sized for growth.
-    pub(super) fn seal(&mut self) {
-        self.names.shrink_to_fit();
-        self.dirs.shrink_to_fit();
     }
 
     /// Bytes held.
@@ -174,8 +149,14 @@ impl Tree {
 
     /// The full display path of `place`.
     pub fn path(&self, place: Place) -> Vec<u8> {
-        let mut path = self.root_of(place).path().to_vec();
-        for name in self.components(place) {
+        self.path_in(place.dir, self.name(place.name))
+    }
+
+    /// The full display path of `name` in `dir`; that of `dir` itself for an
+    /// empty name.
+    pub(super) fn path_in(&self, dir: DirId, name: &[u8]) -> Vec<u8> {
+        let mut path = self.root(dir).path().to_vec();
+        for name in self.components(dir, name) {
             if !path.ends_with(b"/") {
                 path.push(b'/');
             }
@@ -184,11 +165,11 @@ impl Tree {
         path
     }
 
-    /// The names from the file's root down to the file; none for a file
+    /// The names from the root of `dir` down to `name` in it; none for a file
     /// root.
-    fn components(&self, place: Place) -> Vec<&[u8]> {
-        let mut names = vec![self.name(place.name)];
-        let mut dir = Some(place.dir);
+    fn components<'a>(&'a self, dir: DirId, name: &'a [u8]) -> Vec<&'a [u8]> {
+        let mut names = vec![name];
+        let mut dir = Some(dir);
         while let Some(id) = dir {
             let node = self.dir(id);
             names.push(self.name(node.name));
@@ -200,7 +181,7 @@ impl Tree {
     }
 
     pub(super) fn name(&self, name: Name) -> &[u8] {
-        &self.names[name.start()..name.start() + name.len()]
+        name.of(&self.names)
     }
 
     fn dir(&self, id: DirId) -> &DirNode {
@@ -208,7 +189,11 @@ impl Tree {
     }
 
     pub(super) fn root_of(&self, place: Place) -> &Root {
-        &self.scope.roots()[self.dir(place.dir).root as usize]
+        self.root(place.dir)
+    }
+
+    pub(super) fn root(&self, dir: DirId) -> &Root {
+        &self.scope.roots()[self.dir(dir).root as usize]
     }
 
     /// Index of the subvolume that the files of `dir` are in.
@@ -240,7 +225,7 @@ impl Tree {
         let dir = pin.filter(|pin| pin.stat().file_type == FileType::Directory);
         Ok(dir.map(|pin| Dir {
             mnt_id: root.mnt_id(),
-            fd: Arc::new(pin.into()),
+            fd: pin.into(),
         }))
     }
 
@@ -249,7 +234,7 @@ impl Tree {
     pub(super) fn pin_by_path(&self, place: Place) -> sys::Result<Option<Pin>> {
         let root = self.root_of(place);
         let mut pin = rustix::io::dup(&root.fd)?;
-        for path in lookups(&self.components(place)) {
+        for path in lookups(&self.components(place.dir, self.name(place.name))) {
             pin = match sys::openat2(pin.as_fd(), path, PIN, STRICT) {
                 // Missing, or reachable only through a symlink or mount now.
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => return Ok(None),

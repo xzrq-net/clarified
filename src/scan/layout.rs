@@ -3,45 +3,22 @@
 //! unprivileged mode. The scan's view: a file with an item it can't model
 //! (inline, unparseable, encrypted) takes no part.
 
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::os::fd::BorrowedFd;
 use std::sync::LazyLock;
 
 use super::Problem;
-use crate::layout::{self as shared, AllocAddr, ExtentLookup, FileItem};
+use crate::layout::{self as shared, AllocAddr, FileItem};
 use crate::sys::{self, FiemapFlags, FileExtentKind};
-
-/// An allocation, identified for as long as it exists: the extent item
-/// `(disk_bytenr, EXTENT_ITEM, disk_num_bytes)` of the extent tree and its
-/// generation, the transaction that allocated it. Freed space is reused only
-/// in a later transaction, and relocation moves data into new allocations,
-/// so a reused address comes with a new generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct AllocKey {
-    pub disk_bytenr: u64,
-    pub disk_num_bytes: u64,
-    /// `None` if the extent tree had no such data allocation when the
-    /// layout was read (freed since, or still a delayed ref): unidentified.
-    pub generation: Option<u64>,
-}
-
-impl AllocKey {
-    fn addr(self) -> AllocAddr {
-        AllocAddr {
-            disk_bytenr: self.disk_bytenr,
-            disk_num_bytes: self.disk_num_bytes,
-        }
-    }
-}
 
 /// Where an extent's bytes live, as precisely as the mode can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Place {
-    /// Root mode: a file extent item referencing `alloc` from `offset` of
-    /// its decoded data.
-    Item { alloc: AllocKey, offset: u64 },
+    /// Root mode: a file extent item referencing the allocation at `alloc`
+    /// from `offset` of its decoded data. Which allocation that was, the address
+    /// alone doesn't say for long (`allocations.rs`).
+    Item { alloc: AllocAddr, offset: u64 },
     /// Unprivileged mode: FIEMAP's physical address carries no generation,
     /// so it can't tell an allocation from a later one at the same address
     /// (nor, for a compressed extent, which part of it is referenced).
@@ -87,29 +64,17 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// Root mode: the file extent items of inode `ino` of subvolume `subvol`,
-    /// with the identity of each allocation they reference if `identify`
-    /// (which takes a tree search each).
+    /// Root mode: the file extent items of inode `ino` of subvolume `subvol`.
     pub fn from_items(
         fd: BorrowedFd<'_>,
         subvol: u64,
         ino: u64,
         block: u64,
-        identify: bool,
     ) -> Result<Layout, Problem> {
         let mut items = shared::file_items(fd, subvol, ino, 0, u64::MAX);
-        let mut generations: HashMap<AllocAddr, Option<u64>> = HashMap::new();
         let mut extents = Vec::new();
         while let Some(item) = items.next()? {
-            if let Some((mut extent, _)) = extent(&item)? {
-                if identify && let Place::Item { alloc, .. } = &mut extent.place {
-                    alloc.generation = match generations.entry(alloc.addr()) {
-                        Entry::Occupied(known) => *known.get(),
-                        Entry::Vacant(new) => *new.insert(alloc_generation(fd, alloc.addr())?),
-                    };
-                }
-                extents.push(extent);
-            }
+            extents.extend(extent(&item)?.map(|(extent, _)| extent));
         }
         checked(extents, false, block)
     }
@@ -192,7 +157,7 @@ impl Layout {
         for e in &self.extents {
             outliner.extent(e, 0)?;
         }
-        let outline = outliner.finish()?;
+        let (outline, _) = outliner.finish()?;
         let shared = self.shared;
         Ok(Outline { shared, ..outline })
     }
@@ -239,10 +204,9 @@ fn extent(item: &FileItem) -> Result<Option<(Extent, u64)>, Problem> {
         len: ptr.num_bytes,
         prealloc,
         place: Place::Item {
-            alloc: AllocKey {
+            alloc: AllocAddr {
                 disk_bytenr: ptr.disk_bytenr,
                 disk_num_bytes: ptr.disk_num_bytes,
-                generation: None,
             },
             offset: ptr.offset,
         },
@@ -280,6 +244,22 @@ pub(super) struct Outline {
     pub encoded: bool,
 }
 
+/// Root mode: which leaf of the csum tree, about, has the csums of a file's
+/// first written data, for reading files in that order. Leaves are as large as
+/// they are by default, and csums are crc32c: it only has to be near.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CsumLeaf(u32);
+
+impl CsumLeaf {
+    /// Bytes of data whose csums fill a leaf: 4 bytes per 4 KiB, in 16 KiB.
+    pub const DATA: u64 = 16 << 20;
+
+    fn of(address: u64) -> CsumLeaf {
+        // Up to 64 PiB.
+        CsumLeaf(u32::try_from(address / CsumLeaf::DATA).unwrap_or(u32::MAX))
+    }
+}
+
 /// Builds an [`Outline`] extent by extent, checking them on the way.
 pub(super) struct Outliner {
     block: u64,
@@ -290,6 +270,7 @@ pub(super) struct Outliner {
     hasher: blake3::Hasher,
     footprint: Footprint,
     outline: Outline,
+    csums: Option<CsumLeaf>,
 }
 
 impl Outliner {
@@ -306,6 +287,7 @@ impl Outliner {
             hasher,
             footprint: Footprint::new(end),
             outline: Outline::default(),
+            csums: None,
         }
     }
 
@@ -341,12 +323,16 @@ impl Outliner {
         if !e.prealloc && e.offset < self.end {
             self.outline.data += e.end().min(self.end) - e.offset;
             self.footprint.add(address, allocated);
+            // (Of a compressed extent, `offset` is into its decoded data, at
+            // most 128 KiB.)
+            (self.csums).get_or_insert_with(|| CsumLeaf::of(address.saturating_add(offset)));
         }
         Ok(())
     }
 
-    /// The outline, unless the data is [`super::Code::Amplified`].
-    pub fn finish(self) -> Result<Outline, Problem> {
+    /// The outline, unless the data is [`super::Code::Amplified`]; and in root
+    /// mode where its csums are, which is no part of what tells files apart.
+    pub fn finish(self) -> Result<(Outline, CsumLeaf), Problem> {
         if self.footprint.is_exceeded_by(self.outline.data) {
             return Err(super::Code::Amplified.into());
         }
@@ -355,10 +341,11 @@ impl Outliner {
             let half = digest.as_bytes()[at..at + 8].try_into();
             u64::from_le_bytes(half.expect("8 bytes"))
         });
-        Ok(Outline {
+        let outline = Outline {
             key,
             ..self.outline
-        })
+        };
+        Ok((outline, self.csums.unwrap_or_default()))
     }
 }
 
@@ -401,20 +388,6 @@ impl Footprint {
 
     fn is_exceeded_by(&self, data: u64) -> bool {
         data > proportionate(self.disk)
-    }
-}
-
-/// The generation of the data allocation `alloc` in the extent tree, or
-/// `None` if there is none (freed, or still a delayed ref): anything else
-/// at its key, parsed or not, identifies no data allocation.
-fn alloc_generation(fd: BorrowedFd<'_>, alloc: AllocAddr) -> sys::Result<Option<u64>> {
-    Ok(data_generation(shared::extent_item(fd, alloc)?))
-}
-
-pub(super) fn data_generation(lookup: ExtentLookup) -> Option<u64> {
-    match lookup {
-        ExtentLookup::Item(extent) if extent.is_data() => Some(extent.generation),
-        ExtentLookup::Item(_) | ExtentLookup::Unparseable | ExtentLookup::Missing => None,
     }
 }
 
@@ -471,11 +444,10 @@ mod tests {
         }
     }
 
-    fn item(offset: u64, len: u64, generation: Option<u64>) -> Extent {
-        let alloc = AllocKey {
+    fn item(offset: u64, len: u64) -> Extent {
+        let alloc = AllocAddr {
             disk_bytenr: 1 << 20,
             disk_num_bytes: 64,
-            generation,
         };
         Extent {
             place: Place::Item { alloc, offset },
@@ -519,14 +491,40 @@ mod tests {
         for (e, generation) in extents {
             outliner.extent(e, *generation)?;
         }
-        outliner.finish()
+        outliner.finish().map(|(outline, _)| outline)
+    }
+
+    /// Of the first written data, wherever its extent starts; and it bears on
+    /// nothing else.
+    #[test]
+    fn csum_leaves_are_those_of_the_first_data() {
+        let at = |offset, disk_bytenr, from, prealloc| Extent {
+            place: Place::Item {
+                alloc: AllocAddr {
+                    disk_bytenr,
+                    disk_num_bytes: 64,
+                },
+                offset: from,
+            },
+            ..extent(offset, 4, prealloc)
+        };
+        let leaf = |extents: &[Extent]| {
+            let mut outliner = Outliner::new(16, 4);
+            let outlined = extents.iter().try_for_each(|e| outliner.extent(e, 1));
+            outlined.and_then(|()| outliner.finish()).ok().unwrap().1
+        };
+        let data = CsumLeaf::DATA;
+        assert_eq!(leaf(&[]), CsumLeaf(0));
+        let (hole, first) = (at(0, 9 * data, 0, true), at(4, 3 * data - 4, 4, false));
+        assert_eq!(leaf(&[hole, first, at(8, data, 0, false)]), CsumLeaf(3));
+        assert_eq!(leaf(&[at(0, u64::MAX - 63, 0, false)]), CsumLeaf(u32::MAX));
     }
 
     /// Whatever bears on which bytes a file holds makes another key.
     #[test]
     fn keys_tell_layouts_apart() {
-        let base = item(4, 8, None);
-        let with = |change: fn(&mut Extent, &mut AllocKey, &mut u64)| {
+        let base = item(4, 8);
+        let with = |change: fn(&mut Extent, &mut AllocAddr, &mut u64)| {
             let mut e = base;
             let Place::Item {
                 mut alloc,
@@ -563,12 +561,11 @@ mod tests {
         let file = |n: u64, allocs: u64| {
             let extents: Vec<_> = (0..n)
                 .map(|i| {
-                    let mut e = item(i * MIB, MIB, None);
+                    let mut e = item(i * MIB, MIB);
                     e.place = Place::Item {
-                        alloc: AllocKey {
+                        alloc: AllocAddr {
                             disk_bytenr: (1 + i % allocs) * MIB,
                             disk_num_bytes: MIB,
-                            generation: None,
                         },
                         offset: 0,
                     };

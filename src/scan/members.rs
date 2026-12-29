@@ -1,5 +1,5 @@
-//! The files that the classes are made of: their layouts, with the allocations
-//! identified, which only the model needs.
+//! The files that the classes are made of, and their layouts, which only the
+//! model needs.
 
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,14 +8,14 @@ use super::files::{Expected, Files};
 use super::layout::Layout;
 use super::model::{ModelFile, Run};
 use super::table::{Contents, seen};
-use super::{Problem, ScanError, Scanner, Stage, pool};
+use super::{Pass, Phase, Problem, ScanError, Scanner, Stage, pool};
 use crate::plan::Compat;
 use crate::walk;
 
 /// Bytes accounted per extent of a member's layout: the layout's own entry,
 /// and the planner's extent and segment.
 const EXTENT_BYTES: usize = 256;
-/// Layouts read at a time.
+/// Layouts read by a thread at a time.
 const BATCH: usize = 32;
 
 /// A file that some class has.
@@ -95,16 +95,23 @@ impl Scanner<'_> {
             m.whole || left.is_some()
         });
 
+        // What it takes has little to do with their sizes.
+        self.stats.pass = Some(Pass::over(members.iter().map(|_| 0)));
         let cancelled = AtomicBool::new(self.cancel_now());
         let batches = (members.chunks(BATCH)).take_while(|_| !cancelled.load(Ordering::Relaxed));
         let work = |batch: &[Member]| -> Vec<Result<Layout, Problem>> {
-            batch.iter().map(|m| layout(files, m)).collect()
+            (batch.iter())
+                .take_while(|_| !cancelled.load(Ordering::Relaxed))
+                .map(|m| layout(files, m))
+                .collect()
         };
         let mut read = Vec::with_capacity(members.len());
-        let mut done = members.iter();
-        pool::in_order(batches, work, |layouts| {
-            for layout in layouts.into_iter().flatten() {
-                let &Member { file, compat, .. } = done.next().expect("one per member");
+        let mut left_out = Vec::new();
+        pool::unordered(batches, work, |layouts| {
+            let (batch, layouts) = layouts.unwrap_or_default();
+            for (member, layout) in members[batch * BATCH..].iter().zip(layouts) {
+                let &Member { file, compat, .. } = member;
+                self.stats.done(0);
                 match layout {
                     Ok(layout) => {
                         let file_of_model = ModelFile {
@@ -112,15 +119,18 @@ impl Scanner<'_> {
                             compat,
                             marker: files.marker(file),
                             layout,
+                            rows: Vec::new(),
                         };
                         read.push((file, file_of_model));
                     }
-                    Err(problem) => self.leave_out(file, problem),
+                    Err(problem) => left_out.push((file, problem)),
                 }
             }
+            self.observer.progress(Phase::Layout, &self.stats);
             cancelled.store(self.cancel_now(), Ordering::Relaxed);
         })
         .map_err(ScanError::Thread)?;
+        self.leave_out_all(left_out);
         read.sort_unstable_by_key(|(file, _)| *file);
         Ok((read, over_budget))
     }
@@ -135,7 +145,7 @@ fn layout(files: &Files<'_>, member: &Member) -> Result<Layout, Problem> {
     let block = files.block();
     let layout = if files.root {
         let identity = files.inventory.file(id).identity;
-        Layout::from_items(fd, identity.subvol, identity.ino, block, true)?
+        Layout::from_items(fd, identity.subvol, identity.ino, block)?
     } else {
         Layout::from_fiemap(fd, 0..u64::MAX, block)?
     };

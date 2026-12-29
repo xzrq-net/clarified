@@ -252,6 +252,7 @@ impl<'s, 'a> Source<'s, 'a> {
             })
         });
         self.scanner.stats.extent_bytes_read += blocks.bytes_read();
+        drop(blocks);
         hashed?;
         files.still_unchanged(fd.as_fd(), file)?;
         if self.open.len() == OPEN {
@@ -275,6 +276,10 @@ impl BlockSource for Source<'_, '_> {
         if self.failed.contains(&i) {
             return Err(ReadError::File(FileIssue::Unavailable));
         }
+        // Also where every lookup is a hit.
+        if self.scanner.cancel_now() {
+            return Err(ReadError::Fatal(Cancelled));
+        }
         if let Some(packed) = self.windows.get((i, window)) {
             let files = self.scanner.files;
             let first = self.contents.files(self.sampled[i] as usize).next();
@@ -282,9 +287,6 @@ impl BlockSource for Source<'_, '_> {
             let blocks = size.div_ceil(files.block()) - window * WINDOW;
             packed.unpack(blocks.min(WINDOW) as usize, into);
             return Ok(());
-        }
-        if self.scanner.cancel_now() {
-            return Err(ReadError::Fatal(Cancelled));
         }
         if self.read(i, window, into).is_none() {
             return Err(ReadError::File(FileIssue::Unavailable));
@@ -416,7 +418,8 @@ mod tests {
             fills: 0,
         };
         let mut classes = 0;
-        let coverage = matcher.find(&mut fake, |_| classes += 1).unwrap();
+        let index = matcher.index().unwrap();
+        let coverage = index.find(&mut fake, |_| classes += 1).unwrap();
         assert!(
             classes * 100 >= pairs * 99,
             "{classes} of {pairs} pairs found"

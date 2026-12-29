@@ -14,7 +14,7 @@ use clarified::plan;
 use clarified::scan::{self, Code, Options, Phase, Stage, Stats, admitted};
 use clarified::sys::{self, statx};
 use clarified::walk::{
-    self, Event, Place, Policy, Reason, Reasons, Role, Scope, Tree, Walk, default_fd_budget,
+    self, Place, Policy, Reason, Reasons, Role, Scope, Tree, Walk, default_fd_budget,
 };
 use rustix::io::Errno;
 
@@ -286,19 +286,13 @@ fn a_file_replaced_after_it_is_listed_is_not_opened() {
             next_tick();
             let opens = OpensIn::watch(&fs.path("t"));
             let scope = Scope::resolve(&[fs.path("t")], &[] as &[PathBuf]).unwrap();
-            let mut walk = Walk::new(scope, Policy::default(), default_fd_budget());
             let victim = fs.path("t/victim");
-            let mut listed = 0;
-            while let Some(event) = walk.next() {
-                if let Event::File(file) = event
-                    && file.path() == victim.as_os_str().as_bytes()
-                {
-                    listed += 1;
-                    fs::remove_file(&victim).unwrap();
-                    replace(&victim);
-                }
-            }
-            assert_eq!(listed, 1);
+            let (listed, replace) = (victim.clone(), *replace);
+            let walk = Walk::new(scope, Policy::default(), default_fd_budget());
+            let walk = walk.hooked(move |_| {
+                fs::remove_file(&listed).unwrap();
+                replace(&listed);
+            });
             let (inventory, diagnostics, left) = admitted(walk).unwrap();
             assert_eq!(inventory.len(), 1, "{i}");
             let vanished = |path: &[u8]| assert_eq!(path, victim.as_os_str().as_bytes());

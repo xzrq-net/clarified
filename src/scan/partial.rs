@@ -9,8 +9,9 @@
 
 use std::collections::HashSet;
 
-use super::layout::{Layout, Place};
-use super::model::Run;
+use super::allocations::Allocations;
+use super::layout::Place;
+use super::model::{ModelFile, Run};
 use super::read::{Known, Sampling};
 use super::table::{Contents, seen};
 use super::windows::{Cancelled, Source};
@@ -70,7 +71,7 @@ impl<'a> Scanner<'a> {
         let Sampling {
             options,
             contents: sampled,
-            mut matcher,
+            matcher,
             zero,
         } = sampling;
         let mut report = SamplingReport::new(&options);
@@ -79,15 +80,18 @@ impl<'a> Scanner<'a> {
         if self.cancel_now() {
             return (Vec::new(), report);
         }
-        if let Some(problem) = self.matcher_problem {
-            // What was sampled contradicts what was declared: a bug here,
-            // never a property of the files. Whole-file results stand.
-            report.failed = Some(problem.to_string());
-            return (Vec::new(), report);
-        }
+        let mut index = match self.matcher_problem.map_or_else(|| matcher.index(), Err) {
+            Ok(index) => index,
+            Err(problem) => {
+                // What was sampled contradicts what was declared: a bug here,
+                // never a property of the files. Whole-file results stand.
+                report.failed = Some(problem.to_string());
+                return (Vec::new(), report);
+            }
+        };
         let stands_for = stands_for(&sampled, equal);
         let stands = |i: usize| (stands_for[i].iter()).map(|&content| content as usize);
-        matcher.forget(
+        index.forget(
             (0..sampled.len())
                 .filter(|&i| stands_for[i].is_empty())
                 .map(plan::FileId),
@@ -96,7 +100,7 @@ impl<'a> Scanner<'a> {
         self.stats.pass = None;
         let mut found = Vec::new();
         let mut source = Source::new(self, contents, &sampled, zero, &stands_for, known);
-        match matcher.find(&mut source, |class| found.push(class)) {
+        match index.find(&mut source, |class| found.push(class)) {
             Ok(coverage) => report.coverage = Some(coverage),
             Err(extent::Error::Source(Cancelled)) => return (Vec::new(), report),
             Err(extent::Error::Input(problem)) => {
@@ -164,40 +168,46 @@ fn stands_for<'c>(sampled: &'c [u32], equal: &'c [Vec<u32>]) -> Vec<&'c [u32]> {
 const CUT_WORK: usize = 1 << 26;
 
 /// `[start, end)` of a run, relative to the member's offset, where it
-/// references `alloc` (its address and generation) from `offset`.
+/// references the allocation of row `alloc` from `offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Piece {
     start: u64,
     end: u64,
-    alloc: (u64, u64),
+    alloc: u32,
     offset: u64,
 }
 
 impl Piece {
-    fn at(&self, position: u64) -> ((u64, u64), u64) {
+    fn at(&self, position: u64) -> (u32, u64) {
         (self.alloc, self.offset + (position - self.start))
     }
 }
 
-/// The written data of `layout` in the `len` bytes from `offset`, where its
+/// The written data of `file` in the `len` bytes from `offset`, where its
 /// allocation is identified.
-fn pieces(layout: &Layout, offset: u64, len: u64) -> impl Iterator<Item = Piece> + '_ {
+fn pieces<'a>(
+    file: &'a ModelFile,
+    allocations: &'a Allocations,
+    offset: u64,
+    len: u64,
+) -> impl Iterator<Item = Piece> + 'a {
     let end = offset + len;
-    let first = layout.extents.partition_point(|e| e.end() <= offset);
-    let within = (layout.extents[first..].iter()).take_while(move |e| e.offset < end);
-    within.filter_map(move |e| {
-        let Place::Item {
-            alloc,
-            offset: from,
-        } = e.place
-        else {
+    let extents = &file.layout.extents;
+    let first = extents.partition_point(|e| e.end() <= offset);
+    let within = extents[first..].iter().zip(&file.rows[first..]);
+    let within = within.take_while(move |(e, _)| e.offset < end);
+    within.filter_map(move |(e, &row)| {
+        let Place::Item { offset: from, .. } = e.place else {
             return None;
         };
+        if e.prealloc || allocations.get(row).generation.is_err() {
+            return None;
+        }
         let start = e.offset.max(offset);
         Some(Piece {
             start: start - offset,
             end: e.end().min(end) - offset,
-            alloc: (alloc.disk_bytenr, alloc.generation.filter(|_| !e.prealloc)?),
+            alloc: row,
             offset: from + (start - e.offset),
         })
     })
@@ -214,14 +224,18 @@ fn push(pieces: &mut Vec<Piece>, piece: Piece) {
 }
 
 /// `run` without the ranges where every member references the same bytes
-/// already: nothing can be retired there. `layout` gives the members'
-/// identified layouts.
-pub(super) fn unshared<'l>(run: Run, layout: impl Fn(walk::FileId) -> &'l Layout) -> Vec<Run> {
+/// already: nothing can be retired there. `member` gives the members, whose
+/// `allocations` are identified.
+pub(super) fn unshared<'m>(
+    run: Run,
+    allocations: &'m Allocations,
+    member: impl Fn(walk::FileId) -> &'m ModelFile,
+) -> Vec<Run> {
     // Where the members so far all reference the same.
     let mut shared: Vec<Piece> = Vec::new();
     let mut work = 0;
     for (i, &(file, offset)) in run.members.iter().enumerate() {
-        let mut theirs = pieces(layout(file), offset, run.len).peekable();
+        let mut theirs = pieces(member(file), allocations, offset, run.len).peekable();
         if i == 0 {
             theirs.for_each(|piece| push(&mut shared, piece));
             continue;
@@ -261,7 +275,7 @@ pub(super) fn unshared<'l>(run: Run, layout: impl Fn(walk::FileId) -> &'l Layout
     let end = Piece {
         start: run.len,
         end: run.len,
-        alloc: (0, 0),
+        alloc: 0,
         offset: 0,
     };
     for piece in shared.into_iter().chain([end]) {
@@ -280,8 +294,13 @@ pub(super) fn unshared<'l>(run: Run, layout: impl Fn(walk::FileId) -> &'l Layout
 
 #[cfg(test)]
 mod tests {
-    use super::super::layout::{AllocKey, Extent};
+    use super::super::ContentMarker;
+    use super::super::allocations::Allocation;
+    use super::super::census::CensusGap;
+    use super::super::layout::{Extent, Layout};
     use super::*;
+    use crate::layout::AllocAddr;
+    use crate::sys::Timestamp;
     use proptest::prelude::*;
 
     #[test]
@@ -294,39 +313,67 @@ mod tests {
 
     const BLOCK: u64 = 4096;
 
-    /// Per block of a file, the block of one allocation of generation 1 that
-    /// it references; `None` for a hole.
-    fn layout(blocks: &[Option<u64>], generation: Option<u64>, prealloc: bool) -> Layout {
+    /// Three allocations, the last of which isn't identified.
+    fn allocations() -> Allocations {
+        let generations = [Ok(1), Ok(2), Err(CensusGap::Delayed)];
+        let allocation = |(row, generation)| Allocation {
+            addr: address(row),
+            generation,
+        };
+        Allocations::new((0..).zip(generations).map(allocation).collect())
+    }
+
+    fn address(row: u32) -> AllocAddr {
+        AllocAddr {
+            disk_bytenr: u64::from(row + 1) << 20,
+            disk_num_bytes: 1 << 20,
+        }
+    }
+
+    /// Per block of a file, the block of the allocation of `row` that it
+    /// references; `None` for a hole.
+    fn file(blocks: &[Option<u64>], row: u32, prealloc: bool) -> ModelFile {
         let extents = (0..).zip(blocks).filter_map(|(i, &block)| {
             Some(Extent {
                 offset: i * BLOCK,
                 len: BLOCK,
                 prealloc,
                 place: Place::Item {
-                    alloc: AllocKey {
-                        disk_bytenr: 1 << 20,
-                        disk_num_bytes: 1 << 20,
-                        generation,
-                    },
+                    alloc: address(row),
                     offset: block? * BLOCK,
                 },
             })
         });
-        Layout {
+        let layout = Layout {
             extents: extents.collect(),
             shared: false,
+        };
+        let never = Timestamp { sec: 0, nsec: 0 };
+        ModelFile {
+            role: Role::Both,
+            compat: Compat {
+                owner: None,
+                nodatasum: false,
+            },
+            marker: ContentMarker {
+                size: blocks.len() as u64 * BLOCK,
+                mtime: never,
+                ctime: never,
+            },
+            rows: vec![row; layout.extents.len()],
+            layout,
         }
     }
 
-    fn cut(layouts: &[Layout], offsets: &[u64], len: u64) -> Vec<(Vec<u64>, u64)> {
-        let inventory: Vec<walk::FileId> = walk::FileId::sequence(layouts.len());
+    fn cut(files: &[ModelFile], offsets: &[u64], len: u64) -> Vec<(Vec<u64>, u64)> {
+        let inventory: Vec<walk::FileId> = walk::FileId::sequence(files.len());
         let run = Run {
             members: (inventory.iter().copied())
                 .zip(offsets.iter().copied())
                 .collect(),
             len,
         };
-        (unshared(run, |file| &layouts[file.index()]).into_iter())
+        (unshared(run, &allocations(), |file| &files[file.index()]).into_iter())
             .map(|run| (run.members.iter().map(|m| m.1).collect(), run.len))
             .collect()
     }
@@ -335,15 +382,12 @@ mod tests {
     fn only_identified_data_counts_as_shared() {
         let blocks: Vec<_> = (0..4).map(Some).collect();
         let whole = [(vec![0, 0], 4 * BLOCK)];
-        let two = |generation, prealloc| [(); 2].map(|()| layout(&blocks, generation, prealloc));
-        assert_eq!(cut(&two(Some(1), false), &[0, 0], 4 * BLOCK), []);
-        assert_eq!(cut(&two(None, false), &[0, 0], 4 * BLOCK), whole);
-        assert_eq!(cut(&two(Some(1), true), &[0, 0], 4 * BLOCK), whole);
-        let reused = [
-            layout(&blocks, Some(1), false),
-            layout(&blocks, Some(2), false),
-        ];
-        assert_eq!(cut(&reused, &[0, 0], 4 * BLOCK), whole);
+        let two = |row, prealloc| [(); 2].map(|()| file(&blocks, row, prealloc));
+        assert_eq!(cut(&two(0, false), &[0, 0], 4 * BLOCK), []);
+        assert_eq!(cut(&two(2, false), &[0, 0], 4 * BLOCK), whole);
+        assert_eq!(cut(&two(0, true), &[0, 0], 4 * BLOCK), whole);
+        let apart = [file(&blocks, 0, false), file(&blocks, 1, false)];
+        assert_eq!(cut(&apart, &[0, 0], 4 * BLOCK), whole);
     }
 
     proptest! {
@@ -361,11 +405,11 @@ mod tests {
             let files: Vec<(u64, Vec<Option<u64>>)> = (files.into_iter())
                 .map(|(at, f)| (at, (0..).zip(f).map(|(i, b)| place(i, b)).collect()))
                 .collect();
-            let layouts: Vec<Layout> =
-                files.iter().map(|(_, f)| layout(f, Some(1), false)).collect();
+            let mapped: Vec<ModelFile> =
+                files.iter().map(|(_, f)| file(f, 0, false)).collect();
             let offsets: Vec<u64> = files.iter().map(|(at, _)| at * BLOCK).collect();
             let len = (blocks - 1) * BLOCK + tail;
-            let slices = cut(&layouts, &offsets, len);
+            let slices = cut(&mapped, &offsets, len);
 
             let mut kept = vec![false; blocks as usize];
             for (starts, slice_len) in &slices {

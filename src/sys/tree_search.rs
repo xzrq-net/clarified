@@ -59,14 +59,13 @@ pub struct SearchItem<'a> {
     pub data: &'a [u8],
 }
 
-/// Room for any item: items live in a leaf of at most 64 KiB
-/// (BTRFS_MAX_METADATA_BLOCKSIZE), so the kernel's per-item `EOVERFLOW`
-/// (ioctl.c:1450-1462) can't happen with this buffer.
-const BUFFER_LEN: usize = 256 << 10;
-/// What a search starts with: about forty small files' items, or two hundred
-/// extents of one. A first item larger than this (`EOVERFLOW`, with nothing
-/// copied) grows it to [`BUFFER_LEN`].
-const INITIAL_LEN: usize = 16 << 10;
+/// Room for any item with its header: an item shares its leaf, of at most 64
+/// KiB (BTRFS_MAX_METADATA_BLOCKSIZE), with the leaf's header (101 bytes) and
+/// its own entry there (25 bytes), which is more than the search header takes.
+/// So a call that asks for this much can't fail with the per-item `EOVERFLOW`
+/// (`copy_to_sk`, ioctl.c:1450-1462).
+const BUFFER_LEN: usize = 64 << 10;
+const _: () = assert!(BtrfsIoctlSearchHeader::SIZE <= 101 + 25);
 
 type Buffer = HeaderBuf<BtrfsIoctlSearchArgsV2>;
 
@@ -97,10 +96,11 @@ pub fn tree_search(fd: BorrowedFd<'_>, tree: Tree, min: Key, max: Key) -> TreeSe
         tree_id: tree.raw(),
         next_min: Some(min),
         max,
+        step: BUFFER_LEN,
         buf: Some(
             SPARE
                 .take()
-                .unwrap_or_else(|| Buffer::new(BtrfsIoctlSearchArgsV2::default(), INITIAL_LEN)),
+                .unwrap_or_else(|| Buffer::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN)),
         ),
         batch_pos: 0,
         batch_left: 0,
@@ -115,6 +115,8 @@ pub struct TreeSearch<'fd> {
     /// Start of the next call's key range; `None` once the range is done.
     next_min: Option<Key>,
     max: Key,
+    /// Bytes of the buffer that a call may fill.
+    step: usize,
     /// `None` only while being dropped.
     buf: Option<Buffer>,
     /// Parse position and items left in the current call's output.
@@ -130,6 +132,15 @@ impl Drop for TreeSearch<'_> {
 }
 
 impl TreeSearch<'_> {
+    /// Has each call read `bytes` at most (and an item, however large): for a
+    /// search that [skips](Self::skip_to) most of its range, which would
+    /// otherwise read several leaves it doesn't need around each one that it
+    /// does.
+    pub fn in_steps_of(mut self, bytes: usize) -> Self {
+        self.step = bytes.min(BUFFER_LEN);
+        self
+    }
+
     fn buf(&self) -> &Buffer {
         self.buf.as_ref().expect("held until dropped")
     }
@@ -147,7 +158,7 @@ impl TreeSearch<'_> {
 
     /// Leaves out the items below `key` that haven't been returned yet. Those
     /// not read yet never are, so a caller interested in a few objects of a
-    /// long range pays for no more than a buffer around each.
+    /// long range pays for no more than a call ([`Self::in_steps_of`]) around each.
     pub fn skip_to(&mut self, key: Key) {
         while self.batch_left > 0 {
             let (next, end) = self.item_at(self.batch_pos);
@@ -167,7 +178,6 @@ impl TreeSearch<'_> {
     fn call(&mut self, min: Key) -> Result<()> {
         let max = self.max;
         let buf = self.buf.as_mut().expect("held until dropped");
-        let payload_len = buf.payload().len() as u64;
         *buf.header_mut() = BtrfsIoctlSearchArgsV2 {
             key: BtrfsIoctlSearchKey {
                 tree_id: self.tree_id,
@@ -183,16 +193,18 @@ impl TreeSearch<'_> {
                 nr_items: u32::MAX,
                 ..Default::default()
             },
-            buf_size: payload_len,
+            buf_size: self.step as u64,
         };
-        // SAFETY: buf holds the v2 args followed by buf_size bytes.
+        // SAFETY: buf holds the v2 args followed by BUFFER_LEN bytes, and buf_size
+        // is no more.
         let called = unsafe { ioctl(self.fd, uapi::BTRFS_IOC_TREE_SEARCH_V2, buf.as_mut_ptr()) };
         match called {
-            // The first item didn't fit, and nothing was copied: again with
-            // room for any item.
-            Err(Errno::OVERFLOW) if buf.payload().len() < BUFFER_LEN => {
-                *buf = Buffer::new(BtrfsIoctlSearchArgsV2::default(), BUFFER_LEN);
-                return self.call(min);
+            // The first item didn't fit: again with room for any item.
+            Err(Errno::OVERFLOW) if self.step < BUFFER_LEN => {
+                let step = std::mem::replace(&mut self.step, BUFFER_LEN);
+                let called = self.call(min);
+                self.step = step;
+                return called;
             }
             called => called?,
         };

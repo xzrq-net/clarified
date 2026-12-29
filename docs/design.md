@@ -33,8 +33,8 @@ only are in that module's header.
 
 Sections: Objective · Platform invariants · Concepts · Properties (P1–P6) ·
 Kernel facts · Modes · Pipeline (Walk and scope, Admission, Fingerprint,
-Nominate, Plan, Apply, Verify) · Coverage · Cache · Output · Code shape ·
-Testing · Rejected alternatives.
+Nominate, Allocation identity, Plan, Apply, Verify) · Coverage · Cache · Output
+· Code shape · Testing · Rejected alternatives.
 
 ## Objective
 
@@ -304,7 +304,7 @@ otherwise. There is no read-everything fallback mode.
   except that a balance can move data to an address that other data of the same
   generation had a moment ago. Good enough to decide what to read; to identify
   an allocation, the model uses the generation in the extent tree, which
-  relocation renews.
+  relocation renews (see Allocation identity).
 - After a successful `syncfs`, the inode and file extent items are current for a
   file whose mtime and ctime haven't changed since before it. Both are stamped
   when a write starts (`btrfs_write_check`, `file.c:1062`) or a clean page is
@@ -359,7 +359,7 @@ user namespace (`Mode::probe`, `src/mode.rs`). Root mode needs both
 ## Pipeline
 
 ```
-walk → admission → read → nominate → layouts → model + census → plan ⟲
+walk → admission → read → nominate → layouts → identify → census → plan ⟲
      → [apply → verify] → report
 ```
 
@@ -371,25 +371,39 @@ writes instead.
 
 Finding equal content and working out what frees space are separate. Everything
 up to nomination rests on a few words per file: its content marker, whether it is
-`NODATASUM`, and a digest of its extents. Whole layouts, with a lookup per
-allocation, are read only for files that ended up in a class.
+`NODATASUM`, and a digest of its extents. Whole layouts are read only for files
+that ended up in a class, then the extent tree is asked once for each allocation
+in them, and a census is taken of those that could be retired. The model is made
+from that without further I/O.
 
-**Order.** Admission, the reading and the layouts each go through their files by
-(subvolume, inode), which is how btrfs stores the metadata they need: neighbours
-share leaves, and a disk seeks forward. Whole-file classes don't depend on it.
-Partial matching compares files in this order, so which blocks it links, and
-what its limits cut off, do.
+**Order.** Each stage goes through its work in the order that btrfs stores what
+it reads: neighbours share leaves, and a disk seeks forward.
 
-**Threads.** Admission, the reading and the layouts run on four threads
-(`src/scan/pool.rs`), each on a batch of files at a time. The main thread takes
-the results in order, so they don't depend on timing, and it alone reports. Few
-results wait for one before them: threads don't get far ahead of a slow file.
-The walk has four of its own (below). Comparing for partial matching, planning
-and applying run on the main thread.
+- Admission and the layouts go by (subvolume, inode).
+- Identifying allocations and the census go by address.
+- The reading goes, as root, by the address of a content's first data, which is
+  how checksums are stored, in steps of the 16 MiB that a leaf of them covers.
+  Contents of 16 MiB or more come first, the largest before the others, so that
+  none is left to one thread at the end. Without root it goes by inode.
 
-- The number is fixed. With metadata cached, the work is system calls bound by
-  the CPU: four threads do 3.8 times the work of one, sixteen less than four,
-  because they contend in the kernel.
+What comes of a stage doesn't depend on this order. Partial matching, whose
+limits and links do depend on one, numbers files by (subvolume, inode), whichever
+was read first.
+
+**Threads.** All these stages share one scheme (`src/scan/pool.rs`): threads
+take batches of work, and the main thread takes the results as they are done, so
+a large file holds up no other. Each result is stored under what it is of, so
+the outcome doesn't depend on timing. Few results wait for the main thread,
+which bounds their memory, and it alone reports and polls for cancellation.
+Admission takes its results in order, as it numbers files by it. There, threads
+wait once they are a thousand batches ahead of a slow one. The walk divides its
+work in another way (below). Comparing for partial matching, planning and
+applying run on the main thread.
+
+- There are eight threads (`THREADS`), in every stage. With metadata cached, the
+  work is system calls bound by the CPU, which more threads slow down by
+  contending in the kernel. A disk array is busier with more. Eight is between
+  the two.
 - Spinning disks get no special case. Most reads are scattered metadata, where
   more requests in flight keep more disks busy, and btrfs picks the mirror by
   thread ID (`find_live_mirror`, `volumes.c`), so that one thread only ever
@@ -427,15 +441,26 @@ and applying run on the main thread.
 nothing else. What it yields is a *listing*: as root, names of regular files
 with their inode numbers; unprivileged, the files as `statx` showed them.
 
-- Walk the tree iteratively, keeping one directory fd per depth level.
-  The budget is half the fd limit; directories deeper than that are skipped with
-  a diagnostic (`too_deep`), never silently.
-- **Reading ahead.** Four threads (`src/walk/ahead.rs`) list directories before
-  the walk gets there, and look at their entries where that takes system calls;
-  the walk takes what they found in its own order, so the listing is that of a
-  walk without them (`reading_ahead_changes_nothing`). Up to 256 directories
-  read ahead hold fds from the same budget, at most half of it, which leaves
-  less for depth.
+- **Threads** (`src/walk/worker.rs`, `crew.rs`). Each goes depth-first through a
+  part of the tree: it lists a directory to its end, then enters the
+  directories in it. Once another thread has nothing to do, it gives away the
+  entries left in the directory furthest up its path, or half of those left if
+  that is the only one. So nothing depends on where a tree is wide or deep, and
+  without root, a huge directory's files are divided, too.
+- **Walk order.** What threads find is put in an order that depends on the tree
+  alone (`assemble.rs`): PATHs as given; in each directory the files, then the
+  directories, each with all that is in it, as the directory lists them. It
+  decides which name of a file counts (see Names), and the order of
+  diagnostics, which are therefore reported once the walk is over
+  (`threads_change_nothing`).
+- **Fds.** The budget is half the fd limit. An open directory holds one as long
+  as something in it is ahead. Directories nested too deep for the budget are
+  skipped with a diagnostic (`too_deep`), never silently. That depth is set
+  before the walk, whatever the threads do: half the budget, or 64 levels if
+  that is more, as far as there are fds for it. The threads share what the depth
+  and their pins leave. When that is taken, they wait, except the last one that
+  still runs: it goes on alone, down to the full depth, so that a walk always
+  ends. A budget too small for eight threads gets one.
 - An entry listed as a symlink, FIFO, device or socket is skipped by that: it
   would not be opened whatever it is by now.
 - A directory is pinned first, with `openat2(parent, name, O_PATH | O_NOFOLLOW)`
@@ -454,8 +479,12 @@ with their inode numbers; unprivileged, the files as `statx` showed them.
   one's own files, `faccessat2` on the pin for others.
 - **Snapshot placeholders** (the empty stand-in directory left where a nested
   subvolume was, ino 2, no `STATX_SUBVOL`) are skipped silently.
+- **Once.** A directory that was entered isn't entered again
+  (`revisited`): otherwise, moving it ahead of the walk over and over could keep
+  that busy forever.
 - **Limits.** Files and directories are numbered in 32 bits. A walk that runs out
-  ends there with an error, and coverage is incomplete.
+  ends there with an error, and coverage is incomplete. Which files it has by
+  then depends on timing.
 - **Read-only mounts** restrict only what is reached through them, as in the
   kernel. The same files may be deduped through a writable mount, though a
   read-only bind mount shows them too (`/nix/store`, say).
@@ -480,8 +509,8 @@ content marker and survey.
   directories are renamed meanwhile. If the kernel doesn't list the mounts, or
   give the path of one, every name is looked up. (Unprivileged, the pin has
   found that out.)
-- **Hardlinks.** The names are sorted by inode, and by the order the walk came
-  by them. The first of each inode stays: it is the name the file is displayed
+- **Hardlinks.** The names are sorted by inode, then in walk order. The first of
+  each inode stays: it is the name the file is displayed
   under and whose mount decides its role. Covered names are removed first, so
   another name of the file still counts.
 - **Excludes** count as reached if the listing has their inode.
@@ -743,6 +772,46 @@ which costs a failed group, never data (P1).
   kernel then reads again: half of a cold run on that home directory.
 - Damaged data is found only at apply, for the same reason (see Apply).
 
+### Allocation identity
+
+Root mode. Two extents share space only if they reference the same allocation. A
+file extent item names it by address and size, but between reading that and
+asking the extent tree, the allocation can be freed and the address used again,
+without any change to the files' markers (a dedupe by someone else, a balance).
+The extent item's *generation*, the transaction that allocated it, tells
+(`src/scan/allocations.rs`):
+
+> Let B be the filesystem's generation (`FS_INFO`), asked before the first layout
+> is read. An extent item found later with a generation of at most B is that of
+> the allocation which every layout with its key saw.
+
+- An allocation that a layout saw was referenced at B or later, so if it lost its
+  last reference, that was in a transaction D ≥ B.
+- What it occupied is then pinned until D has committed: by
+  `btrfs_update_block_group` (`block-group.c:3916`) when the extent item is
+  removed, or by `cleanup_ref_head` (`extent-tree.c:1957`) if the reference was
+  added and dropped before there was an item. `btrfs_finish_extent_commit`
+  unpins it (`transaction.c:2627`), after D has stopped being the running
+  transaction (`transaction.c:2575`).
+- So whatever is allocated there next is allocated in a transaction after D, whose
+  id is its item's generation (`alloc_reserved_file_extent`,
+  `extent-tree.c:5041`): more than B. A block group is only removed, and its
+  addresses given to another, when nothing in it is used or pinned
+  (`block-group.h:294`).
+
+B may be the running transaction, not only a committed one, so files written
+right before the scan's own sync are identified. An item that is newer, or
+missing, leaves the address *unidentified*: every extent there gets an allocation
+of its own in the model, with an unknown census. Such extents are never taken to
+share data, nor is any of them retired. That a filesystem was mounted once
+throughout is given, as the scope holds it.
+
+This rests on btrfs accounting for its space correctly, as its own data does. It
+decides what is planned, not what is safe (P1).
+
+Each address is looked up once, neighbours in one search. A search that is to
+skip most of its range reads about a leaf at a time.
+
 ### Plan
 
 The planner is a pure function over the model the scan builds (see
@@ -760,15 +829,16 @@ rule 8, and root-only deferral (rule 3).
 
 - `Listed`: root mode. The `LOGICAL_INO_V2` refs, resolved to (file, offset)
   or `Outside`. The planner derives completeness itself: the list must match
-  the model's references exactly, with nothing `Outside`. Refs from roots the
+  the model's references exactly, with nothing `Outside`. (One `Outside` settles
+  it, so the list is then just that.) Refs from roots the
   cleaner is already dropping are omitted; they disappear when the cleaner
   finishes, so retirement is only delayed, and verify reports it as
   `pending`. Deleted subvolumes the cleaner hasn't started on still appear as
   `Outside`, so their allocations are not planned (the safe direction).
-- `Unknown`: the census was truncated or returned `ENOENT`, the
-  allocation was reused or changed meanwhile, or the census wasn't taken because
-  a reference can't be redirected anyway; in unprivileged mode,
-  FIEMAP shows `SHARED` or `UNWRITTEN` somewhere in the file.
+- `Unknown`: the census was truncated or returned `ENOENT`, the allocation
+  wasn't identified or changed meanwhile, or the census wasn't taken because a
+  reference can't be redirected anyway; in unprivileged mode, FIEMAP shows
+  `SHARED` or `UNWRITTEN` somewhere in the file.
 - `AssertedUnshared`: unprivileged mode, when FIEMAP shows neither anywhere
   in the file. Once a planned remap shares such an allocation, later rounds
   no longer treat it as complete.
@@ -983,11 +1053,13 @@ skipped retry.
   kind:
   - **Block hashes**: the native csums of blocks that can only be hashed by
     reading them (compressed, nodatasum, missing stored csum), of files that
-    partial matching samples. They replace reads only: each run still asks for the
-    file's structure and brackets with the marker, so the matcher sees the same
-    sequence. A run keeps up to 256 MiB of them in memory, and of one file at
-    most a quarter of what is left. Files past that are read again when needed,
-    and only have a fingerprint cached, if they were compared whole.
+    partial matching samples. They replace reads only: each run still asks for
+    the file's structure and brackets with the marker, so the matcher sees the
+    same sequence. A run keeps up to 256 MiB of them in memory, and of one file
+    at most a quarter of what other files have left. (When it runs short, which
+    files get it depends on timing. That changes how much is read, not what is
+    found.) Files past that are read again when needed, and only have a
+    fingerprint cached, if they were compared whole.
   - **Fingerprints**: the digest of a file's block hash sequence, where block
     hashes weren't kept (short files, `--whole-files`, unprivileged mode).
   - **Rejections**, described next.
@@ -1035,7 +1107,7 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
   exactly, and strings would make every consumer convert.
 - Routine info-level skips (inline files, symlinks, …) are counted per reason
   in O(1) memory and emitted as one aggregate diagnostic per reason; with
-  `-v` they are streamed per file as they happen.
+  `-v` each is an event of its own, which the walk notes until it is over.
 - A missing `run_finished` means the outcome is unknown. Apply
   mode emits one `operation` per `candidate`, whatever happens.
 

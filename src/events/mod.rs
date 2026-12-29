@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 4;
+pub const SCHEMA_VERSION: u64 = 5;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -175,9 +175,11 @@ pub struct Progress {
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub bytes_read: u64,
-    /// How far the phase is, where its extent is known: not while walking,
-    /// comparing the pairs matching nominated, or applying.
+    /// How far the phase is, if it goes over a known set of files: not while
+    /// walking, comparing the pairs matching nominated, or applying.
     pub pass: Option<Pass>,
+    /// How far the phase is, if it goes over allocations.
+    pub allocations: Option<Tally>,
     /// Cached hints used instead of reading data: a file's fingerprint and its
     /// block hashes for partial matching count once each.
     pub cache_hits: u64,
@@ -196,11 +198,20 @@ pub struct Pass {
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
+pub struct Tally {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Walk,
     Scan,
     Match,
+    Layout,
+    Identify,
+    Census,
     Apply,
 }
 

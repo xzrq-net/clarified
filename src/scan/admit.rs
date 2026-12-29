@@ -167,8 +167,15 @@ impl Control<'_> {
             .chunk_by(|a, b| a.subvol(tree) == b.subvol(tree))
             .flat_map(|subvolume| subvolume.chunks(BATCH))
             .take_while(|_| !cancelled.load(Ordering::Relaxed));
-        let work = |batch| look(tree, batch, trusted_before);
+        // Threads may have batches that they haven't begun when it is cancelled.
+        let work = |batch| match cancelled.load(Ordering::Relaxed) {
+            true => Vec::new(),
+            false => look(tree, batch, trusted_before),
+        };
         pool::in_order(batches, work, |looked| {
+            if self.cancelled {
+                return;
+            }
             for looked in looked.into_iter().flatten() {
                 match looked {
                     Looked::Found(found, survey) => self.take(tree, found, survey, worth, kept),
@@ -349,8 +356,9 @@ fn look_at_items(
     let mut finish = |current: Option<Current>| {
         if let Some(c) = current {
             let outline = c.outline.and_then(Outliner::finish);
-            let survey = outline.map(|outline| Survey {
+            let survey = outline.map(|(outline, csums)| Survey {
                 nodatasum: c.nodatasum,
+                csums,
                 outline,
             });
             looked[c.index] = Some(Looked::Found(c.found, Some(survey)));

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use super::fingerprint::is_nodatasum;
-use super::layout::{Outline, Outliner};
+use super::layout::{CsumLeaf, Outline, Outliner};
 use super::table::Survey;
 use super::{BlockHashes, Cached, Code, ContentMarker, Digest, Options, Problem, Stage};
 use crate::layout as shared;
@@ -89,21 +89,58 @@ pub(super) struct Expected {
 /// when needed.
 pub(super) struct HashRoom(AtomicUsize);
 
+/// What the hashes of one file take of a [`HashRoom`]: given back when dropped,
+/// unless [kept](Share::keep).
+pub(super) struct Share<'a> {
+    room: &'a HashRoom,
+    most: usize,
+    taken: usize,
+}
+
+impl Share<'_> {
+    /// Takes `bytes` in all, if there is room for them.
+    pub fn grow_to(&mut self, bytes: usize) -> bool {
+        let more = bytes.saturating_sub(self.taken);
+        let grown = more == 0 || (bytes <= self.most && self.room.take(more));
+        if grown {
+            self.taken += more;
+        }
+        grown
+    }
+
+    /// The hashes stay for the rest of the run.
+    pub fn keep(mut self) {
+        self.taken = 0;
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        self.room.0.fetch_add(self.taken, Ordering::Relaxed);
+    }
+}
+
 impl HashRoom {
     /// 64M crc32c csums, of 256 GiB of compressed data.
     pub fn new() -> HashRoom {
         HashRoom(AtomicUsize::new(256 << 20))
     }
 
-    pub fn left(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
+    /// For the hashes of one file: a quarter of what is left at most, so that
+    /// none takes it all.
+    pub fn share(&self) -> Share<'_> {
+        Share {
+            room: self,
+            most: self.0.load(Ordering::Relaxed) / 4,
+            taken: 0,
+        }
     }
 
-    /// `hashes`, if they fit.
-    pub fn keep(&self, hashes: BlockHashes) -> Option<BlockHashes> {
-        let take = |left: usize| left.checked_sub(hashes.bytes());
-        let taken = (self.0).try_update(Ordering::Relaxed, Ordering::Relaxed, take);
-        taken.is_ok().then_some(hashes)
+    fn take(&self, bytes: usize) -> bool {
+        let take = |left: usize| left.checked_sub(bytes);
+        (self.0)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .is_ok()
     }
 }
 
@@ -217,7 +254,7 @@ impl<'a> Files<'a> {
         if self.root && !self.settled_by_sync(id) {
             sys::sync_extents(fd.as_fd())?;
             if expected.shared
-                && self.outline_of_items(fd.as_fd(), id)?.key != expected.survey.outline.key
+                && self.outline_of_items(fd.as_fd(), id)?.0.key != expected.survey.outline.key
             {
                 return Err(Code::Changed.into());
             }
@@ -251,7 +288,9 @@ impl<'a> Files<'a> {
         let changed = Err(Code::Changed.into());
         let record = self.inventory.file(id);
         let marker = ContentMarker::of(stat);
-        let Survey { nodatasum, outline } = expected.survey;
+        let Survey {
+            nodatasum, outline, ..
+        } = expected.survey;
         if !record.by_item
             || self.amended.get(id).is_some()
             || (nodatasum && expected.hashed)
@@ -266,7 +305,7 @@ impl<'a> Files<'a> {
             return changed;
         }
         sys::sync_extents(fd)?;
-        if self.outline_of_items(fd, id)? != outline || is_nodatasum(fd, &self.fs)? != nodatasum {
+        if self.outline_of_items(fd, id)?.0 != outline || is_nodatasum(fd, &self.fs)? != nodatasum {
             return changed;
         }
         if ContentMarker::of(&sys::statx(fd)?) != marker {
@@ -277,12 +316,12 @@ impl<'a> Files<'a> {
     }
 
     /// Root mode: the outline of file `id`, open as `fd`, as its extent items
-    /// are now.
+    /// are now ([`Outliner::finish`]).
     pub fn outline_of_items(
         &self,
         fd: BorrowedFd<'_>,
         id: walk::FileId,
-    ) -> Result<Outline, Problem> {
+    ) -> Result<(Outline, CsumLeaf), Problem> {
         let mut outliner = Outliner::new(self.marker(id).size, self.block());
         let identity = self.inventory.file(id).identity;
         let mut items = shared::file_items(fd, identity.subvol, identity.ino, 0, u64::MAX);
@@ -314,5 +353,31 @@ impl<'a> Files<'a> {
             }),
             Err(errno) => Err(errno.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_take_no_more_room_than_there_is() {
+        let room = HashRoom(AtomicUsize::new(1000));
+        let left = || room.0.load(Ordering::Relaxed);
+        let (mut a, mut b) = (room.share(), room.share());
+        assert!(a.grow_to(100) && a.grow_to(50) && a.grow_to(250) && b.grow_to(200));
+        assert!(!a.grow_to(251), "more than its share");
+        assert_eq!(left(), 550);
+        a.keep();
+        drop(b);
+        assert_eq!(left(), 750);
+        // Shares can come to more than the room.
+        let mut shares: Vec<Share<'_>> = (0..5).map(|_| room.share()).collect();
+        let grown = shares
+            .iter_mut()
+            .filter_map(|s| s.grow_to(187).then_some(()));
+        assert_eq!(grown.count(), 4);
+        drop(shares);
+        assert_eq!(left(), 750);
     }
 }

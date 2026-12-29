@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 4. Recipes:
+`run_started.schema_version`, currently 5. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -100,7 +100,7 @@ Fields in serialization order:
 | type | fields (in addition to `type`) |
 |---|---|
 | `run_started` | `schema_version`, `tool_version`, `intent`, `filesystem`, `mode`, `capabilities`, `scope`, `policies`, `cache`, `sampling`, `warnings` |
-| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `pass`, `cache_hits`, `groups_done` |
+| `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `pass`, `allocations`, `cache_hits`, `groups_done` |
 | `subvolume` | `id`, `location`, `access` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
@@ -144,30 +144,42 @@ Fields in serialization order:
 
 ### `progress`
 
-`phase` is `walk`, `scan`, `match` (root) or `apply`. `pass` says how far the
-phase is: `files` of `files_total` and `bytes` of `bytes_total`, by the files'
-sizes, whether or not their data had to be read. The `scan` phase makes up to
-three passes, each starting again from 0: over all files as root, before their
-sizes are known (so `bytes_total` is 0); over those that have to be opened to
-see where their data is (without root, all that are worth comparing); then over
-those that have to be compared, one for all with the same extents. `pass` is
-null where the total isn't known: walking, comparing the pairs that matching
-found, applying.
+`phase` is `walk`, `scan`, `match` (root), `layout`, `identify` (root), `census`
+(root) or `apply`, in this order, except that one more `scan` record gives the
+totals once the scan is over. `pass` says how far the phase is: `files` of
+`files_total` and `bytes` of `bytes_total`, by the files' sizes, whether or not
+their data had to be read. It is null where the total isn't known (`walk`,
+`match`, `apply`) and in phases that don't go over files.
+
+- `scan` makes up to three passes, each starting again from 0: over all files as
+  root, before their sizes are known (so `bytes_total` is 0); over those that
+  have to be opened to see where their data is (without root, all that are worth
+  comparing); then over those that have to be compared, one for all with the same
+  extents.
+- `match` compares the pairs that partial matching found.
+- `layout` reads where the data is of the files that equal others, at least in
+  part. How large they are has little to do with it, so `bytes_total` is 0.
+
+`allocations` is how far a phase that goes over allocations is, `done` of
+`total`, and null in the others:
+
+- `identify` looks up those that the files of `layout` reference.
+- `census` asks who references each one that could be retired.
 
 The other counters are for the run so far. While `phase` is `walk`,
-`files_scanned` counts what the walk found, as root by names, of which a file
-can have several, and `bytes_scanned` is 0. From `scan` on they count, from 0
-again, the files that may take part. `cache_hits` counts cached hints used
-instead of reading data; `groups_done` counts the groups apply is through with,
-whatever came of them.
+`files_scanned` counts the names it found, of which a file can have several, and
+`bytes_scanned` is 0. From `scan` on they count, from 0 again, the files that
+may take part. `cache_hits` counts cached hints used instead of reading data;
+`groups_done` counts the groups apply is through with, whatever came of them.
 
 ### `subvolume`
 
-One per subvolume the walk entered, as it is entered (ids are unique within
-a run): `id`, `location` (a path object: where the walk entered it),
-`access`, as of there (another PATH on another mount can reach the same
-subvolume later). Access has `role: source_and_destination`, or `role: source_only`
-plus a nonempty `reasons` list.
+One per subvolume the walk entered, once the walk is over, in the order of the
+paths they were entered at (ids are unique within a run): `id`, `location` (a
+path object: where the walk entered it), `access`, as of there (another PATH on
+another mount can reach the same subvolume later). Access has
+`role: source_and_destination`, or `role: source_only` plus a nonempty `reasons`
+list.
 
 ### `diagnostic`
 

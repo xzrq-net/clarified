@@ -1,17 +1,18 @@
 //! The planner's [`Model`] from runs of equal content (whole-file classes
 //! and extent-level classes alike): the member files' extents, the
 //! allocations they reference with their census, one [`EqualRun`] per run,
-//! and the cached rejections that still apply.
+//! and the cached rejections that still apply. What it is built from is all
+//! read before (`members.rs`, `allocations.rs`, `census.rs`); this is pure.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 
-use super::census::{self, CensusGap};
-use super::layout::{self, AllocKey, Layout, Place};
+use super::allocations::{Allocation, Allocations};
+use super::census::{CensusGap, References};
+use super::layout::{Layout, Place};
 use super::{AllocIdentity, ContentMarker};
 use crate::apply::Rejection;
 use crate::plan::{
-    self, AllocId, Allocation, Census, CensusRef, Compat, EqualRun, Extent, ExtentKind, FilePos,
-    Model, Pairing, Role,
+    self, AllocId, Census, Compat, EqualRun, Extent, ExtentKind, FilePos, Model, Pairing, Role,
 };
 use crate::walk::{self, Identity, Inventory};
 
@@ -36,6 +37,9 @@ pub(super) struct ModelFile {
     pub compat: Compat,
     pub marker: ContentMarker,
     pub layout: Layout,
+    /// Root mode, once the allocations are identified: per extent, the row of
+    /// [`Allocations`] that it references.
+    pub rows: Vec<u32>,
 }
 
 /// `len` bytes of equal content at each member's `(file, offset)`: a
@@ -47,60 +51,146 @@ pub(super) struct Run {
     pub len: u64,
 }
 
-/// The model of `runs`, over `files`: their members exactly, by id. With the
-/// `rejections` whose files are both modelled under the content markers they
-/// were recorded with. Root mode takes the census of every allocation that a
-/// run touches and that could be retired; unprivileged mode models each
-/// file's data as one allocation (see [`crate::plan`], "Unprivileged mode").
-pub(super) fn build(
-    inventory: &Inventory,
-    block: u64,
-    files: &[(walk::FileId, ModelFile)],
-    runs: &[Run],
-    rejections: &[Rejection],
-) -> Built {
-    // Model files are in walk order, so planner tie-breaks follow it.
-    debug_assert!(files.is_sorted_by(|a, b| a.0 < b.0));
-    let equal = (runs.iter())
-        .map(|run| {
-            let mut members: Vec<FilePos> = (run.members.iter())
-                .map(|&(id, offset)| FilePos {
-                    file: model_id(files, id).expect("run members are model files"),
-                    offset,
-                })
-                .collect();
-            members.sort();
-            EqualRun {
-                members,
-                len: run.len,
-            }
-        })
-        .collect();
-    let mut built = Built {
-        model: Model {
-            block_size: block,
-            files: Vec::with_capacity(files.len()),
-            allocations: Vec::new(),
-            equal,
-            rejected: pairings(inventory, files, rejections),
-        },
-        files: files.iter().map(|f| f.0).collect(),
-        allocations: Vec::new(),
-        markers: files.iter().map(|f| f.1.marker).collect(),
-        census_not_taken: 0,
-        census_gaps: Vec::new(),
-    };
-    if inventory.scope().mode().is_root() {
-        let touched = touched(files, &built.model.equal);
-        add_extent_items(&mut built, inventory, files, &touched);
-    } else {
-        add_file_data(&mut built, files, block);
+/// What of the model says which allocations are worth a census. An empty one is
+/// that of no files.
+#[derive(Default)]
+pub(super) struct Draft {
+    equal: Vec<EqualRun>,
+    /// Root mode: per row of the [`Allocations`].
+    uses: Vec<Use>,
+}
+
+/// How the model's files use an allocation.
+#[derive(Clone, Copy, Default)]
+struct Use {
+    /// Extents of them that reference it.
+    extents: usize,
+    /// Some run has data of it.
+    in_run: bool,
+    /// Some reference to it can't be redirected: it is preallocated, or in a
+    /// file that is no destination.
+    held: bool,
+}
+
+impl Use {
+    /// It might be retired, if its census shows no other references. (One that
+    /// is in no run has no equal copy to explain either, so the plan never
+    /// mentions it.)
+    fn is_retirable(self) -> bool {
+        self.in_run && !self.held
     }
-    built
+}
+
+impl Draft {
+    /// Of `runs` over `files`: their members exactly, by id. (Model files are in
+    /// walk order, so planner tie-breaks follow it.)
+    pub fn new(
+        files: &[(walk::FileId, ModelFile)],
+        runs: &[Run],
+        allocations: &Allocations,
+    ) -> Draft {
+        debug_assert!(files.is_sorted_by(|a, b| a.0 < b.0));
+        let equal: Vec<EqualRun> = (runs.iter())
+            .map(|run| {
+                let mut members: Vec<FilePos> = (run.members.iter())
+                    .map(|&(id, offset)| FilePos {
+                        file: model_id(files, id).expect("run members are model files"),
+                        offset,
+                    })
+                    .collect();
+                members.sort();
+                EqualRun {
+                    members,
+                    len: run.len,
+                }
+            })
+            .collect();
+        let uses = uses(files, &equal, allocations.len());
+        Draft { equal, uses }
+    }
+
+    /// Root mode: the rows of the allocations worth a census.
+    pub fn retirable(&self) -> Vec<u32> {
+        let rows = (0..).zip(&self.uses);
+        rows.filter(|(_, used)| used.is_retirable())
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// The model, of the same files and allocations. With the `rejections`
+    /// whose files are both modelled under the content markers they were
+    /// recorded with. In root mode with the `census` of what is
+    /// [`Draft::retirable`]; unprivileged mode models each file's data as one
+    /// allocation (see [`crate::plan`], "Unprivileged mode").
+    pub fn build(
+        self,
+        inventory: &Inventory,
+        files: &[(walk::FileId, ModelFile)],
+        rejections: &[Rejection],
+        allocations: &Allocations,
+        census: Vec<References>,
+    ) -> Built {
+        let scope = inventory.scope();
+        let block = u64::from(scope.fs_info().sectorsize);
+        let mut built = Built {
+            model: Model {
+                block_size: block,
+                files: Vec::with_capacity(files.len()),
+                allocations: Vec::new(),
+                equal: self.equal,
+                rejected: pairings(inventory, files, rejections),
+            },
+            files: files.iter().map(|f| f.0).collect(),
+            allocations: Vec::new(),
+            markers: files.iter().map(|f| f.1.marker).collect(),
+            census_not_taken: 0,
+            census_gaps: Vec::new(),
+        };
+        if scope.mode().is_root() {
+            add_extent_items(&mut built, files, &self.uses, allocations, census);
+        } else {
+            add_file_data(&mut built, files, block);
+        }
+        built
+    }
+}
+
+/// Root mode: how `files` with the equal ranges `runs` use each of `rows`
+/// allocations.
+fn uses(files: &[(walk::FileId, ModelFile)], runs: &[EqualRun], rows: usize) -> Vec<Use> {
+    let mut uses = vec![Use::default(); rows];
+    let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); files.len()];
+    for run in runs {
+        for m in &run.members {
+            ranges[m.file.0].push((m.offset, m.offset.saturating_add(run.len)));
+        }
+    }
+    for ((_, file), mut ranges) in files.iter().zip(ranges) {
+        // Merged, so that their ends are sorted too.
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        for (e, &row) in file.layout.extents.iter().zip(&file.rows) {
+            let first = merged.partition_point(|&(_, end)| end <= e.offset);
+            let used = &mut uses[row as usize];
+            used.extents += 1;
+            used.in_run |= merged.get(first).is_some_and(|&(start, _)| start < e.end());
+            used.held |= e.prealloc || file.role != Role::Both;
+        }
+    }
+    uses
 }
 
 /// The model file that inventory file `id` is, if any.
-fn model_id(files: &[(walk::FileId, ModelFile)], id: walk::FileId) -> Option<plan::FileId> {
+pub(super) fn model_id(
+    files: &[(walk::FileId, ModelFile)],
+    id: walk::FileId,
+) -> Option<plan::FileId> {
     (files.binary_search_by_key(&id, |f| f.0).ok()).map(plan::FileId)
 }
 
@@ -135,57 +225,32 @@ fn pairings(
         .collect()
 }
 
-/// Root mode: one allocation per [`AllocKey`], in `disk_bytenr` order.
-/// Keys include the generation, so layouts read before and after an
-/// address was reused don't merge.
+/// Root mode: the files' extents, and the allocations they reference, in
+/// address order. Of one that wasn't identified, extents may have seen
+/// different allocations at one address: each gets an allocation of its own,
+/// so that they aren't taken to share data.
 fn add_extent_items(
     built: &mut Built,
-    inventory: &Inventory,
     files: &[(walk::FileId, ModelFile)],
-    touched: &BTreeSet<AllocKey>,
+    uses: &[Use],
+    allocations: &Allocations,
+    census: Vec<References>,
 ) {
-    // Per allocation, the model files' extents referencing it.
-    let mut refs: BTreeMap<AllocKey, Vec<(plan::FileId, &layout::Extent)>> = BTreeMap::new();
-    for (i, (_, file)) in files.iter().enumerate() {
-        for e in &file.layout.extents {
-            refs.entry(item(e).0)
-                .or_default()
-                .push((plan::FileId(i), e));
+    let mut census = census.into_iter();
+    // Per row, the id for the next extent that references it.
+    let mut ids: Vec<usize> = Vec::with_capacity(uses.len());
+    for (row, used) in (0..).zip(uses) {
+        ids.push(built.allocations.len());
+        if used.extents == 0 {
+            continue;
         }
-    }
-    let ids: HashMap<AllocKey, AllocId> = (refs.keys())
-        .enumerate()
-        .map(|(i, &key)| (key, AllocId(i)))
-        .collect();
-    for (_, file) in files {
-        let extents = (file.layout.extents.iter())
-            .map(|e| {
-                let (alloc, alloc_offset) = item(e);
-                Extent {
-                    offset: e.offset,
-                    len: e.len,
-                    kind: kind(e.prealloc),
-                    alloc: ids[&alloc],
-                    alloc_offset,
-                }
-            })
-            .collect();
-        built.model.files.push(model_file(file, extents));
-    }
-
-    for (&key, refs) in &refs {
-        // Only an allocation that some run touches and whose every model
-        // reference could be redirected (written data in a file that may
-        // be a destination) can be retired, and only then is its census
-        // worth taking. (One no run touches has no equal copy to explain
-        // either, so the plan never mentions it.)
-        let retirable = touched.contains(&key)
-            && (refs.iter()).all(|&(f, e)| !e.prealloc && files[f.0].1.role == Role::Both);
-        let census = if retirable {
-            match census(inventory, key, files) {
+        let allocation = allocations.get(row);
+        let identity = identity(allocation);
+        let census = if used.is_retirable() {
+            match census.next().expect("one per retirable allocation") {
                 Ok(refs) => Census::Listed(refs),
                 Err(gap) => {
-                    built.census_gaps.push((extent_identity(key), gap));
+                    built.census_gaps.push((identity, gap));
                     Census::Unknown
                 }
             }
@@ -193,64 +258,44 @@ fn add_extent_items(
             built.census_not_taken += 1;
             Census::Unknown
         };
-        built.model.allocations.push(Allocation {
-            disk_bytes: Some(key.disk_num_bytes),
-            census,
-        });
-        built.allocations.push(extent_identity(key));
-    }
-}
-
-/// Who references allocation `key`; files that the model lacks are
-/// [`CensusRef::Outside`]. A reference matching a model extent by file and
-/// offset is read again, so that a listed file means that extent is still
-/// current: same allocation, offset and length. (Whether the file's other
-/// extents and content are current is apply's preflight to check.)
-fn census(
-    inventory: &Inventory,
-    key: AllocKey,
-    files: &[(walk::FileId, ModelFile)],
-) -> Result<Vec<CensusRef>, CensusGap> {
-    let fd = inventory.scope().fs_fd();
-    let mut listed = Vec::new();
-    for r in census::references(fd, key)? {
-        let found = inventory.find(r.root, r.inode);
-        let Some(file) = found.and_then(|id| model_id(files, id)) else {
-            listed.push(CensusRef::Outside);
-            continue;
+        let copies = match allocation.generation {
+            Ok(_) => 1,
+            Err(_) => used.extents,
         };
-        let extents = &files[file.0].1.layout.extents;
-        if let Ok(at) = extents.binary_search_by_key(&r.offset, |e| e.offset)
-            && let (alloc, alloc_offset) = item(&extents[at])
-            && alloc == key
-        {
-            let len = extents[at].len;
-            let found = layout::regular_item_at(fd, r.root, r.inode, r.offset);
-            let current = found.map_err(CensusGap::Error)?.is_some_and(|ptr| {
-                (
-                    ptr.disk_bytenr,
-                    ptr.disk_num_bytes,
-                    ptr.offset,
-                    ptr.num_bytes,
-                ) == (key.disk_bytenr, key.disk_num_bytes, alloc_offset, len)
-            });
-            if !current {
-                return Err(CensusGap::Stale);
-            }
-        }
-        listed.push(CensusRef::File {
-            file,
-            offset: r.offset,
-        });
+        let modelled = plan::Allocation {
+            disk_bytes: Some(allocation.addr.disk_num_bytes),
+            census,
+        };
+        (built.model.allocations).extend(std::iter::repeat_n(modelled, copies));
+        (built.allocations).extend(std::iter::repeat_n(identity, copies));
     }
-    Ok(listed)
+    for (_, file) in files {
+        let extents = (file.layout.extents.iter().zip(&file.rows))
+            .map(|(e, &row)| {
+                let Place::Item { offset, .. } = e.place else {
+                    unreachable!("root mode layouts are extent items");
+                };
+                let id = &mut ids[row as usize];
+                let alloc = AllocId(*id);
+                *id += usize::from(allocations.get(row).generation.is_err());
+                Extent {
+                    offset: e.offset,
+                    len: e.len,
+                    kind: kind(e.prealloc),
+                    alloc,
+                    alloc_offset: offset,
+                }
+            })
+            .collect();
+        built.model.files.push(model_file(file, extents));
+    }
 }
 
-fn extent_identity(key: AllocKey) -> AllocIdentity {
+fn identity(allocation: Allocation) -> AllocIdentity {
     AllocIdentity::Extent {
-        disk_bytenr: key.disk_bytenr,
-        disk_num_bytes: key.disk_num_bytes,
-        generation: key.generation,
+        disk_bytenr: allocation.addr.disk_bytenr,
+        disk_num_bytes: allocation.addr.disk_num_bytes,
+        generation: allocation.generation.ok(),
     }
 }
 
@@ -263,49 +308,11 @@ fn model_file(file: &ModelFile, extents: Vec<Extent>) -> plan::File {
     }
 }
 
-/// Root mode: the allocations some run touches, through an extent of a
-/// member file that overlaps the member's range.
-fn touched(files: &[(walk::FileId, ModelFile)], runs: &[EqualRun]) -> BTreeSet<AllocKey> {
-    let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); files.len()];
-    for run in runs {
-        for m in &run.members {
-            ranges[m.file.0].push((m.offset, m.offset.saturating_add(run.len)));
-        }
-    }
-    let mut touched = BTreeSet::new();
-    for ((_, file), mut ranges) in files.iter().zip(ranges) {
-        // Merged, so that their ends are sorted too.
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        for e in &file.layout.extents {
-            let first = merged.partition_point(|&(_, end)| end <= e.offset);
-            if merged.get(first).is_some_and(|&(start, _)| start < e.end()) {
-                touched.insert(item(e).0);
-            }
-        }
-    }
-    touched
-}
-
 fn kind(prealloc: bool) -> ExtentKind {
     if prealloc {
         ExtentKind::Prealloc
     } else {
         ExtentKind::Data
-    }
-}
-
-/// A root mode extent's allocation and offset into it.
-fn item(e: &layout::Extent) -> (AllocKey, u64) {
-    match e.place {
-        Place::Item { alloc, offset } => (alloc, offset),
-        Place::Unidentified { .. } => unreachable!("root mode layouts are extent items"),
     }
 }
 
@@ -336,7 +343,7 @@ fn add_file_data(built: &mut Built, files: &[(walk::FileId, ModelFile)], block: 
             .collect();
         if !extents.is_empty() {
             let unshared = !layout.shared && !layout.has_prealloc();
-            built.model.allocations.push(Allocation {
+            built.model.allocations.push(plan::Allocation {
                 disk_bytes: None,
                 census: if unshared {
                     Census::AssertedUnshared
@@ -349,5 +356,98 @@ fn add_file_data(built: &mut Built, files: &[(walk::FileId, ModelFile)], block: 
             });
         }
         built.model.files.push(model_file(file, extents));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::AllocAddr;
+    use crate::plan::CensusRef;
+    use crate::scan::layout;
+    use crate::sys::Timestamp;
+
+    /// Two files that saw something at one address share an allocation if it
+    /// is known to be the same, and else have one each.
+    #[test]
+    fn only_an_identified_allocation_is_shared() {
+        let addr = |disk_bytenr| AllocAddr {
+            disk_bytenr,
+            disk_num_bytes: 8192,
+        };
+        let allocations = Allocations::new(vec![
+            Allocation {
+                addr: addr(1 << 20),
+                generation: Ok(5),
+            },
+            Allocation {
+                addr: addr(2 << 20),
+                generation: Err(CensusGap::Reallocated),
+            },
+        ]);
+        let file = |role| ModelFile {
+            role,
+            compat: Compat {
+                owner: None,
+                nodatasum: false,
+            },
+            marker: ContentMarker {
+                size: 16384,
+                mtime: Timestamp { sec: 0, nsec: 0 },
+                ctime: Timestamp { sec: 0, nsec: 0 },
+            },
+            layout: Layout {
+                extents: (0..2)
+                    .map(|i| layout::Extent {
+                        offset: i * 8192,
+                        len: 8192,
+                        prealloc: false,
+                        place: Place::Item {
+                            alloc: allocations.get(i as u32).addr,
+                            offset: 0,
+                        },
+                    })
+                    .collect(),
+                shared: false,
+            },
+            rows: vec![0, 1],
+        };
+        let ids = walk::FileId::sequence(2);
+        let files = [(ids[0], file(Role::Both)), (ids[1], file(Role::Both))];
+        let run = Run {
+            members: vec![(ids[0], 0), (ids[1], 0)],
+            len: 16384,
+        };
+        let run = &[run][..];
+        let draft = Draft::new(&files, run, &allocations);
+        assert_eq!(draft.retirable(), [0, 1]);
+        let refs = vec![CensusRef::Outside];
+        let census = vec![Ok(refs.clone()), Err(CensusGap::Reallocated)];
+        let mut built = Built {
+            model: Model::default(),
+            files: Vec::new(),
+            allocations: Vec::new(),
+            markers: Vec::new(),
+            census_not_taken: 0,
+            census_gaps: Vec::new(),
+        };
+        add_extent_items(&mut built, &files, &draft.uses, &allocations, census);
+        let allocs = |i: usize| -> Vec<usize> {
+            let extents = built.model.files[i].extents.iter();
+            extents.map(|e| e.alloc.0).collect()
+        };
+        assert_eq!((allocs(0), allocs(1)), (vec![0, 1], vec![0, 2]));
+        let censuses: Vec<_> = built.model.allocations.iter().map(|a| &a.census).collect();
+        assert_eq!(
+            censuses,
+            [&Census::Listed(refs), &Census::Unknown, &Census::Unknown]
+        );
+        // Told once.
+        assert_eq!(built.census_gaps.len(), 1);
+
+        // A source keeps what it references.
+        let files = [(ids[0], file(Role::Both)), (ids[1], file(Role::SourceOnly))];
+        let draft = Draft::new(&files, run, &allocations);
+        assert!(draft.retirable().is_empty());
     }
 }

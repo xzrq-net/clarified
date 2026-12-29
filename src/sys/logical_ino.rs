@@ -120,20 +120,14 @@ fn parse_container(container: &BtrfsDataContainer, values: &[u8]) -> Reply {
     let values = values
         .get(..values_len)
         .expect("LOGICAL_INO: more elements than fit the buffer");
-    let words: Vec<u64> = values
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|w| u64::from_ne_bytes(*w))
-        .collect();
-    let refs = words
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[inode, offset, root]| ExtentRef {
-            inode,
-            offset,
-            root,
+    let word = |triple: &[u8; 24], at: usize| {
+        u64::from_ne_bytes(triple[at..at + 8].try_into().expect("8 bytes"))
+    };
+    let refs = (values.as_chunks::<24>().0.iter())
+        .map(|triple| ExtentRef {
+            inode: word(triple, 0),
+            offset: word(triple, 8),
+            root: word(triple, 16),
         })
         .collect();
     Reply {

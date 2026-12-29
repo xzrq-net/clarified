@@ -7,14 +7,16 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
 use clarified::scan::{self, AllocIdentity, CensusGap, Code, Diagnostic, Options, Scan, Stage};
-use clarified::sys::{CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums};
+use clarified::sys::{
+    CsumRangeKind, CsumType, DedupeDest, DedupeStatus, dedupe_range, get_csums, statx,
+};
 use clarified::walk::{self, Place, Scope, Tree, default_fd_budget};
 
 use crate::fixture::{
@@ -1135,6 +1137,384 @@ fn census_gaps_are_reported() {
     assert_eq!(s.scan.stats.census_not_taken, 1);
 }
 
+/// The filesystem's data space, all taken but for what is freed from now on.
+fn fill(fs: &Btrfs) {
+    let filler = fs::File::create(fs.path("filler")).unwrap();
+    let (mut at, mut len) = (0, 1 << 30);
+    while len >= BLOCK {
+        let flags = rustix::fs::FallocateFlags::empty();
+        match rustix::fs::fallocate(&filler, flags, at, len) {
+            Ok(()) => at += len,
+            Err(e) => {
+                assert_eq!(e, rustix::io::Errno::NOSPC);
+                len /= 2;
+            }
+        }
+    }
+    fs.sync();
+}
+
+fn physical(path: &Path) -> Vec<u64> {
+    let file = fs::File::open(path).unwrap();
+    let extents = clarified::sys::fiemap(file.as_fd(), 0, u64::MAX).unwrap();
+    extents.iter().map(|e| e.physical).collect()
+}
+
+fn dedupe(from: &Path, onto: &Path) {
+    let (from, onto) = (fs::File::open(from).unwrap(), fs::File::open(onto).unwrap());
+    let len = from.metadata().unwrap().len();
+    let dest = DedupeDest {
+        fd: from.as_fd(),
+        offset: 0,
+    };
+    let done = dedupe_range(onto.as_fd(), 0, len, &[dest]).unwrap();
+    assert_eq!(done, [DedupeStatus::Same]);
+}
+
+/// Frees the allocation of `victim` in the same directory, with content and
+/// marker as they were, and has the other data of `late` allocated in its
+/// place, the only one there is: one key, two allocations.
+fn reuse_address(dir: &Path) {
+    let sync = || rustix::fs::syncfs(fs::File::open(dir).unwrap()).unwrap();
+    let (victim, late) = (dir.join("victim"), dir.join("late"));
+    let marker = |path| {
+        let stat = statx(fs::File::open(path).unwrap().as_fd()).unwrap();
+        (stat.size, stat.mtime, stat.ctime)
+    };
+    let before = (physical(&victim), marker(&victim), marker(&late));
+    dedupe(&victim, &dir.join("twin"));
+    sync();
+    let data = fs::read(&late).unwrap();
+    let reuse = dir.with_file_name("reuse");
+    fs::write(&reuse, &data).unwrap();
+    sync();
+    assert_eq!(physical(&reuse), before.0, "the only space there is");
+    dedupe(&late, &reuse);
+    sync();
+    assert_eq!(physical(&late), before.0);
+    assert_eq!((marker(&victim), marker(&late)), (before.1, before.2));
+}
+
+/// An address freed and allocated again while layouts are read, or once they
+/// all are, before the extent tree is asked: files that saw different
+/// allocations there aren't taken to share data, or the new one for the old.
+#[test]
+fn reused_addresses_are_not_taken_for_one_allocation() {
+    fn parent(tree: &Tree, place: Place) -> PathBuf {
+        let path = tree.path(place);
+        Path::new(OsStr::from_bytes(&path))
+            .parent()
+            .unwrap()
+            .to_owned()
+    }
+    // "victim" was read by then: files are, in the order of their inodes.
+    let hooks: [(bool, scan::Hook); 2] = [
+        (true, |stage, tree, place| {
+            if stage == Stage::Layout && path_ends(tree, place, b"/late") {
+                reuse_address(&parent(tree, place));
+            }
+        }),
+        (false, |stage, tree, place| {
+            if stage == Stage::Identify {
+                reuse_address(&parent(tree, place));
+            }
+        }),
+    ];
+    for (late_sees_it, hook) in hooks {
+        let fs = Btrfs::with(Config {
+            image_bytes: 256 << 20,
+            ..Config::default()
+        });
+        fs.mkdir("t");
+        let (data, other) = (
+            random_bytes(32, 4 * BLOCK_USIZE),
+            random_bytes(33, 4 * BLOCK_USIZE),
+        );
+        for (name, data) in [
+            ("t/victim", &data),
+            ("t/twin", &data),
+            ("t/late", &other),
+            ("t/later", &other),
+        ] {
+            fs.write(name, data);
+            fs.sync();
+        }
+        fill(&fs);
+        next_tick();
+        let s = scan_with(&fs, &["t"], with_hook(hook));
+        assert_eq!(
+            s.classes(),
+            strings(&[&["t/late", "t/later"], &["t/twin", "t/victim"]])
+        );
+        let extent = |rel| &s.scan.model.files[s.file(rel).0].extents[0];
+        let victim = s.scan.allocations[extent("t/victim").alloc.0];
+        let AllocIdentity::Extent { disk_bytenr, .. } = victim else {
+            panic!("{victim:?}")
+        };
+        assert_eq!(physical(&fs.path("t/late")), [disk_bytenr]);
+        let reallocated = Diagnostic::Census {
+            alloc: AllocIdentity::Extent {
+                disk_bytenr,
+                disk_num_bytes: 4 * BLOCK,
+                generation: None,
+            },
+            gap: CensusGap::Reallocated,
+        };
+        assert!(
+            s.scan.diagnostics.contains(&reallocated),
+            "{:?}",
+            s.scan.diagnostics
+        );
+        assert_eq!(s.census("t/victim", 0), &Census::Unknown);
+        let late = s.scan.allocations[extent("t/late").alloc.0];
+        assert_ne!(extent("t/late").alloc, extent("t/victim").alloc);
+        assert_eq!(late == victim, late_sees_it, "{late:?}");
+        // Neither is a destination: what its space is, isn't known.
+        for group in s.planned() {
+            assert!(group.iter().all(|(dst, _)| dst != "t/victim"));
+            assert!(!late_sees_it || group.iter().all(|(dst, _)| dst != "t/late"));
+        }
+    }
+}
+
+/// How far each phase that goes over allocations got.
+#[derive(Default)]
+struct Tallies(Vec<(scan::Phase, scan::Tally)>);
+impl scan::Observer for Tallies {
+    fn progress(&mut self, phase: scan::Phase, stats: &scan::Stats) {
+        let Some(tally) = stats.allocations else {
+            return;
+        };
+        assert_eq!(stats.pass, None);
+        match self.0.last_mut() {
+            Some(last) if last.0 == phase => {
+                assert!(tally.done >= last.1.done && tally.total == last.1.total);
+                last.1 = tally;
+            }
+            _ => self.0.push((phase, tally)),
+        }
+    }
+}
+
+/// Many allocations at once, by several threads, whatever their references
+/// are: each gets its own.
+#[test]
+fn every_allocation_gets_its_own_census() {
+    const EACH: usize = 40;
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["commit=300"],
+        ..Config::default()
+    });
+    fs.mkdir("t");
+    fs.mkdir("outside");
+    let len = 8 * BLOCK_USIZE;
+    for i in 0..EACH {
+        for (kind, name) in ["alone", "outside", "shared", "twice", "moved"]
+            .iter()
+            .enumerate()
+        {
+            let data = random_bytes((40_000 + 10 * i + kind) as u64, len);
+            for copy in ["a", "b"] {
+                fs.write(&format!("t/{copy}-{name}-{i}"), &data);
+            }
+        }
+        fs.reflink(&format!("t/a-outside-{i}"), &format!("outside/{i}"));
+        fs.reflink(&format!("t/a-shared-{i}"), &format!("t/c-shared-{i}"));
+    }
+    fs.sync();
+    for i in 0..EACH {
+        // The first allocation keeps references on both sides.
+        let block = random_bytes(50_000 + i as u64, BLOCK_USIZE);
+        for copy in ["a", "b"] {
+            fs.write_at(&format!("t/{copy}-twice-{i}"), 3 * BLOCK, &block);
+        }
+    }
+    fs.sync();
+    next_tick();
+    let hook: scan::Hook = |stage, tree, place| {
+        if stage != Stage::Identify {
+            return;
+        }
+        let path = tree.path(place);
+        let dir = Path::new(OsStr::from_bytes(&path)).parent().unwrap();
+        for i in 0..EACH {
+            if i == EACH / 2 {
+                // So the extent tree is rid of those until here.
+                rustix::fs::syncfs(tree.fs_fd()).unwrap();
+            }
+            let moved = dir.join(format!("a-moved-{i}"));
+            let fresh = dir.with_file_name(format!("fresh-{i}"));
+            fs::write(&fresh, fs::read(&moved).unwrap()).unwrap();
+            dedupe(&moved, &fresh);
+        }
+    };
+    let scope = Scope::resolve(&[fs.path("t")], &[] as &[PathBuf]).unwrap();
+    let mut tallies = Tallies::default();
+    let fds = default_fd_budget();
+    let scan = scan::scan_with(scope, fds, with_hook(hook), None, &mut tallies).unwrap();
+    let s = Scanned {
+        scan,
+        mnt: fs.root().to_owned(),
+    };
+    let file = |name: String, offset| (Some(name), offset);
+    for i in 0..EACH {
+        for copy in ["a", "b"] {
+            let of = |name: &str| s.census(&format!("t/{copy}-{name}-{i}"), 0);
+            let itself = |name: &str| format!("t/{copy}-{name}-{i}");
+            assert_eq!(s.listed(of("alone")), [file(itself("alone"), 0)]);
+            assert_eq!(
+                s.listed(of("twice")),
+                [file(itself("twice"), 0), file(itself("twice"), 4 * BLOCK)]
+            );
+            if copy == "b" {
+                for name in ["outside", "shared", "moved"] {
+                    assert_eq!(s.listed(of(name)), [file(itself(name), 0)]);
+                }
+                continue;
+            }
+            assert_eq!(s.listed(of("outside")), [(None, 0)]);
+            assert_eq!(
+                s.listed(of("shared")),
+                [
+                    file(itself("shared"), 0),
+                    file(format!("t/c-shared-{i}"), 0)
+                ]
+            );
+            if i < EACH / 2 {
+                assert_eq!(of("moved"), &Census::Unknown);
+            } else {
+                // The extent tree may still have it: with no reference, which
+                // isn't what the model has.
+                let none = Census::Listed(Vec::new());
+                assert!([&Census::Unknown, &none].contains(&of("moved")));
+            }
+        }
+    }
+    let gaps: Vec<_> = (s.scan.diagnostics.iter())
+        .map(|d| match d {
+            Diagnostic::Census { gap, .. } => *gap,
+            d => panic!("{d:?}"),
+        })
+        .collect();
+    assert!(gaps.len() >= EACH / 2 && gaps.len() <= EACH);
+    assert!(gaps.iter().all(|gap| *gap == CensusGap::Delayed));
+    let moved = |file: &str| file.starts_with("t/a-moved-");
+    assert!(s.planned().iter().flatten().all(|(dst, _)| !moved(dst)));
+    // Two for each pair, and what "twice" was overwritten with.
+    let all = 12 * EACH as u64;
+    let phases: Vec<_> = tallies
+        .0
+        .iter()
+        .map(|&(p, t)| (p, t.done, t.total))
+        .collect();
+    let (identify, census) = (scan::Phase::Identify, scan::Phase::Census);
+    assert_eq!(phases, [(identify, all, all), (census, all, all)]);
+}
+
+/// An allocation with more references than the kernel lists has no census, and
+/// others do.
+#[test]
+fn too_many_references_are_no_census() {
+    /// 16 MiB hold fewer references.
+    const CLONES: usize = 5120;
+    const SNAPSHOTS: usize = 150;
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["max_inline=0"],
+        ..Config::default()
+    });
+    fs.subvolume("sv");
+    let block = random_bytes(60, BLOCK_USIZE);
+    for name in ["sv/x", "y"] {
+        fs.write(name, &block);
+        fs.sync();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fs.path(name))
+            .unwrap();
+        let mut blocks = 1;
+        while blocks < CLONES {
+            // btrfs clones what it can.
+            let more = blocks.min(CLONES - blocks);
+            let (mut from, mut to) = (0, blocks as u64 * BLOCK);
+            let len = more * BLOCK_USIZE;
+            let done =
+                rustix::fs::copy_file_range(&file, Some(&mut from), &file, Some(&mut to), len);
+            assert_eq!(done, Ok(len));
+            blocks += more;
+        }
+    }
+    for i in 0..SNAPSHOTS {
+        fs.snapshot("sv", &format!("snap{i}"), true);
+    }
+    fs.sync();
+    let s = scan_with(&fs, &["sv/x", "y"], Options::default());
+    assert_eq!(s.classes(), strings(&[&["sv/x", "y"]]));
+    let x = s.scan.model.files[s.file("sv/x").0].extents[0].alloc;
+    assert_eq!(
+        s.scan.diagnostics,
+        [Diagnostic::Census {
+            alloc: s.scan.allocations[x.0],
+            gap: CensusGap::Truncated
+        }]
+    );
+    assert_eq!(s.census("sv/x", 0), &Census::Unknown);
+    let y = s.listed(s.census("y", 0));
+    assert_eq!(y.len(), CLONES);
+    assert_eq!(y[1], (Some("y".to_owned()), BLOCK));
+}
+
+/// Cancelled once it gets to a phase.
+struct CancelIn(scan::Phase, bool);
+impl scan::Observer for CancelIn {
+    fn progress(&mut self, phase: scan::Phase, _stats: &scan::Stats) {
+        self.1 |= phase == self.0;
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.1
+    }
+}
+
+/// Cancelled in a late phase, a scan has no model, as it would be a partial
+/// view, and keeps what it learned.
+#[test]
+fn a_scan_cancelled_late_keeps_what_it_learned() {
+    // Compressed, so that the digests take reading.
+    let fs = Btrfs::with(Config {
+        mount_options: vec!["compress-force=zstd"],
+        ..Config::default()
+    });
+    const PAIRS: usize = 300;
+    for i in 0..PAIRS {
+        let mut data = compressible_bytes(2 * BLOCK_USIZE);
+        data[..8].copy_from_slice(&i.to_le_bytes());
+        for copy in ["a", "b"] {
+            fs.write(&format!("{copy}{i}"), &data);
+        }
+    }
+    fs.sync();
+    use scan::Phase::{Census, Identify, Layout};
+    for phase in [Layout, Identify, Census] {
+        let scope = Scope::resolve(&[fs.root()], &[] as &[PathBuf]).unwrap();
+        let cached = scan::Cached::default();
+        let mut observer = CancelIn(phase, false);
+        let scan = scan::scan_with(
+            scope,
+            default_fd_budget(),
+            Options::default(),
+            Some(&cached),
+            &mut observer,
+        )
+        .unwrap();
+        assert!(observer.1 && scan.cancelled, "{phase:?}");
+        assert_eq!(scan.model.files.len(), 0);
+        assert_eq!((scan.model.equal.len(), scan.allocations.len()), (0, 0));
+        assert_eq!(scan.diagnostics, []);
+        assert_eq!(scan.learned.fingerprints.len(), 2 * PAIRS);
+    }
+}
+
 #[test]
 fn files_amplified_by_reflinks_are_skipped() {
     let fs = Btrfs::new();
@@ -1383,11 +1763,13 @@ fn every_pass_ends_at_its_total() {
     )
     .unwrap();
     let phases: Vec<scan::Phase> = passes.0.iter().map(|p| p.0).collect();
-    use scan::Phase::{Fingerprint, Survey};
-    assert_eq!(phases, [Survey, Survey, Fingerprint]);
+    use scan::Phase::{Fingerprint, Layout, Survey};
+    assert_eq!(phases, [Survey, Survey, Fingerprint, Layout]);
     let files: Vec<u64> = passes.0.iter().map(|p| p.1.files).collect();
     assert_eq!(files[..2], [12, 1]);
     assert!(files[2] >= 3, "{files:?}");
+    // Those equal to another, or in part.
+    assert_eq!(files[3], 7);
     for (phase, pass) in passes.0 {
         assert_eq!(
             (pass.files, pass.bytes),

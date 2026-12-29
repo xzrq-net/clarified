@@ -160,20 +160,65 @@ pub enum ExtentLookup {
     Item(ExtentItem),
 }
 
+impl ExtentLookup {
+    fn of(data: &[u8]) -> ExtentLookup {
+        match ExtentItem::parse(data) {
+            Some(extent) => ExtentLookup::Item(extent),
+            None => ExtentLookup::Unparseable,
+        }
+    }
+}
+
+impl AllocAddr {
+    fn key(self) -> Key {
+        Key {
+            objectid: self.disk_bytenr,
+            item_type: BTRFS_EXTENT_ITEM_KEY,
+            offset: self.disk_num_bytes,
+        }
+    }
+}
+
 pub fn extent_item(fd: BorrowedFd<'_>, alloc: AllocAddr) -> sys::Result<ExtentLookup> {
-    let key = Key {
-        objectid: alloc.disk_bytenr,
-        item_type: BTRFS_EXTENT_ITEM_KEY,
-        offset: alloc.disk_num_bytes,
-    };
+    let key = alloc.key();
     let mut search = sys::tree_search(fd, Tree::Id(BTRFS_EXTENT_TREE_OBJECTID), key, key);
-    let Some(item) = search.next()? else {
-        return Ok(ExtentLookup::Missing);
+    let item = search.next()?;
+    Ok(item.map_or(ExtentLookup::Missing, |item| ExtentLookup::of(item.data)))
+}
+
+/// What a search of the extent tree reads at a time: about a leaf, as there can
+/// be many allocations between two that are looked up.
+const EXTENT_ITEMS_STEP: usize = 16 << 10;
+
+/// [`extent_item`] of each of `allocs` (ascending), in one pass over the part of
+/// the extent tree that they are in.
+pub fn extent_items(fd: BorrowedFd<'_>, allocs: &[AllocAddr]) -> sys::Result<Vec<ExtentLookup>> {
+    assert!(
+        allocs.windows(2).all(|w| w[0] < w[1]),
+        "ascending addresses"
+    );
+    let mut found = Vec::with_capacity(allocs.len());
+    let (Some(first), Some(last)) = (allocs.first(), allocs.last()) else {
+        return Ok(found);
     };
-    Ok(match ExtentItem::parse(item.data) {
-        Some(extent) => ExtentLookup::Item(extent),
-        None => ExtentLookup::Unparseable,
-    })
+    let tree = Tree::Id(BTRFS_EXTENT_TREE_OBJECTID);
+    let mut search =
+        sys::tree_search(fd, tree, first.key(), last.key()).in_steps_of(EXTENT_ITEMS_STEP);
+    while let Some(item) = search.next()? {
+        while allocs[found.len()].key() < item.key {
+            // In range, since the last of `allocs` is the end of the search.
+            found.push(ExtentLookup::Missing);
+        }
+        if allocs[found.len()].key() == item.key {
+            found.push(ExtentLookup::of(item.data));
+        }
+        match allocs.get(found.len()) {
+            Some(next) => search.skip_to(next.key()),
+            None => break,
+        }
+    }
+    found.resize(allocs.len(), ExtentLookup::Missing);
+    Ok(found)
 }
 
 /// A [`census`]: who references the allocation, or why that isn't known.

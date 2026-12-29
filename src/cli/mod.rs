@@ -470,6 +470,9 @@ impl scan::Observer for ScanObserver<'_> {
             scan::Phase::Walk => Phase::Walk,
             scan::Phase::Survey | scan::Phase::Fingerprint => Phase::Scan,
             scan::Phase::Match => Phase::Match,
+            scan::Phase::Layout => Phase::Layout,
+            scan::Phase::Identify => Phase::Identify,
+            scan::Phase::Census => Phase::Census,
         };
         self.emit(Event::Progress(report::progress(phase, stats)));
     }
@@ -478,11 +481,18 @@ impl scan::Observer for ScanObserver<'_> {
         self.error.is_some() || signals::CANCEL.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn lists_skipped(&self) -> bool {
+        self.verbose
+    }
+
     fn skipped(&mut self, entry: &walk::Skipped<'_>) -> bool {
         let (reason, _) = report::walk_reason(entry.code, None);
-        !self.routine_of(reason, || {
+        let dealt_with = self.routine_of(reason, || {
             report::walk_diagnostic(&entry.diagnostic(), false)
-        })
+        });
+        // The others it stands for, if they aren't listed.
+        self.routine.count_again(reason, entry.count - 1);
+        !dealt_with
     }
 
     fn walk_diagnostic(&mut self, d: walk::Diagnostic) -> Option<walk::Diagnostic> {

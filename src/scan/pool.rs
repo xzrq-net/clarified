@@ -1,111 +1,98 @@
-//! A few threads for work on files.
+//! A few threads for work on files and metadata.
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-/// Work on files is system calls on btrfs metadata: bound by the CPU when that
-/// is cached, else by seeks or the device's latency. More threads than this
-/// mostly contend in the kernel (docs/design.md "Pipeline", Threads).
-pub(super) const THREADS: usize = 4;
+use crate::THREADS;
 
-/// How long [`in_order`] waits for a result before it calls `step` anyway.
+/// How long [`unordered`] waits for a result before it calls `step` anyway.
 const TICK: Duration = Duration::from_millis(50);
 
-/// Items taken at most before an unfinished one's result has been passed on:
-/// results wait in memory for those before them.
-const AHEAD: usize = 16 * THREADS;
+/// Results that may wait for `step`, besides the one that each thread has.
+const WAITING: usize = 32;
 
-/// The items left to take, and how many results have been passed on.
-struct Feed<I> {
-    items: I,
-    taken: usize,
-    passed_on: usize,
-    /// No more are taken: they ran out, or a thread panicked.
-    closed: bool,
-}
+/// Items that [`in_order`] may be ahead of a slow one: many, as what they come
+/// to is small, but no more, as `step` may have little to keep of them.
+const AHEAD: usize = 1024;
 
-struct Gate<I> {
-    feed: Mutex<Feed<I>>,
-    moved: Condvar,
-}
+/// How many results [`in_order`] has passed on, for the threads that are too far
+/// ahead.
+#[derive(Default)]
+struct Passed(Mutex<usize>, Condvar);
 
-impl<I: Iterator> Gate<I> {
-    /// Also after a panic in the iterator, which leaves the feed closed or
-    /// usable.
-    fn lock(&self) -> MutexGuard<'_, Feed<I>> {
-        self.feed.lock().unwrap_or_else(PoisonError::into_inner)
+impl Passed {
+    fn set(&self, passed: usize) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = passed;
+        self.1.notify_all();
     }
 
-    /// The next item and its number, once it isn't too far ahead.
-    fn take(&self) -> Option<(usize, I::Item)> {
-        let mut feed = self.lock();
-        while !feed.closed && feed.taken >= feed.passed_on + AHEAD {
-            feed = (self.moved.wait(feed)).unwrap_or_else(PoisonError::into_inner);
+    /// Waits until item `i` is less than [`AHEAD`] ahead, or `stop` is set.
+    fn wait_for(&self, i: usize, stop: &AtomicBool) {
+        let mut passed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while i - *passed >= AHEAD && !stop.load(Ordering::Relaxed) {
+            let woken = self.1.wait_timeout(passed, TICK);
+            passed = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
-        if feed.closed {
-            return None;
-        }
-        let Some(item) = feed.items.next() else {
-            feed.closed = true;
-            self.moved.notify_all();
-            return None;
-        };
-        let i = feed.taken;
-        feed.taken += 1;
-        Some((i, item))
-    }
-
-    fn passed_on(&self) {
-        self.lock().passed_on += 1;
-        self.moved.notify_all();
     }
 }
 
-/// Lets waiting threads go when the one that holds this panics: its item never
-/// comes.
-struct CloseOnPanic<'a, I: Iterator>(&'a Gate<I>);
+/// Set when a thread panics, so that the others take no more items.
+struct FlagPanic<'a>(&'a AtomicBool);
 
-impl<I: Iterator> Drop for CloseOnPanic<'_, I> {
+impl Drop for FlagPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.lock().closed = true;
-            self.0.moved.notify_all();
+            self.0.store(true, Ordering::Relaxed);
         }
     }
 }
 
 /// Runs `work` on each of `items` on [`THREADS`] threads, and `step` on this
-/// one: with each result, in the order of `items`, and with `None` while the
-/// next one isn't there yet, at least every [`TICK`]. An item is taken from
-/// the iterator when a thread is free for it, up to [`AHEAD`] ahead. Fails,
-/// with nothing run, if no thread can be started; makes do with fewer if some
-/// can't.
-pub(super) fn in_order<I: Iterator + Send, R: Send>(
+/// one: with each result and the position of its item, as they come, which is
+/// in no particular order; and with `None` if none has come for a [`TICK`]. No
+/// item, however slow, holds up the others or their results. An item is taken
+/// from the iterator when a thread is free for it, and threads wait while
+/// `step` is behind by [`WAITING`] results. Fails, with nothing run, if no
+/// thread can be started; makes do with fewer if some can't.
+pub(super) fn unordered<I: Iterator + Send, R: Send>(
     items: I,
     work: impl Fn(I::Item) -> R + Sync,
-    mut step: impl FnMut(Option<R>),
+    step: impl FnMut(Option<(usize, R)>),
 ) -> io::Result<()> {
-    let gate = Gate {
-        feed: Mutex::new(Feed {
-            items,
-            taken: 0,
-            passed_on: 0,
-            closed: false,
-        }),
-        moved: Condvar::new(),
-    };
-    let (gate, work) = (&gate, &work);
-    let (done, results) = mpsc::channel();
+    run(items, work, step, None)
+}
+
+fn run<I: Iterator + Send, R: Send>(
+    items: I,
+    work: impl Fn(I::Item) -> R + Sync,
+    mut step: impl FnMut(Option<(usize, R)>),
+    passed: Option<&Passed>,
+) -> io::Result<()> {
+    let items = Mutex::new(items.enumerate().fuse());
+    let panicked = AtomicBool::new(false);
+    let (items, panicked, work) = (&items, &panicked, &work);
+    let (done, results) = mpsc::sync_channel(WAITING);
     thread::scope(move |scope| {
+        let _flag = FlagPanic(panicked);
         for started in 0..THREADS {
             let done = done.clone();
             let run = move || {
-                let _close = CloseOnPanic(gate);
-                while let Some((i, item)) = gate.take() {
+                let _flag = FlagPanic(panicked);
+                while !panicked.load(Ordering::Relaxed) {
+                    let next = items.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((i, item)) = next else { return };
+                    if let Some(passed) = passed {
+                        passed.wait_for(i, panicked);
+                        if panicked.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    // Refused only once `step` has panicked, which drops `results`.
                     if done.send((i, work(item))).is_err() {
                         return;
                     }
@@ -118,22 +105,9 @@ pub(super) fn in_order<I: Iterator + Send, R: Send>(
             }
         }
         drop(done);
-        let _close = CloseOnPanic(gate);
-        let mut early = BTreeMap::new();
-        let mut next = 0;
         loop {
             match results.recv_timeout(TICK) {
-                Ok((i, result)) => {
-                    early.insert(i, result);
-                    if i != next {
-                        step(None);
-                    }
-                    while let Some(result) = early.remove(&next) {
-                        step(Some(result));
-                        next += 1;
-                        gate.passed_on();
-                    }
-                }
+                Ok(result) => step(Some(result)),
                 Err(RecvTimeoutError::Timeout) => step(None),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -141,17 +115,55 @@ pub(super) fn in_order<I: Iterator + Send, R: Send>(
     })
 }
 
+/// [`unordered`], but `step` gets the results in the order of `items`. Those
+/// that come early are held for it, and threads wait once they are [`AHEAD`] of
+/// a slow item.
+pub(super) fn in_order<I: Iterator + Send, R: Send>(
+    items: I,
+    work: impl Fn(I::Item) -> R + Sync,
+    mut step: impl FnMut(Option<R>),
+) -> io::Result<()> {
+    let mut early = BTreeMap::new();
+    let mut next = 0;
+    let passed = Passed::default();
+    let step = |result| {
+        early.extend(result);
+        let mut passed_on = false;
+        while let Some(result) = early.remove(&next) {
+            step(Some(result));
+            passed_on = true;
+            next += 1;
+        }
+        if passed_on {
+            passed.set(next);
+        } else {
+            step(None);
+        }
+    };
+    run(items, work, step, Some(&passed))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     use super::*;
 
     #[test]
-    fn results_come_in_the_order_of_the_items() {
+    fn every_item_has_its_result() {
+        let mut results = Vec::new();
+        unordered(100..200u64, |i| i * 2, |result| results.extend(result)).unwrap();
+        results.sort_unstable();
+        let expected: Vec<_> = (0..100).map(|at| (at, (at as u64 + 100) * 2)).collect();
+        assert_eq!(results, expected);
+    }
+
+    /// The first is the slowest, and `step` is called while it is waited for.
+    #[test]
+    fn results_can_come_in_the_order_of_the_items() {
         let work = |i: u64| {
-            // The first is the slowest.
             thread::sleep(Duration::from_millis(if i == 0 { 120 } else { i % 3 }));
             i * 2
         };
@@ -165,21 +177,44 @@ mod tests {
         assert!(ticks >= 1);
     }
 
-    /// `step` is called (and can end the work) also while a slow item holds
-    /// back the results of a steady stream of quick ones.
+    /// While one item takes long, `step` gets the results of all others, and
+    /// is called also when there are none.
     #[test]
-    fn a_slow_item_does_not_hold_back_step() {
-        let stop = AtomicBool::new(false);
+    fn a_slow_item_holds_up_nothing() {
+        let release = AtomicBool::new(false);
         let started = Instant::now();
-        let work = |i: u64| {
-            while i == 0 && !stop.load(Ordering::SeqCst) {
-                assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
+        let work = |i: usize| {
+            while i == 0 && !release.load(Ordering::SeqCst) {
+                assert!(started.elapsed() < Duration::from_secs(10), "held up");
                 thread::sleep(Duration::from_millis(1));
             }
-            thread::sleep(Duration::from_millis(1));
         };
-        let items = (0..).take_while(|_| !stop.load(Ordering::SeqCst));
-        in_order(items, work, |_| stop.store(true, Ordering::SeqCst)).unwrap();
+        let mut done = Vec::new();
+        unordered(0..1000, work, |result| match result {
+            Some((i, ())) => done.push(i),
+            None => release.store(done.len() == 999, Ordering::SeqCst),
+        })
+        .unwrap();
+        assert_eq!(done.len(), 1000);
+        assert_eq!(done.last(), Some(&0));
+    }
+
+    /// However many results there could be, few wait for a slow `step`.
+    #[test]
+    fn a_slow_step_bounds_what_is_taken() {
+        let taken = AtomicUsize::new(0);
+        let work = |_| taken.fetch_add(1, Ordering::SeqCst);
+        let mut passed_on = 0;
+        unordered(0..500, work, |result| {
+            if passed_on < 5 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // One that waits, or is worked on, per thread.
+            assert!(taken.load(Ordering::SeqCst) <= passed_on + 1 + WAITING + THREADS);
+            passed_on += usize::from(result.is_some());
+        })
+        .unwrap();
+        assert_eq!(passed_on, 500);
     }
 
     #[test]
@@ -189,47 +224,56 @@ mod tests {
             worked.fetch_add(1, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(1));
         };
-        let run = || in_order(0..100_000, work, |_| panic!("step"));
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err());
+        let run = || unordered(0..100_000, work, |_| panic!("step"));
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
         assert!(worked.load(Ordering::SeqCst) < 1000);
 
-        let work = |i| assert_ne!(i, 7, "work");
-        let run = || in_order(0..100, work, |_| {});
-        assert!(std::panic::catch_unwind(run).is_err());
+        worked.store(0, Ordering::SeqCst);
+        let work = |i| {
+            assert_ne!(i, 7, "work");
+            worked.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(1));
+        };
+        let run = || unordered(0..100_000, work, |_| {});
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+        assert!(worked.load(Ordering::SeqCst) < 1000);
     }
 
-    /// Results that can't be passed on yet are few, however long the first
-    /// takes; and a panic doesn't leave threads waiting for it.
+    /// Results held for a slow item don't pile up, and a panic ends threads that
+    /// wait for it.
     #[test]
-    fn a_slow_item_bounds_what_is_taken() {
+    fn no_one_gets_too_far_ahead() {
         let taken = AtomicUsize::new(0);
-        let release = AtomicBool::new(false);
-        let work = |i: usize| {
-            taken.fetch_add(1, Ordering::SeqCst);
-            while i == 0 && !release.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
+        let most = AtomicUsize::new(0);
+        let items = (0..3 * AHEAD).inspect(|_| {
+            taken.fetch_add(1, Ordering::Relaxed);
+        });
+        let work = |i| {
+            if i == 0 {
+                // Until the others can get no further.
+                let mut last = 0;
+                while taken.load(Ordering::Relaxed) != last || last < AHEAD {
+                    last = taken.load(Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(20));
+                }
+                most.store(last, Ordering::Relaxed);
             }
         };
-        let (mut ticks, mut passed_on) = (0, 0);
-        in_order(0..1000, work, |result| {
-            passed_on += usize::from(result.is_some());
-            if passed_on == 0 {
-                assert!(taken.load(Ordering::SeqCst) <= AHEAD);
-                ticks += 1;
-                // Long after the others could take no more.
-                release.store(ticks > AHEAD + 3, Ordering::SeqCst);
-            }
+        let mut results = 0;
+        in_order(items, work, |result| {
+            results += usize::from(result.is_some())
         })
         .unwrap();
-        assert_eq!(passed_on, 1000);
+        assert_eq!(results, 3 * AHEAD);
+        assert!(most.into_inner() <= AHEAD + THREADS);
 
-        let work = |i: usize| {
+        let work = |i| {
             if i == 0 {
-                thread::sleep(Duration::from_millis(50));
-                panic!("work");
+                thread::sleep(Duration::from_millis(100));
+                panic!("as a test");
             }
         };
-        let run = || in_order(0..1000, work, |_| {});
-        assert!(std::panic::catch_unwind(run).is_err());
+        let run = || in_order(0..3 * AHEAD, work, |_| {});
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
     }
 }

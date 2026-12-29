@@ -200,8 +200,11 @@ impl<O: Write, E: Write> Human<O, E> {
                         let done = progress.groups_done;
                         write!(self.stderr, ": {done} of {} groups", self.group_count)?;
                     } else {
-                        match progress.pass {
-                            Some(p) => {
+                        match (progress.pass, progress.allocations) {
+                            (_, Some(Tally { done, total })) => {
+                                write!(self.stderr, ": {done} of {total} allocations")?;
+                            }
+                            (Some(p), None) => {
                                 let (files, total) = (p.files, p.files_total);
                                 write!(self.stderr, ": {files} of {total} files")?;
                                 if p.bytes_total != 0 {
@@ -209,7 +212,7 @@ impl<O: Write, E: Write> Human<O, E> {
                                     write!(self.stderr, ", {done} of {total}")?;
                                 }
                             }
-                            None => {
+                            (None, None) => {
                                 let files = count(progress.files_scanned, "file", "files");
                                 write!(self.stderr, ": {files}")?;
                                 if progress.bytes_scanned != 0 {
@@ -1244,6 +1247,9 @@ fn phase(value: Phase) -> &'static str {
         Phase::Walk => "walk",
         Phase::Scan => "scan",
         Phase::Match => "match",
+        Phase::Layout => "layout",
+        Phase::Identify => "identify",
+        Phase::Census => "census",
         Phase::Apply => "apply",
     }
 }

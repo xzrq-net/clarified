@@ -8,6 +8,7 @@ use std::ffi::CString;
 use super::classify::{Attributes, Facts, Reasons};
 use super::diag::{Code, Diagnostic};
 use super::inventory::{ContentMarker, Found};
+use super::notes::{Event, Notes};
 use super::tree::{ANY_GENERATION, DirId, Name, Place, Tree, identify};
 use super::{InodeKey, look::Dir};
 use crate::sys::{self, Errno};
@@ -16,24 +17,15 @@ use crate::sys::{self, Errno};
 /// looked at the file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Link {
-    ino: u64,
-    name: Name,
-    dir: DirId,
+    pub(super) ino: u64,
+    pub(super) name: Name,
+    pub(super) dir: DirId,
     /// Index of its subvolume in [`Tree::subvolumes`]: its directory's, as only
     /// directories are subvolumes.
-    subvol: u32,
+    pub(super) subvol: u32,
 }
 
 impl Link {
-    pub(super) fn new(tree: &Tree, place: Place, ino: u64) -> Link {
-        Link {
-            ino,
-            name: place.name,
-            dir: place.dir,
-            subvol: tree.subvol_of(place.dir),
-        }
-    }
-
     pub fn place(&self) -> Place {
         Place {
             name: self.name,
@@ -63,19 +55,73 @@ pub(crate) trait Monitor {
 }
 
 pub(crate) enum Files {
+    /// Root mode.
     Links(Vec<Link>),
+    /// Unprivileged: every name, like links.
     Found(Vec<Found>),
 }
 
-/// What a walk came by, in its order.
+impl Files {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Files::Links(links) => links.len(),
+            Files::Found(found) => found.len(),
+        }
+    }
+
+    pub(super) fn reserve_exact(&mut self, more: usize) {
+        match self {
+            Files::Links(links) => links.reserve_exact(more),
+            Files::Found(found) => found.reserve_exact(more),
+        }
+    }
+
+    /// Adds those of another thread of the same walk.
+    pub(super) fn append(&mut self, other: Files) {
+        match other {
+            Files::Links(mut links) => self.links().append(&mut links),
+            Files::Found(mut found) => self.found().append(&mut found),
+        }
+    }
+
+    pub(super) fn links(&mut self) -> &mut Vec<Link> {
+        match self {
+            Files::Links(links) => links,
+            Files::Found(_) => unreachable!("an unprivileged walk looks at files"),
+        }
+    }
+
+    pub(super) fn found(&mut self) -> &mut Vec<Found> {
+        match self {
+            Files::Found(found) => found,
+            Files::Links(_) => unreachable!("a root mode walk doesn't look at files"),
+        }
+    }
+}
+
+/// What a walk came by.
 pub struct Listing {
     pub(super) tree: Tree,
+    /// In no particular order.
     pub(super) files: Files,
+    pub(super) notes: Notes,
     /// The walk went through all of the scope.
     pub(super) complete: bool,
 }
 
 impl Listing {
+    /// How many names of files the walk came by.
+    pub fn names(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    /// Hands over, once, what there is to tell of the walk besides its files: in
+    /// walk order, each subvolume before what is in it, until `tell` returns
+    /// `true`.
+    pub fn tell(&mut self, tell: impl FnMut(Event<'_>) -> bool) {
+        std::mem::take(&mut self.notes).tell(&self.tree, tell);
+    }
+
     /// Leaves out names that lead to something else than the file listed, then
     /// all but the first of each file's; files are in the order of their
     /// inodes from then on. Tells `monitor` what was left out, and, if the walk
@@ -85,6 +131,7 @@ impl Listing {
             mut tree,
             mut files,
             complete,
+            ..
         } = self;
         let mut keys: Vec<InodeKey> = (tree.scope().excludes.iter())
             .filter_map(|e| e.key)
@@ -102,9 +149,9 @@ impl Listing {
                 keys.retain(|key| links.binary_search_by_key(key, |l| l.key(&tree)).is_ok());
             }
             Files::Found(found) => {
-                // The same inode number again means that the first file was
-                // deleted, and the number reused, during the walk: the newer
-                // one is a missed opportunity.
+                // Other names of the same file; or the first was deleted, and
+                // its number reused, during the walk: the other one is a
+                // missed opportunity.
                 let key = |f: &Found| (f.identity.subvol, f.identity.ino);
                 found.sort_unstable_by_key(|f| (key(f), f.place));
                 found.dedup_by_key(|f| key(f));
@@ -160,7 +207,7 @@ impl Tree {
             .filter(|(_, link)| suspect(link))
             .map(|(i, _)| i)
             .collect();
-        suspects.sort_unstable_by_key(|&i| (links[i].dir, i));
+        suspects.sort_unstable_by_key(|&i| links[i].place());
         let mut hidden = Vec::new();
         for in_dir in suspects.chunk_by(|&a, &b| links[a].dir == links[b].dir) {
             let dir = self.reopen_dir(links[in_dir[0]].place());

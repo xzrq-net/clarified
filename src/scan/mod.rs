@@ -51,6 +51,7 @@
 //! it remaps, so a wrong class costs a failed dedupe, never data.
 
 mod admit;
+mod allocations;
 mod census;
 mod files;
 mod fingerprint;
@@ -80,8 +81,10 @@ use crate::sys::{CsumType, Errno};
 pub use crate::walk::ContentMarker;
 use crate::walk::{self, Event, Found, Identity, Inventory, Listing, Place, Reasons, Scope, Walk};
 use admit::{Surveyed, Worth};
+use allocations::{Allocations, SeenSince};
+use census::References;
 use files::Files;
-use model::{ModelFile, Run};
+use model::{Draft, ModelFile, Run};
 use read::Known;
 use table::Table;
 
@@ -176,6 +179,9 @@ pub enum Stage {
     Fingerprint,
     /// Before its layout is read, for a file in some class.
     Layout,
+    /// Root mode: once all layouts are read, before their allocations are
+    /// identified. Once, with one of the files.
+    Identify,
 }
 
 /// What a cache supplies to a scan. Hints only: each is used where this
@@ -273,7 +279,8 @@ pub enum Compared {
 /// What a scan reports while it runs, and how it is stopped. Called on the
 /// thread that called [`scan_with`].
 pub trait Observer {
-    /// The walk entered a subvolume (each once, in walk order).
+    /// A subvolume the walk entered: each once, before what was found in it, in
+    /// walk order.
     fn subvolume(&mut self, _subvolume: &walk::Subvolume) {}
     /// As files are handled in `phase`, with the totals so far. Often:
     /// rate-limit what you do with it.
@@ -283,13 +290,18 @@ pub trait Observer {
     fn cancelled(&mut self) -> bool {
         false
     }
+    /// Whether the observer wants each entry the walk skipped for its type
+    /// told, or just how many there were ([`walk::Skipped::count`]): a tree can
+    /// have millions of symlinks.
+    fn lists_skipped(&self) -> bool {
+        true
+    }
     /// An entry the walk skipped for its type: `true` to keep it in
-    /// [`Scan::walk_diagnostics`], `false` if the observer dealt with it
-    /// (counted it, say: a tree can have millions of symlinks).
+    /// [`Scan::walk_diagnostics`], `false` if the observer dealt with it.
     fn skipped(&mut self, _entry: &walk::Skipped<'_>) -> bool {
         true
     }
-    /// A walk diagnostic, as it happens. Return it for the scan to keep in
+    /// A walk diagnostic: in walk order, once the walk is over. Return it for the scan to keep in
     /// [`Scan::walk_diagnostics`], or `None` if the observer dealt with it.
     fn walk_diagnostic(&mut self, diagnostic: walk::Diagnostic) -> Option<walk::Diagnostic> {
         Some(diagnostic)
@@ -304,7 +316,7 @@ pub trait Observer {
 /// The scan's stages, for [`Observer::progress`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Walking: [`Stats::considered`] grows, by names in root mode.
+    /// Walking: [`Stats::considered`] grows, by names of files.
     Walk,
     /// Admitting files and surveying them, which may take two passes: one over
     /// all files ([`Stats::considered`] starts over; its [`Pass::bytes_total`]
@@ -316,6 +328,15 @@ pub enum Phase {
     /// Extent-level: comparing the pairs that the sample nominates (with no
     /// [`Stats::pass`]).
     Match,
+    /// Reading the layouts of the files in some class (with sizes of 0 in
+    /// [`Stats::pass`]: it takes no longer for larger ones).
+    Layout,
+    /// Root mode: looking up the allocations that they reference
+    /// ([`Stats::allocations`]).
+    Identify,
+    /// Root mode: asking who references those that could be retired
+    /// ([`Stats::allocations`]).
+    Census,
 }
 
 /// Observes nothing and never cancels.
@@ -370,12 +391,30 @@ impl Pass {
     }
 }
 
+/// How many allocations of a known set a stage is done with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub done: u64,
+    pub total: u64,
+}
+
+impl Tally {
+    fn of(total: usize) -> Tally {
+        Tally {
+            done: 0,
+            total: total as u64,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// The pass being made, if its extent is known.
+    /// The pass being made over files, if its extent is known.
     pub pass: Option<Pass>,
+    /// The allocations that the stage goes over instead, if it does.
+    pub allocations: Option<Tally>,
     /// Files that may take part ([`walk::Role`]), and their total size: what
-    /// the scan considered. During the walk, what it found: names in root mode.
+    /// the scan considered. During the walk, the names of files it came by.
     pub considered: u64,
     pub considered_bytes: u64,
     /// Files whose digest is known, to compare them whole.
@@ -412,6 +451,14 @@ impl Stats {
             pass.files += 1;
             pass.bytes = pass.bytes.saturating_add(size);
             debug_assert!(pass.files <= pass.files_total && pass.bytes <= pass.bytes_total);
+        }
+    }
+
+    /// Counts `n` allocations as done.
+    fn looked_up(&mut self, n: usize) {
+        if let Some(tally) = &mut self.allocations {
+            tally.done += n as u64;
+            debug_assert!(tally.done <= tally.total);
         }
     }
 }
@@ -492,7 +539,7 @@ pub enum ScanError {
     /// [`ExtentOptions::min_size`] isn't a positive multiple of the sector
     /// size.
     MinSize { min_size: u64, sector_size: u32 },
-    /// No thread could be started to scan files.
+    /// No thread could be started to walk or to scan files.
     Thread(std::io::Error),
 }
 
@@ -518,9 +565,10 @@ impl From<Errno> for Problem {
     }
 }
 
-/// Fds the scan may hold besides the scope's, once the walk is over: each
-/// thread reopens files the way the walk opens them.
-pub const TRANSIENT_FDS: usize = pool::THREADS * walk::TRANSIENT_FDS;
+/// Fds the scan may hold besides the scope's, once the walk is over: in the
+/// stages that look at files, each thread reopens them one at a time, the way
+/// the walk opens them. (Those that only look at trees use the scope's.)
+pub const TRANSIENT_FDS: usize = crate::THREADS * walk::TRANSIENT_FDS;
 
 /// Walks `scope` (holding at most `fd_budget` fds, see [`Walk::new`]), then
 /// fingerprints and nominates classes of equal content (whole
@@ -558,8 +606,11 @@ pub fn scan_with(
     }
     let root = scope.mode().is_root();
     let mut control = Control::new(observer);
-    let walk = Walk::new(scope, options.policy, fd_budget).reading_ahead();
-    let listing = control.walk(walk);
+    let mut walk = Walk::new(scope, options.policy, fd_budget);
+    if !control.observer.lists_skipped() {
+        walk = walk.counting_skipped();
+    }
+    let listing = control.walk(walk)?;
     let worth = Worth {
         cross_owner: options.cross_owner,
         partial_from: extent_options.map(|x| x.min_size),
@@ -614,13 +665,15 @@ pub fn scan_with(
     } = scanner;
 
     let Classes {
-        runs,
+        draft,
         members,
+        allocations,
+        census,
         sampling,
         learned,
     } = found;
     let rejections = cached.map_or(&[][..], |cached| &cached.rejections);
-    let built = model::build(&inventory, files.block(), &members, &runs, rejections);
+    let built = draft.build(&inventory, &members, rejections, &allocations, census);
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
@@ -630,6 +683,7 @@ pub fn scan_with(
     let stats = Stats {
         census_not_taken: built.census_not_taken,
         pass: None,
+        allocations: None,
         ..stats
     };
     Ok(Scan {
@@ -657,7 +711,7 @@ pub fn admitted(
 ) -> Result<(Inventory, Vec<walk::Diagnostic>, Vec<Diagnostic>), ScanError> {
     let mut quiet = Quiet;
     let mut control = Control::new(&mut quiet);
-    let listing = control.walk(walk);
+    let listing = control.walk(walk)?;
     let worth = Worth {
         cross_owner: true,
         partial_from: None,
@@ -710,32 +764,27 @@ impl<'a> Control<'a> {
         self.cancelled
     }
 
-    fn walk(&mut self, mut walk: Walk) -> Listing {
-        let mut subvolumes = 0;
-        while !self.cancel_now() {
-            let mut file = false;
-            match walk.poll() {
-                walk::Poll::Done => break,
-                walk::Poll::Pending => {}
-                walk::Poll::Ready(Event::Diagnostic(d)) => walk::Monitor::report(self, d),
-                walk::Poll::Ready(Event::Skipped(skipped)) => {
+    fn walk(&mut self, walk: Walk) -> Result<Listing, ScanError> {
+        let tick = |files| {
+            self.stats.considered = files;
+            self.observer.progress(Phase::Walk, &self.stats);
+            self.cancel_now()
+        };
+        let mut listing = walk.run(tick).map_err(ScanError::Thread)?;
+        self.stats.considered = listing.names();
+        listing.tell(|event| {
+            match event {
+                Event::Subvolume(subvolume) => self.observer.subvolume(subvolume),
+                Event::Diagnostic(d) => walk::Monitor::report(self, d),
+                Event::Skipped(skipped) => {
                     if self.observer.skipped(&skipped) {
                         self.walk_diagnostics.push(skipped.diagnostic());
                     }
                 }
-                walk::Poll::Ready(Event::File(_)) => file = true,
             }
-            // Entered by this step, so reported before what is found there.
-            for subvolume in &walk.subvolumes()[subvolumes..] {
-                self.observer.subvolume(subvolume);
-            }
-            subvolumes = walk.subvolumes().len();
-            if file {
-                self.stats.considered += 1;
-                self.observer.progress(Phase::Walk, &self.stats);
-            }
-        }
-        walk.finish()
+            self.cancel_now()
+        });
+        Ok(listing)
     }
 
     fn leave_out(&mut self, tree: &walk::Tree, left: Left) {
@@ -745,14 +794,18 @@ impl<'a> Control<'a> {
     }
 }
 
-/// What the model is built from.
+/// What the model is built from: nothing if the scan was cancelled, as it would
+/// be a partial view.
 #[derive(Default)]
 struct Classes {
-    /// Classes of equal content; none if the scan was cancelled, as they would
-    /// be a partial view.
-    runs: Vec<Run>,
+    /// Classes of equal content.
+    draft: Draft,
     /// Their members, by id.
     members: Vec<(walk::FileId, ModelFile)>,
+    /// Root mode: what the members reference, or did that aren't any longer.
+    allocations: Allocations,
+    /// Of the [`Draft::retirable`] ones.
+    census: Vec<References>,
     /// `None` if not enabled, or not reached.
     sampling: Option<SamplingReport>,
     learned: Learned,
@@ -774,7 +827,7 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    /// The stages after admission, up to the members' layouts.
+    /// The stages after admission, up to the model.
     fn found(
         &mut self,
         surveys: Vec<Surveyed>,
@@ -819,9 +872,20 @@ impl Scanner<'_> {
         let members = members::members(files, &contents, &whole, &partial);
         drop(contents);
         let budget = extent_options.map_or(0, budget);
-        let (members, over_budget) = self.layouts(members, budget)?;
+        let since = SeenSince::now(files.inventory.scope().fs_fd(), files.fs.generation);
+        let (mut members, over_budget) = self.layouts(members, budget)?;
         if self.cancelled {
             return Ok(found);
+        }
+        let mut allocations = Allocations::default();
+        if files.root {
+            if let Some((file, _)) = members.first() {
+                files.hook(Stage::Identify, *file);
+            }
+            allocations = self.identify(&mut members, since)?;
+            if self.cancelled {
+                return Ok(found);
+            }
         }
         let member = |id| {
             let at = members.binary_search_by_key(&id, |m| m.0).ok()?;
@@ -832,7 +896,7 @@ impl Scanner<'_> {
             run.members.len() >= 2
         };
         whole.retain_mut(present);
-        found.runs = whole;
+        let mut runs = whole;
         if let Some(report) = &mut found.sampling {
             report.layouts_over_budget = over_budget;
             let mut room = report.options.max_entries;
@@ -842,11 +906,11 @@ impl Scanner<'_> {
                 if !useful {
                     continue;
                 }
-                for run in partial::unshared(run, |id| &member(id).expect("present").layout) {
+                for run in partial::unshared(run, &allocations, |id| member(id).expect("present")) {
                     match room.checked_sub(run.members.len()) {
                         Some(left) => {
                             room = left;
-                            found.runs.push(run);
+                            runs.push(run);
                         }
                         None => report.classes_over_budget += 1,
                     }
@@ -854,13 +918,20 @@ impl Scanner<'_> {
             }
         }
         // Files that only had a part in what was cut.
-        let mut used: Vec<_> = (found.runs.iter())
+        let mut used: Vec<_> = (runs.iter())
             .flat_map(|run| run.members.iter().map(|m| m.0))
             .collect();
         used.sort_unstable();
         used.dedup();
-        found.members = members;
-        (found.members).retain(|(id, _)| used.binary_search(id).is_ok());
+        members.retain(|(id, _)| used.binary_search(id).is_ok());
+        let draft = Draft::new(&members, &runs, &allocations);
+        let census = self.census(&allocations, &members, &draft.retirable())?;
+        if !self.cancelled {
+            found.draft = draft;
+            found.members = members;
+            found.allocations = allocations;
+            found.census = census;
+        }
         Ok(found)
     }
 
@@ -890,6 +961,15 @@ impl Scanner<'_> {
     fn cancel_now(&mut self) -> bool {
         self.cancelled = self.cancelled || self.observer.cancelled();
         self.cancelled
+    }
+
+    /// Leaves out the files that several threads came by, in walk order
+    /// whatever order that was.
+    fn leave_out_all(&mut self, mut files: Vec<(walk::FileId, Problem)>) {
+        files.sort_by_key(|&(file, _)| file);
+        for (file, problem) in files {
+            self.leave_out(file, problem);
+        }
     }
 
     fn leave_out(&mut self, file: walk::FileId, Problem { code, errno }: Problem) {

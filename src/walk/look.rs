@@ -1,14 +1,11 @@
 //! Looking at directory entries: what each is and what limits its role
 //! (steps 1 to 3 of [`super`]'s docs). What comes of it (listing it,
-//! descending, hardlinks) is for the walk to decide: a look changes nothing,
-//! so entries can be looked at in any order and from any thread.
+//! descending) is for the walk to decide (`worker.rs`).
 
-use std::ffi::{CStr, CString};
-use std::mem::MaybeUninit;
+use std::ffi::CStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
 
-use rustix::fs::{FileType, OFlags, RawDir};
+use rustix::fs::{FileType, OFlags};
 
 use super::classify::{Attributes, Facts, Reason, Role, Rules};
 use super::diag::Code;
@@ -17,9 +14,8 @@ use super::{Identity, PIN, STRICT, with_noatime};
 use crate::sys::{self, Errno, Pin, Stat};
 
 /// Where a name is looked up: a directory, and the mount it is on.
-#[derive(Clone)]
 pub(super) struct Dir {
-    pub fd: Arc<OwnedFd>,
+    pub fd: OwnedFd,
     pub mnt_id: u64,
 }
 
@@ -29,7 +25,6 @@ pub(super) enum Look {
     Failed(Code, Errno),
     /// Of a type the tool never opens.
     Skip(Code),
-    /// [`Rules::enter`] says more.
     Dir,
     /// Root mode: a regular file, by its inode number. Whether something is
     /// mounted on it is for `listing.rs` to find out, and what it is, for its
@@ -49,59 +44,6 @@ pub(super) struct FileLook {
     pub denied: Option<Reason>,
     /// A failure to report.
     pub error: Option<Errno>,
-}
-
-/// What entering a directory comes to.
-pub(super) enum Entered {
-    Dir {
-        stat: Stat,
-        /// `None` if it isn't one to open: excluded, a root, or without a
-        /// subvolume; or if not asked to.
-        opened: Option<sys::Result<Opened>>,
-    },
-    /// It isn't a directory, or not any more.
-    Other(Look),
-}
-
-pub(super) struct Opened {
-    pub dir: Dir,
-    /// Its first entries, if read ahead.
-    pub first: Option<sys::Result<Option<Vec<Entry>>>>,
-}
-
-/// An entry as its directory lists it, and what was found out ahead of time.
-pub(super) struct Entry {
-    pub name: CString,
-    pub listed: FileType,
-    pub ino: u64,
-    pub look: Option<Look>,
-}
-
-/// Bytes of entries listed at a time: some hundreds.
-const LIST: usize = 16 << 10;
-
-/// The next entries of `dir` (`.` and `..` aside), from its fd's position;
-/// `None` at the end.
-pub(super) fn list(dir: BorrowedFd<'_>) -> sys::Result<Option<Vec<Entry>>> {
-    let mut buf = [MaybeUninit::uninit(); LIST];
-    let mut listed = Vec::new();
-    let mut entries = RawDir::new(dir, &mut buf);
-    while let Some(entry) = entries.next() {
-        let entry = entry?;
-        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
-            listed.push(Entry {
-                name: entry.file_name().to_owned(),
-                listed: entry.file_type(),
-                ino: entry.ino(),
-                look: None,
-            });
-        }
-        // Another system call would fill the buffer again.
-        if entries.is_buffer_empty() && !listed.is_empty() {
-            return Ok(Some(listed));
-        }
-    }
-    Ok(None)
 }
 
 /// Opens the directory `pin` refers to: `"."` from the pin is the same
@@ -141,23 +83,6 @@ impl Dir {
 }
 
 impl Rules {
-    /// Looks at entry `entry` of `dir`.
-    ///
-    /// The listing settles the types that are skipped, saving a pin, whatever
-    /// became of the entry since or is mounted on it. A directory is pinned to
-    /// enter it. In root mode, that leaves nothing to look at.
-    pub(super) fn look(&self, dir: &Dir, entry: &Entry) -> Look {
-        match entry.listed {
-            FileType::RegularFile if !self.unprivileged => return Look::Link(entry.ino),
-            FileType::RegularFile | FileType::Unknown => {}
-            listed => return self.look_at_type(listed),
-        }
-        match dir.pin(&entry.name) {
-            Ok(pin) => self.look_at(&pin),
-            Err((code, errno)) => Look::Failed(code, errno),
-        }
-    }
-
     pub(super) fn look_at(&self, pin: &Pin) -> Look {
         match pin.stat().file_type {
             FileType::RegularFile if !self.unprivileged => Look::Link(pin.stat().ino),
@@ -169,8 +94,10 @@ impl Rules {
         }
     }
 
-    /// Of all but regular files, the type says enough.
-    fn look_at_type(&self, file_type: FileType) -> Look {
+    /// Of all but regular files, the type says enough: also the one that an entry
+    /// is listed with, which saves a pin, whatever became of the entry since or is
+    /// mounted on it.
+    pub(super) fn look_at_type(&self, file_type: FileType) -> Look {
         match file_type {
             FileType::Directory => Look::Dir,
             FileType::Symlink => Look::Skip(Code::Symlink),
@@ -180,63 +107,6 @@ impl Rules {
             FileType::Socket => Look::Skip(Code::Socket),
             FileType::RegularFile | FileType::Unknown => Look::Skip(Code::UnknownType),
         }
-    }
-
-    /// Whether looking at entries takes system calls, so that doing it ahead of
-    /// time pays.
-    pub(super) fn looks_at_files(&self) -> bool {
-        self.unprivileged
-    }
-
-    /// Looks at all of `entries` of `dir`.
-    pub(super) fn look_at_all(&self, dir: &Dir, entries: &mut [Entry]) {
-        for e in entries {
-            e.look = Some(self.look(dir, e));
-        }
-    }
-
-    /// Pins entry `name` of `dir`, and opens it if it is a directory that the
-    /// walk may enter (and `open`).
-    pub(super) fn enter(&self, dir: &Dir, name: &CStr, open: bool) -> Entered {
-        let pin = match dir.pin(name) {
-            Ok(pin) => pin,
-            Err((code, errno)) => return Entered::Other(Look::Failed(code, errno)),
-        };
-        let stat = *pin.stat();
-        if stat.file_type != FileType::Directory {
-            return Entered::Other(self.look_at(&pin));
-        }
-        let enterable = stat.subvol.is_some_and(|subvol| {
-            let key = (subvol, stat.ino);
-            !self.excluded.contains(&key) && !self.root_dirs.contains(&key)
-        });
-        let opened = (open && enterable).then(|| {
-            Ok(Opened {
-                dir: Dir {
-                    fd: Arc::new(open_dir(pin.as_fd())?),
-                    mnt_id: dir.mnt_id,
-                },
-                first: None,
-            })
-        });
-        Entered::Dir { stat, opened }
-    }
-
-    /// [`Rules::enter`], and a look at the directory's first entries.
-    pub(super) fn enter_ahead(&self, dir: &Dir, name: &CStr) -> Entered {
-        let mut entered = self.enter(dir, name, true);
-        if let Entered::Dir {
-            opened: Some(Ok(Opened { dir, first })),
-            ..
-        } = &mut entered
-        {
-            let mut listed = list(dir.fd.as_fd());
-            if let Ok(Some(entries)) = &mut listed {
-                self.look_at_all(dir, entries);
-            }
-            *first = Some(listed);
-        }
-        entered
     }
 
     /// Unprivileged: identifies a pinned regular file, and asks what the user

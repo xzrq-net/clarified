@@ -10,7 +10,7 @@ Producers and validation
 * Producers rate-limit progress events; renderers never use wall-clock
   throttling or hide JSON events.
 * Do not emit individual diagnostics and then count them a second time in
-  aggregates. Routine per-file skips are counted as they happen, in constant
+  aggregates. Routine per-file skips are counted as they are found, in constant
   memory, and emitted after the scan's other diagnostics, unless `-v`.
 * Producers buffer ioctl outcomes until verification can populate the
   independent retirement observation, so each `operation` arrives complete.
@@ -91,9 +91,11 @@ Human output
   CR and ANSI erase-line sequences. Where the phase knows its extent, the line
   says how many of its files and bytes are done ("scan: 41509 of 80452 files,
   45.9 MiB of 411.4 MiB (16.8 MiB read)"): most data is covered by its checksums
-  and never read. Bytes are omitted while no sizes are known. It defaults to false: redirected stderr
-  has no progress or terminal controls. Progress is cleared before
-  diagnostics or plan/results output. Diagnostics go to stderr in both modes.
+  and never read. Bytes are omitted where they say nothing. Phases that go over
+  allocations count those ("census: 120 of 3400 allocations"). It defaults to
+  false: redirected stderr has no progress or terminal controls. Progress is
+  cleared before diagnostics or plan/results output. Diagnostics go to stderr in
+  both modes.
 
 Path escaping
 -------------

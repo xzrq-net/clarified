@@ -280,8 +280,10 @@ fn model_file(scan: &Scan, file: plan::FileId) -> File {
 fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
     let why = match gap {
         CensusGap::Truncated => "too many references to list",
-        CensusGap::Delayed => "references not yet committed (recent writes)",
-        CensusGap::Reallocated => "allocation freed and reused during the scan",
+        CensusGap::Delayed => {
+            "freed during the scan, or its references not yet committed (recent writes)"
+        }
+        CensusGap::Reallocated => "allocated during the scan, perhaps in place of another",
         CensusGap::Stale => "references changed during the scan",
         CensusGap::Error(_) => "listing its references failed",
     };
@@ -644,6 +646,10 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
             files_total: p.files_total,
             bytes: p.bytes,
             bytes_total: p.bytes_total,
+        }),
+        allocations: (stats.allocations).map(|t| events::Tally {
+            done: t.done,
+            total: t.total,
         }),
         cache_hits: stats
             .fingerprint_cache_hits

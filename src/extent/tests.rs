@@ -121,17 +121,25 @@ fn find<S: Streams>(
     source: &mut S,
     emit: impl FnMut(Candidate),
 ) -> Result<Coverage, Error<S::Error>> {
-    let mut files = files.to_vec();
-    files.sort_by_key(|f| f.id);
     let mut matcher = Matcher::new(options)?;
-    for file in files {
-        if let Some(spans) = source.stream(file) {
-            let mut sampler = Sampler::new(file, options);
-            spans.into_iter().for_each(|span| sampler.push(span));
-            matcher.add(sampler.finish()?)?;
+    for &file in files {
+        if let Some(sample) = sample(source, file, options) {
+            matcher.add(sample?)?;
         }
     }
-    matcher.find(source, emit)
+    matcher.index()?.find(source, emit)
+}
+
+/// The sample of `file`, if it can be streamed.
+fn sample<S: Streams>(
+    source: &S,
+    file: FileInfo,
+    options: Options,
+) -> Option<Result<Sample, InvalidInput>> {
+    let mut sampler = Sampler::new(file, options);
+    let spans = source.stream(file)?;
+    spans.into_iter().for_each(|span| sampler.push(span));
+    Some(sampler.finish())
 }
 
 /// Every block indexed, matches of `min_blocks` blocks up.
@@ -616,7 +624,9 @@ fn bytes_per_entry_measurement() {
         }
         matcher.add(sampler.finish().unwrap()).unwrap();
     }
-    let coverage = matcher.find(&mut source, |_| ()).unwrap();
+    let coverage = (matcher.index().unwrap())
+        .find(&mut source, |_| ())
+        .unwrap();
     let grown = peak() - before;
     println!(
         "{coverage:?}\n{grown} B, {} B/entry",
@@ -706,14 +716,13 @@ fn forgotten_files_are_not_matched() {
     let mut w = World::new([blocks(0..40), blocks(20..60), blocks(0..60)]);
     let mut matcher = Matcher::new(options(1)).unwrap();
     for &file in &w.infos {
-        let mut sampler = Sampler::new(file, options(1));
-        let spans = w.stream(file).unwrap();
-        spans.into_iter().for_each(|span| sampler.push(span));
-        matcher.add(sampler.finish().unwrap()).unwrap();
+        let sample = sample(&w, file, options(1)).unwrap();
+        matcher.add(sample.unwrap()).unwrap();
     }
-    matcher.forget([FileId(1), FileId(7)]);
+    let mut index = matcher.index().unwrap();
+    index.forget([FileId(1), FileId(7)]);
     let mut found = Vec::new();
-    let coverage = matcher.find(&mut w, |c| found.push(c)).unwrap();
+    let coverage = index.find(&mut w, |c| found.push(c)).unwrap();
     assert_eq!(
         (coverage.written_blocks, coverage.indexed_blocks),
         (100, 100)
@@ -742,24 +751,111 @@ fn no_file_fills_the_index() {
     );
 }
 
-/// Every order-dependent choice has one answer: files come in the order of
-/// their ids, sampled under the options they are matched with.
+/// Files are sampled once each, under the options they are matched with.
 #[test]
-fn samples_are_added_in_order() {
+fn samples_that_contradict_are_refused() {
     let w = World::new([blocks([1]), blocks([1])]);
-    let sample = |i: usize, options| {
-        let mut sampler = Sampler::new(w.infos[i], options);
-        sampler.push(HashSpan {
-            hash: data(1),
-            blocks: 1,
-        });
-        sampler.finish().unwrap()
-    };
+    let sample = |i: usize, options| sample(&w, w.infos[i], options).unwrap().unwrap();
     let mut matcher = Matcher::new(options(1)).unwrap();
     assert!(matcher.add(sample(0, options(2))).is_err());
-    assert_eq!(matcher.add(sample(1, options(1))), Ok(()));
-    assert!(matcher.add(sample(0, options(1))).is_err());
-    assert!(matcher.add(sample(1, options(1))).is_err());
+    for i in [1, 0, 1] {
+        assert_eq!(matcher.add(sample(i, options(1))), Ok(()));
+    }
+    assert!(matcher.index().is_err());
+}
+
+/// A file's sampled blocks, whether streaming it fails, whether it is
+/// forgotten later, and when its sample comes.
+type Arrival = (Vec<Option<u32>>, bool, bool, u32);
+
+fn arrivals() -> impl Strategy<Value = Vec<Arrival>> {
+    let block = prop::option::weighted(0.8, 0u32..12);
+    let file = (
+        prop::collection::vec(block, 1..24),
+        prop::bool::weighted(0.1),
+        prop::bool::weighted(0.2),
+        any::<u32>(),
+    );
+    prop::collection::vec(file, 1..12)
+}
+
+proptest! {
+    /// Whatever order samples come in, the index is as if its files had come in
+    /// the order of their ids, each taking what room those before it left.
+    #[test]
+    fn the_index_does_not_depend_on_the_order_of_samples(
+        files in arrivals(),
+        max_entries in 0usize..80,
+        rate in prop::sample::select(vec![1u64, 2]),
+    ) {
+        let block = |b: &Option<u32>| b.map_or(BlockHash::Unwritten, data);
+        let mut w = World::new(files.iter().map(|f| f.0.iter().map(block).collect()));
+        w.bad_stream = (0..files.len()).filter(|&i| files[i].1).collect();
+        let options = Options {
+            max_entries,
+            policy: SamplingPolicy::new(rate).unwrap(),
+            ..options(1)
+        };
+        let gone: BTreeSet<FileId> =
+            (0..files.len()).filter(|&i| files[i].2).map(FileId).collect();
+
+        // The oracle: block by block, in order.
+        let (mut kept, mut common, mut no_room) = (Vec::new(), 0, 0);
+        for (i, content) in w.content.iter().enumerate() {
+            let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
+            // A sample alone has no more room than the index.
+            let mut room = max_entries;
+            if w.bad_stream.contains(&i) {
+                continue;
+            }
+            for (at, value) in files[i].0.iter().enumerate() {
+                let (Some(value), BlockHash::Data(hash)) = (value, content[at]) else {
+                    continue;
+                };
+                if !options.policy.samples(hash) {
+                    continue;
+                }
+                let copies = seen.entry(*value).or_default();
+                if *copies == PER_FILE_CAP {
+                    common += 1;
+                } else if room == 0 {
+                    no_room += 1;
+                } else {
+                    room -= 1;
+                    *copies += 1;
+                    if kept.len() < max_entries {
+                        kept.push((FileId(i), at as u64));
+                    } else {
+                        no_room += 1;
+                    }
+                }
+            }
+        }
+        kept.retain(|(file, _)| !gone.contains(file));
+
+        let run = |w: &mut World, order: &[usize]| {
+            let mut matcher = Matcher::new(options).unwrap();
+            for &i in order {
+                if let Some(sample) = sample(w, w.infos[i], options) {
+                    matcher.add(sample.unwrap()).unwrap();
+                }
+            }
+            let mut index = matcher.index().unwrap();
+            index.forget(gone.iter().copied());
+            let indexed = index.blocks();
+            let mut found = Vec::new();
+            let coverage = index.find(w, |c| found.push(c)).unwrap();
+            (indexed, found, coverage)
+        };
+        let mut order: Vec<usize> = (0..files.len()).collect();
+        let in_order = run(&mut w, &order);
+        order.sort_by_key(|&i| files[i].3);
+        let shuffled = run(&mut w, &order);
+        prop_assert_eq!(&shuffled.0, &kept);
+        prop_assert_eq!(shuffled.2.memory_blocks_dropped, no_room);
+        prop_assert_eq!(shuffled.2.common_blocks_dropped, common);
+        prop_assert_eq!(shuffled, in_order);
+    }
 }
 
 /// Once there is no room for any class, no more are looked for.

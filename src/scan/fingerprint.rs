@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use rustix::fs::Advice;
 
+use super::files::Share;
 use super::layout::Span;
 use super::{BlockHashes, Code, Problem};
 use crate::csum::{self, Checksum};
@@ -129,10 +130,8 @@ pub(super) struct Blocks<'a> {
     /// Hashes of blocks that need reading, from an earlier look at the same
     /// content.
     known: Option<&'a BlockHashes>,
-    /// All hashes of blocks that need reading, while they take at most
-    /// `room` bytes.
-    learned: Option<BlockHashes>,
-    room: usize,
+    /// All hashes of blocks that need reading, while there is room for them.
+    learned: Option<(BlockHashes, Share<'a>)>,
     reader: Reader<'a>,
     /// Whether some needed block was known, and whether some was not.
     pub used_known: bool,
@@ -147,7 +146,6 @@ impl<'a> Blocks<'a> {
             fs,
             known: None,
             learned: None,
-            room: 0,
             reader: Reader::new(fd, size),
             used_known: false,
             used_read: false,
@@ -159,11 +157,9 @@ impl<'a> Blocks<'a> {
     }
 
     /// Keeps the hashes that needed reading, for [`Blocks::learned`].
-    pub fn learning(self, room: usize) -> Self {
-        let learned = Some(BlockHashes::default());
+    pub fn learning(self, room: Share<'a>) -> Self {
         Blocks {
-            learned,
-            room,
+            learned: Some((BlockHashes::default(), room)),
             ..self
         }
     }
@@ -173,9 +169,11 @@ impl<'a> Blocks<'a> {
     }
 
     /// The hashes of all blocks that need reading, if they fit and some
-    /// weren't known.
+    /// weren't known, to be kept for the rest of the run.
     pub fn learned(self) -> Option<BlockHashes> {
-        self.learned.filter(|_| self.used_read)
+        let (hashes, room) = self.learned.filter(|_| self.used_read)?;
+        room.keep();
+        Some(hashes)
     }
 
     /// Calls `each` with the hashes of all blocks, in order. `data` are the
@@ -281,9 +279,9 @@ impl<'a> Blocks<'a> {
                 sum.expect("scan checks the csum type first")
             }
         };
-        if let Some(learned) = &mut self.learned {
+        if let Some((learned, room)) = &mut self.learned {
             learned.push(index, sum);
-            if learned.bytes() > self.room {
+            if !room.grow_to(learned.bytes()) {
                 self.learned = None;
             }
         }

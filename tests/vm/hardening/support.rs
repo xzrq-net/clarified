@@ -310,6 +310,9 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
             || target == Path::new("/proc/self/uid_map")
             || target == Path::new("/proc/self/mountinfo")
             || target == Path::new("/proc/filesystems")
+            // glibc's malloc counts the CPUs once more than eight threads
+            // want an arena.
+            || target == Path::new("/sys/devices/system/cpu/online")
             // The partial-matching memory budget: this process's cgroup
             // and its memory limits.
             || target == Path::new("/proc/self/cgroup")

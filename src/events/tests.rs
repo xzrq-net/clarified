@@ -187,6 +187,7 @@ fn example() -> Vec<Event> {
             bytes_scanned: 262_144,
             bytes_read: 262_144,
             pass: None,
+            allocations: None,
             cache_hits: 0,
             groups_done: 0,
         }),
@@ -357,6 +358,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             bytes: 131_072,
             bytes_total: 262_144,
         }),
+        allocations: None,
         cache_hits: 0,
         groups_done: 0,
     };
@@ -373,7 +375,14 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
         ..matching.clone()
     };
     events.insert(4, Event::Progress(admitting));
+    let census = Progress {
+        phase: Phase::Census,
+        pass: None,
+        allocations: Some(Tally { done: 3, total: 7 }),
+        ..matching.clone()
+    };
     events.insert(5, Event::Progress(matching));
+    events.insert(6, Event::Progress(census));
     let (out, tty) = human_with_options(
         &events,
         HumanOptions {
@@ -387,6 +396,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)",
             "\r\x1b[2Kscan: 1 of 3 files",
             "\r\x1b[2Kmatch: 1 of 2 files, 128 KiB of 256 KiB (512 KiB read)",
+            "\r\x1b[2Kcensus: 3 of 7 allocations (512 KiB read)",
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )
     );
@@ -842,6 +852,7 @@ fn exact_u64_numbers_are_never_floats_or_strings() {
             bytes_scanned: n,
             bytes_read: n,
             pass: None,
+            allocations: None,
             cache_hits: n,
             groups_done: 0,
         });
@@ -1107,6 +1118,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
         bytes_scanned: 262_144,
         bytes_read: 262_144,
         pass: None,
+        allocations: None,
         cache_hits: 0,
         groups_done: 0,
     });

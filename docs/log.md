@@ -295,3 +295,37 @@ Not done here: listing directories in parallel for cold walks, beyond the
 reading ahead there is, and the order of requests to disks. Admission works on
 ranges of (subvolume, inode) that could be split differently. Not benchmarked
 yet.
+
+## 2026-12-28 threads that don't wait for each other
+
+For hot NVMe and cold disk arrays alike, without telling them apart. Two reviews
+were merged into the plan, and the bound that identifies allocations was derived
+twice, independently, from the kernel source (7.3).
+
+- **Walk.** Threads used to read ahead of one walker, which took everything in
+  order. Now each walks a part of the tree and gives some of it away when another
+  is idle, and what they find is ordered at the end. That order has a directory's
+  files before the directories in it. It used to be as listed, so of a file with
+  names in both, another one can now count. Subvolumes and diagnostics of the walk
+  are told once it is over.
+- **Depth.** What may be nested is half the fds (or 64 levels), whatever the
+  threads do.
+- **Allocations** were identified by a search each, as layouts were read, so the
+  same ones many times. Now they are looked up once, by address, after all
+  layouts. That made address reuse in between a case to rule out: design.md,
+  "Allocation identity".
+- **Census** runs on all threads, only for allocations that could be retired. One
+  reference from outside the model ends it.
+- **Pool.** Results are taken as they are done: before, 64 at most could wait
+  behind one large file. The matcher keeps the same sample whatever the order.
+- **Reading** goes by the address of the checksums, large contents first. The
+  address is kept in steps of 16 MiB, which costs no memory per file.
+- **Threads** went from four to eight, for all stages, to be compared with sixteen
+  on real filesystems. The earlier measurement, by which sixteen did less than
+  four, was of the old stages on cached metadata.
+- Searches always have 64 KiB of room. A point lookup costs the same with that as
+  with 4 KiB (1.04 and 1.03 µs in a VM).
+- Schema 5: phases `layout`, `identify` and `census`, and `progress.allocations`.
+  The cache format stays.
+
+Comparing for partial matching is still on one thread. Not benchmarked yet.

@@ -106,8 +106,11 @@ impl Sampler {
             self.room -= taken;
         }
         let sample = &mut self.sample;
-        sample.common_dropped += count - wanted;
-        sample.memory_dropped += wanted - taken;
+        // Block by block, those after the first without room have none either.
+        match taken == wanted {
+            true => sample.common_dropped += count - taken,
+            false => sample.memory_dropped += count - taken,
+        }
         (sample.blocks).extend((first..first + taken).map(|block| (key, block)));
     }
 
@@ -143,14 +146,19 @@ pub(super) struct Seed {
     pub block: u64,
 }
 
-/// The index of all files' samples, and what finds equal ranges by it.
+/// Collects the files' samples, in any order: the index depends on their ids
+/// alone.
 pub struct Matcher {
     options: Options,
-    /// Sorted by id.
+    /// In the order they came.
     files: Vec<FileInfo>,
-    /// Per file, its written blocks: 0 for one forgotten.
+    /// Per file, its written blocks.
     written: Vec<u64>,
+    /// `file` is a position in `files`.
     occurrences: Vec<Occurrence>,
+    /// What is at or past this block of this file has no room: set once the
+    /// index was full, and only ever lowered.
+    cut: Option<(FileId, u64)>,
     coverage: Coverage,
 }
 
@@ -167,42 +175,115 @@ impl Matcher {
             files: Vec::new(),
             written: Vec::new(),
             occurrences: Vec::new(),
+            cut: None,
             coverage: Coverage::default(),
         })
     }
 
-    /// Indexes a file, as far as there is room. Files come in the order of
-    /// their ids: it decides which ones get the room.
+    /// Takes the sample of a file. There is room for the first
+    /// [`Options::max_entries`] blocks of all samples, by file id and block.
     pub fn add(&mut self, sample: Sample) -> Result<(), InvalidInput> {
         if sample.options != self.options {
             return Err(InvalidInput("sampled with other options"));
-        }
-        if (self.files.last()).is_some_and(|last| last.id >= sample.file.id) {
-            return Err(InvalidInput(
-                "files must be added in the order of their ids",
-            ));
         }
         if i64::try_from(sample.file.size).is_err() {
             return Err(InvalidInput("file too large"));
         }
         let file = u32::try_from(self.files.len()).map_err(|_| InvalidInput("too many files"))?;
-        let room = self.options.max_entries - self.occurrences.len();
-        let taken = room.min(sample.blocks.len());
-        let blocks = &sample.blocks[..taken];
-        (self.occurrences).extend(blocks.iter().map(|&(key, block)| Occurrence {
-            key,
-            file,
-            block,
-        }));
+        let id = sample.file.id;
         self.files.push(sample.file);
         self.written.push(sample.written);
         self.coverage.common_blocks_dropped += sample.common_dropped;
-        self.coverage.memory_blocks_dropped +=
-            sample.memory_dropped + (sample.blocks.len() - taken) as u64;
-        Ok(())
+        self.coverage.memory_blocks_dropped += sample.memory_dropped;
+        // Cutting takes time in proportion to the index, so not for each file.
+        let max = self.options.max_entries;
+        let most = max.saturating_add(max / 4).saturating_add(1);
+        let mut blocks = &sample.blocks[..];
+        loop {
+            let fits = |&(_, block): &(u128, u64)| self.cut.is_none_or(|cut| (id, block) < cut);
+            let fit = blocks.partition_point(fits);
+            self.coverage.memory_blocks_dropped += (blocks.len() - fit) as u64;
+            let (now, later) = blocks[..fit].split_at(fit.min(most - self.occurrences.len()));
+            (self.occurrences).extend(now.iter().map(|&(key, block)| Occurrence {
+                key,
+                file,
+                block,
+            }));
+            if later.is_empty() {
+                return Ok(());
+            }
+            self.cut_to_fit();
+            blocks = later;
+        }
     }
 
-    /// Takes files out again: matches of the others don't involve them.
+    /// Drops what there is no room for.
+    fn cut_to_fit(&mut self) {
+        let max = self.options.max_entries;
+        if self.occurrences.len() <= max {
+            return;
+        }
+        let files = &self.files;
+        let place = |o: &Occurrence| (files[o.file as usize].id, o.block);
+        let (_, first_out, _) = (self.occurrences).select_nth_unstable_by_key(max, place);
+        self.cut = Some(place(first_out));
+        self.coverage.memory_blocks_dropped += (self.occurrences.len() - max) as u64;
+        self.occurrences.truncate(max);
+    }
+
+    /// The index, once every sample is in. Fails if a file came twice.
+    pub fn index(mut self) -> Result<Index, InvalidInput> {
+        self.cut_to_fit();
+        // What was cut off counts as long as it is allocated.
+        self.occurrences.shrink_to_fit();
+        let Matcher {
+            options,
+            mut files,
+            mut written,
+            mut occurrences,
+            coverage,
+            ..
+        } = self;
+        if !files.is_sorted_by_key(|f| f.id) {
+            let mut order: Vec<u32> = (0..files.len() as u32).collect();
+            order.sort_unstable_by_key(|&i| files[i as usize].id);
+            let mut position = vec![0; files.len()];
+            for (to, &from) in (0..).zip(&order) {
+                position[from as usize] = to;
+            }
+            for o in &mut occurrences {
+                o.file = position[o.file as usize];
+            }
+            files = order.iter().map(|&i| files[i as usize]).collect();
+            written = order.iter().map(|&i| written[i as usize]).collect();
+        }
+        if files.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(InvalidInput("a file was sampled twice"));
+        }
+        Ok(Index {
+            options,
+            files,
+            written,
+            occurrences,
+            coverage,
+        })
+    }
+}
+
+/// The index of all files' samples, and what finds equal ranges by it.
+pub struct Index {
+    options: Options,
+    /// Sorted by id.
+    files: Vec<FileInfo>,
+    /// Per file, its written blocks: 0 for one forgotten.
+    written: Vec<u64>,
+    occurrences: Vec<Occurrence>,
+    coverage: Coverage,
+}
+
+impl Index {
+    /// Takes files out again: matches of the others don't involve them. (What
+    /// had no room beside them stays out.)
     pub fn forget(&mut self, ids: impl IntoIterator<Item = FileId>) {
         let mut gone = vec![false; self.files.len()];
         for id in ids {
@@ -214,6 +295,15 @@ impl Matcher {
         self.occurrences.retain(|o| !gone[o.file as usize]);
     }
 
+    /// The blocks indexed, in order.
+    #[cfg(test)]
+    pub(super) fn blocks(&self) -> Vec<(FileId, u64)> {
+        let place = |o: &Occurrence| (self.files[o.file as usize].id, o.block);
+        let mut blocks: Vec<_> = self.occurrences.iter().map(place).collect();
+        blocks.sort_unstable();
+        blocks
+    }
+
     /// Finds the classes of equal ranges, looking up blocks in `source`.
     /// They come in a deterministic order, after all lookups; none do on an
     /// error.
@@ -222,7 +312,7 @@ impl Matcher {
         source: &mut S,
         mut emit: impl FnMut(Candidate),
     ) -> Result<Coverage, Error<S::Error>> {
-        let Matcher {
+        let Index {
             options,
             files,
             written,

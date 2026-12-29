@@ -27,10 +27,9 @@ pub struct FsInfo {
     pub csum_type: CsumType,
     /// Bytes per data csum: one csum covers one sector.
     pub csum_size: u16,
-    /// `fs_info->generation` at the call: the id of the running transaction,
-    /// or of the last committed one when none is running. It advances when a
-    /// transaction *starts* (fs/btrfs/transaction.c:393), so it is not a
-    /// committed state.
+    /// `fs_info->generation` at the call: the id of the last transaction that
+    /// started (fs/btrfs/transaction.c:393). It may be running, committing or
+    /// committed, so this is no committed state.
     pub generation: u64,
 }
 

@@ -2,12 +2,13 @@
 //! for the digest that whole files are compared by, for partial matching's
 //! sample, or for both.
 
+use std::cmp::Reverse;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::files::Files;
 use super::fingerprint::{BlockHash, Blocks, SequenceHasher, Stop};
-use super::layout::{Layout, Span};
+use super::layout::{CsumLeaf, Layout, Span};
 use super::table::{Contents, Row, seen};
 use super::{
     BlockHashes, Digest, Fingerprint, Pass, Phase, Problem, ScanError, Scanner, Stage, pool,
@@ -18,9 +19,11 @@ use crate::extent::{self, FileInfo, HashSpan, Matcher, Sample, Sampler};
 use crate::plan;
 use crate::walk;
 
-/// Contents read at a time, unless they come to [`BATCH_BYTES`] before.
+/// Contents read by a thread at a time, unless they come to a [`LARGE`] one
+/// before.
 const BATCH: usize = 32;
-const BATCH_BYTES: u64 = 16 << 20;
+/// A content whose csums fill leaves of their own.
+const LARGE: u64 = CsumLeaf::DATA;
 
 /// What to read, for partial matching.
 pub(super) struct Sampling {
@@ -89,8 +92,10 @@ struct Read<'c> {
 }
 
 impl<'a> Scanner<'a> {
-    /// Reads the contents that a group compares and those to sample, in the
-    /// order of their inodes.
+    /// Reads the contents that a group compares and those to sample. The largest
+    /// come first, so that none is left for one thread at the end; the others in
+    /// the order of their csums, which is where those of small files lie
+    /// together, however far apart their inodes are.
     pub(super) fn read(
         &mut self,
         contents: &Contents,
@@ -118,8 +123,15 @@ impl<'a> Scanner<'a> {
         }
         drop((digest, samples));
         let first = |item: &Item| contents.rows_of(item.content as usize)[0].file;
-        items.sort_unstable_by_key(|item| files.inventory.file(first(item)).identity);
         let size = |item: &Item| files.marker(first(item)).size;
+        items.sort_unstable_by_key(|item| {
+            let large = Some(size(item)).filter(|&size| files.root && size >= LARGE);
+            (
+                Reverse(large),
+                contents.survey(item.content as usize).csums,
+                files.inventory.file(first(item)).identity,
+            )
+        });
 
         self.stats.pass = Some(Pass::over(items.iter().map(size)));
         let cancelled = AtomicBool::new(self.cancel_now());
@@ -128,18 +140,19 @@ impl<'a> Scanner<'a> {
             known: Vec::new(),
             costly: Vec::new(),
         };
+        let sampled = sampling.as_ref().map_or(0, |s| s.contents.len());
+        hashed.known.resize_with(sampled, || None);
         let options = (sampling.as_ref()).map(|s| (s.options, s.zero));
-        let work = |batch: &[Item]| -> Vec<Outcome<'a>> {
-            (batch.iter())
-                .map(|&item| read_content(files, contents, item, options, &cancelled))
-                .collect()
+        let work = |batch: &[Item]| -> Vec<(Item, Outcome<'a>)> {
+            let read = |&item| read_content(files, contents, item, options, &cancelled);
+            batch.iter().map(|item| (*item, read(item))).collect()
         };
         let mut rest = &items[..];
         let batches = std::iter::from_fn(|| {
             let mut bytes = 0;
             let len = (rest.iter().take(BATCH))
                 .take_while(|&item| {
-                    let fits = bytes < BATCH_BYTES;
+                    let fits = bytes < LARGE;
                     bytes = bytes.saturating_add(size(item));
                     fits
                 })
@@ -148,17 +161,19 @@ impl<'a> Scanner<'a> {
             rest = after;
             (len > 0 && !cancelled.load(Ordering::Relaxed)).then_some(batch)
         });
-        let mut done = items.iter();
-        pool::in_order(batches, work, |outcomes| {
-            for outcome in outcomes.into_iter().flatten() {
-                let item = done.next().expect("one per item");
-                self.stats.done(size(item));
-                self.take(*item, outcome, contents, &mut sampling, &mut hashed);
+        let mut left_out = Vec::new();
+        pool::unordered(batches, work, |outcomes| {
+            for (item, mut outcome) in outcomes.into_iter().flat_map(|(_, batch)| batch) {
+                self.stats.done(size(&item));
+                left_out.append(&mut outcome.left_out);
+                self.take(item, outcome, contents, &mut sampling, &mut hashed);
             }
             self.observer.progress(Phase::Fingerprint, &self.stats);
             cancelled.store(self.cancel_now(), Ordering::Relaxed);
         })
         .map_err(ScanError::Thread)?;
+        self.leave_out_all(left_out);
+        (hashed.costly).sort_unstable_by_key(|fingerprint| fingerprint.identity);
         Ok(hashed)
     }
 
@@ -170,9 +185,6 @@ impl<'a> Scanner<'a> {
         sampling: &mut Option<&mut Sampling>,
         hashed: &mut Hashed<'a>,
     ) {
-        for (file, problem) in outcome.left_out {
-            self.leave_out(file, problem);
-        }
         let files = contents.rows_of(item.content as usize).len() as u64;
         let (bytes_read, cache_hits) = if item.digest {
             (
@@ -188,9 +200,6 @@ impl<'a> Scanner<'a> {
         *bytes_read += outcome.bytes_read;
         let read = outcome.read;
         *cache_hits += u64::from(read.as_ref().is_some_and(|r| r.hit));
-        if let Some(i) = item.sample {
-            hashed.known.resize_with(i as usize + 1, || None);
-        }
         let Some(read) = read else { return };
         if item.sample.is_some() {
             self.stats.extent_files += 1;
@@ -308,8 +317,7 @@ fn read_file<'a>(
     });
     let mut blocks = Blocks::new(fd, size, survey.nodatasum, &files.fs).knowing(cached);
     if sampler.is_some() {
-        // The other threads may be learning too.
-        blocks = blocks.learning(files.hash_room.left() / pool::THREADS);
+        blocks = blocks.learning(files.hash_room.share());
     }
     let hashed = blocks.sequence(
         &data,
@@ -328,7 +336,7 @@ fn read_file<'a>(
     files.hook(Stage::Fingerprint, row.file);
     files.still_unchanged(fd, row.file)?;
     let (costly, hit) = (blocks.used_read, blocks.used_known);
-    let read = blocks.learned().and_then(|h| files.hash_room.keep(h));
+    let read = blocks.learned();
     Ok(Read {
         file: row.file,
         digest: sequence.map(SequenceHasher::finish),
@@ -355,7 +363,7 @@ fn data_spans(files: &Files<'_>, row: &Row, fd: BorrowedFd<'_>) -> Result<Vec<Sp
     }
     let layout = if files.root {
         let identity = files.inventory.file(row.file).identity;
-        Layout::from_items(fd, identity.subvol, identity.ino, block, false)?
+        Layout::from_items(fd, identity.subvol, identity.ino, block)?
     } else {
         Layout::from_fiemap(fd, 0..u64::MAX, block)?
     };

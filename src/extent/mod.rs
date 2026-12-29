@@ -3,15 +3,16 @@
 //! settles which ranges are equal. (As far as the hashes go: the kernel
 //! compares content.)
 //!
-//! 1. **Index** ([`Sampler`], [`Matcher`]). Of the blocks holding data, a
+//! 1. **Index** ([`Sampler`], [`Matcher`], [`Index`]). Of the blocks holding data, a
 //!    fixed 1-in-M sample of the *hashes* is indexed, so two copies of a block
 //!    are both in the sample or both not. Files are sampled on their own, in
-//!    any order or thread, and indexed in the order of their ids. Blocks of
-//!    equal hash and length in files that may be paired form a bucket. At most [`PER_FILE_CAP`] blocks of a file and
-//!    [`BUCKET_CAP`] in all are kept per bucket. Each is linked to the
-//!    bucket's first block and to the one before it. A link nominates a
-//!    *diagonal*: two files at one offset from each other.
-//! 2. **Walk** ([`Matcher::find`]). Each diagonal is compared block by block in
+//!    any order or thread, and collected in any order: if not all fits, the
+//!    files with the lowest ids get the room. Blocks of equal hash and length
+//!    in files that may be paired form a bucket. At most [`PER_FILE_CAP`]
+//!    blocks of a file and [`BUCKET_CAP`] in all are kept per bucket. Each is
+//!    linked to the bucket's first block and to the one before it. A link
+//!    nominates a *diagonal*: two files at one offset from each other.
+//! 2. **Walk** ([`Index::find`]). Each diagonal is compared block by block in
 //!    both directions from its links. A walk goes on across blocks that differ
 //!    (rewritten, or holes) until more of them in a row than fill
 //!    [`MAX_GAP`], and than the diagonal has equal blocks so far. The equal
@@ -46,7 +47,7 @@ mod index;
 mod policy;
 mod walk;
 
-pub use index::{Matcher, Sample, Sampler};
+pub use index::{Index, Matcher, Sample, Sampler};
 pub use policy::{BYTES_PER_ENTRY, SamplingPolicy};
 
 use crate::csum::Checksum;
@@ -151,7 +152,7 @@ impl Candidate {
     }
 }
 
-/// What [`Matcher::find`] did, and what its bounds made it leave out.
+/// What [`Index::find`] did, and what its bounds made it leave out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
     pub written_blocks: u64,

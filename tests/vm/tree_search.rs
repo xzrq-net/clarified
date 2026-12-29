@@ -94,16 +94,17 @@ fn resumes_when_the_buffer_fills() {
     );
 }
 
-/// A search starts with a small buffer; an item larger than it (here a
-/// 48 KiB xattr in a 64 KiB leaf) grows it rather than failing.
+/// An item as large as they get (an xattr that fills a 64 KiB leaf) is read
+/// whole, whatever the search's steps, and the items after it as before.
 #[test]
-fn grows_the_buffer_for_a_large_item() {
+fn reads_items_of_any_size() {
     let fs = Btrfs::with(Config {
         nodesize: Some(64 << 10),
         ..Config::default()
     });
     let file = fs.write("f", b"x");
-    let value = random_bytes(5, 48 << 10);
+    // What a leaf has room for, less a dir item (30 bytes) and the name.
+    let value = random_bytes(5, (64 << 10) - 101 - 25 - 30 - "user.big".len());
     rustix::fs::setxattr(&file, "user.big", &value, rustix::fs::XattrFlags::empty()).unwrap();
     fs.sync();
     let fd = fs.open("f");
@@ -114,15 +115,19 @@ fn grows_the_buffer_for_a_large_item() {
         offset: 0,
     };
     let max = Key {
+        item_type: 108, // EXTENT_DATA
         offset: u64::MAX,
         ..min
     };
-    let mut search = tree_search(fd.as_fd(), Tree::OfFd, min, max);
-    let item = search.next().unwrap().expect("the xattr item");
-    // A dir item (30 bytes), the name, then the value.
-    assert_eq!(item.data.len(), 30 + "user.big".len() + value.len());
-    assert!(item.data.ends_with(&value));
-    assert!(search.next().unwrap().is_none());
+    for step in [4 << 10, 64 << 10, usize::MAX] {
+        let mut search = tree_search(fd.as_fd(), Tree::OfFd, min, max).in_steps_of(step);
+        let item = search.next().unwrap().expect("the xattr item");
+        assert_eq!(item.data.len(), 30 + "user.big".len() + value.len());
+        assert!(item.data.ends_with(&value));
+        let next = search.next().unwrap().expect("the file's extent item");
+        assert_eq!(next.key.item_type, max.item_type);
+        assert!(search.next().unwrap().is_none());
+    }
 }
 
 #[test]
@@ -191,8 +196,12 @@ fn skips_to_a_key() {
         keys.push(item.key);
     }
     assert!(keys.len() > 1200);
-    for step in [1, 2, 7, 300, keys.len() - 1] {
-        let mut search = tree_search(root, Tree::OfFd, Key::MIN, Key::MAX);
+    let steps = [1, 2, 7, 300, keys.len() - 1];
+    for (step, bytes) in steps
+        .into_iter()
+        .flat_map(|s| [(s, 4 << 10), (s, 64 << 10)])
+    {
+        let mut search = tree_search(root, Tree::OfFd, Key::MIN, Key::MAX).in_steps_of(bytes);
         let mut found = Vec::new();
         while let Some(item) = search.next().unwrap() {
             let next = found.len() * step + step;
@@ -208,7 +217,7 @@ fn skips_to_a_key() {
             search.skip_to(Key::MIN);
         }
         let expected: Vec<Key> = keys.iter().copied().step_by(step).collect();
-        assert_eq!(found, expected, "every {step}");
+        assert_eq!(found, expected, "every {step}, {bytes} at a time");
     }
     // Past the end of the range.
     let max = keys[10];

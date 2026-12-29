@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use super::files::{Expected, Files};
-use super::layout::Outline;
+use super::layout::{CsumLeaf, Outline};
 use super::model::Run;
 use super::{Compared, Digest, NotModelled, Unmodelled};
 use crate::plan::Role;
@@ -22,6 +22,9 @@ pub(super) struct Row {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Survey {
     pub nodatasum: bool,
+    /// Where to read it, not what it is: files with equal outlines have the
+    /// same, others may.
+    pub csums: CsumLeaf,
     pub outline: Outline,
 }
 
@@ -306,4 +309,16 @@ fn is_worthwhile(
         compared,
     });
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There can be tens of millions.
+    #[test]
+    fn rows_are_compact() {
+        assert_eq!((size_of::<Outline>(), size_of::<Survey>()), (32, 40));
+        assert_eq!(size_of::<Row>(), 48);
+    }
 }
