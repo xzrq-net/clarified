@@ -34,6 +34,19 @@ Prototype, report only, warm metadata, one after another. SSD: `/ /home /nix`, 1
 | today | 246,896 | 47.48 | 76 | 74,263 | 34.06 | 65 |
 | this design | 21,466 | 43.83 | 14 | 13,300 | 32.59 | 24 |
 
+`--min-size` trades time for savings (same setup, prototype without step 5):
+
+| `--min-size` | SSD groups | GiB | s | HDD groups | GiB | s |
+|---|---|---|---|---|---|---|
+| 1 MiB | 3,590 | 40.22 | 8 | 5,142 | 28.62 | 14 |
+| 256 KiB | 12,103 | 42.73 | 10 | 8,314 | 31.23 | 19 |
+| 128 KiB | 21,466 | 43.83 | 13 | 13,300 | 32.59 | 23 |
+| 64 KiB | 49,879 | 45.01 | 18 | 21,436 | 34.86 | 29 |
+| 32 KiB | 73,396 | 45.87 | 27 | 30,377 | 36.59 | 36 |
+| 16 KiB | 112,076 | 46.71 | 42 | 44,251 | 38.12 | 45 |
+
+Halving it doubles the index: 176 M entries at 16 KiB on the SSD, or 14 GB at today's 80 bytes each, close to the 16 GiB limit. Applying the extra groups takes time too, which isn't measured.
+
 - Index entries: 85 M to 21 M, and 90 M to 5.6 M.
 - On 132 near-identical data sets, classes gave 19.4 GiB and pairs 30.1: large classes hit the planner's limit on layouts.
 - No equal-file collapsing: 1 to 3% less, from the linking.
