@@ -21,7 +21,7 @@
 //!    btrfs remap piece each) and at most 64 destinations per call;
 //!    destinations of actions with the same source range share calls. The
 //!    group stops at the first
-//!    call with any destination not `Same`; `DIFFERS` yields a [`Rejection`].
+//!    call with any destination not `Same`.
 //!    The run goes on with the next group, unless the errno (or one from
 //!    preflight) is `EROFS` or `ENOSPC`: the filesystem takes no more dedupes.
 //! 3. **Cancellation**: [`Options::cancel`] is checked before each group
@@ -112,8 +112,6 @@ pub struct Applied {
     /// Committing the remaps (`syncfs`, before verification) failed: every
     /// retirement is unknown, and the filesystem is in trouble.
     pub commit_failed: Option<Errno>,
-    /// The kernel's `DIFFERS` verdicts, for the cache's rejection evidence.
-    pub rejections: Vec<Rejection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,20 +270,6 @@ pub enum Retirement {
     Unknown(Errno),
 }
 
-/// The kernel found `len` bytes at `src_offset` of `src` and at
-/// `dst_offset` of `dst` different, while both files had these content
-/// markers (verified at preflight; taken at the scan).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Rejection {
-    pub src: Identity,
-    pub src_marker: ContentMarker,
-    pub src_offset: u64,
-    pub dst: Identity,
-    pub dst_marker: ContentMarker,
-    pub dst_offset: u64,
-    pub len: u64,
-}
-
 /// The process's `RLIMIT_FSIZE`, if it has one. The kernel shortens a dedupe to
 /// it silently (`generic_write_check_limits`, fs/read_write.c), so what was
 /// remapped couldn't be told.
@@ -331,7 +315,6 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         })
         .collect();
     let mut stopped = None;
-    let mut rejections = Vec::new();
     for (g, group) in plan.groups.iter().enumerate() {
         if options.cancelled() {
             stopped = Some(Stop::Cancelled { group: g });
@@ -357,7 +340,6 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
             }
         };
         let ran = calls::run(&ctx, g, group, &files, options, &mut groups[g].actions);
-        rejections.extend(ran.rejections);
         groups[g].state = ran.state;
         if let Some(stop) = ran.stop {
             stopped = Some(stop);
@@ -370,7 +352,6 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         groups,
         stopped,
         commit_failed,
-        rejections,
     }
 }
 

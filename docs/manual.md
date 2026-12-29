@@ -50,8 +50,8 @@ data elsewhere. A *source* is only read.
 | `--exclude`d | never read | |
 
 - Read-only snapshots stay read-only, with the same contents, and still work as
-  either end or the parent of an incremental `btrfs send`. To leave them as they are,
-  `--exclude` them; what only they still hold can't be freed then.
+  either end or the parent of an incremental `btrfs send`. To leave them as they
+  are, `--exclude` them; duplicates that they hold on to can't be freed then.
 - If PATH itself is on a read-only mount, every file is source only.
 - The walk crosses subvolumes but not mounts, and doesn't follow symlinks below
   your PATHs. What is mounted below a PATH, even a single file, takes a PATH of
@@ -70,15 +70,16 @@ data elsewhere. A *source* is only read.
 ### Side effects
 
 A deduped destination keeps its mtime and ctime, but its extents and inode item
-are rewritten: incremental `btrfs send` can see it as changed, and the NFS change
-attribute is bumped. A dedupe into a subvolume and a `btrfs send` of it exclude
-each other, and whichever comes second fails: clarified skips the group until
-another run, but a send that fails to start has to be started again, so don't
-schedule the two together. Writers to either file block while a call (at most 16 MiB) compares.
-With quotas, a limit can refuse a dedupe, and a file counts in full towards its
-subvolume's referenced data whatever it shares. Simple quotas (`btrfs quota enable
--s`) charge shared data to the subvolume it was first written in, for as long as
-anything uses it. The output warns when quotas are enabled.
+are rewritten: incremental `btrfs send` can see it as changed, and the NFS
+change attribute is bumped. A dedupe into a subvolume and a `btrfs send` of it
+exclude each other, and whichever comes second fails: clarified skips the group
+until another run, but a send that fails to start has to be started again, so
+don't schedule the two together. Writers to either file block while a call (at
+most 16 MiB) compares. With quotas, a limit can refuse a dedupe, and a file
+counts in full towards its subvolume's referenced data whatever it shares.
+Simple quotas (`btrfs quota enable -s`) charge shared data to the subvolume it
+was first written in, for as long as anything uses it. The output warns when
+quotas are enabled.
 
 Even a report writes its cache and a lock file, and:
 
@@ -127,11 +128,10 @@ VM images rewritten in place.
 
 ## Failures and coverage
 
-It is safe to run clarified on files in use, such as the image of a running VM. A
-file that changes during the scan is left out, and a group is skipped if its
-files changed since, or left off if the kernel finds their data different. That is
-normal and not a failure. A write during a dedupe
-call waits for it.
+It is safe to run clarified on files in use, such as the image of a running VM.
+A file that changes during the scan is left out, and a group is skipped if its
+files changed since, or left off if the kernel finds their data different. That
+is normal and not a failure. A write during a dedupe call waits for it.
 
 Trouble with one file or group doesn't stop the run. A file that can't be read
 is left out; a group can fail because a `btrfs send` is running, a quota is full
@@ -157,14 +157,13 @@ verifies, saves the cache and exits 1; a second signal exits at once.
 Root's cache is `/var/cache/clarified/<fs-uuid>.cache`; other users'
 is in `$XDG_CACHE_HOME/clarified/`, else `~/.cache/clarified/`. It keeps what
 took reading file data: checksums of compressed data and of files without
-checksums (`nodatasum`), so that later runs reread only changed ones, and pairs
-that the kernel found to differ. Other files' checksums come from the filesystem
+checksums (`nodatasum`), so that later runs reread only changed ones. Other files' checksums come from the filesystem
 on every run, so on an uncompressed filesystem the cache stays nearly empty.
 
 The cache holds only hints: a wrong entry can cost savings, never data. One that
-is damaged or from another version is started over. What is known of
-a file goes 30 days after a run last saw it unchanged, a pair found to differ 30
-days after that. To reset it, delete the file, which the output names at the top.
+is damaged or from another version is started over. What is known of a file goes
+30 days after a run last saw it unchanged. To reset it, delete the file, which
+the output names at the top.
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1 at
 once. Its lock is next to the cache, so it doesn't stop another user's run, or
@@ -174,6 +173,10 @@ one in a container with a `/var/cache` of its own. Such runs waste work at worst
 
 - **Partial matching is probabilistic** when it samples, and crafted content can
   evade it (costing savings, never safety).
+- **Different data can have equal checksums**, crafted or by accident of its
+  format. The kernel notices, so it costs only savings: such files show up as
+  `different` on every run, and can keep real copies of one of them from being
+  deduped. `--exclude` the odd one.
 - **A file that was shrunk with `truncate`** may not match an equal one that
   wasn't: btrfs can keep old bytes after its end and checksum them too.
 - **Snapshot-heavy trees** cost memory and time for every file in every

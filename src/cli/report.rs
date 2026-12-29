@@ -427,7 +427,6 @@ fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {
             (Some(model_file(scan, *file)), *problem)
         }
         plan::Diagnostic::EqualDropped { problem, .. }
-        | plan::Diagnostic::RejectionWidened { problem, .. }
         | plan::Diagnostic::AllocationPinned { problem, .. } => (None, *problem),
     };
     Diagnostic {
@@ -1281,7 +1280,6 @@ mod tests {
             }],
             stopped: stop,
             commit_failed: None,
-            rejections: Vec::new(),
         };
         let operation = operations(&applied, root).next().unwrap();
         let action = operation.actions[0].clone();

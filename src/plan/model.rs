@@ -32,11 +32,6 @@ pub struct Model {
     /// Runs of equal content. A group of N identical whole files is one
     /// run with N members.
     pub equal: Vec<EqualRun>,
-    /// Rejection evidence still valid for the current content markers: the
-    /// kernel compared these ranges and found them different. Every block
-    /// pairing inside the window, at that alignment and in either direction,
-    /// is removed from `equal`, since the difference could be in any of them.
-    pub rejected: Vec<Pairing>,
 }
 
 /// One admitted file.
@@ -162,17 +157,6 @@ pub struct EqualRun {
     pub len: u64,
 }
 
-/// Two equally long file ranges `a` and `b` found different, with the same
-/// shape rules as [`EqualRun`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pairing {
-    pub a: FileId,
-    pub a_offset: u64,
-    pub b: FileId,
-    pub b_offset: u64,
-    pub len: u64,
-}
-
 /// The planner's output: retirement groups in execution order, the
 /// allocations with equal content elsewhere that no group retires (and why),
 /// and what was left out of the model as malformed.
@@ -264,9 +248,6 @@ pub enum Diagnostic {
     },
     /// The equal run was ignored.
     EqualDropped { index: usize, problem: &'static str },
-    /// The rejection was malformed, so every equal pairing between its two
-    /// files (if they exist) is ignored instead.
-    RejectionWidened { index: usize, problem: &'static str },
     /// The allocation is never retired.
     AllocationPinned {
         alloc: AllocId,

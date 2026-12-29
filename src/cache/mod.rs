@@ -4,7 +4,7 @@
 //! just started over.
 //!
 //! [`Cache::open`] locks and loads one filesystem's cache, [`Cache::hints`]
-//! gives a scan its hints, [`Data::record`] folds a run's findings back in
+//! gives a scan its hints, [`Data::record`] folds in what a run learned
 //! (`merge.rs`), and [`Cache::save`] writes them. `format.rs` is the file.
 
 mod format;
@@ -13,11 +13,9 @@ mod storage;
 
 use std::fmt;
 
-use crate::apply::Rejection;
 use crate::scan::{BlockHashes, ContentMarker, Fingerprint};
 use crate::walk::Identity;
 
-pub use merge::Findings;
 pub use storage::Cache;
 
 /// The largest file written or read (1 GiB).
@@ -30,7 +28,6 @@ pub struct Data {
     /// Digests of files whose data had to be read for it, unless their block
     /// hashes are here.
     pub fingerprints: Vec<Seen<FileFingerprint>>,
-    pub rejections: Vec<Seen<Rejection>>,
     pub hashes: Vec<Seen<FileHashes>>,
 }
 

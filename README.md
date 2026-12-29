@@ -59,8 +59,8 @@ an extent on disk. A *group* is the work that retires one extent. An extent is
 freed whole, with any part of it that files no longer use, so more can be freed
 than is remapped. It takes redirecting every reference to it, so the `old`
 copies are redirected in the snapshot too ("1 more range"); that keeps its
-contents, and it stays read-only. The 184 MiB are in two extents of the images that also hold data
-found nowhere else, so they can't be freed.
+contents, and it stays read-only. The 184 MiB are in two extents of the images
+that also hold data found nowhere else, so they can't be freed.
 
 After `--apply`, clarified checks what was really freed:
 
@@ -74,11 +74,11 @@ or can't be read, are skipped and reported, and don't stop the rest.
 
 ## What it leaves alone
 
-clarified uses immutable files only as sources, by default never pairs files of different owners, skips NOCOW files
-(which swapfiles are), and doesn't cross mounts. It never deletes, hardlinks or
-defragments anything, and doesn't recompress or punch holes. The
-[manual](docs/manual.md#what-may-be-modified) has the full list, and the side
-effects.
+clarified uses immutable files only as sources, by default never pairs files of
+different owners, skips NOCOW files (which swapfiles are), and doesn't cross
+mounts. It never deletes, hardlinks or defragments anything, and doesn't
+recompress or punch holes. The [manual](docs/manual.md#what-may-be-modified) has
+the full list, and the side effects.
 
 | option | effect |
 |---|---|

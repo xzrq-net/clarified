@@ -456,48 +456,6 @@ fn unwritten_extent_in_unprivileged_model_leaves_the_file_out() {
 }
 
 #[test]
-fn rejection_suppresses_exactly_one_range_pairing() {
-    // S and D are [a a]. The aligned pairing S[0..2) = D[0..2) was rejected;
-    // the shifted pairings still work.
-    let mut w = World::with_block_size(64 << 10); // two make an extent
-    let xs = w.plain(&[1, 1]);
-    let xd = w.plain(&[1, 1]);
-    let s = w.rw(2, &[data(0, 2, xs, 0)]);
-    let d = w.rw(2, &[data(0, 2, xd, 0)]);
-    w.whole(s, d);
-    w.equal(s, 1, d, 0, 1);
-    w.equal(s, 0, d, 1, 1);
-    w.reject(d, 0, s, 0, 2); // either direction
-    let p = check(&w);
-    assert_eq!(retired(&p), [(0, xd.0)]);
-    assert_eq!(
-        actions_in(&p, w.bs()),
-        [(0, 1, 1, 0, 1, 0), (0, 0, 1, 1, 1, 0)]
-    );
-}
-
-#[test]
-fn rejection_moves_dedupe_to_another_source() {
-    let mut w = World::with_block_size(64 << 10); // two make an extent
-    let x1 = w.plain(&[1, 2]);
-    let x2 = w.plain(&[1, 2]);
-    let xd = w.plain(&[1, 2]);
-    let s1 = w.rw(2, &[data(0, 2, x1, 0)]);
-    let s2 = w.rw(2, &[data(0, 2, x2, 0)]);
-    let d = w.rw(2, &[data(0, 2, xd, 0)]);
-    w.whole(d, s1);
-    w.whole(d, s2);
-    w.reject(s1, 1, d, 1, 1);
-    let p = check(&w);
-    // S1 can't be retired: its second block has no source (S1-S2 isn't
-    // paired, S1-D is rejected there). Retiring D would take its second block
-    // from S2, splitting D into two pieces, so S2 is retired onto D instead,
-    // for the same bytes.
-    assert_eq!(retired(&p), [(0, x2.0)]);
-    assert_eq!(actions_in(&p, w.bs()), [(2, 0, 1, 0, 2, xd.0)]);
-}
-
-#[test]
 fn partial_eof_block_is_one_action_to_eof() {
     let mut w = World::default();
     let x = w.plain(&[1, 2, 3]);
@@ -879,49 +837,6 @@ fn malformed_run_is_dropped_and_others_still_count() {
 }
 
 #[test]
-fn malformed_rejection_suppresses_all_pairings_of_its_files() {
-    type Break = fn(&mut clarified::plan::Pairing);
-    let bad: [(Break, &str); 4] = [
-        (|p| p.len = 3 * B, "past EOF"),
-        (
-            |p| p.len = B + 1,
-            "unaligned length not ending at every EOF",
-        ),
-        (|p| p.a_offset = 1, "not block aligned"),
-        (|p| p.len = 0, "empty"),
-    ];
-    for (break_it, problem) in bad {
-        let (mut w, _, _, _) = copies_and_a_third();
-        let mut r = w.pairing(FileId(0), 0, FileId(1), 0, 1);
-        break_it(&mut r);
-        w.model.rejected.push(r);
-        let p = plan(&w.model()).unwrap();
-        assert_eq!(
-            p.diagnostics,
-            [Diagnostic::RejectionWidened { index: 0, problem }]
-        );
-        assert_eq!(retired(&p), []);
-    }
-}
-
-/// Nor does it matter which of two reflinks a malformed rejection names.
-#[test]
-fn malformed_rejection_suppresses_pairings_with_twins() {
-    for named in [0, 1] {
-        let mut w = World::default();
-        let (x, y) = (w.plain(&[1, 2]), w.plain(&[1, 2]));
-        let twins = [x, x].map(|x| w.file(2 * B, Role::SourceOnly, owner(0), &[data(0, 2, x, 0)]));
-        let f = w.rw(2, &[data(0, 2, y, 0)]);
-        w.class(&[twins[0], twins[1], f]);
-        assert_eq!(retired(&plan(&w.model()).unwrap()), [(0, y.0)]);
-        let mut r = w.pairing(twins[named], 0, f, 0, 1);
-        r.a_offset = 1;
-        w.model.rejected.push(r);
-        assert_eq!(retired(&plan(&w.model()).unwrap()), [], "twin {named}");
-    }
-}
-
-#[test]
 fn zero_disk_bytes_pins_the_allocation() {
     let mut w = World::default();
     let x = w.plain(&[1]);
@@ -1227,102 +1142,6 @@ fn reflinks_of_the_hub_still_get_a_source() {
     crate::sim::simulate(&w, &p).unwrap();
     assert_eq!(retired(&p), [(0, a.0)], "{:#?}", p.unretired);
     assert_eq!(p.groups[0].actions.len(), 33);
-}
-
-#[test]
-fn rejections_against_twins_are_carried_once() {
-    // F0 and F1 reference the same allocation (twins), the other 32 files
-    // their own; one run per block over all 34. A rejection between F2 and
-    // F1 is carried over to F0, F1's twin and representative, in every run:
-    // the work must stay linear in the runs.
-    const RUNS: u64 = 28;
-    let mut w = World::default();
-    let content: Vec<u32> = (0..RUNS as u32).collect();
-    let shared = w.plain(&content);
-    let mut files = vec![
-        w.rw(RUNS, &[data(0, RUNS, shared, 0)]),
-        w.rw(RUNS, &[data(0, RUNS, shared, 0)]),
-    ];
-    for _ in 0..32 {
-        let own = w.plain(&content);
-        files.push(w.rw(RUNS, &[data(0, RUNS, own, 0)]));
-    }
-    for i in 0..RUNS {
-        let starts: Vec<_> = files.iter().map(|&f| (f, i)).collect();
-        w.run(&starts, 1);
-    }
-    w.reject(files[2], 0, files[1], 0, 1);
-    let start = std::time::Instant::now();
-    let p = plan(&w.model()).unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
-    crate::sim::simulate(&w, &p).unwrap();
-}
-
-#[test]
-fn a_carried_rejection_does_not_cancel_another_run() {
-    // T1 and T2 are twins. M was found different from T2, but another run
-    // relates it to T1 alone: that holds whichever twin is listed first.
-    for t1_first in [true, false] {
-        let mut w = World::default();
-        let shared = w.alloc(&[1], Some(B), Kind::Outside);
-        let own = w.plain(&[1]);
-        let twins = [0, 1].map(|_| w.rw(1, &[data(0, 1, shared, 0)]));
-        let m = w.rw(1, &[data(0, 1, own, 0)]);
-        let (t1, t2) = if t1_first {
-            (twins[0], twins[1])
-        } else {
-            (twins[1], twins[0])
-        };
-        w.class(&[t1, t2, m]);
-        w.reject(m, 0, t2, 0, 1);
-        assert_eq!(retired(&plan(&w.model()).unwrap()), []);
-        w.whole(t1, m);
-        assert_eq!(retired(&plan(&w.model()).unwrap()), [(0, own.0)]);
-    }
-}
-
-/// A and B share block 0 (allocation `s`); their block 1 holds 2 and 3. D's
-/// block 0 is pinned; its block 1 (allocation `d1`) holds 2, confirmed equal
-/// to A's, and found different from B's. Block 0 is one run of 18 members.
-/// Returns the plan's retirements and (A's block-1 allocation, `d1`).
-fn twins_outside_their_run(a_first: bool) -> (Vec<usize>, AllocId, AllocId) {
-    let mut w = World::default();
-    let s = w.plain(&[7]);
-    let a1 = w.plain(&[2]);
-    let b1 = w.plain(&[3]);
-    let d0 = w.alloc(&[7], Some(B), Kind::Outside);
-    let d1 = w.plain(&[2]);
-    let make = |w: &mut World, own: AllocId| w.rw(2, &[data(0, 1, s, 0), data(1, 1, own, 0)]);
-    let (a, b) = if a_first {
-        let a = make(&mut w, a1);
-        (a, make(&mut w, b1))
-    } else {
-        let b = make(&mut w, b1);
-        (make(&mut w, a1), b)
-    };
-    let d = w.rw(2, &[data(0, 1, d0, 0), data(1, 1, d1, 0)]);
-    let mut starts = vec![(a, 0), (b, 0), (d, 0)];
-    for _ in 0..15 {
-        let pad = w.plain(&[7]);
-        starts.push((w.rw(1, &[data(0, 1, pad, 0)]), 0));
-    }
-    w.run(&starts, 1);
-    w.equal(a, 1, d, 1, 1);
-    w.reject(b, 1, d, 1, 1);
-    let p = plan(&w.model()).unwrap();
-    crate::sim::simulate(&w, &p).unwrap();
-    let mut gone: Vec<usize> = p.groups.iter().map(|g| g.retires.0).collect();
-    gone.sort();
-    (gone, a1, d1)
-}
-
-#[test]
-fn rejections_carry_only_within_the_run_that_makes_twins() {
-    // B1 != D1 says nothing about A, B's twin only in block 0, in block 1.
-    let (first, a1, d1) = twins_outside_their_run(true);
-    let (second, ..) = twins_outside_their_run(false);
-    assert_eq!(first, second);
-    assert!(first.contains(&a1.0) || first.contains(&d1.0), "{first:?}");
 }
 
 /// Source-only A references allocation X = [1, 2, 3]; source-only B0..B2

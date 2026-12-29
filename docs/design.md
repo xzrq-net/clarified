@@ -176,18 +176,14 @@ In priority order. Each is a promise the tests check.
 - **P5 Convergence.** After an apply that completed every group, a run with the
   same options and sampling policy (reported in `run_finished`) over the
   otherwise unchanged tree plans nothing. Planning iterates to a fixed point
-  within a run (Plan, rule 7), and range pairings the kernel rejected are
-  remembered (see Cache). A failed or skipped group can be planned again.
-  Exceptions, each reported but the last two:
+  within a run (Plan, rule 6). A failed or skipped group is planned again, also
+  one that the kernel finds different every time (see Equal checksums are taken
+  for equal data). Exceptions, each reported but the last:
   - partial matching's losses: `memory_limit` (including partial matching
     not running at all) and `work_limit`;
   - sets of copies stored in too many different ways (`class_size_limit`);
   - blocks more than 4096 copies share (`bucket_capped`): once the first 4096
     are deduped to one, a later run indexes others;
-  - without a usable cache (`--no-cache`, or the cache reported unavailable),
-    a rejected pairing can be tried once per run;
-  - a remembered rejection lasts until either file changes, for 30 days, or until
-    the cache has to evict it; then the pairing can be tried once more;
   - partial matching links a sampled block to two others with the same content,
     not to all. If a copy differs from both around that block but would match a
     third, a later run may find that, since deduping changes which copies are
@@ -750,17 +746,14 @@ which costs a failed group, never data (P1).
   own CRC32C defeats it: data followed by its CRC has the same CRC whatever the
   data, so files that differ only within such a block can have equal csums every
   time. Firefox's `.vlpset` files (URL classifier prefix sets) are an example
-  found in practice. This gets no special case. Which formats do it can't be
-  listed, and a rejected pairing is remembered like any other.
-- **On purpose**, a crafted file can join a class and be chosen as its source.
-  Every group that uses it is left off. The kernel's verdicts are
-  remembered (see Cache, Rejection evidence), so the next run plans around it
-  (`a_forged_file_only_delays_the_dedupe_of_real_copies`). Two cases can last:
-  several crafted files in a class stored in more than 32 ways can keep the hub
-  places (Plan, Linking classes), and an unprivileged copy that got part of its
-  data shared before the mismatch is no longer a destination. The loss is
-  savings, and with the default same-owner rule someone can only cause it among
-  files with their own owner.
+  found in practice. This gets no special case, as which formats do it can't be
+  listed.
+- **What a collision costs.** Every group that pairs the two is left off, on every
+  run. If the plan prefers the odd file as a source, the real copies in its class
+  aren't deduped either, until it changes or is excluded
+  (`a_forged_file_costs_at_most_the_dedupe_of_real_copies`). A file can be
+  crafted to do that. With the default same-owner rule, someone can only do so
+  among files with their own owner.
 - **What comparing first would cost** is reading every candidate, which the
   kernel then reads again: half of a cold run on that home directory.
 - Damaged data is found only at apply, for the same reason (see Apply).
@@ -809,14 +802,13 @@ skip most of its range reads about a leaf at a time.
 
 The planner is a pure function over the model the scan builds (see
 Concepts): references from tree search, the census from `LOGICAL_INO_V2`.
-It treats that input as untrusted: a malformed file or run is dropped, a
-malformed allocation is never retired, and a malformed rejection suppresses all
-pairings of its two files. Each comes with a diagnostic, and always means
-planning less, never failing.
+It treats that input as untrusted: a malformed file or run is dropped, and a
+malformed allocation is never retired. Each comes with a diagnostic, and always
+means planning less, never failing.
 
 Unprivileged mode models each file's data as one allocation of its own, of
 unknown disk size; hence rule 1's whole-file condition, logical bytes in
-rule 8, and root-only deferral (rule 3).
+rule 7, and root-only deferral (rule 3).
 
 **Census input.** An allocation's census is one of four forms:
 
@@ -901,13 +893,11 @@ rule 8, and root-only deferral (rule 3).
 4. Ranges are block aligned, except a final range ending at both files' EOF.
 5. Ranges whose source and destination already map the same disk bytes are not
    planned. This follows from rule 2.
-6. Pairs carrying cached rejection evidence (kernel `DIFFERS` under the same
-   content markers) are not planned.
-7. **Fixed point.** The planner applies its plan to an in-memory model and
+6. **Fixed point.** The planner applies its plan to an in-memory model and
    replans until no new action appears, so a single run converges (P5). Later
    rounds replan only the parts of the model that the last one changed: files
    connected by classes or allocations.
-8. **Predicted retired bytes** are the sum of planned destination allocation
+7. **Predicted retired bytes** are the sum of planned destination allocation
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
 
@@ -962,8 +952,7 @@ empty) and the rules.
 - Outcomes:
   - `FILE_DEDUPE_RANGE_DIFFERS` → reported as `different`, never as "file
     changed", because inequality doesn't reveal its cause. It is why the kernel
-    compares, so the group counts as skipped, not as failed. Rejection evidence
-    is recorded.
+    compares, so the group counts as skipped, not as failed.
   - Any other failure ends the group with a reason, and the run goes on: a
     send in progress (`EAGAIN`), a quota (`EDQUOT`), a damaged block (`EIO`)
     and so on say nothing about the other groups. At the end the run exits 3
@@ -1041,8 +1030,8 @@ run looks again.
 ## Cache
 
 The cache holds hints only. It is never an input to correctness or
-authorization. A wrong entry costs a wasted compare, a missed opportunity, or a
-skipped retry.
+authorization. A wrong entry costs a wasted compare or a missed opportunity, on
+every run until the file changes or the cache is deleted.
 
 - **Location.** Root uses `/var/cache/clarified/`; users use
   `$XDG_CACHE_HOME/clarified/` when it is absolute, else
@@ -1052,12 +1041,12 @@ skipped retry.
   0600, because root's cache holds hashes of other users' files. Beyond that the
   filesystem's permissions decide who may touch them, as for any
   program's files. Nothing in them can cause a wrong dedupe.
-- **Locks.** `<uuid>.cache.lock` is held from before the scan to the end of the
-  run; another run by the same user meanwhile goes without a cache. `<uuid>.lock`
-  is the run lock for apply. Both are taken with `LOCK_NB`, so a held lock
-  fails immediately: an apply can run for hours, and waiting would just fail
-  later. Runs that don't share the directory (another user's, or in a container)
-  don't exclude each other, which costs wasted work, not safety.
+- **Locks.** `<uuid>.cache.lock` is held from before the scan until the cache is
+  saved after it; another run by the same user meanwhile goes without a cache.
+  `<uuid>.lock` is the run lock for apply. Both are taken with `LOCK_NB`, so a
+  held lock fails immediately: an apply can run for hours, and waiting would
+  just fail later. Runs that don't share the directory (another user's, or in a
+  container) don't exclude each other, which costs wasted work, not safety.
 - **Replacement.** A save writes `<uuid>.cache.tmp`, fsyncs it and renames it, so
   a crash leaves the old file or the new one.
 - **Contents** (`src/cache/format.rs` is the byte-level contract). The cache keeps
@@ -1076,30 +1065,19 @@ skipped retry.
     found.) Files past that are read again when needed, in every run.
   - **Fingerprints**: the digest of a file's block hash sequence, of files that
     are only compared whole (short files, `--whole-files`, unprivileged mode).
-  - **Rejections**, described next.
-- **Rejection evidence.** For each kernel `DIFFERS`: both identities, both
-  content markers, both offsets and the compared length. It suppresses every
-  block pairing inside that window at that alignment, including equal
-  sub-ranges (needed for convergence), and only while both markers are
-  unchanged. A rejection also drops what is cached under either file, so a
-  poisoned or stale hint is corrected on the next run. (One filed under a mirror
-  of theirs stays, and the rejection alone keeps the pair apart.)
 - **Unusable files.** A BLAKE3 trailer catches corruption. A file that is
   corrupt, of another format version (older or newer), or made for another
   checksum algorithm or sector size (`btrfstune --csum` changes it under the same
   fsid without touching inode times) is reported and started over.
 - **Size.** Capped at 1 GiB. When over it, fingerprints are evicted first, then
   block hashes, which say more and took as much reading; each oldest first.
-  Rejections go last, so P5's remembered rejections outlive the other hints.
 - **Expiry.** What is known of a file goes once no run has seen it unchanged for
   30 days. A run renews the entries that still hold, but only past half that
-  time: one that learns nothing new then has nothing to save. A rejection goes 30
-  days after the kernel's verdict, which comes without a reason, so that no pair
-  is kept apart for good by whatever it was. A save also drops the entries of
-  files that the run saw changed.
-- **Save timing.** The cache is saved before any reporting, planning or apply
-  error propagates. A broken output pipe therefore doesn't discard a scan's
-  fingerprints or an apply's rejections.
+  time: one that learns nothing new then has nothing to save. A save also drops
+  the entries of files that the run saw changed.
+- **Save timing.** The cache is saved and let go right after the scan, before any
+  reporting: only the scan learns anything, and a broken output pipe doesn't
+  discard it.
 - **Its own files** get no special treatment. Deduping them is harmless, and a
   save replaces them anyway.
 
@@ -1185,6 +1163,11 @@ state across runs.
   hides it.
 - *`--reference PATH` for source-only material*: a read-only bind mount given as
   PATH does it.
+- *Remembering which ranges the kernel found different*, to plan around them: it
+  took a third kind of cache record with an expiry of its own, a rule in the
+  planner, and one more thing for every stage to pass along. All to save a
+  failed call per run, and the dedupe of real copies in the same class as a
+  collision, which is rare.
 - *Leaving read-only subvolumes alone*, with an option to change that: most of
   what snapshots hold on to can only be freed by redirecting them too, so on a
   filesystem of backups the tool did nothing without the option.

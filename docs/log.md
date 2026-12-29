@@ -390,3 +390,24 @@ So it prevents a real loss, and gives up small files next to each other that
 would be worth it with few snapshots.
 
 Not graded for lack of data: the number of threads on disk arrays.
+
+## 2026-12-28 two cuts
+
+After the review, a walk through the architecture asked of each part why it is
+there. Two went.
+
+- **`--modify-readonly`.** Files in read-only subvolumes are destinations like any
+  others now. On a disk array of backups, 43 of 46 subvolumes were read-only, so
+  without the option the tool could do next to nothing there. In a VM, deduping
+  the sent or the received snapshot changed neither the flag nor the UUIDs, the
+  incremental send that followed was as small as without, and it could be
+  received. The rule for snapshot metadata matters more this way: it is what
+  keeps small files in many snapshots from costing more than they free. The
+  policy that roles were judged by, and what a run said of each subvolume's
+  access, went with it. Schema 7.
+- **Rejections**, the kernel's `DIFFERS` verdicts, kept for 30 days so that later
+  runs could plan around them. They were threaded through every stage for the sake
+  of checksum collisions, of which one kind has been seen. Now such a pair fails
+  one call on every run, and a file that collides with real copies can keep them
+  from being deduped. As only the scan teaches the cache anything now, it is saved
+  before planning. Format 7.

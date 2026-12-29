@@ -1,11 +1,11 @@
-//! Equal-content runs and rejections turned into per-file edges: "these
-//! blocks of this file have the same content as those blocks of that file".
+//! Equal-content runs turned into per-file edges: "these blocks of this file
+//! have the same content as those blocks of that file".
 //!
 //! Edges are merged per (file, source file, alignment), so how runs are cut up
-//! doesn't matter, and rejected windows are taken out.
+//! doesn't matter.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::fragmentation;
 use super::model::{Compat, Diagnostic, ExtentKind, FilePos, Model};
@@ -117,7 +117,7 @@ type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 /// Replaces the edges of the `wanted` files, and which of their runs are too
 /// varied to give each member a source in every layout ([`LAYOUTS_MAX`]). A
 /// run's members are all wanted, or none. Dropped files take part in nothing;
-/// malformed runs and rejections are reported in `diags`. `standing` is per
+/// malformed runs are reported in `diags`. `standing` is per
 /// allocation.
 pub(super) fn build(
     model: &Model,
@@ -128,31 +128,6 @@ pub(super) fn build(
 ) {
     let files = &st.files;
     let bs = model.block_size;
-    // Rejections first: linking by layout consults them (`link_to_twins`).
-    let mut rejected = EdgeSets::new();
-    // Files whose rejection is malformed, in both orders: nothing of the one is
-    // paired with the other, or with a twin of it.
-    let mut widened = BTreeSet::new();
-    for (index, p) in model.rejected.iter().enumerate() {
-        let members = [
-            FilePos {
-                file: p.a,
-                offset: p.a_offset,
-            },
-            FilePos {
-                file: p.b,
-                offset: p.b_offset,
-            },
-        ];
-        if let Err(problem) = check_shape(model, &members, p.len) {
-            diags.push(Diagnostic::RejectionWidened { index, problem });
-            widened.extend([(p.a.0, p.b.0), (p.b.0, p.a.0)]);
-            continue;
-        }
-        let (a, b) = ((p.a.0, p.a_offset / bs), (p.b.0, p.b_offset / bs));
-        add_both_directions(&mut rejected, a, b, p.len.div_ceil(bs));
-    }
-
     let mut equal = EdgeSets::new();
     for (index, run) in model.equal.iter().enumerate() {
         if (run.members.iter()).any(|m| wanted.get(m.file.0) == Some(&false)) {
@@ -179,7 +154,7 @@ pub(super) fn build(
         for part in by_compat.values() {
             let hubs = Hubs::choose(model.block_size, files, standing, part, n);
             sparse += usize::from(hubs.sparse);
-            hubs.link(&mut equal, &rejected, &widened, n);
+            hubs.link(&mut equal, n);
         }
         if sparse > 0 {
             st.sparse_runs.insert(index, sparse);
@@ -190,8 +165,7 @@ pub(super) fn build(
 
     let mut edges = vec![Vec::new(); files.len()];
     for ((dst, src, delta), intervals) in equal {
-        let holes = rejected.remove(&(dst, src, delta)).unwrap_or_default();
-        for (start, end) in subtract(&union(intervals), &union(holes)) {
+        for (start, end) in union(intervals) {
             let src_start =
                 u64::try_from(i128::from(start) + delta).expect("runs start at nonnegative blocks");
             edges[dst].push(Edge {
@@ -207,7 +181,7 @@ pub(super) fn build(
     }
 }
 
-/// The shape rules of [`super::model::EqualRun`], for runs and rejections.
+/// The shape rules of [`super::model::EqualRun`].
 fn check_shape(model: &Model, members: &[FilePos], len: u64) -> Result<(), &'static str> {
     let bs = model.block_size;
     if members.len() < 2 {
@@ -239,16 +213,6 @@ fn check_shape(model: &Model, members: &[FilePos], len: u64) -> Result<(), &'sta
         return Err("repeated member");
     }
     Ok(())
-}
-
-fn add_both_directions(sets: &mut EdgeSets, a: (usize, u64), b: (usize, u64), n: u64) {
-    let delta = i128::from(b.1) - i128::from(a.1);
-    sets.entry((a.0, b.0, delta))
-        .or_default()
-        .push((a.1, a.1 + n));
-    sets.entry((b.0, a.0, -delta))
-        .or_default()
-        .push((b.1, b.1 + n));
 }
 
 /// What a member's range references: (offset in the run, blocks,
@@ -303,51 +267,17 @@ impl Hubs {
         }
     }
 
-    fn link(
-        &self,
-        equal: &mut EdgeSets,
-        rejected: &EdgeSets,
-        widened: &BTreeSet<(usize, usize)>,
-        n: u64,
-    ) {
+    /// Links to the first member of each hub: within the run's `n` blocks, the
+    /// others reference the same bytes.
+    fn link(&self, equal: &mut EdgeSets, n: u64) {
         for hub in &self.layouts {
-            let sources = &self.twins[hub];
+            let source = self.twins[hub][0];
             for &m in (self.twins.iter().filter(|(l, _)| *l != hub)).flat_map(|(_, ms)| ms) {
-                let apart = (widened.range((m.0, 0)..=(m.0, usize::MAX)))
-                    .any(|&(_, f)| sources.binary_search_by_key(&f, |t| t.0).is_ok());
-                if !apart {
-                    link_to_twins(equal, rejected, m, sources, n);
-                }
+                let delta = i128::from(source.1) - i128::from(m.1);
+                (equal.entry((m.0, source.0, delta)).or_default()).push((m.1, m.1 + n));
             }
         }
     }
-}
-
-/// Makes `m` take sources from `twins` through the first of them, except
-/// where a rejection between `m` and any of them applies: within this run's
-/// `n` blocks they all reference the same bytes, so content found different
-/// from one there is different from all.
-fn link_to_twins(
-    equal: &mut EdgeSets,
-    rejected: &EdgeSets,
-    m: (usize, u64),
-    twins: &[(usize, u64)],
-    n: u64,
-) {
-    let delta = |t: (usize, u64)| i128::from(t.1) - i128::from(m.1);
-    // `m`'s rejections against twins: few, found by `m`'s file.
-    let range = (m.0, 0, i128::MIN)..=(m.0, usize::MAX, i128::MAX);
-    let windows = (rejected.range(range))
-        .filter(|&(&(_, src, d), _)| {
-            twins
-                .binary_search_by(|t| (t.0, delta(*t)).cmp(&(src, d)))
-                .is_ok()
-        })
-        .flat_map(|(_, windows)| windows.iter().copied())
-        .collect();
-    let source = twins[0];
-    (equal.entry((m.0, source.0, delta(source))).or_default())
-        .extend(subtract(&[(m.1, m.1 + n)], &union(windows)));
 }
 
 fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
@@ -420,29 +350,6 @@ fn union(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         match out.last_mut() {
             Some(last) if s <= last.1 => last.1 = last.1.max(e),
             _ => out.push((s, e)),
-        }
-    }
-    out
-}
-
-/// `from` minus `holes`; both sorted and disjoint.
-fn subtract(from: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    let mut h = 0;
-    for &(s, e) in from {
-        // Holes ending by `s` can't affect this or any later interval.
-        while h < holes.len() && holes[h].1 <= s {
-            h += 1;
-        }
-        let mut cur = s;
-        for &(hs, he) in holes[h..].iter().take_while(|hole| hole.0 < e) {
-            if hs > cur {
-                out.push((cur, hs));
-            }
-            cur = cur.max(he);
-        }
-        if cur < e {
-            out.push((cur, e));
         }
     }
     out

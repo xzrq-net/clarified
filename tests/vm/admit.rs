@@ -480,7 +480,6 @@ fn cached(learned: &scan::Learned) -> scan::Cached<'_> {
     scan::Cached {
         files: (learned.fingerprints.iter().map(|f| (f.identity, f))).collect(),
         hashes: (learned.hashes.iter().map(|h| (h.identity, h))).collect(),
-        rejections: Vec::new(),
     }
 }
 

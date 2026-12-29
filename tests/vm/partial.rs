@@ -421,10 +421,9 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
 
 /// `b` holds a 2 MiB range of `a` at another offset, but with one block
 /// replaced by a crafted one with the same crc32c. The block hashes match
-/// throughout, so the range is planned; the kernel finds it different, and
-/// the next run leaves the pairing alone.
+/// throughout, so the range is planned; the kernel finds it different.
 #[test]
-fn a_crafted_crc32c_collision_in_a_range_is_refused_once() {
+fn a_crafted_crc32c_collision_in_a_range_is_refused() {
     let fs = Btrfs::new();
     let a = random_bytes(870, 2 * MIB);
     let mut copy = a.clone();
@@ -442,8 +441,6 @@ fn a_crafted_crc32c_collision_in_a_range_is_refused_once() {
     assert_eq!(applied.finished()["reason_counts"]["different"], 1);
     assert_eq!(applied.finished()["totals"]["groups_skipped"], 1);
     assert_eq!([hash(&fs, "a"), hash(&fs, "b")], hashes);
-    let again = json(&fs, &["--apply"], 0);
-    assert!(again.candidates().is_empty(), "{:?}", actions(&again));
 }
 
 /// `b` holds 1 MiB of `a` at another offset. `--min-size` above that finds

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::os::fd::AsFd;
 
 use super::{
-    ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Rejection,
-    Stage, Stop, stops_run,
+    ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Stage, Stop,
+    stops_run,
 };
 use crate::plan::{Action, FileId, Group};
 use crate::scan::ContentMarker;
@@ -82,7 +82,6 @@ pub(super) fn plan_calls(actions: &[Action], chunk: u64, max_dests: usize) -> Ve
 
 pub(super) struct Ran {
     pub state: GroupState,
-    pub rejections: Vec<Rejection>,
     pub stop: Option<Stop>,
 }
 
@@ -98,13 +97,11 @@ pub(super) fn run(
     results: &mut [ActionResult],
 ) -> Ran {
     let calls = plan_calls(&group.actions, CHUNK_LEN, MAX_DESTS);
-    let mut rejections = Vec::new();
     for (n, call) in calls.iter().enumerate() {
         options.hook(Stage::Call { group: g, call: n });
         if options.cancelled() {
             return Ran {
                 state: GroupState::Stopped(Cause::Cancelled),
-                rejections,
                 stop: Some(Stop::Cancelled { group: g }),
             };
         }
@@ -125,7 +122,7 @@ pub(super) fn run(
                     for d in &call.dests {
                         results[d.action].outcome = ActionOutcome::Failed(failure);
                     }
-                    return stopped(g, Cause::Failed(failure), rejections);
+                    return stopped(g, Cause::Failed(failure));
                 }
             };
         let mut causes = Vec::new();
@@ -141,7 +138,6 @@ pub(super) fn run(
                 }
                 DedupeStatus::Differs => {
                     result.outcome = ActionOutcome::Different;
-                    rejections.push(rejection(ctx, call, d));
                     Cause::Different
                 }
                 DedupeStatus::Failed(errno) => {
@@ -160,12 +156,11 @@ pub(super) fn run(
         // run.
         let worst = |c: &&Cause| matches!(c, Cause::Failed(f) if stops_run(f.errno));
         if let Some(&cause) = causes.iter().find(worst).or(causes.first()) {
-            return stopped(g, cause, rejections);
+            return stopped(g, cause);
         }
     }
     Ran {
         state: GroupState::Completed,
-        rejections,
         stop: None,
     }
 }
@@ -195,7 +190,7 @@ fn unchanged(ctx: &Context<'_>, files: &Files, file: FileId) -> bool {
     sys::statx(files[&file].as_fd()).is_ok_and(|s| ContentMarker::of(&s) == ctx.marker(file))
 }
 
-fn stopped(g: usize, cause: Cause, rejections: Vec<Rejection>) -> Ran {
+fn stopped(g: usize, cause: Cause) -> Ran {
     let stop = match cause {
         Cause::Failed(failure) if stops_run(failure.errno) => Some(Stop::Fatal {
             group: g,
@@ -205,20 +200,7 @@ fn stopped(g: usize, cause: Cause, rejections: Vec<Rejection>) -> Ran {
     };
     Ran {
         state: GroupState::Stopped(cause),
-        rejections,
         stop,
-    }
-}
-
-fn rejection(ctx: &Context<'_>, call: &Call, dest: &Dest) -> Rejection {
-    Rejection {
-        src: ctx.identity(call.src),
-        src_marker: ctx.marker(call.src),
-        src_offset: call.src_offset,
-        dst: ctx.identity(dest.file),
-        dst_marker: ctx.marker(dest.file),
-        dst_offset: dest.offset,
-        len: call.len,
     }
 }
 

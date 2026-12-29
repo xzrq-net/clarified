@@ -1,20 +1,17 @@
 //! The planner's [`Model`] from runs of equal content (whole-file classes
 //! and extent-level classes alike): the member files' extents, the
-//! allocations they reference with their census, one [`EqualRun`] per run,
-//! and the cached rejections that still apply. What it is built from is all
-//! read before (`members.rs`, `allocations.rs`, `census.rs`); this is pure.
-
-use std::collections::HashMap;
+//! allocations they reference with their census, and one [`EqualRun`] per run.
+//! What it is built from is all read before (`members.rs`, `allocations.rs`,
+//! `census.rs`); this is pure.
 
 use super::allocations::{Allocation, Allocations};
 use super::census::{CensusGap, References};
 use super::layout::{Layout, Place};
 use super::{AllocIdentity, ContentMarker};
-use crate::apply::Rejection;
 use crate::plan::{
-    self, AllocId, Census, Compat, EqualRun, Extent, ExtentKind, FilePos, Model, Pairing, Role,
+    self, AllocId, Census, Compat, EqualRun, Extent, ExtentKind, FilePos, Model, Role,
 };
-use crate::walk::{self, Identity, Inventory};
+use crate::walk::{self, Inventory};
 
 pub(super) struct Built {
     pub model: Model,
@@ -118,16 +115,13 @@ impl Draft {
             .collect()
     }
 
-    /// The model, of the same files and allocations. With the `rejections`
-    /// whose files are both modelled under the content markers they were
-    /// recorded with. In root mode with the `census` of what is
+    /// The model, of the same files and allocations. In root mode with the `census` of what is
     /// [`Draft::retirable`]; unprivileged mode models each file's data as one
     /// allocation (see [`crate::plan`], "Unprivileged mode").
     pub fn build(
         self,
         inventory: &Inventory,
         files: &[(walk::FileId, ModelFile)],
-        rejections: &[Rejection],
         allocations: &Allocations,
         census: Vec<References>,
     ) -> Built {
@@ -140,7 +134,6 @@ impl Draft {
                 files: Vec::with_capacity(files.len()),
                 allocations: Vec::new(),
                 equal: self.equal,
-                rejected: pairings(inventory, files, rejections),
             },
             files: files.iter().map(|f| f.0).collect(),
             allocations: Vec::new(),
@@ -194,37 +187,6 @@ pub(super) fn model_id(
     id: walk::FileId,
 ) -> Option<plan::FileId> {
     (files.binary_search_by_key(&id, |f| f.0).ok()).map(plan::FileId)
-}
-
-/// The rejections between model files whose markers are still those
-/// the kernel compared under.
-fn pairings(
-    inventory: &Inventory,
-    files: &[(walk::FileId, ModelFile)],
-    rejections: &[Rejection],
-) -> Vec<Pairing> {
-    let by_identity: HashMap<Identity, (plan::FileId, ContentMarker)> = (files.iter())
-        .enumerate()
-        .map(|(i, (id, file))| {
-            let identity = inventory.file(*id).identity;
-            (identity, (plan::FileId(i), file.marker))
-        })
-        .collect();
-    let current = |identity, marker| match by_identity.get(&identity) {
-        Some(&(file, now)) if now == marker => Some(file),
-        _ => None,
-    };
-    (rejections.iter())
-        .filter_map(|r| {
-            Some(Pairing {
-                a: current(r.src, r.src_marker)?,
-                a_offset: r.src_offset,
-                b: current(r.dst, r.dst_marker)?,
-                b_offset: r.dst_offset,
-                len: r.len,
-            })
-        })
-        .collect()
 }
 
 /// Root mode: the files' extents, and the allocations they reference, in

@@ -1,10 +1,10 @@
 //! The binary across runs, with its cache (docs/design.md "Cache", P5): what
-//! a second run doesn't read again, what it doesn't retry, and that no
-//! cached hint, however wrong, makes a wrong dedupe.
+//! a second run doesn't read again, and that no cached hint, however wrong,
+//! makes a wrong dedupe.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,19 +71,6 @@ fn entry(data: &Data, fs: &Btrfs, rel: &str) -> (Option<usize>, Option<usize>) {
         (data.fingerprints.iter()).position(|f| f.value.identity.ino == ino),
         (data.hashes.iter()).position(|h| h.value.identity.ino == ino),
     )
-}
-
-/// Rewrites one byte of `rel` with its own value: content unchanged, new
-/// mtime and ctime.
-fn touch(fs: &Btrfs, rel: &str) {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(fs.path(rel))
-        .unwrap();
-    let mut byte = [0];
-    file.read_exact_at(&mut byte, 0).unwrap();
-    file.write_all_at(&byte, 0).unwrap();
 }
 
 /// Report-only twice, then apply, then once more: the second run takes what
@@ -216,10 +203,9 @@ fn no_cache_leaves_the_cache_alone() {
 }
 
 /// A wrong cached fingerprint, or wrong block hashes, pair two different
-/// files; the kernel's compare refuses, nothing changes, the wrong hints are
-/// dropped, and the next run, reading afresh, plans nothing.
+/// files; the kernel's compare refuses, and nothing changes.
 #[test]
-fn a_poisoned_hint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
+fn a_poisoned_hint_cannot_cause_a_wrong_dedupe() {
     for args in [&["--whole-files"][..], &[]] {
         let fs = compressed();
         let x = compressible(203, 256 * BLOCK_USIZE);
@@ -256,23 +242,6 @@ fn a_poisoned_hint_cannot_cause_a_wrong_dedupe_and_is_corrected() {
         assert_eq!(fs::read(fs.path("x")).unwrap(), x);
         assert_eq!(fs::read(fs.path("y")).unwrap(), y);
         assert_eq!((physical(&fs, "x"), physical(&fs, "y")), layouts);
-        let corrected = cache(&fs);
-        assert_eq!(entry(&corrected.data, &fs, "x"), (None, None));
-        assert_eq!(entry(&corrected.data, &fs, "y"), (None, None));
-        assert!(!corrected.data.rejections.is_empty());
-        drop(corrected);
-
-        let again = json(&fs, &apply, 0);
-        assert!(again.candidates().is_empty());
-        let honest = cache(&fs);
-        let honest = &honest.data;
-        let digest = |i: usize| honest.fingerprints[i].value.fingerprint.digest;
-        let hashes = |i: usize| &honest.hashes[i].value.hashes;
-        match (entry(honest, &fs, "x"), entry(honest, &fs, "y")) {
-            ((Some(x), None), (Some(y), None)) => assert_ne!(digest(x), digest(y)),
-            ((None, Some(x)), (None, Some(y))) => assert_ne!(hashes(x), hashes(y)),
-            other => panic!("{other:?}"),
-        }
     }
 }
 
@@ -284,11 +253,9 @@ fn forge(data: &[u8]) -> Vec<u8> {
 }
 
 /// A crc32c collision (equal block csums, different bytes): the kernel refuses
-/// the dedupe, and while both files are unchanged its verdict keeps the pair
-/// from being tried again. Once a file changes, the pair is tried again, and
-/// once really equal, deduped.
+/// the dedupe, on every run, until the files are really equal.
 #[test]
-fn a_rejected_pair_is_not_retried_until_a_file_changes() {
+fn a_checksum_collision_is_refused() {
     let fs = Btrfs::new();
     let a = random_bytes(205, 256 * BLOCK_USIZE);
     let forged = forge(&a);
@@ -296,28 +263,14 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     fs.write("a", &a);
     fs.write("f", &forged);
     fs.sync();
-    // One verdict per allocation of f.
-    let refuse = |allocations| {
+    for _ in 0..2 {
         let refused = json(&fs, &["--apply"], 0);
         let action = &refused.operations()[0]["actions"][0];
         assert_eq!(action["outcome"], "different", "{action}");
         assert_eq!(fs::read(fs.path("a")).unwrap(), a);
         assert_eq!(fs::read(fs.path("f")).unwrap(), forged);
-        assert_eq!(cache(&fs).data.rejections.len(), allocations);
-    };
-    refuse(1);
-    for _ in 0..2 {
-        let not_retried = json(&fs, &["--apply"], 0);
-        assert!(not_retried.candidates().is_empty());
-        assert!(not_retried.of_type("unretired").is_empty());
-        assert_eq!(cache(&fs).data.rejections.len(), 1);
     }
 
-    // Its first block rewritten (same bytes, new marker): the verdict lapses.
-    touch(&fs, "f");
-    refuse(2);
-
-    // Really equal now: deduped.
     fs.write("f", &a);
     fs.sync();
     let deduped = json(&fs, &["--apply"], 0);
@@ -325,11 +278,11 @@ fn a_rejected_pair_is_not_retried_until_a_file_changes() {
     assert_eq!(physical(&fs, "a"), physical(&fs, "f"));
 }
 
-/// A forged collision among real copies costs groups and another run, not their dedupe: whichever file the plan pairs with it, the next run
-/// knows better. The worst case for the plan is a forgery that may only be a
-/// source.
+/// A forgery among real copies can cost their dedupe, never their contents: at
+/// worst it may only be a source, so the plan prefers it on every run.
+/// Excluding it helps.
 #[test]
-fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
+fn a_forged_file_costs_at_most_the_dedupe_of_real_copies() {
     let fs = Btrfs::new();
     let data = random_bytes(206, 64 * BLOCK_USIZE);
     let forged = forge(&data);
@@ -340,16 +293,18 @@ fn a_forged_file_only_delays_the_dedupe_of_real_copies() {
         fs.write(name, &data);
     }
     fs.sync();
-    for _ in 0..2 {
-        json(&fs, &["--apply"], 0);
+    let excluded = fs.path("a");
+    let excluding = ["--apply", "--exclude", excluded.to_str().unwrap()];
+    for args in [&excluding[..1], &excluding] {
+        json(&fs, args, 0);
         assert_eq!(fs::read(fs.path("a")).unwrap(), forged);
         for name in copies {
             assert_eq!(fs::read(fs.path(name)).unwrap(), data);
         }
     }
+    fs.chattr("a", "-i");
     assert_eq!(physical(&fs, "b"), physical(&fs, "c"));
     assert_eq!(physical(&fs, "b"), physical(&fs, "d"));
-    fs.chattr("a", "-i");
 }
 
 /// Moves everything in the cache of `fs` into the past.
@@ -358,12 +313,10 @@ fn age(fs: &Btrfs, seconds: u64) {
     let Data {
         fingerprints,
         hashes,
-        rejections,
         ..
     } = &mut cache.data;
     let last_seen = (fingerprints.iter_mut().map(|e| &mut e.last_seen))
-        .chain(hashes.iter_mut().map(|e| &mut e.last_seen))
-        .chain(rejections.iter_mut().map(|e| &mut e.last_seen));
+        .chain(hashes.iter_mut().map(|e| &mut e.last_seen));
     last_seen.for_each(|at| *at -= seconds);
     let _ = cache.save().unwrap();
 }
@@ -416,22 +369,6 @@ fn entries_of_files_dropped_early_are_renewed() {
     }
 }
 
-/// The kernel's verdict on two files isn't renewed: once it has expired, they are
-/// tried again.
-#[test]
-fn a_rejected_pair_is_tried_again_in_time() {
-    let fs = Btrfs::new();
-    let a = random_bytes(231, 4 * BLOCK_USIZE);
-    fs.write("a", &a);
-    fs.write("f", &forge(&a));
-    fs.sync();
-    let tried = || json(&fs, &["--apply"], 0).operations().len();
-    assert_eq!((tried(), tried()), (1, 0));
-    age(&fs, MAX_AGE / 2 + 1);
-    assert_eq!(tried(), 0);
-    age(&fs, MAX_AGE / 2 + 1);
-    assert_eq!((tried(), tried()), (1, 0));
-}
 /// A run that learns nothing leaves the cache file alone, until its entries
 /// are past half their life; then it renews them.
 #[test]

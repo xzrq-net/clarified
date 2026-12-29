@@ -7,12 +7,10 @@
 //! beyond 2 pieces). Equal runs are a random subset of the true maximal
 //! equal runs between two files (including runs over holes and prealloc,
 //! which the planner must not use), plus whole-file classes of identical
-//! files; rejections are random windows of runs, plus random full-block
-//! windows.
+//! files.
 
 use clarified::plan::{
-    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Pairing, Plan, Role,
-    plan,
+    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Plan, Role, plan,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -263,7 +261,7 @@ fn copy_layout(w: &mut World, orig: usize, ch: &mut Choices) -> (u64, Vec<Ext>) 
 }
 
 /// Equal runs from a random subset of the true maximal equal runs between
-/// two files, whole-file classes, and rejections.
+/// two files, and whole-file classes.
 fn add_runs(w: &mut World, ch: &mut Choices) {
     let maps = block_maps(&w.model);
     let nf = w.model.files.len();
@@ -316,11 +314,6 @@ fn add_runs(w: &mut World, ch: &mut Choices) {
             _ => (0, n),
         };
         w.equal(a, i + x, b, j + x, m);
-        if ch.next().is_multiple_of(6) {
-            let y = ch.next() % m;
-            let r = 1 + ch.next() % (m - y);
-            w.reject(b, j + x + y, a, i + x + y, r);
-        }
     }
     // Whole-file classes of identical nonempty files.
     let mut by_content: Vec<(Vec<(u32, u64)>, usize)> = (0..nf)
@@ -339,22 +332,6 @@ fn add_runs(w: &mut World, ch: &mut Choices) {
             w.class(&files);
         }
     }
-    // Random full-block rejections, mostly of unequal ranges.
-    for _ in 0..ch.next() % 3 {
-        let a = (ch.next() as usize) % nf;
-        let b = (ch.next() as usize) % nf;
-        let full = |f: usize| w.model.files[f].size / w.bs();
-        let (fa, fb) = (full(a), full(b));
-        if fa == 0 || fb == 0 {
-            continue;
-        }
-        let (i, j) = (ch.next() % fa, ch.next() % fb);
-        let n = 1 + ch.next() % (fa - i).min(fb - j);
-        if a != b || i != j {
-            let (a, b) = (clarified::plan::FileId(a), clarified::plan::FileId(b));
-            w.reject(a, i, b, j, n);
-        }
-    }
 }
 
 /// Splits a range of `len` bytes (`n` blocks) into a prefix and a suffix
@@ -371,8 +348,8 @@ fn split(bs: u64, len: u64, k: u64, overlap: u64) -> Option<[(u64, u64); 2]> {
 }
 
 /// The same model, cut and ordered differently: extents split at random
-/// blocks (with the census listing both parts), two-member runs and
-/// rejections split (touching or overlapping) and flipped, lists rotated.
+/// blocks (with the census listing both parts), two-member runs
+/// split (touching or overlapping) and flipped, lists rotated.
 /// Runs of three or more members are kept whole: their star depends on the
 /// run.
 fn recut(model: &Model, ch: &mut Choices) -> Model {
@@ -443,36 +420,6 @@ fn recut(model: &Model, ch: &mut Choices) -> Model {
     let r = (ch.next() as usize) % runs.len().max(1);
     runs.rotate_left(r);
     m.equal = runs;
-    let mut rejected = Vec::new();
-    for p in &m.rejected {
-        let p = if ch.next().is_multiple_of(2) {
-            *p
-        } else {
-            Pairing {
-                a: p.b,
-                a_offset: p.b_offset,
-                b: p.a,
-                b_offset: p.a_offset,
-                len: p.len,
-            }
-        };
-        match split(bs, p.len, ch.next() % 8, ch.next() % 3) {
-            None => rejected.push(p),
-            Some(parts) => {
-                for (delta, len) in parts {
-                    rejected.push(Pairing {
-                        a_offset: p.a_offset + delta,
-                        b_offset: p.b_offset + delta,
-                        len,
-                        ..p
-                    });
-                }
-            }
-        }
-    }
-    let r = (ch.next() as usize) % rejected.len().max(1);
-    rejected.rotate_left(r);
-    m.rejected = rejected;
     m
 }
 
@@ -541,9 +488,6 @@ fn permute_files(world: &World, ch: &mut Choices) -> World {
             run.members.reverse();
         }
     }
-    for p in &mut w.model.rejected {
-        (p.a, p.b) = (remap(p.a), remap(p.b));
-    }
     w
 }
 
@@ -569,14 +513,9 @@ fn beside(a: &Model, b: &Model) -> Model {
     for m in b.equal.iter_mut().flat_map(|run| &mut run.members) {
         file(&mut m.file);
     }
-    for p in &mut b.rejected {
-        file(&mut p.a);
-        file(&mut p.b);
-    }
     both.files.append(&mut b.files);
     both.allocations.append(&mut b.allocations);
     both.equal.append(&mut b.equal);
-    both.rejected.append(&mut b.rejected);
     both
 }
 
@@ -685,10 +624,6 @@ fn generator_exercises_the_planner() {
         hit("multi-round", p.groups.iter().any(|g| g.round > 0));
         hit("same-file", actions().any(|a| a.src == a.dst));
         hit("EOF tail", actions().any(|a| a.len % bs != 0));
-        hit(
-            "rejections and a plan",
-            !w.model.rejected.is_empty() && !p.groups.is_empty(),
-        );
         hit(
             "class run",
             w.model.equal.iter().any(|r| r.members.len() > 2),

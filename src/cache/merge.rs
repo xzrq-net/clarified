@@ -1,30 +1,21 @@
-//! A run's hints in, its findings back (docs/design.md "Cache"). Pure: no
+//! A run's hints in, what it learned back (docs/design.md "Cache"). Pure: no
 //! I/O, so the bookkeeping rules are tested on the host.
 
 use std::collections::HashSet;
 
 use super::storage::now;
 use super::{Cache, Data, MAX_AGE, Seen};
-use crate::apply::Rejection;
 use crate::scan::{Cached, ContentMarker, Learned};
 use crate::walk::Identity;
-
-/// What a run learned that the cache didn't have.
-#[derive(Debug, Default)]
-pub struct Findings {
-    pub learned: Learned,
-    /// The kernel said these ranges differ.
-    pub rejections: Vec<Rejection>,
-}
 
 impl Cache {
     /// [`Data::record`], as of now.
     pub fn record(
         &mut self,
-        findings: Findings,
+        learned: Learned,
         seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
     ) -> bool {
-        self.data.record(now(), findings, seen_with)
+        self.data.record(now(), learned, seen_with)
     }
 }
 
@@ -40,65 +31,45 @@ impl Data {
             files: live(&self.fingerprints, now)
                 .map(|f| (f.identity, f))
                 .collect(),
-            rejections: live(&self.rejections, now).copied().collect(),
             hashes: live(&self.hashes, now).map(|h| (h.identity, h)).collect(),
         }
     }
 
-    /// Folds in a run's findings at time `now`. `seen_with`: whether a file
+    /// Folds in what a run `learned`, at time `now`. `seen_with`: whether a file
     /// has that marker, if the run saw it. Returns whether anything is worth saving.
     ///
-    /// - A finding replaces its file's entry, of either kind.
-    /// - Entries go once a file of theirs is seen changed (a marker never comes
-    ///   back: ctime only moves on). That alone is not worth saving.
-    /// - A new rejection drops what is known of both its files: whatever
-    ///   paired them was wrong or outdated, so the next run looks afresh.
-    /// - What is known of a file is renewed while the file still has it. A
-    ///   rejection isn't: the kernel says `DIFFERS` without a reason, so the
-    ///   pair gets another chance once it expires.
+    /// - What is learned replaces its file's entry, of either kind.
+    /// - Entries go once their file is seen changed (a marker never comes back:
+    ///   ctime only moves on). That alone is not worth saving.
+    /// - Entries are renewed while they still hold.
     pub fn record(
         &mut self,
         now: u64,
-        findings: Findings,
+        learned: Learned,
         seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
     ) -> bool {
-        let Findings {
-            learned: Learned {
-                fingerprints,
-                hashes,
-            },
-            rejections,
-        } = findings;
+        let Learned {
+            fingerprints,
+            hashes,
+        } = learned;
         let holds = |file, marker| seen_with(file, marker) == Some(true);
         let renewed = renew(&mut self.fingerprints, now, |f| {
             holds(f.identity, f.fingerprint.marker)
         }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker));
-        if fingerprints.is_empty() && hashes.is_empty() && rejections.is_empty() {
+        if fingerprints.is_empty() && hashes.is_empty() {
             return renewed;
         }
 
         let changed = |file, marker| seen_with(file, marker) == Some(false);
-        let mut new: HashSet<Rejection> = rejections.iter().copied().collect();
-        self.rejections.retain(|Seen { value: r, .. }| {
-            !changed(r.src, r.src_marker) && !changed(r.dst, r.dst_marker) && !new.contains(r)
-        });
-
-        let refuted: HashSet<Identity> = (rejections.iter()).flat_map(|r| [r.src, r.dst]).collect();
         let replaced: HashSet<Identity> = (fingerprints.iter().map(|f| f.identity))
             .chain(hashes.iter().map(|h| h.identity))
-            .chain(refuted.iter().copied())
             .collect();
         let stays = |file, marker| !replaced.contains(&file) && !changed(file, marker);
         (self.fingerprints).retain(|e| stays(e.value.identity, e.value.fingerprint.marker));
         (self.hashes).retain(|e| stays(e.value.identity, e.value.marker));
 
-        let fingerprints = (fingerprints.into_iter()).filter(|f| !refuted.contains(&f.identity));
-        self.fingerprints.extend(fingerprints.map(seen(now)));
-        let hashes = (hashes.into_iter()).filter(|h| !refuted.contains(&h.identity));
-        self.hashes.extend(hashes.map(seen(now)));
-        // Once each, should a run find one twice.
-        let rejections = rejections.into_iter().filter(|r| new.remove(r));
-        self.rejections.extend(rejections.map(seen(now)));
+        (self.fingerprints).extend(fingerprints.into_iter().map(seen(now)));
+        self.hashes.extend(hashes.into_iter().map(seen(now)));
         true
     }
 }
@@ -172,27 +143,12 @@ mod tests {
         }
     }
 
-    fn rejection(src: u64, dst: u64) -> Rejection {
-        Rejection {
-            src: identity(src),
-            src_marker: marker(1),
-            src_offset: 0,
-            dst: identity(dst),
-            dst_marker: marker(1),
-            dst_offset: 0,
-            len: 8192,
-        }
-    }
-
     /// Files with odd numbers were fingerprinted, the others' block hashes read.
-    fn findings(files: &[(u64, i64)], rejections: &[Rejection]) -> Findings {
+    fn learned(files: &[(u64, i64)]) -> Learned {
         let of = |odd| (files.iter().copied()).filter(move |(ino, _)| (ino % 2 == 1) == odd);
-        Findings {
-            learned: Learned {
-                fingerprints: of(true).map(|(i, t)| fingerprint(i, t)).collect(),
-                hashes: of(false).map(|(i, t)| hashes(i, t)).collect(),
-            },
-            rejections: rejections.to_vec(),
+        Learned {
+            fingerprints: of(true).map(|(i, t)| fingerprint(i, t)).collect(),
+            hashes: of(false).map(|(i, t)| hashes(i, t)).collect(),
         }
     }
 
@@ -223,9 +179,9 @@ mod tests {
             for changed in [1, 4] {
                 let mut data = Data::default();
                 let first = [(changed, 1), (unchanged, 1)];
-                assert!(data.record(10, findings(&first, &[]), current(&first)));
+                assert!(data.record(10, learned(&first), current(&first)));
                 let second = [(changed, 2), (unchanged, 1)];
-                assert!(data.record(20, findings(&second[..1], &[]), current(&second)));
+                assert!(data.record(20, learned(&second[..1]), current(&second)));
                 let mut expected = [(changed, 2, 20), (unchanged, 1, 10)];
                 expected.sort_unstable();
                 assert_eq!(entries(&data), expected);
@@ -237,12 +193,9 @@ mod tests {
     fn a_file_has_one_entry() {
         let mut data = Data::default();
         let files = [(1, 1)];
-        let read = |fingerprints, hashes| Findings {
-            learned: Learned {
-                fingerprints,
-                hashes,
-            },
-            rejections: Vec::new(),
+        let read = |fingerprints, hashes| Learned {
+            fingerprints,
+            hashes,
         };
         data.record(10, read(vec![fingerprint(1, 1)], vec![]), current(&files));
         data.record(20, read(vec![], vec![hashes(1, 1)]), current(&files));
@@ -256,10 +209,10 @@ mod tests {
     fn entries_of_changed_files_go() {
         let mut data = Data::default();
         let old = [(1, 1), (2, 1), (3, 1), (4, 1)];
-        data.record(10, findings(&old, &[]), current(&old));
+        data.record(10, learned(&old), current(&old));
         // 3 and 4 weren't seen; 5 is new.
         let now = [(1, 2), (2, 2), (5, 1)];
-        data.record(20, findings(&now[2..], &[]), current(&now));
+        data.record(20, learned(&now[2..]), current(&now));
         assert_eq!(entries(&data), [(3, 1, 10), (4, 1, 10), (5, 1, 20)]);
     }
 
@@ -268,13 +221,13 @@ mod tests {
         let mut data = Data::default();
         let half = MAX_AGE / 2;
         let all = [(1, 1), (2, 1), (3, 1), (4, 1)];
-        data.record(0, findings(&all, &[]), current(&all));
+        data.record(0, learned(&all), current(&all));
         // The others are gone, or changed.
         let left = [(1, 1), (2, 1), (3, 2)];
         // Nothing learned and nothing past half its life: nothing to save.
-        assert!(!data.record(half - 1, Findings::default(), current(&left)));
+        assert!(!data.record(half - 1, Learned::default(), current(&left)));
         assert_eq!(entries(&data), all.map(|(file, t)| (file, t, 0)));
-        assert!(data.record(half, Findings::default(), current(&left)));
+        assert!(data.record(half, Learned::default(), current(&left)));
         assert_eq!(
             entries(&data),
             [(1, 1, half), (2, 1, half), (3, 1, 0), (4, 1, 0)]
@@ -283,34 +236,6 @@ mod tests {
         assert_eq!((count(MAX_AGE - 1), count(MAX_AGE)), ((2, 2), (1, 1)));
         assert!(data.hints(MAX_AGE).files.contains_key(&identity(1)));
         // Expired entries were no hints, and don't come back.
-        assert!(!data.record(half + MAX_AGE, Findings::default(), current(&all)));
-    }
-
-    #[test]
-    fn a_rejection_outdates_what_paired_its_files() {
-        let mut data = Data::default();
-        let all = [(1, 1), (2, 1), (3, 1)];
-        data.record(10, findings(&all, &[]), current(&all));
-        let r = rejection(1, 2);
-        // Even what this run learned.
-        data.record(20, findings(&[(2, 1)], &[r, r]), current(&all));
-        assert_eq!(entries(&data), [(3, 1, 10)]);
-        let at = |last_seen| {
-            [Seen {
-                last_seen,
-                value: r,
-            }]
-        };
-        assert_eq!(data.rejections, at(20));
-        assert_eq!(data.hints(20).rejections, [r]);
-        // The same verdict again: one entry.
-        data.record(30, findings(&[], &[r]), current(&all));
-        assert_eq!(data.rejections, at(30));
-        // It holds while both files are unchanged.
-        data.record(40, findings(&[(1, 1)], &[]), current(&all));
-        assert_eq!(data.rejections, at(30));
-        let changed = [(1, 1), (2, 2)];
-        data.record(50, findings(&[(3, 1)], &[]), current(&changed));
-        assert_eq!(data.rejections, []);
+        assert!(!data.record(half + MAX_AGE, Learned::default(), current(&all)));
     }
 }

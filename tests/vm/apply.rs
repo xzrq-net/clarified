@@ -194,7 +194,6 @@ fn assert_completed(applied: &Applied) {
         assert_eq!(g.state, GroupState::Completed, "{applied:#?}");
         assert!(g.actions.iter().all(|a| a.outcome == ActionOutcome::Ok));
     }
-    assert_eq!(applied.rejections, []);
 }
 
 /// Three copies (and a different file) with a partial EOF block: two
@@ -288,8 +287,7 @@ fn unprivileged_retires_copies_and_converges() {
 }
 
 /// A destination changed after preflight: the kernel finds the ranges
-/// different, nothing is remapped, and the verdict becomes rejection
-/// evidence.
+/// different, and nothing is remapped.
 #[test]
 fn modified_after_preflight_is_different() {
     let fs = Btrfs::new();
@@ -313,18 +311,6 @@ fn modified_after_preflight_is_different() {
     assert_eq!(g.actions[0].outcome, ActionOutcome::Different);
     assert_eq!((g.actions[0].deduped, g.actions[0].uncertain), (0, 0));
     assert_eq!(g.retirement, Retirement::NotAttempted);
-
-    let [rejection] = &applied.rejections[..] else {
-        panic!("{:?}", applied.rejections)
-    };
-    let action = p.plan.groups[0].actions[0];
-    let identity = |f: plan::FileId| p.scan.inventory.file(p.scan.files[f.0]).identity;
-    assert_eq!(rejection.src, identity(action.src));
-    assert_eq!(rejection.dst, identity(action.dst));
-    assert_eq!(
-        (rejection.src_offset, rejection.dst_offset, rejection.len),
-        (0, 0, 8 * BLOCK)
-    );
 
     let mut written = data.clone();
     written[5 * BLOCK_USIZE + 3] ^= 0xff;
@@ -802,20 +788,12 @@ fn one_call_two_destinations_one_different() {
     );
     assert_eq!(g.retirement, Retirement::Remains);
     assert!(extent_item_present(&fs, planned_alloc(&p, 0)));
-    let identity = |f: plan::FileId| p.scan.inventory.file(p.scan.files[f.0]).identity;
-    let [rejection] = &applied.rejections[..] else {
-        panic!("{:?}", applied.rejections)
-    };
-    assert_eq!(
-        (rejection.src, rejection.dst),
-        (identity(actions[1].src), identity(actions[1].dst))
-    );
     assert_eq!(physical(&fs, "b")[0], physical(&fs, "a")[0]);
     assert_eq!(read(&fs, "b"), data);
 }
 
 /// The kernel finds the second chunk different after the first was
-/// remapped: the first chunk's bytes stand, the rejection names the chunk.
+/// remapped: the first chunk's bytes stand.
 #[test]
 fn different_in_a_later_chunk() {
     let fs = Btrfs::new();
@@ -837,13 +815,6 @@ fn different_in_a_later_chunk() {
     assert_eq!(
         (g.actions[0].outcome, g.actions[0].deduped),
         (ActionOutcome::Different, 16 << 20)
-    );
-    let [rejection] = &applied.rejections[..] else {
-        panic!("{:?}", applied.rejections)
-    };
-    assert_eq!(
-        (rejection.src_offset, rejection.dst_offset, rejection.len),
-        (16 << 20, 16 << 20, 4 << 20)
     );
     assert_eq!(g.retirement, Retirement::Remains);
     assert!(extent_item_present(&fs, planned_alloc(&p, 0)));

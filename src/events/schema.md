@@ -304,8 +304,7 @@ predicted allocation bytes.
 * `cache`: `status: unused` exactly when `run_started.cache` is not `ready`;
   `status: unchanged` with `entries` when the run learned nothing worth saving;
   `status: saved` with `entries` (records now in the file) and those dropped:
-  `expired` (their files not seen unchanged for 30 days, or a pair found
-  different 30 days ago) and `evicted` (to fit
+  `expired` (their files not seen unchanged for 30 days) and `evicted` (to fit
   1 GiB); or `status: failed` with `reason` and `message` (the cache file is
   unchanged). The cache only holds hints, so none of this affects coverage or the
   exit code.
@@ -503,7 +502,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 
 | code | outcome(s) | meaning |
 |---|---|---|
-| `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). The cache remembers the pairing, so that later runs don't try it again. |
+| `different` | different, partial | The kernel's comparison found the data differs (it changed since the scan, or a weak-checksum collision). |
 | `send_in_progress` | error, partial | EAGAIN from the dedupe call: a `btrfs send` is using the subvolume. Retry later. |
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `io_error` | error, partial, skipped | EIO: data couldn't be read, so it couldn't be compared or remapped (a damaged block or failing disk). |

@@ -1,13 +1,11 @@
-//! The cache file, format version 6. All integers are little endian, without
+//! The cache file, format version 7. All integers are little endian, without
 //! padding.
 //!
-//! - Header, 84 bytes: magic\[16\], version:u32, csum_type:u32,
+//! - Header, 76 bytes: magic\[16\], version:u32, csum_type:u32,
 //!   sector_size:u32, fsid\[16\], then the number of records of each kind
-//!   below, 5 × u64.
+//!   below, 4 × u64.
 //! - Fingerprints, 93 bytes each: last_seen:u64, identity, marker,
 //!   nodatasum:u8, digest\[32\].
-//! - Rejections, 136 bytes each: last_seen:u64, then identity, marker and
-//!   offset:u64 of the source and of the destination, len:u64.
 //! - Files with block hashes, 78 bytes each: last_seen:u64, identity, marker,
 //!   nodatasum:u8, width:u8 (bytes per csum), spans:u64, blocks:u64.
 //! - Their spans in turn, 16 bytes each: first_block:u64, blocks:u64.
@@ -26,16 +24,14 @@ use std::io::{self, Write};
 use super::{
     Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen,
 };
-use crate::apply::Rejection;
 use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 6;
-const HEADER: usize = 84;
+const VERSION: u32 = 7;
+const HEADER: usize = 76;
 const FINGERPRINT: usize = 93;
-const REJECTION: usize = 136;
 const HASHES: usize = 78;
 const SPAN: usize = 16;
 const TRAILER: usize = 32;
@@ -98,10 +94,8 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
     if made_for != owner {
         return Err(Invalid::Checksums);
     }
-    let [fingerprints, rejections, files, spans, csums] =
-        [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+    let [fingerprints, files, spans, csums] = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
     let mut fingerprints = r.records(fingerprints, FINGERPRINT)?;
-    let mut rejections = r.records(rejections, REJECTION)?;
     let mut files = r.records(files, HASHES)?;
     let mut spans = r.records(spans, SPAN)?;
     let mut csums = r.records(csums, 1)?;
@@ -117,20 +111,6 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
                     nodatasum: fingerprints.u8()? != 0,
                     digest: Digest(fingerprints.array()?),
                 },
-            },
-        });
-    }
-    while !rejections.0.is_empty() {
-        data.rejections.push(Seen {
-            last_seen: rejections.u64()?,
-            value: Rejection {
-                src: rejections.identity()?,
-                src_marker: rejections.marker()?,
-                src_offset: rejections.u64()?,
-                dst: rejections.identity()?,
-                dst_marker: rejections.marker()?,
-                dst_offset: rejections.u64()?,
-                len: rejections.u64()?,
             },
         });
     }
@@ -164,17 +144,12 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
 
 /// Drops the entries that expired by `now`, then the oldest until the file
 /// fits `limit` bytes. Fingerprints go first: block hashes also tell what a
-/// fingerprint does, and partial matching needs them. Rejections go last: they
-/// keep a run from planning again what the kernel refused, at two reads of the
-/// data each time.
+/// fingerprint does, and partial matching needs them.
 pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
-    let expired = expire(&mut data.fingerprints, now)
-        + expire(&mut data.rejections, now)
-        + expire(&mut data.hashes, now);
+    let expired = expire(&mut data.fingerprints, now) + expire(&mut data.hashes, now);
     let mut excess = encoded_size(data).saturating_sub(limit);
     let evicted = evict(&mut data.fingerprints, &mut excess, |_| FINGERPRINT)
-        + evict(&mut data.hashes, &mut excess, hashes_size)
-        + evict(&mut data.rejections, &mut excess, |_| REJECTION);
+        + evict(&mut data.hashes, &mut excess, hashes_size);
     SaveReport { expired, evicted }
 }
 
@@ -209,7 +184,6 @@ fn hashes_size(file: &FileHashes) -> usize {
 fn encoded_size(data: &Data) -> usize {
     HEADER
         + data.fingerprints.len() * FINGERPRINT
-        + data.rejections.len() * REJECTION
         + (data.hashes.iter())
             .map(|h| hashes_size(&h.value))
             .sum::<usize>()
@@ -232,7 +206,6 @@ pub(super) fn encode(data: &Data, owner: Owner, out: &mut impl Write) -> io::Res
     w.bytes(&owner.fsid);
     let hashes = || data.hashes.iter().map(|h| &h.value.hashes);
     w.u64(data.fingerprints.len() as u64);
-    w.u64(data.rejections.len() as u64);
     w.u64(data.hashes.len() as u64);
     w.u64(hashes().map(|h| h.spans().len() as u64).sum());
     w.u64(hashes().map(|h| h.csums().len() as u64).sum());
@@ -242,16 +215,6 @@ pub(super) fn encode(data: &Data, owner: Owner, out: &mut impl Write) -> io::Res
         w.marker(value.fingerprint.marker);
         w.bytes(&[u8::from(value.fingerprint.nodatasum)]);
         w.bytes(&value.fingerprint.digest.0);
-    }
-    for Seen { last_seen, value } in &data.rejections {
-        w.u64(*last_seen);
-        w.identity(value.src);
-        w.marker(value.src_marker);
-        w.u64(value.src_offset);
-        w.identity(value.dst);
-        w.marker(value.dst_marker);
-        w.u64(value.dst_offset);
-        w.u64(value.len);
     }
     for Seen { last_seen, value } in &data.hashes {
         let width = value.hashes.width();

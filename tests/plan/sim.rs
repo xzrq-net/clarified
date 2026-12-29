@@ -109,21 +109,6 @@ fn equal_pairs(model: &Model) -> Pairs {
     out
 }
 
-fn rejected_pairs(model: &Model) -> Pairs {
-    let bs = model.block_size;
-    let r = model.rejected.iter();
-    r.map(|p| {
-        (
-            p.a.0,
-            p.a_offset / bs,
-            p.b.0,
-            p.b_offset / bs,
-            p.len.div_ceil(bs),
-        )
-    })
-    .collect()
-}
-
 /// Whether some pairing relates block `s` of file `sf` to block `d` of file
 /// `df`, in either direction.
 fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
@@ -140,9 +125,8 @@ fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
 pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     let model = world.model();
     let equal = related(&equal_pairs(&model));
-    let rejected = related(&rejected_pairs(&model));
     let sources: Vec<Sources> = (0..maps.len())
-        .map(|d| sources_of(&model, maps, &equal, &rejected, d, true))
+        .map(|d| sources_of(&model, maps, &equal, d))
         .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
@@ -217,29 +201,16 @@ fn related(pairs: &Pairs) -> Related {
     out
 }
 
-/// `certain`: leave out sources whose bytes were found different through any
-/// file, not just through the one that references them.
-fn sources_of(
-    model: &Model,
-    maps: &[Vec<Block>],
-    equal: &Related,
-    rejected: &Related,
-    d: usize,
-    certain: bool,
-) -> Sources {
-    let of = |related: &Related, i: u64| related.get(&(d, i)).cloned().unwrap_or_default();
+/// The bytes (allocation, offset) each block of file `d` could be taken from.
+fn sources_of(model: &Model, maps: &[Vec<Block>], equal: &Related, d: usize) -> Sources {
     let bytes = |&(s, j): &(usize, u64)| match maps[s].get(j as usize) {
         Some(&Block::Data(y, o)) => Some((y, o)),
         _ => None,
     };
     let sources = |i: u64| -> Vec<(usize, u64)> {
-        let mut from = of(equal, i);
+        let mut from = equal.get(&(d, i)).cloned().unwrap_or_default();
         from.retain(|&(s, _)| model.files[s].compat == model.files[d].compat);
-        let bad: HashSet<(usize, u64)> = of(rejected, i).into_iter().collect();
-        from.retain(|block| !bad.contains(block));
-        let bad: HashSet<(usize, u64)> = bad.iter().filter_map(bytes).collect();
-        let good = |b: &(usize, u64)| !certain || !bad.contains(b);
-        let found: HashSet<(usize, u64)> = from.iter().filter_map(bytes).filter(good).collect();
+        let found: HashSet<(usize, u64)> = from.iter().filter_map(bytes).collect();
         found.into_iter().collect()
     };
     (0..maps[d].len() as u64).map(sources).collect()
@@ -284,8 +255,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
     let bs = model.block_size;
     let original = block_maps(model);
     let equal = equal_pairs(model);
-    let rejected = rejected_pairs(model);
-    let (equal_to, rejected_from) = (related(&equal), related(&rejected));
+    let equal_to = related(&equal);
     let mut cur = original.clone();
     let mut retired_ever = HashSet::new();
     let mut remapped_ever = HashSet::new();
@@ -335,9 +305,8 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             takes.dedup();
             for takes in takes.chunk_by(|a, b| a.0 == b.0) {
                 let d = takes[0].0;
-                let sources = (sources.entry(d)).or_insert_with(|| {
-                    sources_of(model, &before, &equal_to, &rejected_from, d, false)
-                });
+                let sources =
+                    (sources.entry(d)).or_insert_with(|| sources_of(model, &before, &equal_to, d));
                 for &(_, y) in takes {
                     if !may_hold(model, &before, sources, d, x, y) {
                         return Err(ctx(format!("file {d} takes hold of allocation {y}")));
@@ -345,7 +314,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 }
             }
             for a in &g.actions {
-                let blocks = check_action(world, &before, &equal, &rejected, &retired, x, a)
+                let blocks = check_action(world, &before, &equal, &retired, x, a)
                     .map_err(|e| ctx(format!("{a:?}: {e}")))?;
                 for (d, s) in blocks {
                     if !remapped.insert((a.dst.0, d)) {
@@ -442,7 +411,6 @@ fn check_action(
     world: &World,
     before: &[Vec<Block>],
     equal: &Pairs,
-    rejected: &Pairs,
     retired: &HashSet<usize>,
     x: usize,
     a: &Action,
@@ -494,9 +462,6 @@ fn check_action(
         }
         if !covers(equal, a.src.0, s, a.dst.0, d) {
             return Err(format!("no equal run for src {s} / dst {d}"));
-        }
-        if covers(rejected, a.src.0, s, a.dst.0, d) {
-            return Err(format!("rejected pairing for src {s} / dst {d}"));
         }
         let (cs, cd) = (
             world.content_at(a.src.0, &before[a.src.0], s),

@@ -10,8 +10,8 @@
 //!    model's references to it (`build::census_shortfall`), every reference is
 //!    in a [`Role::Both`] file, is written data and lies within EOF
 //!    (`round::redirectable`), and every block of every reference gets a
-//!    source: equal content (per [`Model::equal`] minus [`Model::rejected`]),
-//!    pair compatible, written data (`round::piece_at`).
+//!    source: equal content (per [`Model::equal`]), pair compatible, written
+//!    data (`round::piece_at`).
 //! 2. No allocation is both retired and a source within a round.
 //!    (`round::plan_round`, `round::piece_at`)
 //! 3. Retired bytes are maximized greedily, trying the largest allocations
@@ -31,13 +31,11 @@
 //!    ending at both EOFs. (`edges::check_shape`)
 //! 5. Follows from 2: a destination references the retired allocation, a
 //!    source doesn't.
-//! 6. Rejected windows are subtracted from equal runs before planning.
-//!    (`edges::build`)
-//! 7. [`plan`] repeats rounds on a simulated remap of the model until a round
+//! 6. [`plan`] repeats rounds on a simulated remap of the model until a round
 //!    plans nothing, so planning the simulated result of a plan plans
 //!    nothing. Later rounds only look at the parts of the model that the last
 //!    one changed (`components`): any other would plan nothing again.
-//! 8. [`Group::retired_bytes`] is the allocation's disk size if known, else
+//! 7. [`Group::retired_bytes`] is the allocation's disk size if known, else
 //!    `None`; [`Group::logical_bytes`] is always known.
 //!
 //! At the fixed point, [`Plan::unretired`] lists every allocation that still
@@ -46,7 +44,7 @@
 //!
 //! The planner's decisions depend only on the content of the model, not on
 //! how extents and runs are split up or ordered, except that [`AllocId`] and
-//! [`FileId`] order break ties. Malformed files, runs and rejections are
+//! [`FileId`] order break ties. Malformed files and runs are
 //! dropped, always toward planning less, and reported in
 //! [`Plan::diagnostics`].
 //!
@@ -84,14 +82,13 @@ mod state;
 
 pub use model::{
     Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun, Extent,
-    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Pairing, Plan, Role, Shortfall,
-    Unretired,
+    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Plan, Role, Shortfall, Unretired,
 };
 pub use state::ModelError;
 
 use components::Components;
 
-/// Plans every retirement reachable from `model`, in rounds (rule 7).
+/// Plans every retirement reachable from `model`, in rounds (rule 6).
 pub fn plan(model: &Model) -> Result<Plan, ModelError> {
     let (mut state, diagnostics) = build::build(model)?;
     let components = Components::new(model, &state.files, state.allocs.len());

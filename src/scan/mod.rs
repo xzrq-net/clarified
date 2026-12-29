@@ -38,9 +38,8 @@
 //!    sampling) and have no minimum size. The planner counts retirement per
 //!    allocation, so equality stated twice is never counted twice.
 //! 5. **Model** (`members.rs`, `model.rs`): the layouts of the classes' members,
-//!    with the identity of each allocation; in root mode the census of each
-//!    allocation that a class touches and that could be retired; and the cached
-//!    rejections that still hold.
+//!    with the identity of each allocation; and in root mode the census of each
+//!    allocation that a class touches and that could be retired.
 //!
 //! A file whose marker is no longer the admitted one when it is looked at,
 //! before or after, is left out of the run with a diagnostic.
@@ -71,7 +70,6 @@ pub use census::CensusGap;
 pub use fingerprint::Digest;
 pub use memo::BlockHashes;
 
-use crate::apply::Rejection;
 use crate::cache::{FileFingerprint, FileHashes};
 use crate::csum::UnsupportedCsumType;
 use crate::extent::{self, SamplingPolicy};
@@ -188,9 +186,6 @@ pub enum Stage {
 pub struct Cached<'a> {
     /// Earlier fingerprints, indexed by identity without copying the records.
     pub files: HashMap<Identity, &'a FileFingerprint>,
-    /// Earlier kernel `DIFFERS` verdicts. Those whose files both still have
-    /// the recorded markers keep the planner from pairing the ranges again.
-    pub rejections: Vec<Rejection>,
     /// Earlier block hashes that could only be had by reading, by identity:
     /// used where the marker and `NODATASUM` flag are the same.
     pub hashes: HashMap<Identity, &'a FileHashes>,
@@ -663,8 +658,7 @@ pub fn scan_with(
         sampling,
         learned,
     } = found;
-    let rejections = cached.map_or(&[][..], |cached| &cached.rejections);
-    let built = draft.build(&inventory, &members, rejections, &allocations, census);
+    let built = draft.build(&inventory, &members, &allocations, census);
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }

@@ -4,7 +4,7 @@
 
 use clarified::plan::{
     AllocId, Allocation, Census, CensusRef, Compat, EqualRun, Extent, ExtentKind, File, FileId,
-    FilePos, Model, Pairing, Role,
+    FilePos, Model, Role,
 };
 
 /// The block size of [`World::default`].
@@ -216,23 +216,6 @@ impl World {
 
     pub fn whole(&mut self, a: FileId, b: FileId) {
         self.class(&[a, b]);
-    }
-
-    pub fn pairing(&self, a: FileId, a_at: u64, b: FileId, b_at: u64, n: u64) -> Pairing {
-        let len = self.run_len(&[(a, a_at), (b, b_at)], n);
-        let bs = self.bs();
-        Pairing {
-            a,
-            a_offset: a_at * bs,
-            b,
-            b_offset: b_at * bs,
-            len,
-        }
-    }
-
-    pub fn reject(&mut self, a: FileId, a_at: u64, b: FileId, b_at: u64, n: u64) {
-        let p = self.pairing(a, a_at, b, b_at, n);
-        self.model.rejected.push(p);
     }
 
     pub fn eof_blocks(&self, f: FileId) -> u64 {

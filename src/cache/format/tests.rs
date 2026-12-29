@@ -46,18 +46,6 @@ fn example(age: u64) -> Data {
                 },
             },
         });
-        data.rejections.push(Seen {
-            last_seen,
-            value: Rejection {
-                src: identity(ino),
-                src_marker: marker,
-                src_offset: 0,
-                dst: identity(ino + 10),
-                dst_marker: marker,
-                dst_offset: 4096,
-                len: 4097,
-            },
-        });
         data.hashes.push(Seen {
             last_seen,
             value: FileHashes {
@@ -158,17 +146,16 @@ fn entries_expire_after_30_days() {
     // From a clock that was ahead.
     data.fingerprints[0].last_seen = NOW + 5;
     let report = prepare(&mut data, NOW, MAX_FILE_BYTES);
-    assert_eq!((report.expired, report.evicted), (3, 0));
+    assert_eq!((report.expired, report.evicted), (2, 0));
     let mut kept = example(MAX_AGE);
     kept.fingerprints.truncate(1);
-    kept.rejections.truncate(1);
     kept.hashes.truncate(1);
     assert_eq!(data, kept);
     let mut data = example(MAX_AGE - 1);
     assert_eq!(prepare(&mut data, NOW, MAX_FILE_BYTES).expired, 0);
 }
 
-/// Over the limit, fingerprints go first and rejections last, oldest first.
+/// Over the limit, fingerprints go first, and of each kind the oldest.
 #[test]
 fn the_oldest_entries_make_room() {
     let whole = encoded_size(&example(1));
@@ -176,22 +163,15 @@ fn the_oldest_entries_make_room() {
         let mut data = example(1);
         let report = prepare(&mut data, NOW, limit);
         assert!(encoded_size(&data) <= limit);
-        let counts = [
-            data.fingerprints.len(),
-            data.hashes.len(),
-            data.rejections.len(),
-        ];
-        assert_eq!(report.evicted, 6 - counts.iter().sum::<usize>());
+        let counts = [data.fingerprints.len(), data.hashes.len()];
+        assert_eq!(report.evicted, 4 - counts.iter().sum::<usize>());
         counts
     };
-    assert_eq!(left(whole), [2, 2, 2]);
-    assert_eq!(left(whole - 1), [1, 2, 2]);
-    let rejections = 2 * REJECTION;
-    let bare = HEADER + TRAILER;
-    assert_eq!(left(whole - 2 * FINGERPRINT), [0, 2, 2]);
-    assert_eq!(left(whole - 2 * FINGERPRINT - 1), [0, 1, 2]);
-    assert_eq!(left(bare + rejections), [0, 0, 2]);
-    assert_eq!(left(bare + rejections - 1), [0, 0, 1]);
+    assert_eq!(left(whole), [2, 2]);
+    assert_eq!(left(whole - 1), [1, 2]);
+    assert_eq!(left(whole - 2 * FINGERPRINT), [0, 2]);
+    assert_eq!(left(whole - 2 * FINGERPRINT - 1), [0, 1]);
+    assert_eq!(left(HEADER + TRAILER), [0, 0]);
     // The older of the two went.
     let mut data = example(1);
     let _ = prepare(&mut data, NOW, whole - 1);

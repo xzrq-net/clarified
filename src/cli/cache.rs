@@ -1,12 +1,11 @@
 //! The cache's part in a run (docs/design.md "Cache"): opened before the
-//! scan, which gets its hints; the run's findings folded back in and saved
-//! before the finish. Any failure is reported and the run goes on without
+//! scan, which gets its hints; what the scan learned folded in and saved right
+//! after it. Any failure is reported and the run goes on without
 //! the cache: it only ever holds hints.
 
 use std::path::Path;
 
-use clarified::apply::Rejection;
-use clarified::cache::{self, Cache, Findings, Invalid, LoadStatus};
+use clarified::cache::{self, Cache, Invalid, LoadStatus};
 use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
 use clarified::lock::LockError;
 use clarified::scan::{self, Learned};
@@ -66,24 +65,15 @@ impl Opened {
         self.cache.as_ref().map(Cache::hints)
     }
 
-    /// Folds in what the scan `learned` and the kernel's `rejections`, and
-    /// saves: what became of the cache, for `run_finished`.
-    pub fn save(
-        &mut self,
-        inventory: &Inventory,
-        learned: Learned,
-        rejections: Vec<Rejection>,
-    ) -> CacheSave {
-        let Some(cache) = &mut self.cache else {
+    /// Folds in what the scan `learned`, saves, and lets go of the cache: what
+    /// became of it, for `run_finished`.
+    pub fn save(self, inventory: &Inventory, learned: Learned) -> CacheSave {
+        let Some(mut cache) = self.cache else {
             return CacheSave::Unused;
-        };
-        let findings = Findings {
-            learned,
-            rejections,
         };
         let seen_with = |file, marker| inventory.seen_with(file, marker);
         let replaced = matches!(cache.load_status(), LoadStatus::Ignored(_));
-        if !cache.record(findings, seen_with) && !replaced {
+        if !cache.record(learned, seen_with) && !replaced {
             return CacheSave::Unchanged {
                 entries: entries(&cache.data),
             };
@@ -103,7 +93,7 @@ impl Opened {
 }
 
 fn entries(data: &cache::Data) -> u64 {
-    (data.fingerprints.len() + data.rejections.len() + data.hashes.len()) as u64
+    (data.fingerprints.len() + data.hashes.len()) as u64
 }
 
 /// A path in a message, reversibly escaped like every other path.

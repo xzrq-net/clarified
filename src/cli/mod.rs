@@ -255,13 +255,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let ScanObserver {
         error, mut routine, ..
     } = observer;
-    if let Some(fatal) = error {
-        // What the scan established is kept, though it can't be reported.
-        if let Ok(scan) = scanned {
-            let _ = cache.save(&scan.inventory, scan.learned, Vec::new());
-        }
-        return Err(fatal);
-    }
     let mut scan = scanned.map_err(|error| match error {
         scan::ScanError::UnsupportedCsum(csum) => {
             Fatal::new(format!("unsupported data checksum algorithm ({})", csum.0))
@@ -275,109 +268,102 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         )),
         scan::ScanError::Thread(error) => Fatal::new(format!("start a thread: {error}")),
     })?;
-    // Reports, plans and applies. A failure (of output, say) ends the run,
-    // but only once the cache has kept what the run established.
-    let mut rejections = Vec::new();
-    let reported = (|scan: &mut scan::Scan, rejections: &mut Vec<apply::Rejection>| {
-        stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
-        let interrupted_scan = scan.cancelled || signals::received().is_some();
-        let mut plan = if interrupted_scan {
-            // Nothing is planned from a partial scan; what it found is reported.
-            plan::Plan::default()
+    // What the scan established is kept whatever comes after, also if it was
+    // interrupted or couldn't be reported.
+    let learned = std::mem::take(&mut scan.learned);
+    let cache_save = cache.save(&scan.inventory, learned);
+    if let Some(fatal) = error {
+        return Err(fatal);
+    }
+    stream.emit(Event::Progress(report::progress(Phase::Scan, &scan.stats)))?;
+    let interrupted_scan = scan.cancelled || signals::received().is_some();
+    let mut plan = if interrupted_scan {
+        // Nothing is planned from a partial scan; what it found is reported.
+        plan::Plan::default()
+    } else {
+        plan::plan(&scan.model).map_err(|error| Fatal::new(format!("planning failed: {error}")))?
+    };
+    // Routine skips are counted, one aggregate per reason, unless
+    // verbose: per-file events only then.
+    report::diagnostics(&scan, &plan, partial_unavailable.as_deref(), |d| {
+        if !args.verbose && report::Routine::is_routine(&d) {
+            routine.count(&d);
+            Ok(())
         } else {
-            plan::plan(&scan.model)
-                .map_err(|error| Fatal::new(format!("planning failed: {error}")))?
-        };
-        // Routine skips are counted, one aggregate per reason, unless
-        // verbose: per-file events only then.
-        report::diagnostics(scan, &plan, partial_unavailable.as_deref(), |d| {
-            if !args.verbose && report::Routine::is_routine(&d) {
-                routine.count(&d);
-                Ok(())
-            } else {
-                stream.emit(Event::Diagnostic(d))
-            }
-        })?;
-        for aggregate in std::mem::take(&mut routine).aggregates() {
-            stream.emit(Event::Diagnostic(aggregate))?;
+            stream.emit(Event::Diagnostic(d))
         }
-        for candidate in report::candidates(scan, &plan) {
-            stream.emit(Event::Candidate(candidate))?;
-        }
-        report::unretired(scan, &plan, |u| stream.emit(Event::Unretired(u)))?;
-        let coverage = stream.tally.coverage(interrupted_scan);
-        // Reported: applying, which can take long, doesn't need it.
-        scan.unmodelled = Vec::new();
-        plan.unretired = Vec::new();
-        scan.walk_diagnostics = Vec::new();
-        scan.diagnostics = Vec::new();
+    })?;
+    for aggregate in std::mem::take(&mut routine).aggregates() {
+        stream.emit(Event::Diagnostic(aggregate))?;
+    }
+    for candidate in report::candidates(&scan, &plan) {
+        stream.emit(Event::Candidate(candidate))?;
+    }
+    report::unretired(&scan, &plan, |u| stream.emit(Event::Unretired(u)))?;
+    let coverage = stream.tally.coverage(interrupted_scan);
+    // Reported: applying, which can take long, doesn't need it.
+    scan.unmodelled = Vec::new();
+    plan.unretired = Vec::new();
+    scan.walk_diagnostics = Vec::new();
+    scan.diagnostics = Vec::new();
 
-        let completion = match &lock {
-            _ if interrupted_scan => Completion::Interrupted,
-            None => Completion::Completed,
-            Some(lock) => {
-                let mut options = apply::Options::new(&signals::CANCEL);
-                #[cfg(feature = "vm-tests")]
-                let pause = test_hooks::Pause::from_env();
-                #[cfg(feature = "vm-tests")]
-                let hook = |stage| {
-                    if let Some(pause) = &pause {
-                        pause.at(stage);
-                    }
-                    test_hooks::shutdown_at_verify(stage);
-                };
-                #[cfg(feature = "vm-tests")]
-                {
-                    options.hook = Some(&hook);
+    let completion = match &lock {
+        _ if interrupted_scan => Completion::Interrupted,
+        None => Completion::Completed,
+        Some(lock) => {
+            let mut options = apply::Options::new(&signals::CANCEL);
+            #[cfg(feature = "vm-tests")]
+            let pause = test_hooks::Pause::from_env();
+            #[cfg(feature = "vm-tests")]
+            let hook = |stage| {
+                if let Some(pause) = &pause {
+                    pause.at(stage);
                 }
-                // Ends the candidates; the human plan is printed before the work.
-                stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
-                // An output failure ends the run, but only after apply, which
-                // verifies what it did.
-                let output = RefCell::new((&mut stream, Ok(()), Instant::now()));
-                let progress = |groups_done| {
-                    let (stream, result, last) = &mut *output.borrow_mut();
-                    if result.is_ok() && last.elapsed() >= PROGRESS_INTERVAL {
-                        *last = Instant::now();
-                        *result = stream.emit(Event::Progress(events::Progress {
-                            groups_done,
-                            ..report::progress(Phase::Apply, &scan.stats)
-                        }));
-                    }
-                };
-                options.progress = &progress;
-                let mut applied = apply::apply(scan, &plan, lock, &options);
-                *rejections = std::mem::take(&mut applied.rejections);
-                let (_, written, _) = output.into_inner();
-                written?;
-                if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
-                    stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
-                }
-                for unverified in report::unverified(&applied) {
-                    stream.emit(Event::Diagnostic(unverified))?;
-                }
-                for operation in report::operations(&applied, root) {
-                    stream.emit(Event::Operation(operation))?;
-                }
-                match applied.stopped {
-                    _ if applied.commit_failed.is_some() => Completion::FatalError,
-                    Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
-                    Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
-                    None => Completion::Completed,
-                }
+                test_hooks::shutdown_at_verify(stage);
+            };
+            #[cfg(feature = "vm-tests")]
+            {
+                options.hook = Some(&hook);
             }
-        };
-        Ok((coverage, completion))
-    })(&mut scan, &mut rejections);
-    // Saved after interruption too: what was established stays established.
+            // Ends the candidates; the human plan is printed before the work.
+            stream.emit(Event::Progress(report::progress(Phase::Apply, &scan.stats)))?;
+            // An output failure ends the run, but only after apply, which
+            // verifies what it did.
+            let output = RefCell::new((&mut stream, Ok(()), Instant::now()));
+            let progress = |groups_done| {
+                let (stream, result, last) = &mut *output.borrow_mut();
+                if result.is_ok() && last.elapsed() >= PROGRESS_INTERVAL {
+                    *last = Instant::now();
+                    *result = stream.emit(Event::Progress(events::Progress {
+                        groups_done,
+                        ..report::progress(Phase::Apply, &scan.stats)
+                    }));
+                }
+            };
+            options.progress = &progress;
+            let applied = apply::apply(&scan, &plan, lock, &options);
+            let (_, written, _) = output.into_inner();
+            written?;
+            if let Some(apply::Stop::Fatal { errno, .. }) = applied.stopped {
+                stream.emit(Event::Diagnostic(report::fatal_stop(errno)))?;
+            }
+            for unverified in report::unverified(&applied) {
+                stream.emit(Event::Diagnostic(unverified))?;
+            }
+            for operation in report::operations(&applied, root) {
+                stream.emit(Event::Operation(operation))?;
+            }
+            match applied.stopped {
+                _ if applied.commit_failed.is_some() => Completion::FatalError,
+                Some(apply::Stop::Fatal { .. }) => Completion::FatalError,
+                Some(apply::Stop::Cancelled { .. }) => Completion::Interrupted,
+                None => Completion::Completed,
+            }
+        }
+    };
     let sampling = report::sampling(&scan, partial);
-    let scan::Scan {
-        inventory, learned, ..
-    } = scan;
-    let cache_save = cache.save(&inventory, learned, rejections);
-    let (coverage, completion) = reported?;
     // A signal that came too late to stop a group (during verification,
-    // while reporting, or while saving the cache) still interrupted the
+    // or while reporting) still interrupted the
     // run: verification may be cut short, and the user asked to stop.
     let completion = match (completion, signals::received()) {
         (Completion::Completed, Some(_)) => Completion::Interrupted,
@@ -394,7 +380,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     stream.emit(Event::RunFinished(finished))?;
     // Held through verify (inside apply) and reporting.
     drop(lock);
-    drop(cache);
     Ok(code)
 }
 
