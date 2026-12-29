@@ -69,7 +69,6 @@ pub(super) fn reason(code: ReasonCode) -> String {
         AllocationChanged => "allocation freed or reused",
         CensusChanged => "new references to the allocation",
         RunStopped => "run stopped before this group",
-        FileSizeLimit => "RLIMIT_FSIZE reached",
         NotAttempted => "nothing remapped",
         Nocow => "NOCOW",
         OtherOwnerDenied => "other users' entries closed to you (expected without root)",

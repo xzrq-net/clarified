@@ -654,10 +654,10 @@ fn unprivileged_copies_held_by_a_snapshot_are_reported_as_not_compared() {
     );
 }
 
-/// A hard `RLIMIT_FSIZE` the cache doesn't fit in: the save fails and says
-/// so; the apply before it stands and is reported.
+/// Under a hard `RLIMIT_FSIZE` that the cache doesn't fit in, a report stands
+/// and says so. Apply doesn't start, as the kernel would cut dedupes short.
 #[test]
-fn a_file_size_limit_only_costs_the_cache() {
+fn a_file_size_limit_costs_the_cache_and_rules_out_apply() {
     let fs = compressed();
     let limit = 2 * BLOCK_USIZE;
     // Enough fingerprints to outgrow the limit.
@@ -667,28 +667,28 @@ fn a_file_size_limit_only_costs_the_cache() {
         fs.write(&format!("b{i}"), &data);
     }
     fs.sync();
-    let run = command(&[
-        OsStr::new("--apply"),
-        OsStr::new("--json"),
-        fs.root().as_os_str(),
-    ]);
-    let mut limited = Command::new("prlimit");
-    limited
-        .arg(format!("--fsize={limit}:{limit}"))
-        .arg(run.get_program())
-        .args(run.get_args())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = output(limited);
+    let limited = |args: &[&str]| {
+        let args = args.iter().map(OsStr::new);
+        let run = command(&args.chain([fs.root().as_os_str()]).collect::<Vec<_>>());
+        let mut limited = Command::new("prlimit");
+        limited
+            .arg(format!("--fsize={limit}:{limit}"))
+            .arg(run.get_program())
+            .args(run.get_args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        output(limited)
+    };
+    let out = limited(&["--json"]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     let stream = Stream::parse(&out);
+    assert_eq!(stream.candidates().len(), 60);
     let finished = stream.finished();
-    assert_eq!(finished["totals"]["groups_failed"], 0, "{finished}");
-    assert_eq!(
-        u64_of(&finished["totals"]["deduped_bytes"]),
-        60 * limit as u64
-    );
     assert_eq!(finished["cache"]["status"], "failed", "{finished}");
     assert_eq!(finished["cache"]["reason"], "io_error", "{finished}");
+
+    let out = limited(&["--apply"]);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(out.stderr.contains("RLIMIT_FSIZE"), "{}", out.stderr);
 }

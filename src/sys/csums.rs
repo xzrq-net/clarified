@@ -133,8 +133,8 @@ pub fn get_csums_with_buffer<'fd>(
 }
 
 /// A resumable iterator over GET_CSUMS ranges. Call [`GetCsums::next`] until
-/// it returns `Ok(None)`. After an `Err` (e.g. `EINTR`), calling `next` again
-/// retries from where it stopped.
+/// it returns `Ok(None)`. After an `Err`, calling `next` again retries from where
+/// it stopped.
 pub struct GetCsums<'fd> {
     fd: BorrowedFd<'fd>,
     sectorsize: u64,
@@ -180,7 +180,10 @@ impl GetCsums<'_> {
             flags: 0,
         };
         // SAFETY: buf holds the args header followed by buf_size bytes.
-        unsafe { ioctl(self.fd, uapi::BTRFS_IOC_GET_CSUMS, self.buf.as_mut_ptr())? };
+        let call = || unsafe { ioctl(self.fd, uapi::BTRFS_IOC_GET_CSUMS, self.buf.as_mut_ptr()) };
+        // A signal ends the wait for a writer (btrfs_ioctl_get_csums), and
+        // SA_RESTART doesn't apply.
+        rustix::io::retry_on_intr(call)?;
 
         let out = *self.buf.header();
         let resume = out.offset;

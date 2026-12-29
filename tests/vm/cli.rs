@@ -147,7 +147,7 @@ impl Stream {
                 .collect();
             let by_stop = |a: &&Value| a["reason"] == "interrupted" || a["reason"] == "run_stopped";
             let overtaken = |a: &&Value| {
-                let failures = ["census_unknown", "group_stopped", "file_size_limit"];
+                let failures = ["census_unknown", "group_stopped"];
                 a["outcome"] == "skipped"
                     && a["errno"].is_null()
                     && !failures.contains(&a["reason"].as_str().unwrap())
@@ -1488,6 +1488,36 @@ fn a_file_in_use_is_left_out() {
     let left_out = ("changed".into(), bytes_of(&live));
     assert!(stream.reasons().contains(&left_out));
     assert_eq!(stream.candidates().len(), 1, "a and b still planned");
+}
+
+/// Simple quotas are told apart: they charge what is shared to one subvolume.
+#[test]
+fn simple_quotas_are_warned_of() {
+    let fs = Btrfs::new();
+    run(
+        "btrfs",
+        &["quota", "enable", "-s", fs.root().to_str().unwrap()],
+    );
+    let out = clarified(&["--json".as_ref(), fs.root().as_os_str()]);
+    let stream = Stream::parse(&out);
+    let warning = stream.started()["warnings"][0].to_string();
+    assert!(warning.contains("simple quotas"), "{warning}");
+}
+
+/// Files that are nothing but holes have nothing to share.
+#[test]
+fn files_of_holes_are_nothing_to_dedupe() {
+    let fs = Btrfs::new();
+    for name in ["a", "b"] {
+        fs.write(name, b"");
+        let file = OpenOptions::new().write(true).open(fs.path(name)).unwrap();
+        file.set_len(1 << 30).unwrap();
+    }
+    fs.sync();
+    let out = clarified(&["--json".as_ref(), fs.root().as_os_str()]);
+    let stream = Stream::parse(&out);
+    assert!(stream.candidates().is_empty());
+    assert!(stream.of_type("unretired").is_empty());
 }
 
 /// A damaged block costs only what it is part of, and the rest is deduped.

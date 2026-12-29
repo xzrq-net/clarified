@@ -71,7 +71,8 @@ data elsewhere. A *source* is only read.
   copy-on-write, which defeats the point of NOCOW.
 - **`--modify-readonly`**: the kernel allows deduping into a read-only
   subvolume, so clarified doesn't make it writable. Contents stay intact, but
-  extents and inode items are rewritten, so incremental sends from it change. A
+  extents, inode items and the subvolume's generation are rewritten, so
+  incremental sends from it change. A
   dedupe into a subvolume and a `btrfs send` of it exclude each other: whichever
   comes second fails. clarified then skips the rest of the group; a failed send
   has to be started again.
@@ -83,8 +84,10 @@ data elsewhere. A *source* is only read.
 A deduped destination keeps its mtime and ctime, but its inode is rewritten:
 incremental `btrfs send` can see it as changed, and the NFS change attribute is
 bumped. Writers to either file block while a call (at most 16 MiB) compares.
-With qgroups, a limit can refuse a dedupe; the output warns when they are
-enabled.
+With quotas, a limit can refuse a dedupe, and a file counts in full towards its
+subvolume's referenced data whatever it shares. Simple quotas (`btrfs quota enable
+-s`) charge shared data to the subvolume it was first written in, for as long as
+anything uses it. The output warns when quotas are enabled.
 
 Even a report writes its cache and a lock file, and:
 

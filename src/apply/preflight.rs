@@ -160,6 +160,9 @@ fn mappings_root(
         Ok::<_, Mismatch>(layout::maps(&items, offset, end, alloc, alloc_offset))
     };
 
+    for (&file, fd) in files {
+        sys::sync_extents(fd.as_fd()).map_err(error(Some(file)))?;
+    }
     let (target, target_generation) = extent_key(ctx, group.retires);
     for a in &group.actions {
         let (src_alloc, _) = extent_key(ctx, a.src_alloc);

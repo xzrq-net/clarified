@@ -19,9 +19,8 @@
 //!    content-safe, and verify reports what came of them.
 //! 2. **Calls** (`calls`): `FIDEDUPERANGE` in chunks of at most 16 MiB (one
 //!    btrfs remap piece each) and at most 64 destinations per call;
-//!    destinations of actions with the same source range share calls. A call
-//!    that would reach past `RLIMIT_FSIZE` is not issued: the kernel would
-//!    silently shorten it, or signal `SIGXFSZ`. The group stops at the first
+//!    destinations of actions with the same source range share calls. The
+//!    group stops at the first
 //!    call with any destination not `Same`; `DIFFERS` yields a [`Rejection`].
 //!    The run goes on with the next group, unless the errno (or one from
 //!    preflight) is `EROFS` or `ENOSPC`: the filesystem takes no more dedupes.
@@ -165,9 +164,6 @@ pub enum Cause {
     Failed(Failure),
     /// [`Options::cancel`] was set.
     Cancelled,
-    /// The next call would reach past the process's `RLIMIT_FSIZE`, which
-    /// the kernel applies to dedupe destinations; it was not issued.
-    FileSizeLimit,
 }
 
 /// A failed dedupe call, for one destination or the whole call.
@@ -225,7 +221,7 @@ pub enum Mismatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionResult {
     pub outcome: ActionOutcome,
-    /// Bytes remapped by calls reported `Same`, within `RLIMIT_FSIZE`.
+    /// Bytes remapped by calls reported `Same`.
     pub deduped: u64,
     /// Bytes that may have been remapped: of a call that failed for this
     /// destination with an errno (btrfs remaps item by item), and a partial
@@ -290,24 +286,35 @@ pub struct Rejection {
     pub len: u64,
 }
 
+/// The process's `RLIMIT_FSIZE`, if it has one. The kernel shortens a dedupe to
+/// it silently (`generic_write_check_limits`, fs/read_write.c), so what was
+/// remapped couldn't be told.
+pub fn file_size_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is the struct getrlimit fills.
+    let ret = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) };
+    assert_eq!(ret, 0, "getrlimit(RLIMIT_FSIZE) can't fail");
+    (limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
+}
+
 /// Applies `plan`, which must have been computed from `scan.model`, under
 /// the run lock of the scanned filesystem, then verifies. Reads credentials
 /// from the calling thread, like the walk.
 ///
-/// The process's `RLIMIT_FSIZE` must not be lowered while this runs (by
-/// another thread, or by `prlimit` from another process of the user): the
-/// kernel shortens a remap to it silently, so a limit lowered between the
-/// check before a call and the call would make `deduped` overstate.
-///
 /// # Panics
 ///
-/// If `lock` is for another filesystem, or the plan doesn't fit the scan:
+/// If the process has a [`file_size_limit`] (nor may it get one while this
+/// runs), if `lock` is for another filesystem, or if the plan doesn't fit the scan:
 /// ids out of range, an empty group, overlapping destination ranges, an
 /// action reading from the allocation its group retires or between files
 /// that aren't pair-compatible, or a range not block aligned that doesn't
 /// end at both files' EOF. (Plans from [`crate::plan::plan`] of `scan.model` fit.)
 pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) -> Applied {
     let ctx = Context::new(scan);
+    assert_eq!(file_size_limit(), None, "RLIMIT_FSIZE is set");
     assert_eq!(
         lock.fsid(),
         scan.inventory.scope().fs_info().fsid,

@@ -95,6 +95,14 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             "this kernel lacks BTRFS_IOC_GET_CSUMS: clarified needs Linux 7.2 or later",
         ));
     }
+    if args.apply
+        && let Some(limit) = apply::file_size_limit()
+    {
+        return Err(Fatal::new(format!(
+            "the size of files is limited to {limit} bytes (RLIMIT_FSIZE, ulimit -f), and \
+             the kernel would cut dedupes short by that: --apply needs it unlimited"
+        )));
+    }
     let mode = scope.mode();
     let probed = mode.capabilities();
     let mut warnings = Vec::new();
@@ -110,12 +118,10 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let paths = (scope.roots().iter())
         .map(|r| EventPath(r.path().to_vec()))
         .collect();
-    if qgroups_enabled(&fs) {
+    if let Some(message) = quota_warning(&fs) {
         warnings.push(Notice {
             reason: ReasonCode::QgroupsEnabled,
-            message: "qgroups enabled: each dedupe has an accounting cost, and a qgroup \
-                      limit can refuse it"
-                .into(),
+            message: message.into(),
         });
     }
     let exclusions = scope.exclusions().map(|p| EventPath(p.to_vec())).collect();
@@ -529,8 +535,8 @@ pub fn budget_source(source: events::BudgetSource) -> &'static str {
 }
 
 /// Raises the soft limit to the hard one. `RLIMIT_NOFILE` bounds the walk's
-/// depth (`walk::default_fd_budget`); `RLIMIT_FSIZE` silently shortens
-/// dedupe calls, so apply refuses calls past it.
+/// depth (`walk::default_fd_budget`); with an `RLIMIT_FSIZE`, apply can't run
+/// ([`apply::file_size_limit`]).
 fn raise_soft_limit(resource: libc::__rlimit_resource_t, name: &str) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -552,14 +558,25 @@ fn raise_soft_limit(resource: libc::__rlimit_resource_t, name: &str) {
     }
 }
 
-/// Whether quotas are on: btrfs adds `/sys/fs/btrfs/<fsid>/qgroups` when they
-/// are enabled (`btrfs_sysfs_add_qgroups`, fs/btrfs/sysfs.c). Unknown (no
-/// sysfs) counts as no.
-fn qgroups_enabled(fs: &FsInfo) -> bool {
-    Path::new("/sys/fs/btrfs")
-        .join(fs.uuid())
-        .join("qgroups")
-        .is_dir()
+/// What quotas mean for deduping, if they are on: then there is
+/// `/sys/fs/btrfs/<fsid>/qgroups`, which tells the kind (`qgroup_mode_show`,
+/// fs/btrfs/sysfs.c). Unknown (no sysfs) counts as off.
+fn quota_warning(fs: &FsInfo) -> Option<&'static str> {
+    let qgroups = Path::new("/sys/fs/btrfs").join(fs.uuid()).join("qgroups");
+    if !qgroups.is_dir() {
+        return None;
+    }
+    let mode = std::fs::read_to_string(qgroups.join("mode")).unwrap_or_default();
+    Some(match mode.trim() {
+        "squota" => {
+            "simple quotas enabled: data shared between subvolumes stays charged to the one \
+             it was written in, even once that is deleted, and a limit can refuse a dedupe"
+        }
+        _ => {
+            "qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can \
+             refuse it"
+        }
+    })
 }
 
 fn scope_error(error: ScopeError, args: &Args) -> Fatal {

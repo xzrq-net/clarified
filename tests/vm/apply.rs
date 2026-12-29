@@ -26,7 +26,7 @@ use clarified::scan::{self, AllocIdentity, Scan};
 use clarified::sys::{DedupeDest, Errno, FiemapFlags, dedupe_range, fiemap};
 use clarified::walk::{Reason, Scope, default_fd_budget};
 
-use crate::fixture::{self, BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, as_user, random_bytes, run};
+use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, as_user, random_bytes, run};
 
 /// A scan of some paths of `fs`, and its plan.
 struct Planned {
@@ -733,63 +733,6 @@ fn lock_is_exclusive_per_filesystem() {
     let meta = fs::symlink_metadata(format!("/var/cache/clarified/{}.lock", info.uuid())).unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.mode() & 0o7777, 0o600);
-}
-
-/// The kernel shortens a remap to `RLIMIT_FSIZE` silently (and signals
-/// `SIGXFSZ` for one starting past it), so apply doesn't issue such a call.
-/// The limit is per process: the test runs itself in a child process.
-#[test]
-fn file_size_limit_stops_the_group_before_the_call() {
-    let exe = std::env::current_exe().unwrap();
-    let test = "apply::file_size_limit_child";
-    let output = fixture::output(std::process::Command::new(exe).args([
-        test,
-        "--exact",
-        "--ignored",
-        "--test-threads=1",
-    ]))
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{:?}\n{}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-#[ignore = "run by file_size_limit_stops_the_group_before_the_call"]
-fn file_size_limit_child() {
-    let fs = Btrfs::new();
-    let data = random_bytes(19, 16 * BLOCK_USIZE);
-    fs.write("a", &data);
-    fs.write("b", &data);
-    fs.sync();
-    let p = Planned::new(&fs, &["."]);
-    let set_limit = |bytes| {
-        let limit = libc::rlimit {
-            rlim_cur: bytes,
-            rlim_max: libc::RLIM_INFINITY,
-        };
-        // SAFETY: limit is a valid rlimit.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
-    };
-    set_limit(16 * BLOCK - 1);
-    let applied = p.apply();
-    let g = &applied.groups[0];
-    assert_eq!(g.state, GroupState::Stopped(Cause::FileSizeLimit));
-    assert_eq!(g.actions[0].deduped, 0);
-    assert_eq!(g.retirement, Retirement::NotAttempted);
-    // A call ending exactly at the limit is whole.
-    set_limit(16 * BLOCK);
-    let applied = p.apply();
-    set_limit(libc::RLIM_INFINITY);
-    assert_completed(&applied);
-    assert_eq!(applied.groups[0].actions[0].deduped, 16 * BLOCK);
-    assert_eq!(physical(&fs, "a"), physical(&fs, "b"));
-    assert_eq!(read(&fs, "a"), data);
-    assert_eq!(read(&fs, "b"), data);
 }
 
 /// Plans that break the planner's rules are refused before anything runs:

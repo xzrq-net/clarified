@@ -108,10 +108,6 @@ pub(super) fn run(
                 stop: Some(Stop::Cancelled { group: g }),
             };
         }
-        let end = call.dests.iter().map(|d| d.offset + call.len).max();
-        if end.is_some_and(|end| end > file_size_limit()) {
-            return stopped(g, Cause::FileSizeLimit, rejections);
-        }
         let dests: Vec<DedupeDest<'_>> = (call.dests.iter())
             .map(|d| DedupeDest {
                 fd: files[&d.file].as_fd(),
@@ -197,25 +193,6 @@ fn record_same(
 /// dedupe doesn't change it.
 fn unchanged(ctx: &Context<'_>, files: &Files, file: FileId) -> bool {
     sys::statx(files[&file].as_fd()).is_ok_and(|s| ContentMarker::of(&s) == ctx.marker(file))
-}
-
-/// The soft `RLIMIT_FSIZE`: `generic_write_check_limits` (fs/read_write.c)
-/// silently shortens a remap to it, and for one starting at or past it fails
-/// with `EFBIG` and signals `SIGXFSZ` (fatal by default). Read before each call, since another
-/// thread may change it.
-fn file_size_limit() -> u64 {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: limit is the struct getrlimit fills.
-    let ret = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) };
-    assert_eq!(ret, 0, "getrlimit(RLIMIT_FSIZE) can't fail");
-    if limit.rlim_cur == libc::RLIM_INFINITY {
-        u64::MAX
-    } else {
-        limit.rlim_cur
-    }
 }
 
 fn stopped(g: usize, cause: Cause, rejections: Vec<Rejection>) -> Ran {

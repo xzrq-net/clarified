@@ -35,8 +35,8 @@ impl Item {
 
 /// Root mode: the file extent items of inode `ino` in subvolume `subvol`
 /// that overlap file bytes `[start, end)` and reference allocations, in
-/// file order, after writing back the file (open as `fd`) so they are
-/// current. Items mapping no allocation are left out.
+/// file order. They are current once the file is written back
+/// ([`sys::sync_extents`]). Items mapping no allocation are left out.
 ///
 /// The cost follows the items in and just before the range, not the
 /// file's: the item covering `start` is found by searching back from
@@ -50,7 +50,6 @@ pub(super) fn items_in(
     end: u64,
 ) -> sys::Result<Vec<Item>> {
     assert!(start < end, "empty range {start}..{end}");
-    sys::sync_extents(fd)?;
     let mut back = 0;
     loop {
         let low = start.saturating_sub(back);
@@ -144,11 +143,7 @@ pub(super) fn maps(
 /// generation like any reuse. `EUCLEAN` if the item can't be parsed, so
 /// that it never reads as gone.
 pub(super) fn generation(fd: BorrowedFd<'_>, alloc: AllocKey) -> sys::Result<Option<u64>> {
-    generation_of(shared::extent_item(fd, alloc)?)
-}
-
-fn generation_of(lookup: ExtentLookup) -> sys::Result<Option<u64>> {
-    match lookup {
+    match shared::extent_item(fd, alloc)? {
         ExtentLookup::Missing => Ok(None),
         ExtentLookup::Unparseable => Err(sys::Errno::UCLEAN),
         ExtentLookup::Item(extent) => Ok(Some(extent.generation)),
@@ -165,26 +160,18 @@ pub(super) enum NoCensus {
     Unknown,
 }
 
-/// The references to `alloc`, of generation `generation`, sorted and
-/// deduplicated.
+/// The references to `alloc`, of generation `generation`, sorted.
 pub(super) fn census(
     fd: BorrowedFd<'_>,
     alloc: AllocKey,
     generation: u64,
 ) -> sys::Result<Result<Vec<ExtentRef>, NoCensus>> {
-    Ok(
-        match shared::census(fd, alloc, generation, generation_of)? {
-            shared::Census::Complete(mut refs) => {
-                refs.sort();
-                refs.dedup();
-                Ok(refs)
-            }
-            shared::Census::ChangedBefore(_)
-            | shared::Census::NotFound
-            | shared::Census::ChangedAfter(_) => Err(NoCensus::Allocation),
-            shared::Census::Truncated => Err(NoCensus::Unknown),
-        },
-    )
+    match shared::census(fd, alloc, generation)? {
+        shared::Census::Complete(refs) => Ok(Ok(refs)),
+        shared::Census::Truncated => Ok(Err(NoCensus::Unknown)),
+        shared::Census::Changed(ExtentLookup::Unparseable) => Err(sys::Errno::UCLEAN),
+        shared::Census::Changed(_) | shared::Census::NotFound => Ok(Err(NoCensus::Allocation)),
+    }
 }
 
 /// Whether subvolume `root` is deleted and waiting for the cleaner: its

@@ -284,7 +284,6 @@ fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
             "freed during the scan, or its references not yet committed (recent writes)"
         }
         CensusGap::Reallocated => "allocated during the scan, perhaps in place of another",
-        CensusGap::Stale => "references changed during the scan",
         CensusGap::Error(_) => "listing its references failed",
     };
     let errno = match gap {
@@ -931,7 +930,6 @@ fn action_outcome(
             Done::Unfinished => {
                 let reason = match state {
                     GroupState::Stopped(Cause::Cancelled) => ReasonCode::Interrupted,
-                    GroupState::Stopped(Cause::FileSizeLimit) => ReasonCode::FileSizeLimit,
                     _ => ReasonCode::GroupStopped,
                 };
                 (partial_or(Outcome::Skipped), Some(reason), None)
@@ -1455,12 +1453,6 @@ mod tests {
                 BLOCK + 100,
             ),
         );
-        check(
-            GroupState::Stopped(Cause::FileSizeLimit),
-            result(Done::Unfinished, 0, 0),
-            None,
-            (Outcome::Skipped, Some(ReasonCode::FileSizeLimit), 0, 0),
-        );
     }
 
     #[test]
@@ -1593,7 +1585,6 @@ mod tests {
         for (gap, affects) in [
             (CensusGap::Delayed, false),
             (CensusGap::Reallocated, false),
-            (CensusGap::Stale, false),
             (CensusGap::Truncated, true),
             (CensusGap::Error(Errno::IO), true),
         ] {

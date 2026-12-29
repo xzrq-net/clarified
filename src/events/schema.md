@@ -528,7 +528,6 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
 | `group_stopped` | skipped, partial | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
-| `file_size_limit` | skipped, partial | The next call would pass the soft `RLIMIT_FSIZE`; the group stopped. |
 | `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
 | `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
 | `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |

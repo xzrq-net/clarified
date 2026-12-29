@@ -261,16 +261,17 @@ fn already_shared(files: &Files<'_>, rows: &[Row]) -> bool {
 }
 
 /// Whether a retirement may come of `rows`, files of one size and
-/// compatibility, `compared` so far: there are two, one is a possible
-/// destination, and they don't all reference the same data already. Otherwise
-/// they are [`Unmodelled`], but for a single file.
+/// compatibility, `compared` so far: there are two, they aren't all holes, one
+/// is a possible destination, and they don't all reference the same data already. Otherwise
+/// they are [`Unmodelled`], if there is anything to tell.
 fn is_worthwhile(
     files: &Files<'_>,
     rows: &[Row],
     compared: Compared,
     unmodelled: &mut Vec<Unmodelled>,
 ) -> bool {
-    let (why, compared) = if rows.len() < 2 {
+    let has_data = rows.iter().any(|row| seen(row).outline.data != 0);
+    let (why, compared) = if rows.len() < 2 || !has_data {
         return false;
     } else if already_shared(files, rows) {
         (NotModelled::AlreadyShared, Compared::Extents)

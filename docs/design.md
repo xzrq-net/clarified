@@ -60,8 +60,9 @@ filesystems other than btrfs, converting zero-filled data to holes.
 2. Kernel metadata (file extent items, csums, backrefs) is self-consistent when
    read, and may be stale by the time we act. All metadata is a hint that
    concurrent activity can invalidate.
-3. The process's `RLIMIT_FSIZE` is not lowered during apply. The kernel
-   shortens a dedupe to it silently, so deduped bytes would be overstated.
+3. The process gets no `RLIMIT_FSIZE` during apply, which doesn't start with one.
+   The kernel shortens a dedupe to it silently, so deduped bytes would be
+   overstated.
 4. Root is not adversarial. Unprivileged users sharing the filesystem may be.
    While we run, they can rename, replace, reflink, snapshot (their own
    subvolumes), lease and modify files they control, and they can craft file
@@ -951,8 +952,7 @@ empty) and the rules.
      that an earlier round shared, so `SHARED` always cancels.
      A group with more files than the fd budget fails with `EMFILE`.
   2. Issue `FIDEDUPERANGE` in chunks of at most 16 MiB and at most 64
-     destinations per call. A call that would pass `RLIMIT_FSIZE` ends the
-     group instead.
+     destinations per call.
   3. On the first failure, stop the group. Earlier actions in the group stay
      `ok`, because their calls succeeded. Verify still observes the group's
      allocation (see Verify).

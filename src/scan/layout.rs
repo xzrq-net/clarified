@@ -391,21 +391,6 @@ impl Footprint {
     }
 }
 
-/// The regular extent item of inode `ino` in subvolume `subvol` at file
-/// offset `offset`; `None` if there is no plain regular item there.
-pub(super) fn regular_item_at(
-    fd: BorrowedFd<'_>,
-    subvol: u64,
-    ino: u64,
-    offset: u64,
-) -> sys::Result<Option<sys::ExtentPtr>> {
-    let mut items = shared::file_items(fd, subvol, ino, offset, offset);
-    Ok(match items.next()?.and_then(|item| item.plain()) {
-        Some(FileExtentKind::Regular(ptr)) => Some(ptr),
-        _ => None,
-    })
-}
-
 /// Whether `e` follows extents that end at `reach` as both sources should
 /// deliver them: sorted, disjoint, nonempty and block aligned.
 fn well_formed(e: &Extent, reach: u64, block: u64) -> bool {

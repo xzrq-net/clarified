@@ -4,7 +4,6 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::allocations::{Allocation, Allocations};
-use super::layout::{self, Place};
 use super::model::{ModelFile, model_id};
 use super::{Phase, ScanError, Scanner, Tally, pool};
 use crate::layout::{self as shared, Census, ExtentLookup};
@@ -25,8 +24,6 @@ pub enum CensusGap {
     /// layouts: after the allocation that a layout has there was freed, unless
     /// it is that one, which can't be told.
     Reallocated,
-    /// A listed reference no longer matches the extent the model has for it.
-    Stale,
     Error(Errno),
 }
 
@@ -34,10 +31,7 @@ impl CensusGap {
     /// Someone wrote or freed the data during the scan, as on any filesystem
     /// in use.
     pub fn is_concurrent(self) -> bool {
-        matches!(
-            self,
-            CensusGap::Delayed | CensusGap::Reallocated | CensusGap::Stale
-        )
+        matches!(self, CensusGap::Delayed | CensusGap::Reallocated)
     }
 }
 
@@ -69,7 +63,7 @@ impl Scanner<'_> {
         let work = |batch: &[u32]| -> Vec<References> {
             (batch.iter())
                 .take_while(|_| !cancelled.load(Ordering::Relaxed))
-                .map(|&row| census(inventory, allocations, files, row, &cancelled))
+                .map(|&row| census(inventory, allocations, files, row))
                 .collect()
         };
         let mut taken: Vec<References> = Vec::new();
@@ -91,74 +85,37 @@ impl Scanner<'_> {
 
 /// Who references the allocation of `row`, in order; but if that includes files
 /// that the model lacks, just [`CensusRef::Outside`], as the others don't matter
-/// then. A reference matching a model extent by file and offset is read again,
-/// so that a listed file means that extent is still current: same allocation,
-/// offset and length. (Whether the file's other extents and content are current
-/// is apply's preflight to check.) No more than a gap once `cancelled`, as there
-/// can be hundreds of thousands to read again.
+/// then. (Whether the model still has the extents that the files have now is
+/// apply's preflight to check.)
 fn census(
     inventory: &Inventory,
     allocations: &Allocations,
     files: &[(walk::FileId, ModelFile)],
     row: u32,
-    cancelled: &AtomicBool,
 ) -> References {
     let fd = inventory.scope().fs_fd();
-    let allocation = allocations.get(row);
     let model_file = |r: &ExtentRef| model_id(files, inventory.find(r.root, r.inode)?);
-    let listed: Option<Vec<(plan::FileId, u64, ExtentRef)>> = (references(fd, allocation)?.iter())
-        .map(|r| Some((model_file(r)?, r.offset, *r)))
+    let listed: Option<Vec<(plan::FileId, u64)>> = (references(fd, allocations.get(row))?.iter())
+        .map(|r| Some((model_file(r)?, r.offset)))
         .collect();
     let Some(mut listed) = listed else {
         return Ok(vec![CensusRef::Outside]);
     };
     listed.sort_unstable();
-    for (file, offset, r) in &listed {
-        let ModelFile { layout, rows, .. } = &files[file.0].1;
-        if let Ok(at) = layout.extents.binary_search_by_key(offset, |e| e.offset)
-            && rows[at] == row
-        {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(CensusGap::Delayed);
-            }
-            let found = layout::regular_item_at(fd, r.root, r.inode, *offset);
-            let current = found.map_err(CensusGap::Error)?.is_some_and(|ptr| {
-                let alloc = shared::AllocAddr {
-                    disk_bytenr: ptr.disk_bytenr,
-                    disk_num_bytes: ptr.disk_num_bytes,
-                };
-                let offset = ptr.offset;
-                (Place::Item { alloc, offset }, ptr.num_bytes)
-                    == (layout.extents[at].place, layout.extents[at].len)
-            });
-            if !current {
-                return Err(CensusGap::Stale);
-            }
-        }
-    }
     Ok((listed.into_iter())
-        .map(|(file, offset, _)| CensusRef::File { file, offset })
+        .map(|(file, offset)| CensusRef::File { file, offset })
         .collect())
 }
 
-/// The references to `allocation` (`LOGICAL_INO_V2` with `IGNORE_OFFSET`), as
-/// long as the extent tree holds it before and after the call.
+/// The references to `allocation`, or why they aren't known.
 fn references(fd: BorrowedFd<'_>, allocation: Allocation) -> Result<Vec<ExtentRef>, CensusGap> {
-    let data = |lookup| {
-        Ok(match lookup {
-            ExtentLookup::Item(extent) if extent.is_data() => Some(extent.generation),
-            ExtentLookup::Item(_) | ExtentLookup::Unparseable | ExtentLookup::Missing => None,
-        })
-    };
-    match shared::census(fd, allocation.addr, allocation.generation?, data) {
+    match shared::census(fd, allocation.addr, allocation.generation?) {
         Ok(Census::Complete(refs)) => Ok(refs),
         Ok(Census::Truncated) => Err(CensusGap::Truncated),
-        Ok(Census::ChangedBefore(Some(_)) | Census::ChangedAfter(Some(_))) => {
+        Ok(Census::Changed(ExtentLookup::Item(extent))) if extent.is_data() => {
             Err(CensusGap::Reallocated)
         }
-        Ok(Census::ChangedBefore(None) | Census::ChangedAfter(None) | Census::NotFound) => {
-            Err(CensusGap::Delayed)
-        }
+        Ok(Census::Changed(_) | Census::NotFound) => Err(CensusGap::Delayed),
         Err(errno) => Err(CensusGap::Error(errno)),
     }
 }

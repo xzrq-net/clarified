@@ -224,44 +224,31 @@ pub fn extent_items(fd: BorrowedFd<'_>, allocs: &[AllocAddr]) -> sys::Result<Vec
 /// A [`census`]: who references the allocation, or why that isn't known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Census {
-    /// Every reference (`LOGICAL_INO_V2` with `IGNORE_OFFSET`; unsorted,
-    /// possibly repeated), the allocation the same one before and after.
+    /// Every reference (`LOGICAL_INO_V2` with `IGNORE_OFFSET`), sorted.
     Complete(Vec<ExtentRef>),
     /// More references than `LOGICAL_INO_V2` returns (16 MiB of output).
     Truncated,
     /// `LOGICAL_INO_V2` found no extent item at the address.
     NotFound,
-    /// Not the allocation of the generation asked for before the census
-    /// (which wasn't taken): the generation found then, as the caller reads
-    /// it.
-    ChangedBefore(Option<u64>),
-    /// Not that allocation any more after the census: the generation found.
-    ChangedAfter(Option<u64>),
+    /// The allocation there is another by now: what is found.
+    Changed(ExtentLookup),
 }
 
-/// The census of allocation `alloc`, of generation `generation`, bracketed
-/// by its generation as `generation_of` reads the extent tree's item at its
-/// key (a reused address comes with a newer generation, so the same one
-/// before and after means the same allocation throughout).
-pub fn census(
-    fd: BorrowedFd<'_>,
-    alloc: AllocAddr,
-    generation: u64,
-    generation_of: impl Fn(ExtentLookup) -> sys::Result<Option<u64>>,
-) -> sys::Result<Census> {
-    let found = generation_of(extent_item(fd, alloc)?)?;
-    if found != Some(generation) {
-        return Ok(Census::ChangedBefore(found));
-    }
-    let refs = match sys::logical_ino_v2(fd, alloc.disk_bytenr, true) {
+/// The census of allocation `alloc`, seen earlier with `generation`. An address
+/// that is reused gets a newer generation, so if it still has that afterwards,
+/// it was the same allocation throughout.
+pub fn census(fd: BorrowedFd<'_>, alloc: AllocAddr, generation: u64) -> sys::Result<Census> {
+    let mut refs = match sys::logical_ino_v2(fd, alloc.disk_bytenr, true) {
         Ok(LogicalIno::Complete(refs)) => refs,
         Ok(LogicalIno::Truncated { .. }) => return Ok(Census::Truncated),
         Err(sys::Errno::NOENT) => return Ok(Census::NotFound),
         Err(errno) => return Err(errno),
     };
-    let found = generation_of(extent_item(fd, alloc)?)?;
-    if found != Some(generation) {
-        return Ok(Census::ChangedAfter(found));
+    match extent_item(fd, alloc)? {
+        ExtentLookup::Item(e) if e.is_data() && e.generation == generation => {}
+        found => return Ok(Census::Changed(found)),
     }
+    refs.sort_unstable();
+    refs.dedup();
     Ok(Census::Complete(refs))
 }

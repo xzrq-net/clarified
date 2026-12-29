@@ -659,7 +659,7 @@ reason_codes! {
     NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
     OwnerChanged => "owner_changed", Remapped => "remapped",
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
-    RunStopped => "run_stopped", FileSizeLimit => "file_size_limit", NoSpace => "no_space",
+    RunStopped => "run_stopped", NoSpace => "no_space",
     NotAttempted => "not_attempted",
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
     NoSource => "no_source", UnfitSource => "unfit_source",
