@@ -329,3 +329,46 @@ twice, independently, from the kernel source (7.3).
   The cache format stays.
 
 Comparing for partial matching is still on one thread. Not benchmarked yet.
+
+## 2026-12-28 what a source costs, and less checking ahead
+
+A review of the whole tool by three models and the author's agent, for leftovers
+of earlier trimming, tuned constants, and dedupes that are correct but do harm.
+They agreed on the architecture: nominate freely, let the kernel be the judge,
+retire whole allocations, test the planner against a simulator. They found it
+counting one end only: what a retirement frees, but not what its sources cost.
+
+- **Holding.** A new reference keeps the whole of its source allocated. A file no
+  longer takes one whose unused rest is more than what the group frees, nor any
+  that is partly preallocated: a reference from elsewhere ends the owner's right
+  to write there in place, and on a full filesystem a write to space reserved
+  with `fallocate` then failed with `ENOSPC` (reproduced in a VM).
+- **Leaves.** Redirecting the same inode in n subvolumes unshares up to n − 1
+  metadata leaves, so the group has to free more than those.
+- **Fragmentation** has one bound now. There was a second, by which a file's
+  extents could double each round.
+- **Races.** Files that changed between the sync and the survey were looked at
+  again, with much machinery to tell what could still be used. That never happened
+  in a million files, and preflight and the kernel's compare cover it, so such a
+  file is now left out like any other that changed. The scan no longer reads
+  listed references again either, and a census is checked against the
+  allocation's generation once.
+- **Messages.** `different` is a skipped group, not an error: the kernel doesn't
+  say why. Unreadable metadata is no longer taken for a deleted file. The chance
+  of finding a match is no longer estimated.
+- **Cache.** Rejections expire. Digests that no later run asks for aren't kept.
+- **Limits.** Apply doesn't start under an `RLIMIT_FSIZE`; it used to compare
+  each call with it.
+- **`--include-nocow`** is gone, and with it the reading of `/proc/swaps`. Its only
+  use was to undo what the flag on the file asks for.
+- Schema 6: `unfit_source` and `metadata` are new; `file_size_limit`, `swapfile`
+  and `policies.include_nocow` are gone; `different` and `amplified` have other
+  outcomes.
+
+On a workstation's NVMe filesystem (`/`, `/home` and `/nix`), the holding rule
+costs 0.1 of 54.8 GiB predicted. On a part of a disk array it costs 0.007 of
+0.830 GiB, and dead space kept by sources goes from 0.041 to 0.001 GiB.
+
+Not graded for lack of data: the number of threads on disk arrays, and the rule
+for leaves on real trees (by default it takes nine writable snapshots of a file
+to matter).

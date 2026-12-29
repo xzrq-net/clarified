@@ -232,8 +232,8 @@ otherwise. There is no read-everything fallback mode.
 - `RLIMIT_FSIZE` silently shortens a dedupe (`generic_write_check_limits`),
   and a call starting past the limit fails with `EFBIG` and raises `SIGXFSZ`.
   The CLI raises the soft limit at startup and ignores the signal (so that a
-  cache file over a hard limit is only a failed save); apply refuses calls
-  past the current limit.
+  cache file over a hard limit is only a failed save); apply doesn't start under
+  a limit.
 - The argument must fit in a page: at most 127 destinations with 4 KiB pages,
   else `ENOMEM` (`fs/ioctl.c:428`). Per-destination status is separate from the
   top-level return; a source range past EOF yields a top-level `EINVAL`.
