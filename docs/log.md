@@ -332,9 +332,8 @@ Comparing for partial matching is still on one thread. Not benchmarked yet.
 
 ## 2026-12-28 what a source costs, and less checking ahead
 
-A review of the whole tool by three models and the author's agent, for leftovers
-of earlier trimming, tuned constants, and dedupes that are correct but do harm.
-They agreed on the architecture: nominate freely, let the kernel be the judge,
+Several independent reviews of the whole tool looked for leftovers of earlier
+trimming, tuned constants, and dedupes that are correct but do harm. They agreed on the architecture: nominate freely, let the kernel be the judge,
 retire whole allocations, test the planner against a simulator. They found it
 counting one end only: what a retirement frees, but not what its sources cost.
 
@@ -344,7 +343,10 @@ counting one end only: what a retirement frees, but not what its sources cost.
   to write there in place, and on a full filesystem a write to space reserved
   with `fallocate` then failed with `ENOSPC` (reproduced in a VM).
   Allocations that couldn't be identified are no sources either now: the rule
-  can't tell whether they are partly preallocated.
+  can't tell whether they are partly preallocated. What a file could use of a
+  source is an estimate. Exact accounting was tried, as a sum over the sources
+  chosen, and made the result depend on the order of allocations; as a limit per
+  piece, it gave up diverged copies of large images.
 - **Leaves.** Redirecting the same inode in n subvolumes unshares up to n − 1
   metadata leaves, so the group has to free more than those.
 - **Fragmentation** has one bound now. There was a second, by which a file's
@@ -368,10 +370,10 @@ counting one end only: what a retirement frees, but not what its sources cost.
   and `policies.include_nocow` are gone; `different` and `amplified` have other
   outcomes.
 
-On a workstation's NVMe filesystem (`/`, `/home` and `/nix`), the holding rule
-costs 0.07 of 54.77 GiB predicted, and a run takes the same 100 s as before. On a
-part of a disk array it costs 0.007 of 0.830 GiB, and dead space kept by sources
-goes from 0.041 to 0.001 GiB.
+On a workstation's NVMe filesystem (`/`, `/home` and `/nix`), the predicted
+savings go from 54.77 to 54.47 GiB, and a run takes the same 100 s as before. On a
+part of a disk array, with an earlier form of the holding rule, they went from
+0.830 to 0.823 GiB, and dead space kept by sources from 0.041 to 0.001 GiB.
 
 Not graded for lack of data: the number of threads on disk arrays, and the rule
 for leaves on real trees (by default it takes nine writable snapshots of a file
