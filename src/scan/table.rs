@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::files::{Expected, Files};
+use super::files::Files;
 use super::layout::{CsumLeaf, Outline};
 use super::model::Run;
 use super::{Compared, Digest, NotModelled, Unmodelled};
@@ -220,16 +220,6 @@ impl Contents {
             }
         }
         runs
-    }
-
-    /// What was found so far of each file of content `i`, for
-    /// [`Files::open_as_surveyed`]. `hashed`: something is known of its data.
-    pub fn expected(&self, i: usize, hashed: bool) -> Expected {
-        Expected {
-            survey: *self.survey(i),
-            shared: self.rows_of(i).len() > 1,
-            hashed,
-        }
     }
 
     /// The survey of content `i`'s first file; all have the same `nodatasum`,

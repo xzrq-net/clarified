@@ -261,9 +261,8 @@ fn read_content<'a>(
         return outcome;
     }
     let cached = (rows.iter()).find_map(|r| files.cached_hashes(r.file, nodatasum));
-    let expected = contents.expected(item.content as usize, cached.is_some());
     for row in rows {
-        let opened = files.open_as_surveyed(row.file, &expected);
+        let opened = files.open_settled(row.file);
         let read = opened.map_err(Stop::File).and_then(|fd| {
             let fd = fd.as_fd();
             read_file(

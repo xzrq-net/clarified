@@ -68,7 +68,6 @@ use rustix::fs::{OFlags, ResolveFlags};
 
 pub use classify::{Attributes, Facts, Policy, Reason, Reasons, Role, Rules};
 pub use diag::{Code, Diagnostic, Severity};
-pub(crate) use inventory::Observed;
 pub use inventory::{ContentMarker, FileId, FileRecord, Found, Identity, Inventory, Reopen};
 pub use listing::Listing;
 pub(crate) use listing::{Files, Link, Monitor};

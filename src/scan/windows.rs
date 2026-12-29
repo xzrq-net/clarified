@@ -191,8 +191,7 @@ impl<'s, 'a> Source<'s, 'a> {
                     continue;
                 }
                 let checked = if stands_in {
-                    let expected = self.contents.expected(content, true);
-                    files.open_as_surveyed(row.file, &expected).map(drop)
+                    files.open_settled(row.file).map(drop)
                 } else {
                     Ok(())
                 };

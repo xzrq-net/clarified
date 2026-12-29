@@ -86,9 +86,6 @@ pub struct Found {
     pub uid: u32,
     /// What limits its role.
     pub reasons: Reasons,
-    /// Its marker is from its inode item: statx may know better
-    /// (docs/design.md "Admission").
-    pub(crate) by_item: bool,
     pub place: Place,
     marker: PackedMarker,
 }
@@ -105,7 +102,6 @@ impl Found {
             identity,
             uid,
             reasons,
-            by_item: false,
             place,
             marker: marker.into(),
         }
@@ -128,8 +124,6 @@ pub struct FileRecord {
     /// could not lower the role further are skipped, and one is made only when
     /// the file is opened: `Nocow` can be missing where the policy waives it.
     pub reasons: Reasons,
-    /// [`Found::by_item`].
-    pub(crate) by_item: bool,
     place: Place,
     marker: PackedMarker,
 }
@@ -141,7 +135,6 @@ impl FileRecord {
             uid: found.uid,
             role,
             reasons: found.reasons,
-            by_item: found.by_item,
             place: found.place,
             marker: found.marker,
         }
@@ -215,37 +208,9 @@ pub struct Inventory {
     files: Vec<FileRecord>,
     /// By `(subvol, ino)`, to look up backrefs, which carry no generation.
     by_inode: Vec<FileId>,
-    /// Files seen that aren't among `files`, of those that were asked for.
-    observed: HashMap<Identity, Observed>,
-}
-
-/// What is noted of a file that doesn't take part.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Observed {
-    marker: ContentMarker,
-    /// [`Found::by_item`].
-    by_item: bool,
-    place: Place,
-}
-
-impl From<&Found> for Observed {
-    fn from(found: &Found) -> Observed {
-        Observed {
-            marker: found.marker(),
-            by_item: found.by_item,
-            place: found.place,
-        }
-    }
-}
-
-impl From<&FileRecord> for Observed {
-    fn from(file: &FileRecord) -> Observed {
-        Observed {
-            marker: file.marker(),
-            by_item: file.by_item,
-            place: file.place,
-        }
-    }
+    /// The markers of files seen that aren't among `files`, of those that were
+    /// asked for.
+    observed: HashMap<Identity, ContentMarker>,
 }
 
 impl Inventory {
@@ -255,7 +220,7 @@ impl Inventory {
         tree: Tree,
         files: Vec<FileRecord>,
         by_inode: Vec<u32>,
-        observed: HashMap<Identity, Observed>,
+        observed: HashMap<Identity, ContentMarker>,
     ) -> Inventory {
         let inventory = Inventory {
             tree,
@@ -329,27 +294,13 @@ impl Inventory {
     /// Whether file `identity` was seen with `marker`, if it was seen: any file
     /// that takes part, and those left out that the scan was asked about (by
     /// the cache's entries).
-    ///
-    /// An inode item with another marker doesn't settle that, since it can be
-    /// behind: an earlier run may have seen the inode itself. So this asks it.
     pub fn seen_with(&self, identity: Identity, marker: ContentMarker) -> Option<bool> {
         let id = self.find(identity.subvol, identity.ino);
         let seen = match id.map(|id| self.file(id)) {
-            Some(record) if record.identity == identity => record.into(),
+            Some(record) if record.identity == identity => record.marker(),
             _ => *self.observed.get(&identity)?,
         };
-        if seen.marker == marker || !seen.by_item {
-            return Some(seen.marker == marker);
-        }
-        let pin = self.pin(identity, seen.place).ok()?;
-        Some(pin.is_ok_and(|pin| ContentMarker::of(pin.stat()) == marker))
-    }
-
-    /// Notes that file `id` turned out to have `marker`.
-    pub(crate) fn amend(&mut self, id: FileId, marker: ContentMarker) {
-        let file = &mut self.files[id.index()];
-        file.marker = marker.into();
-        file.by_item = false;
+        Some(seen == marker)
     }
 
     /// The full display path the file was admitted under.
@@ -377,14 +328,6 @@ impl Inventory {
         let fd = open_file(&pin)?;
         let stat = sys::statx(fd.as_fd())?;
         Ok(Reopen::Opened { fd, stat })
-    }
-
-    /// The marker that file `id` has now, without opening it; `None` if it is
-    /// gone.
-    pub(crate) fn current_marker(&self, id: FileId) -> sys::Result<Option<ContentMarker>> {
-        let file = self.file(id);
-        let pin = self.pin(file.identity, file.place)?;
-        Ok(pin.ok().map(|pin| ContentMarker::of(pin.stat())))
     }
 
     /// Pins file `identity`, found at `place`, or says what became of it.

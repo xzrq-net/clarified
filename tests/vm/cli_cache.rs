@@ -12,9 +12,8 @@ use clarified::cache::{Data, LoadStatus, MAX_AGE};
 use clarified::sys;
 use serde_json::Value;
 
-use crate::admit::fail_to_write;
 use crate::cli::{Stream, clarified, command, output, physical, u64_of, user_command};
-use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, next_tick, random_bytes};
+use crate::fixture::{BLOCK_USIZE, Btrfs, Cache, Config, USER, random_bytes};
 use crate::scan::forge_crc32c;
 
 const MIB: usize = 1 << 20;
@@ -458,46 +457,6 @@ fn rejections_of_files_dropped_early_are_renewed() {
     let old = last_seen();
     json(&fs, &dropping, 0);
     assert_eq!(last_seen(), old);
-}
-
-/// An inode that is ahead of its item, for a write that failed, has its entry
-/// under the inode's marker. That the item has another doesn't drop it.
-#[test]
-fn entries_of_files_ahead_of_their_items_are_kept() {
-    let fs = Btrfs::with(Config {
-        mount_options: vec!["nodatasum"],
-        ..Config::default()
-    });
-    let args = ["--whole-files"];
-    let data = random_bytes(232, 4 * BLOCK_USIZE);
-    fs.write("victim", &data);
-    fs.write("twin", &data);
-    fs.sync();
-    next_tick();
-    let file = (OpenOptions::new().write(true))
-        .open(fs.path("victim"))
-        .unwrap();
-    fail_to_write(&file);
-    next_tick();
-    let first = json(&fs, &args, 0);
-    assert_eq!(first.candidates().len(), 1);
-    let ino = ino(&fs, "victim");
-    let kept = || {
-        let cache = cache(&fs);
-        let mut inos = cache.data.fingerprints.iter().map(|e| e.value.identity.ino);
-        inos.any(|i| i == ino)
-    };
-    assert!(kept());
-    // Something new, so that the cache is saved.
-    for name in ["x", "y"] {
-        fs.write(name, &data[BLOCK_USIZE..]);
-    }
-    next_tick();
-    let excluded = fs.path("victim");
-    let dropping = ["--whole-files", "--exclude", excluded.to_str().unwrap()];
-    let second = json(&fs, &dropping, 0);
-    assert_eq!(second.finished()["cache"]["status"], "saved");
-    assert!(kept());
 }
 
 /// A run that learns nothing leaves the cache file alone, until its entries

@@ -209,12 +209,6 @@ impl Tree {
         (subvolume.readonly.unwrap_or(true), mount)
     }
 
-    /// Whether the subvolume of `place` was read-only when the walk entered it;
-    /// `false` if that isn't known.
-    pub(crate) fn known_readonly(&self, place: Place) -> bool {
-        self.subvolumes[self.subvol_of(place.dir) as usize].readonly == Some(true)
-    }
-
     /// Root mode: the directory that `place` is in, wherever it is now, for
     /// looking its names up again; `None` if it is gone.
     pub(super) fn reopen_dir(&self, place: Place) -> sys::Result<Option<Dir>> {

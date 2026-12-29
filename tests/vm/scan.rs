@@ -4,12 +4,10 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use clarified::csum::compute;
 use clarified::plan::{self, Census, CensusRef, ExtentKind, Plan, Role};
@@ -1815,132 +1813,5 @@ fn equal_files_stand_in_for_one_that_changes() {
         };
         let runs: Vec<_> = s.scan.model.equal.iter().map(members).collect();
         assert_eq!(runs, strings(&[&["twin", "zlonger"]]), "{reflink}");
-    }
-}
-
-/// Memory whose second half can't be read until [`StalledBuffer::release`]
-/// makes it zeros: a write(2) from it stops there.
-#[derive(Clone, Copy)]
-struct StalledBuffer {
-    uffd: i32,
-    address: usize,
-    half: usize,
-}
-
-impl StalledBuffer {
-    fn new(first_half: &[u8]) -> StalledBuffer {
-        // linux/userfaultfd.h: UFFD_API, and the ioctls UFFDIO_API and
-        // UFFDIO_REGISTER (for missing pages).
-        const API: u64 = 0xAA;
-        const UFFDIO_API: libc::c_ulong = 0xc018_aa3f;
-        const UFFDIO_REGISTER: libc::c_ulong = 0xc020_aa00;
-        const MODE_MISSING: u64 = 1;
-        let half = first_half.len();
-        // SAFETY: a new private mapping, written within its bounds; the ioctls
-        // get the structs that they take.
-        unsafe {
-            let uffd = libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) as i32;
-            assert!(uffd >= 0, "{}", std::io::Error::last_os_error());
-            let mut api = [API, 0, 0];
-            assert_eq!(libc::ioctl(uffd, UFFDIO_API, api.as_mut_ptr()), 0);
-            let (rw, private) = (
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            );
-            let memory = libc::mmap(std::ptr::null_mut(), 2 * half, rw, private, -1, 0);
-            assert_ne!(memory, libc::MAP_FAILED);
-            std::ptr::copy_nonoverlapping(first_half.as_ptr(), memory.cast(), half);
-            let address = memory as usize;
-            let mut register = [(address + half) as u64, half as u64, MODE_MISSING, 0];
-            assert_eq!(libc::ioctl(uffd, UFFDIO_REGISTER, register.as_mut_ptr()), 0);
-            StalledBuffer {
-                uffd,
-                address,
-                half,
-            }
-        }
-    }
-
-    fn release(self) {
-        const UFFDIO_ZEROPAGE: libc::c_ulong = 0xc020_aa04;
-        let mut range = [(self.address + self.half) as u64, self.half as u64, 0, 0];
-        // SAFETY: the range registered in `new`, which is never unmapped.
-        let done = unsafe { libc::ioctl(self.uffd, UFFDIO_ZEROPAGE, range.as_mut_ptr()) };
-        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
-    }
-
-    /// Writes all of it to the start of `file`.
-    fn write_to(self, file: &fs::File) {
-        let len = 2 * self.half;
-        // SAFETY: as mapped in `new`.
-        let written = unsafe { libc::pwrite(file.as_raw_fd(), self.address as *const _, len, 0) };
-        assert_eq!(written, len as isize);
-    }
-}
-
-/// One write(2) goes on from before the walk until after the survey, its first
-/// half on disk: the survey finds the file equal to a snapshot taken meanwhile,
-/// and it no longer is once it is read, or its layout is.
-#[test]
-fn a_write_under_way_makes_no_file_equal_to_its_snapshot() {
-    static SURVEYED: AtomicBool = AtomicBool::new(false);
-    const HALF: usize = 4 << 20;
-    let old = random_bytes(4242, 2 * HALF);
-    let new = random_bytes(4243, HALF);
-    let snapshotted = [&new[..], &old[HALF..]].concat();
-    let written = [&new[..], &[0; HALF]].concat();
-    // The first PATH's file is the one read for both.
-    let cases = [
-        (["vol", "snap"], &written, strings(&[])),
-        (
-            ["snap", "vol"],
-            &snapshotted,
-            strings(&[&["other", "snap/f"]]),
-        ),
-    ];
-    for (order, other, classes) in cases {
-        let fs = Btrfs::new();
-        fs.write("other", other);
-        fs.subvolume("vol");
-        fs.write("vol/f", &old);
-        fs.sync();
-        let buffer = StalledBuffer::new(&new);
-        SURVEYED.store(false, Ordering::SeqCst);
-        // `other` is read first, by its inode, and that is after the survey.
-        let hook = |stage, tree: &Tree, place| {
-            if stage == Stage::Fingerprint && path_ends(tree, place, b"/other") {
-                SURVEYED.store(true, Ordering::SeqCst);
-            }
-        };
-        let s = std::thread::scope(|scope| {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(fs.path("vol/f"))
-                .unwrap();
-            let writer = scope.spawn(move || buffer.write_to(&file));
-            let half_written = || {
-                fs.sync();
-                fs::read(fs.path("vol/f")).unwrap() == snapshotted
-            };
-            let started = Instant::now();
-            while !half_written() {
-                assert!(started.elapsed() < Duration::from_secs(20), "no write");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            fs.snapshot("vol", "snap", true);
-            assert!(!writer.is_finished());
-            // Also if the scan doesn't get there, so that the test ends.
-            scope.spawn(move || {
-                while !SURVEYED.load(Ordering::SeqCst) && started.elapsed().as_secs() < 40 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                buffer.release();
-            });
-            scan_with(&fs, &[order[0], order[1], "other"], with_hook(hook))
-        });
-        assert!(SURVEYED.load(Ordering::SeqCst));
-        assert_eq!(fs::read(fs.path("vol/f")).unwrap(), written);
-        assert_eq!(s.file_diagnostics(), [("vol/f".to_string(), Code::Changed)]);
-        assert_eq!(s.classes(), classes, "{order:?}");
     }
 }

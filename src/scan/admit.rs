@@ -11,8 +11,7 @@ use super::{Cached, Code, Control, Diagnostic, Left, Pass, Phase, Problem, ScanE
 use crate::layout::{self as shared, InodePart};
 use crate::sys::{InodeItem, Timestamp};
 use crate::walk::{
-    self, Attributes, ContentMarker, FileRecord, Found, Identity, Inventory, Link, Listing,
-    Observed, Tree,
+    self, Attributes, ContentMarker, FileRecord, Found, Identity, Inventory, Link, Listing, Tree,
 };
 
 /// Files whose items are read at a time.
@@ -31,16 +30,6 @@ pub(super) struct Worth {
     pub partial_from: Option<u64>,
     /// Test hook: all that may take part.
     pub all: bool,
-}
-
-/// What [`Control::admit`] leaves.
-pub(super) struct Admitted {
-    /// The files worth a further look.
-    pub inventory: Inventory,
-    /// By [`walk::FileId`].
-    pub surveys: Vec<Surveyed>,
-    /// Root mode: the filesystem was synced after the walk.
-    pub synced: bool,
 }
 
 /// What came of a file.
@@ -76,20 +65,20 @@ struct Kept<'a> {
     asked: Asked<'a>,
     files: Vec<FileRecord>,
     surveys: Vec<Surveyed>,
-    observed: HashMap<Identity, Observed>,
+    observed: HashMap<Identity, ContentMarker>,
 }
 
 impl Control<'_> {
     /// Classifies and surveys the files of `listing`, and keeps those `worth`
-    /// it. In root mode their items do for all but a few; the filesystem is
-    /// synced for that first.
+    /// it, with their surveys. In root mode their items do for all but a few;
+    /// the filesystem is synced for that first.
     pub(super) fn admit(
         &mut self,
         listing: Listing,
         worth: Worth,
         cached: Option<&Cached<'_>>,
         #[cfg(feature = "vm-tests")] hook: Option<super::Hook>,
-    ) -> Result<Admitted, ScanError> {
+    ) -> Result<(Inventory, Vec<Surveyed>), ScanError> {
         // So far it counted names.
         self.stats.considered = 0;
         let (tree, files) = listing.resolve(self);
@@ -99,13 +88,12 @@ impl Control<'_> {
             surveys: Vec::new(),
             observed: HashMap::new(),
         };
-        let mut synced = false;
         if !self.cancel_now() {
             match files {
                 walk::Files::Links(links) => {
                     // Before the sync: see `trusted_before`.
                     let clock = coarse_clock();
-                    synced = self.sync(&tree);
+                    let synced = self.sync(&tree);
                     let trusted_before = clock.filter(|_| synced && tree.rules().owners_mapped());
                     #[cfg(feature = "vm-tests")]
                     if let Some(hook) = hook {
@@ -125,12 +113,7 @@ impl Control<'_> {
                 }
             }
         }
-        let (inventory, surveys) = kept.select(tree, worth);
-        Ok(Admitted {
-            inventory,
-            surveys,
-            synced,
-        })
+        Ok(kept.select(tree, worth))
     }
 
     /// Data written before now reaches the extent tree, so its allocations can
@@ -199,7 +182,7 @@ impl Control<'_> {
         kept: &mut Kept<'_>,
     ) {
         let Some(role) = found.reasons.role(tree.policy()) else {
-            kept.observe(found.identity, (&found).into());
+            kept.observe(found.identity, found.marker());
             let problem = Code::Ineligible(found.reasons).into();
             self.leave_out(tree, Left::of(&found, problem));
             return;
@@ -212,7 +195,7 @@ impl Control<'_> {
             .and_then(|survey| survey.as_ref().err())
             .filter(|problem| problem.code == Code::Inline);
         if !worth.all && (size == 0 || inline.is_some()) {
-            kept.observe(found.identity, (&found).into());
+            kept.observe(found.identity, found.marker());
             if let Some(&problem) = inline {
                 self.leave_out(tree, Left::of(&found, problem));
             }
@@ -224,9 +207,9 @@ impl Control<'_> {
 }
 
 impl Kept<'_> {
-    fn observe(&mut self, identity: Identity, seen: Observed) {
+    fn observe(&mut self, identity: Identity, marker: ContentMarker) {
         if self.asked.about(&identity) {
-            self.observed.insert(identity, seen);
+            self.observed.insert(identity, marker);
         }
     }
 
@@ -250,7 +233,7 @@ impl Kept<'_> {
         }
         drop(by_size);
         for i in (0..keep.len()).filter(|&i| !keep[i]) {
-            self.observe(self.files[i].identity, (&self.files[i]).into());
+            self.observe(self.files[i].identity, self.files[i].marker());
         }
         let Kept {
             mut files,
@@ -416,9 +399,7 @@ fn by_item(tree: &Tree, link: &Link, subvol: u64, inode: &InodeItem) -> Found {
     let attributes = Attributes::of_item(inode);
     let reasons = tree.reasons(link.place(), key, inode.uid, attributes);
     let marker = ContentMarker::of_item(inode);
-    let mut found = Found::new(identity, inode.uid, reasons, marker, link.place());
-    found.by_item = true;
-    found
+    Found::new(identity, inode.uid, reasons, marker, link.place())
 }
 
 #[cfg(test)]

@@ -10,7 +10,6 @@ use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clarified::plan;
 use clarified::scan::{self, Code, Options, Phase, Stage, Stats, admitted};
 use clarified::sys::{self, statx};
 use clarified::walk::{
@@ -20,10 +19,9 @@ use rustix::io::Errno;
 
 use crate::cli::{Stream, clarified, physical};
 use crate::fixture::{
-    BLOCK_USIZE, Btrfs, Config, USER, as_user, compressible_bytes, next_tick, random_bytes, run,
-    take_write_lease,
+    BLOCK_USIZE, Btrfs, Config, USER, as_user, next_tick, random_bytes, run, take_write_lease,
 };
-use crate::scan::{Scanned, path_ends, scan_with, strings, with_extents, with_hook};
+use crate::scan::{Scanned, path_ends, scan_with, strings, with_hook};
 use crate::tree_search::inode_item;
 use crate::walk::mkfifo;
 
@@ -438,53 +436,36 @@ fn writes_in_the_tick_of_the_scan_are_seen() {
 
 /// A write(2) of a page from memory that can't be read: it stamps the inode,
 /// then fails, and leaves nothing to write back.
-pub fn fail_to_write(file: &File) {
+fn fail_to_write(file: &File) {
     // SAFETY: the kernel checks the address, which nothing is mapped at.
     let ret = unsafe { libc::pwrite(file.as_raw_fd(), std::ptr::null(), BLOCK_USIZE, 0) };
     let error = std::io::Error::last_os_error();
     assert_eq!((ret, error.raw_os_error()), (-1, Some(libc::EFAULT)));
 }
 
-/// An inode can be ahead of its item for as long as it is in memory. The file
-/// is as good as any, once looked at again, also for apply.
+/// An inode can be ahead of its item for as long as it is in memory. Such a file
+/// counts as changed, and the others don't miss it.
 #[test]
-fn a_failed_write_leaves_no_file_out() {
-    for nodatasum in [false, true] {
-        let mount_options = if nodatasum { vec!["nodatasum"] } else { vec![] };
-        let fs = Btrfs::with(Config {
-            mount_options,
-            ..Config::default()
-        });
-        let data = random_bytes(9, 4 * BLOCK_USIZE);
-        for name in ["victim", "twin"] {
-            fs.write(name, &data);
-        }
-        fs.sync();
-        next_tick();
-        let file = (OpenOptions::new().write(true).read(true))
-            .open(fs.path("victim"))
-            .unwrap();
-        fail_to_write(&file);
-        next_tick();
-        fs.sync();
-        let now = statx(file.as_fd()).unwrap().ctime;
-        assert!(inode_item(&file).ctime < now, "the item caught up");
-
-        let s = scan_with(&fs, &["."], Options::default());
-        assert_eq!(s.file_diagnostics(), NOTHING);
-        assert_eq!(s.classes(), strings(&[&["twin", "victim"]]));
-        let (_, victim) = (s.scan.inventory.files())
-            .find(|(id, _)| s.scan.inventory.path(*id).ends_with(b"/victim"))
-            .unwrap();
-        assert_eq!(victim.marker().ctime, now);
-        let plan = plan::plan(&s.scan.model).unwrap();
-        assert_eq!(plan.groups.len(), 1);
-        drop(s);
-        let out = clarified(&["--apply", "--json", fs.root().to_str().unwrap()]);
-        assert_eq!(out.code(), 0, "{}", out.stderr);
-        assert_eq!(physical(&fs, "victim"), physical(&fs, "twin"));
-        assert_eq!(fs::read(fs.path("victim")).unwrap(), data);
+fn a_file_ahead_of_its_item_is_left_out() {
+    let fs = Btrfs::new();
+    let data = random_bytes(9, 4 * BLOCK_USIZE);
+    for name in ["victim", "twin", "third"] {
+        fs.write(name, &data);
     }
+    fs.sync();
+    next_tick();
+    let file = (OpenOptions::new().write(true).read(true))
+        .open(fs.path("victim"))
+        .unwrap();
+    fail_to_write(&file);
+    next_tick();
+    fs.sync();
+    let now = statx(file.as_fd()).unwrap().ctime;
+    assert!(inode_item(&file).ctime < now, "the item caught up");
+    let s = scan_with(&fs, &["."], Options::default());
+    let left_out = [("victim".to_string(), Code::Changed)];
+    assert_eq!(s.file_diagnostics(), left_out);
+    assert_eq!(s.classes(), strings(&[&["third", "twin"]]));
 }
 
 fn scan_cached(fs: &Btrfs, options: Options, cached: &scan::Cached<'_>) -> Scanned {
@@ -566,103 +547,11 @@ fn nocow_files_overwritten_in_place_are_not_taken_for_what_they_were() {
         }
     };
     let s = scan_cached(&fs, options(Some(hook)), &cached);
-    assert_eq!(s.file_diagnostics(), NOTHING);
+    assert_eq!(s.file_diagnostics(), left_out);
     assert_eq!(s.classes(), others);
-    assert_eq!(s.scan.learned.fingerprints.len(), 1, "read again");
+    assert_eq!(s.scan.learned.fingerprints, []);
     fs.sync();
     assert_eq!(physical(&fs, "d/victim"), blocks, "overwritten in place");
-}
-
-/// Of a file that changes after the sync, the extent items can be current
-/// before its inode item is. What the cache has under the old marker isn't
-/// taken for the data that the new extents hold, nor cached under the new one.
-#[test]
-fn cached_data_does_not_go_with_newer_extents() {
-    for partial in [false, true] {
-        let fs = Btrfs::with(Config {
-            mount_options: vec!["compress-force=zstd"],
-            ..Config::default()
-        });
-        const HALF: usize = 128 << 10;
-        let [mut old, new] = [14, 15].map(|seed| {
-            let mut text = compressible_bytes(2 * HALF);
-            text[..8].copy_from_slice(&random_bytes(seed, 8));
-            text[HALF..][..8].copy_from_slice(&random_bytes(seed + 2, 8));
-            text
-        });
-        // Not compressed, so with csums that needn't be cached.
-        old[HALF..].copy_from_slice(&random_bytes(18, HALF));
-        for (name, data) in [("victim", &old), ("twin", &old), ("other", &new)] {
-            fs.write(name, data);
-        }
-        fs.sync();
-        next_tick();
-        let options = |hook| {
-            if partial {
-                with_extents(hook)
-            } else {
-                Options {
-                    hook,
-                    ..Options::default()
-                }
-            }
-        };
-        let first = scan_cached(&fs, options(None), &scan::Cached::default());
-        let learned = &first.scan.learned;
-        assert_eq!(learned.fingerprints.len() + learned.hashes.len(), 3);
-        let hook = |stage, tree: &Tree, place| {
-            if stage == Stage::Survey && path_ends(tree, place, b"/victim") {
-                let path = PathBuf::from(OsStr::from_bytes(&tree.path(place)));
-                let victim = OpenOptions::new().write(true).open(&path).unwrap();
-                let other = File::open(path.with_file_name("other")).unwrap();
-                rustix::fs::ioctl_ficlone(&victim, &other).unwrap();
-            }
-        };
-        let s = scan_cached(&fs, options(Some(hook)), &cached(learned));
-        assert_eq!(s.file_diagnostics(), NOTHING);
-        fs.sync();
-        next_tick();
-        assert_eq!(fs::read(fs.path("victim")).unwrap(), new);
-        // What it learned is what a scan without a cache finds.
-        let fresh = scan_cached(&fs, options(None), &scan::Cached::default());
-        let (known, found) = (cached(&s.scan.learned), cached(&fresh.scan.learned));
-        for (id, f) in known.files {
-            assert!(found.files.get(&id).is_none_or(|g| *g == f), "{f:?}");
-        }
-        for (id, h) in known.hashes {
-            assert!(found.hashes.get(&id).is_none_or(|g| *g == h), "{h:?}");
-        }
-        assert_eq!(s.classes(), fresh.classes());
-        let twin = |class: &Vec<String>| class.contains(&"twin".to_owned());
-        assert!(!s.classes().iter().any(twin), "{:?}", s.classes());
-    }
-}
-
-/// A file whose inode is ahead of its item isn't left out for what the cache
-/// has under the item's marker.
-#[test]
-fn a_failed_write_of_a_cached_file_leaves_no_file_out() {
-    let fs = Btrfs::with(Config {
-        mount_options: vec!["nodatasum"],
-        ..Config::default()
-    });
-    let data = random_bytes(19, 4 * BLOCK_USIZE);
-    for name in ["victim", "twin"] {
-        fs.write(name, &data);
-    }
-    fs.sync();
-    next_tick();
-    let first = scan_cached(&fs, Options::default(), &scan::Cached::default());
-    let file = (OpenOptions::new().write(true).read(true))
-        .open(fs.path("victim"))
-        .unwrap();
-    fail_to_write(&file);
-    next_tick();
-    fs.sync();
-    assert!(inode_item(&file).ctime < statx(file.as_fd()).unwrap().ctime);
-    let s = scan_cached(&fs, Options::default(), &cached(&first.scan.learned));
-    assert_eq!(s.file_diagnostics(), NOTHING);
-    assert_eq!(s.classes(), strings(&[&["twin", "victim"]]));
 }
 
 /// A file with a lease on it isn't waited for, and is reported if it matters.

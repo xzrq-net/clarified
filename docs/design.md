@@ -596,23 +596,15 @@ for more than `O_PATH`.
 
 - If its marker is no longer the admitted one, the file is left out as
   `changed`.
-- **An inode ahead of its item** (see Kernel facts) would be left out by every
-  run until it leaves memory. So a file admitted by its item that has another
-  marker at its first use is looked at again, once. If size, owner, role and
-  extents are what the item said, it stays, under the marker it has now. Data
-  with checksums is the same if the extents are; of data without, nothing may
-  have been concluded yet.
-- **Cached hints.** Extent items can be new while the inode item isn't yet, so
-  the survey of a file admitted by its item can be of later data than its marker
-  says. Before anything the cache has under that marker is used with the survey,
-  the inode is asked for its marker (`O_PATH` and `statx`). If it has another,
-  the file is opened and looked at again as above, and its data read.
-- **Write wait.** The survey can miss a write that was under way before the sync
-  and still is. So when a file is opened to be read, or for its layout, root
-  mode first waits for its writes (a FIEMAP sync). Files in read-only subvolumes
-  skip that when the filesystem sync after the walk succeeded. Snapshots make
-  most files such files. A file that shares its content with others is left out
-  if its extents are no longer those that the survey found equal.
+- That can also be a file whose inode is ahead of its item (see Kernel facts).
+  It is left out until it is written again or leaves memory.
+- When a file is opened to be read, or for its layout, root mode first waits for
+  writes under way (a FIEMAP sync), which the marker doesn't tell of.
+
+A file changed between the sync and its survey can have new extent items under
+the old marker, and then for a moment pass for something else. It is opened
+before it gets into the model, and is left out there. Whatever else came of it
+is up to the kernel's comparison, like any wrong hint.
 
 ### Fingerprint
 

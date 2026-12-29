@@ -4,7 +4,7 @@
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::files::{Expected, Files};
+use super::files::Files;
 use super::layout::Layout;
 use super::model::{ModelFile, Run};
 use super::table::{Contents, seen};
@@ -23,7 +23,8 @@ const BATCH: usize = 32;
 pub(super) struct Member {
     file: walk::FileId,
     compat: Compat,
-    expected: Expected,
+    /// How many the survey found.
+    extents: u32,
     /// In a whole-file class.
     whole: bool,
 }
@@ -46,16 +47,16 @@ pub(super) fn members(
     let (whole, partial) = (ids(whole), ids(partial));
     let mut members: Vec<Member> = (0..contents.contents.len())
         .flat_map(|i| {
-            let expected = contents.expected(i, true);
-            contents.rows_of(i).iter().map(move |row| (row, expected))
+            let extents = contents.survey(i).outline.extents;
+            contents.rows_of(i).iter().map(move |row| (row, extents))
         })
-        .filter_map(|(row, expected)| {
+        .filter_map(|(row, extents)| {
             let is_whole = whole.binary_search(&row.file).is_ok();
             let survey = seen(row);
             (is_whole || partial.binary_search(&row.file).is_ok()).then(|| Member {
                 file: row.file,
                 compat: files.compat(row.file, survey.nodatasum),
-                expected,
+                extents,
                 whole: is_whole,
             })
         })
@@ -79,8 +80,7 @@ impl Scanner<'_> {
         let files = self.files;
         members.retain(|m| !self.left.contains(&m.file));
         members.sort_unstable_by_key(|m| files.inventory.file(m.file).identity);
-        let bytes =
-            |m: &Member| (m.expected.survey.outline.extents as usize).saturating_mul(EXTENT_BYTES);
+        let bytes = |m: &Member| (m.extents as usize).saturating_mul(EXTENT_BYTES);
         let whole = members.iter().filter(|m| m.whole).map(bytes);
         let mut room = budget.saturating_sub(whole.fold(0, usize::saturating_add));
         let mut over_budget = 0;
@@ -141,7 +141,7 @@ impl Scanner<'_> {
 fn layout(files: &Files<'_>, member: &Member) -> Result<Layout, Problem> {
     let id = member.file;
     files.hook(Stage::Layout, id);
-    let fd = files.open_as_surveyed(id, &member.expected)?;
+    let fd = files.open_settled(id)?;
     let fd = fd.as_fd();
     let block = files.block();
     let layout = if files.root {

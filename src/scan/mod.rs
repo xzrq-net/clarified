@@ -43,8 +43,7 @@
 //!    rejections that still hold.
 //!
 //! A file whose marker is no longer the admitted one when it is looked at,
-//! before or after, is left out of the run with a diagnostic (but see
-//! `Files::open_as_surveyed` for inodes ahead of their items).
+//! before or after, is left out of the run with a diagnostic.
 //!
 //! Equal checksums are taken for equal content, also weak ones (crc32c,
 //! xxhash64), and so are cached hints: the kernel compares every byte before
@@ -616,11 +615,7 @@ pub fn scan_with(
         partial_from: extent_options.map(|x| x.min_size),
         all: false,
     };
-    let admit::Admitted {
-        mut inventory,
-        surveys,
-        synced,
-    } = control.admit(
+    let (inventory, surveys) = control.admit(
         listing,
         worth,
         cached,
@@ -634,9 +629,7 @@ pub fn scan_with(
         options,
         partial_from: worth.partial_from,
         cached,
-        synced,
         hash_room: files::HashRoom::new(),
-        amended: files::Amended::default(),
     };
     let Control {
         observer,
@@ -677,9 +670,6 @@ pub fn scan_with(
     for (alloc, gap) in built.census_gaps {
         diagnostics.push(Diagnostic::Census { alloc, gap });
     }
-    for (id, marker) in files.amended.into_markers() {
-        inventory.amend(id, marker);
-    }
     let stats = Stats {
         census_not_taken: built.census_not_taken,
         pass: None,
@@ -717,12 +707,8 @@ pub fn admitted(
         partial_from: None,
         all: true,
     };
-    let admitted = control.admit(listing, worth, None, None)?;
-    Ok((
-        admitted.inventory,
-        control.walk_diagnostics,
-        control.diagnostics,
-    ))
+    let (inventory, _) = control.admit(listing, worth, None, None)?;
+    Ok((inventory, control.walk_diagnostics, control.diagnostics))
 }
 
 /// The first stages, until there is an [`Inventory`]: what they report to, and
