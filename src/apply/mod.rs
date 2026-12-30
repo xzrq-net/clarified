@@ -275,13 +275,11 @@ pub enum Retirement {
     /// else (a deletion, a balance moving it) at least helped. Not counted
     /// as retired by this run.
     Gone { bytes: u64 },
-    /// Root: still present, referenced only by subvolumes pending deletion;
-    /// freed when the cleaner gets to them.
-    Pending { bytes: u64 },
-    /// Root: still present and referenced.
+    /// Root: still present. Something else references it, if only a deleted subvolume
+    /// that btrfs hasn't cleaned up yet.
     Remains,
-    /// Root: gone from its address, or going, but btrfs may have moved extents since
-    /// the group's preflight (a balance, say). So it may be somewhere else, and in use.
+    /// Root: gone from its address, but btrfs may have moved extents while the plan was
+    /// applied (a balance, say). So it may be somewhere else, and in use.
     MayHaveMoved,
     /// The observation failed.
     Unknown(Errno),
@@ -344,8 +342,6 @@ pub fn apply<S: Copy + Into<Source>>(
         })
         .collect();
     let mut stopped = None;
-    // Per group: the look at `ctx.moves` before its preflight.
-    let mut since = Vec::new();
     for (g, group) in plan.groups.iter().enumerate() {
         if options.cancelled() {
             stopped = Some(Stop::Cancelled { group: g });
@@ -354,7 +350,6 @@ pub fn apply<S: Copy + Into<Source>>(
         (options.progress)(g as u64);
         options.hook(Stage::Preflight { group: g });
         let group = &group.sourced();
-        since.push(ctx.moves.look());
         let files = match preflight::check(&ctx, group, options) {
             Ok(Some(files)) => files,
             Ok(None) => {
@@ -375,7 +370,7 @@ pub fn apply<S: Copy + Into<Source>>(
         let mut scratch = None;
         if group.written_bytes != 0 {
             let copier = copier.as_mut().expect("checked above");
-            match copier.stage(&ctx, group, &files, since[g]) {
+            match copier.stage(&ctx, group, &files) {
                 Ok(copy) => scratch = Some(copy),
                 Err(why) => {
                     groups[g].state = GroupState::NotCopied(why);
@@ -387,6 +382,11 @@ pub fn apply<S: Copy + Into<Source>>(
         let ran = calls::run(&ctx, g, group, &files, scratch.as_ref(), options, results);
         groups[g].state = ran.state;
         groups[g].written = written(group, &groups[g].actions, ctx.block);
+        if let Some(copier) = &mut copier
+            && groups[g].written != 0
+        {
+            copier.used(group.retires);
+        }
         if let Some(stop) = ran.stop {
             stopped = Some(stop);
             break;
@@ -394,7 +394,7 @@ pub fn apply<S: Copy + Into<Source>>(
     }
     options.hook(Stage::Verify);
     let retires = plan.groups.iter().map(|g| g.retires);
-    let commit_failed = verify::run(&ctx, retires, &since, options, &mut groups);
+    let commit_failed = verify::run(&ctx, retires, options, &mut groups);
     Applied {
         groups,
         stopped,

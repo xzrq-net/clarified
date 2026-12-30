@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 10. Recipes:
+`run_started.schema_version`, currently 11. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -77,8 +77,7 @@ Read `run_finished` in this order:
 
 Space actually freed (root mode) is `totals.retired_bytes.bytes` when its
 `status` is `known`; when `unknown`, `known_bytes` is a lower bound.
-`totals.pending_retired_bytes` is freed on top once the btrfs cleaner
-finishes. In unprivileged mode freed space is unknown;
+In unprivileged mode freed space is unknown;
 `totals.deduped_bytes` is the data shared. With `--copy-rest`, subtract
 `totals.written_bytes`: that much was written anew. A report-only run's estimate of
 what it would free is `totals.predicted_retired_bytes.bytes`, less
@@ -277,16 +276,15 @@ including skipped and unattempted ones.
   the first that fails or differs, the rest of the group is not.
 * `written_bytes`: what the group's copies take on disk, of those that a file
   shares now or may share. (Others are gone.) At most `predicted_written_bytes`.
-* `retirement`: `retired_bytes` (an observation) and `pending_bytes`
-  (allocation bytes held only by subvolumes pending deletion, freed once the
-  btrfs cleaner drops them; not included in `retired_bytes`). Observations
+* `retirement`: `retired_bytes`, an observation. What deleted subvolumes still
+  hold until btrfs has cleaned them up isn't in it. Observations
   are separate from ioctl outcomes; a later race never rewrites the outcome.
 
 Retirement is not applicable in report-only runs (`report_only`) and for a
 group in which no action remapped or may have remapped anything
 (`not_attempted`). Otherwise unprivileged retirement is unknown
 (`unprivileged`, lower bound zero), including the run total even when no
-work was found. Known retired plus pending bytes never exceed the group's
+work was found. Known retired bytes never exceed the group's
 predicted allocation bytes.
 
 ### `run_finished`
@@ -302,7 +300,6 @@ predicted allocation bytes.
   | `deduped_bytes` | logical bytes the kernel compared and remapped, from request arithmetic (never the kernel's `bytes_deduped`, which can overstate) |
   | `retired_bytes` | an observation: the sum of the operations' |
   | `unknown_bytes` | requested logical bytes whose remap is unresolved, e.g. a failed call that may have remapped part of its range; says nothing about physical retirement |
-  | `pending_retired_bytes` | the sum of the operations' `pending_bytes` |
   | `predicted_retired_bytes` | an estimate: the candidates' predictions summed |
   | `written_bytes` | the sum of the operations' |
   | `predicted_written_bytes` | the sum of the candidates' |
@@ -563,7 +560,7 @@ same reason and `errno`.
 | `unprivileged` | unknown | Unprivileged apply: retirement can't be observed. `known_bytes` is 0. |
 | `group_stopped` | unknown | Root: the allocation is gone, but the group didn't complete, so freeing it isn't attributed to this run. |
 | `verification_incomplete` | unknown | Root: verification couldn't observe the allocation. A `verification_incomplete` diagnostic gives the errno, unless a signal cut verification short. |
-| `may_have_moved` | unknown | Root: the allocation is gone from its address, or about to be, but a balance or another operation that moves extents ran after the group was checked. It was either freed or moved. The same if sysfs doesn't tell of such operations. |
+| `may_have_moved` | unknown | Root: the allocation is gone from its address, but a balance or another operation that moves extents may have run while the plan was applied. It was either freed or moved. The same if sysfs doesn't tell of such operations. |
 
 ### `candidate.allocations.reason`
 

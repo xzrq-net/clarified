@@ -32,7 +32,6 @@ pub struct Checker {
     deduped_bytes: u64,
     unknown_bytes: u64,
     retired_bytes: u64,
-    pending_bytes: u64,
     retirement_unknown: bool,
     groups_failed: u64,
     groups_skipped: u64,
@@ -380,10 +379,6 @@ impl Checker {
                     "more written than planned, or for nothing",
                 )?;
                 add(&mut self.written_bytes, operation.written_bytes)?;
-                require(
-                    !not_attempted || operation.retirement.pending_bytes == 0,
-                    "unattempted retirement cannot be pending",
-                )?;
                 if mode == Mode::Unprivileged && !not_attempted {
                     require(
                         matches!(
@@ -395,16 +390,10 @@ impl Checker {
                         ),
                         "unprivileged retirement is unknown",
                     )?;
-                    require(
-                        operation.retirement.pending_bytes == 0,
-                        "unprivileged pending allocations are not observable",
-                    )?;
                 }
                 if let Some(bound) = expected.allocation_bytes {
                     require(
-                        observed(&operation.retirement.retired_bytes)
-                            .checked_add(operation.retirement.pending_bytes)
-                            .is_some_and(|bytes| bytes <= bound),
+                        observed(&operation.retirement.retired_bytes) <= bound,
                         "observed retirement exceeds candidate allocations",
                     )?;
                 }
@@ -418,7 +407,6 @@ impl Checker {
                     &mut self.retired_bytes,
                     observed(&operation.retirement.retired_bytes),
                 )?;
-                add(&mut self.pending_bytes, operation.retirement.pending_bytes)?;
                 self.retirement_unknown |= matches!(
                     operation.retirement.retired_bytes,
                     ObservedBytes::Unknown { .. }
@@ -484,8 +472,7 @@ impl Checker {
                     "dedupe totals disagree with operations",
                 )?;
                 require(
-                    observed(&totals.retired_bytes) == self.retired_bytes
-                        && totals.pending_retired_bytes == self.pending_bytes,
+                    observed(&totals.retired_bytes) == self.retired_bytes,
                     "retirement totals disagree with operations",
                 )?;
                 if intent == Intent::ReportOnly {

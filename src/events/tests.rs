@@ -123,7 +123,6 @@ fn operation() -> Operation {
         written_bytes: 0,
         retirement: Retirement {
             retired_bytes: ObservedBytes::Known { bytes: 65_536 },
-            pending_bytes: 0,
         },
     }
 }
@@ -137,7 +136,6 @@ fn finished() -> RunFinished {
             deduped_bytes: 131_072,
             retired_bytes: ObservedBytes::Known { bytes: 65_536 },
             unknown_bytes: 0,
-            pending_retired_bytes: 0,
             predicted_retired_bytes: Estimate {
                 bytes: 65_536,
                 basis: ByteBasis::Allocation,
@@ -614,11 +612,10 @@ fn retirement_shortfall_is_reported_without_changing_success() {
     }
     let (out, _) = human_output(&events, false);
     assert!(out.contains("done: 1 group applied, 128 KiB deduped\n"));
-    assert!(
-        out.contains(
-            "retired 64 KiB less than estimated (allocations still present; cause unknown)"
-        )
-    );
+    assert!(out.contains(
+        "retired 64 KiB less than estimated (something still references \
+             the rest, if only a deleted subvolume that btrfs hasn't cleaned up yet)"
+    ));
     assert!(!out.contains("failed:"));
     assert!(!out.contains("0 B"));
     assert!(json_output(&events).contains("\"groups_failed\":0"));
@@ -787,13 +784,11 @@ fn partial_ioctl_and_later_observation_stay_separate() {
             known_bytes: 0,
             reason: ReasonCode::VerificationIncomplete,
         },
-        pending_bytes: 65_536,
     };
     let mut finish = finished();
     finish.totals.deduped_bytes = 126_976;
     finish.totals.unknown_bytes = 4096;
     finish.totals.retired_bytes = operation.retirement.retired_bytes.clone();
-    finish.totals.pending_retired_bytes = 65_536;
     finish.totals.groups_failed = 1;
     assert_eq!(finish.exit_code(), 3);
     let events = [
@@ -804,7 +799,6 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     ];
     let out = json_output(&events);
     assert!(out.contains("\"deduped_bytes\":126976,\"unknown_bytes\":4096"));
-    assert!(out.contains("\"pending_bytes\":65536"));
     assert!(
         human_output(&events, false)
             .0
@@ -1396,13 +1390,6 @@ fn retirement_cannot_exceed_known_candidate_allocations() {
     bad.predicted_retired_bytes.bytes *= 2;
     rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
     let mut bad = operation();
-    bad.retirement.pending_bytes = 1;
-    rejected(&[
-        Event::RunStarted(started()),
-        Event::Candidate(candidate()),
-        Event::Operation(bad),
-    ]);
-    let mut bad = operation();
     bad.retirement.retired_bytes = ObservedBytes::Unknown {
         known_bytes: 65_537,
         reason: ReasonCode::VerificationIncomplete,
@@ -1829,7 +1816,6 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             reason: ReasonCode::ReportOnly,
         },
         unknown_bytes: 0,
-        pending_retired_bytes: 0,
         predicted_retired_bytes: Estimate {
             bytes: 0,
             basis: ByteBasis::Allocation,
@@ -2413,7 +2399,6 @@ fn large_run(n: u64) -> Vec<Event> {
                 retired_bytes: ObservedBytes::NotApplicable {
                     reason: ReasonCode::NotAttempted,
                 },
-                pending_bytes: 0,
             },
         }));
         events.push(Event::Candidate(group));

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 10;
+pub const SCHEMA_VERSION: u64 = 11;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -401,8 +401,6 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize)]
 pub struct Retirement {
     pub retired_bytes: ObservedBytes,
-    /// Allocation bytes still held by subvolumes pending deletion.
-    pub pending_bytes: u64,
 }
 
 /// An exact observation or an explicitly incomplete observation. `known_bytes`
@@ -550,7 +548,6 @@ pub struct Totals {
     pub retired_bytes: ObservedBytes,
     /// Logical bytes with unresolved remap outcomes, not unknown disk savings.
     pub unknown_bytes: u64,
-    pub pending_retired_bytes: u64,
     /// The candidates' predictions summed (an estimate, as each is).
     pub predicted_retired_bytes: Estimate,
     /// The operations' `written_bytes` summed. What is freed is less by that.

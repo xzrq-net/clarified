@@ -5,18 +5,17 @@ use std::path::Path;
 
 use super::Copying;
 use crate::sys::uapi::{
-    BTRFS_BLOCK_GROUP_DATA, BTRFS_BLOCK_GROUP_METADATA, BTRFS_BLOCK_GROUP_RAID1,
-    BTRFS_BLOCK_GROUP_RAID1C3, BTRFS_BLOCK_GROUP_RAID1C4, BTRFS_BLOCK_GROUP_RAID5,
-    BTRFS_BLOCK_GROUP_RAID6, BTRFS_BLOCK_GROUP_RAID10,
+    BTRFS_BLOCK_GROUP_DATA, BTRFS_BLOCK_GROUP_METADATA, BTRFS_BLOCK_GROUP_RAID5,
+    BTRFS_BLOCK_GROUP_RAID6,
 };
-use crate::sys::{self, FsInfo};
+use crate::sys::{self, FsInfo, Spaces};
 
 /// What about the filesystem forbids copying for now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unready {
     /// It takes this much more free space.
     Space { missing: u64 },
-    /// Metadata has little room, and may not get more.
+    /// Metadata has little room left in its block groups.
     Metadata,
     /// A copy could take more space on the devices than what it frees, though it is
     /// smaller.
@@ -46,13 +45,11 @@ impl Copying<'_> {
     /// What forbids copying in filesystem `fs` now, if anything.
     pub fn unready(&self, fs: &FsInfo) -> sys::Result<Option<Unready>> {
         let state = Path::new("/sys/fs/btrfs").join(fs.uuid());
-        let known = from_sysfs(|name| std::fs::read_to_string(state.join(name)))
-            .unwrap_or(Err(Unready::Unknown));
-        let metadata = match known {
-            Ok(free) => free,
-            Err(unready) => return Ok(Some(unready)),
-        };
-        let spaces = sys::block_groups(self.dir)?;
+        let forbidden = from_sysfs(|name| std::fs::read_to_string(state.join(name)));
+        if let Some(unready) = forbidden.unwrap_or(Some(Unready::Unknown)) {
+            return Ok(Some(unready));
+        }
+        let spaces = sys::spaces(self.dir)?;
         let devices = sys::devices(self.dir, fs.max_device_id)?;
         if let Some(layout) = uneven(&spaces, devices.iter().any(|d| d.is_seed_of(fs))) {
             return Ok(Some(Unready::Layout(layout)));
@@ -64,59 +61,45 @@ impl Copying<'_> {
             return Ok(Some(Unready::Space { missing }));
         }
         // By the cost sum, a group makes less metadata than the size of the
-        // allocation that it retires, which is at most 128 MiB.
-        let unallocated: Vec<u64> = devices.iter().map(|d| d.unallocated).collect();
-        if metadata < self.unconfirmed && !can_grow(&spaces, &unallocated, self.reserve) {
+        // allocation that it retires, which is at most 128 MiB. btrfs could make another
+        // block group for it, but whether it will isn't known until it has tried.
+        if free_metadata(&spaces) < self.unconfirmed {
             return Ok(Some(Unready::Metadata));
         }
         Ok(None)
     }
 }
 
-/// What the directory of a filesystem in sysfs tells: how much metadata is free, or
-/// what forbids copying. An error if it doesn't.
-fn from_sysfs(read: impl Fn(&str) -> io::Result<String>) -> io::Result<Result<u64, Unready>> {
+/// What the directory of a filesystem in sysfs says that forbids copying, if anything. An
+/// error if it doesn't tell.
+fn from_sysfs(read: impl Fn(&str) -> io::Result<String>) -> io::Result<Option<Unready>> {
     let operation = read("exclusive_operation")?;
     if operation.trim() != "none" {
-        return Ok(Err(Unready::Relocating(operation.trim().into())));
+        return Ok(Some(Unready::Relocating(operation.trim().into())));
     }
     // There only with quotas; and before Linux 6.7, of one kind, without a mode.
     match read("qgroups/mode") {
-        Ok(mode) if mode.trim() == "squota" => return Ok(Err(Unready::SimpleQuotas)),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        Ok(mode) if mode.trim() == "squota" => Ok(Some(Unready::SimpleQuotas)),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(None),
     }
-    // One of the two, by whether data has block groups of its own.
-    let kind = match read("allocation/metadata/total_bytes") {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "mixed",
-        _ => "metadata",
-    };
-    let bytes = |name: &str| {
-        let text = read(&format!("allocation/{kind}/{name}"))?;
-        text.trim().parse::<u64>().map_err(io::Error::other)
-    };
-    // As btrfs counts (`btrfs_space_info_used`, fs/btrfs/space-info.h). What may be
-    // used includes the global reserve.
-    let mut free = bytes("total_bytes")?;
-    for taken in [
-        "bytes_used",
-        "bytes_reserved",
-        "bytes_pinned",
-        "bytes_readonly",
-        "bytes_zone_unusable",
-        "bytes_may_use",
-    ] {
-        free = free.saturating_sub(bytes(taken)?);
-    }
-    Ok(Ok(free))
 }
 
-/// `groups`: the flags of every type and profile that there are block groups of.
-fn uneven(groups: &[u64], seeds: bool) -> Option<Layout> {
+/// What metadata has left in its block groups, besides what btrfs keeps for itself.
+fn free_metadata(spaces: &Spaces) -> u64 {
+    (spaces.groups.iter())
+        .filter(|s| s.flags & BTRFS_BLOCK_GROUP_METADATA != 0)
+        .map(|s| s.total.saturating_sub(s.used))
+        .sum::<u64>()
+        .saturating_sub(spaces.reserve)
+}
+
+/// Why the same data could take different amounts of space, if so.
+fn uneven(spaces: &Spaces, seeds: bool) -> Option<Layout> {
     // Empty ones count: a conversion that has just begun has one, for new data.
-    let data = |flags: &&u64| **flags & BTRFS_BLOCK_GROUP_DATA != 0;
     let parity = BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6;
-    let mut data = groups.iter().filter(data);
+    let flags = spaces.groups.iter().map(|s| s.flags);
+    let mut data = flags.filter(|flags| flags & BTRFS_BLOCK_GROUP_DATA != 0);
     let first = data.next();
     if data.next().is_some() {
         Some(Layout::Profiles)
@@ -127,58 +110,50 @@ fn uneven(groups: &[u64], seeds: bool) -> Option<Layout> {
     }
 }
 
-/// Whether there is space for both a data and a metadata chunk, on as many devices
-/// as the latter takes. A chunk takes at most `stripe` of a device, or twice that
-/// if both copies are on it.
-fn can_grow(groups: &[u64], unallocated: &[u64], stripe: u64) -> bool {
-    let devices = |flags: &u64| match *flags {
-        f if f & BTRFS_BLOCK_GROUP_RAID1C4 != 0 => 4,
-        f if f & (BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID6) != 0 => 3,
-        f if f & (BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_RAID10) != 0 => 2,
-        f if f & BTRFS_BLOCK_GROUP_RAID5 != 0 => 2,
-        _ => 1,
-    };
-    let metadata = |flags: &&u64| **flags & BTRFS_BLOCK_GROUP_METADATA != 0;
-    let needed = groups.iter().filter(metadata).map(devices).max();
-    let with_space = unallocated.iter().filter(|&&free| free >= 4 * stripe);
-    with_space.count() >= needed.unwrap_or(1)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::sys::Space;
+    use crate::sys::uapi::BTRFS_BLOCK_GROUP_RAID1;
 
-    const GIB: u64 = 1 << 30;
+    fn spaces(groups: &[(u64, u64, u64)], reserve: u64) -> Spaces {
+        let space = |&(flags, total, used)| Space { flags, total, used };
+        Spaces {
+            groups: groups.iter().map(space).collect(),
+            reserve,
+        }
+    }
 
     #[test]
-    fn metadata_grows_on_enough_devices() {
-        let spaces = [
-            BTRFS_BLOCK_GROUP_DATA,
-            BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_RAID1,
-        ];
-        assert!(can_grow(&spaces, &[4 * GIB, GIB, 4 * GIB], GIB));
-        assert!(!can_grow(&spaces, &[900 * GIB, 4 * GIB - 1], GIB));
-        assert!(can_grow(&spaces[..1], &[4 * GIB], GIB));
+    fn metadata_has_what_is_neither_used_nor_reserved() {
+        let mixed = BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_METADATA;
+        let metadata = BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_RAID1;
+        let free = |groups: &[_], reserve| free_metadata(&spaces(groups, reserve));
+        let data = (BTRFS_BLOCK_GROUP_DATA, 1000, 0);
+        assert_eq!(free(&[data, (metadata, 100, 60)], 10), 30);
+        assert_eq!(free(&[data, (metadata, 100, 60)], 50), 0);
+        assert_eq!(free(&[(mixed, 100, 60)], 10), 30);
     }
 
     #[test]
     fn data_has_to_be_stored_in_one_way() {
-        let spaces = [
-            BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_RAID1,
-            BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_RAID5,
-            BTRFS_BLOCK_GROUP_DATA,
+        let groups = [
+            (BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_RAID1, 1, 0),
+            (BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_RAID5, 1, 0),
+            (BTRFS_BLOCK_GROUP_DATA, 0, 0),
         ];
-        assert_eq!(uneven(&spaces, false), Some(Layout::Profiles));
-        assert_eq!(uneven(&spaces[..2], false), None);
-        assert_eq!(uneven(&spaces[1..], true), Some(Layout::Seed));
-        let parity = [BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_RAID6];
+        let uneven = |groups: &[_], seeds| uneven(&spaces(groups, 0), seeds);
+        assert_eq!(uneven(&groups, false), Some(Layout::Profiles));
+        assert_eq!(uneven(&groups[..2], false), None);
+        assert_eq!(uneven(&groups[1..], true), Some(Layout::Seed));
+        let parity = [(BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_RAID6, 1, 0)];
         assert_eq!(uneven(&parity, false), Some(Layout::Parity));
     }
 
     #[test]
-    fn sysfs_has_to_tell_everything() {
+    fn sysfs_has_to_tell_of_operations_and_quotas() {
         let files = std::cell::RefCell::new(BTreeMap::new());
         let write = |name: &str, text: &str| {
             files.borrow_mut().insert(name.to_owned(), text.to_owned());
@@ -190,35 +165,13 @@ mod tests {
         let told = || from_sysfs(read);
         assert!(told().is_err());
         write("exclusive_operation", "balance paused\n");
-        assert_eq!(
-            told().unwrap(),
-            Err(Unready::Relocating("balance paused".into()))
-        );
+        let paused = Unready::Relocating("balance paused".into());
+        assert_eq!(told().unwrap(), Some(paused));
         write("exclusive_operation", "none\n");
-        for (i, name) in [
-            "bytes_used",
-            "bytes_reserved",
-            "bytes_pinned",
-            "bytes_readonly",
-            "bytes_zone_unusable",
-        ]
-        .iter()
-        .enumerate()
-        {
-            write(
-                &format!("allocation/metadata/{name}"),
-                &format!("{}\n", 1 << i),
-            );
-        }
-        write("allocation/metadata/total_bytes", "100\n");
-        assert!(told().is_err());
-        write("allocation/metadata/bytes_may_use", "32\n");
-        assert_eq!(told().unwrap(), Ok(100 - 63));
-        write("allocation/metadata/bytes_may_use", "1600\n");
-        assert_eq!(told().unwrap(), Ok(0));
+        assert_eq!(told().unwrap(), None);
         write("qgroups/mode", "qgroup\n");
-        assert_eq!(told().unwrap(), Ok(0));
+        assert_eq!(told().unwrap(), None);
         write("qgroups/mode", "squota\n");
-        assert_eq!(told().unwrap(), Err(Unready::SimpleQuotas));
+        assert_eq!(told().unwrap(), Some(Unready::SimpleQuotas));
     }
 }

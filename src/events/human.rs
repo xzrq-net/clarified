@@ -772,8 +772,7 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.mode == Mode::Root
                 && let ObservedBytes::Known { bytes } = operation.retirement.retired_bytes
             {
-                let seen = bytes.saturating_add(operation.retirement.pending_bytes);
-                self.retirement_shortfall += group.predicted.saturating_sub(seen);
+                self.retirement_shortfall += group.predicted.saturating_sub(bytes);
             }
         }
         for action in &operation.actions {
@@ -900,7 +899,8 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.retirement_shortfall != 0 {
                 writeln!(
                     self.stdout,
-                    "retired {} less than estimated (allocations still present; cause unknown)",
+                    "retired {} less than estimated (something still references the rest, if only a \
+                     deleted subvolume that btrfs hasn't cleaned up yet)",
                     bytes(self.retirement_shortfall)
                 )?;
             }
@@ -911,13 +911,6 @@ impl<O: Write, E: Write> Human<O, E> {
                 "uncertain: {} of file data ({})",
                 bytes(finish.totals.unknown_bytes),
                 reasons(&self.uncertain_reasons)
-            )?;
-        }
-        if finish.totals.pending_retired_bytes != 0 {
-            writeln!(
-                self.stdout,
-                "pending retirement: {} (subvolumes awaiting deletion)",
-                bytes(finish.totals.pending_retired_bytes)
             )?;
         }
         match &finish.cache {

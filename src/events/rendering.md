@@ -24,7 +24,7 @@ Producers and validation
   synthesize a successful finish on drop.
 * An action without a source, and bytes written, need `policies.copy_rest`.
 * Root candidate estimates must equal the sum of their known allocation sizes;
-  known retired plus pending bytes cannot exceed that sum. The same
+  known retired bytes cannot exceed that sum. The same
   destination allocation (address and generation) cannot occur twice within a
   run, even in different groups.
 * `RunFinished::exit_code()` maps the finish to the process exit code.

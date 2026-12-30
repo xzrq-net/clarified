@@ -966,49 +966,26 @@ fn action_outcome(
 /// anything but "nothing remapped" is unknown there, whatever stopped the
 /// observation (an interrupted verify, say).
 fn retirement(observed: Observed, root: bool) -> Retirement {
-    let unprivileged = ObservedBytes::Unknown {
+    let unknown = |reason| ObservedBytes::Unknown {
         known_bytes: 0,
-        reason: ReasonCode::Unprivileged,
+        reason,
     };
-    let (retired_bytes, pending_bytes) = match observed {
-        Observed::NotAttempted => (
-            ObservedBytes::NotApplicable {
-                reason: ReasonCode::NotAttempted,
-            },
-            0,
-        ),
-        _ if !root => (unprivileged, 0),
-        Observed::Retired { bytes } => (ObservedBytes::Known { bytes }, 0),
-        Observed::Pending { bytes } => (ObservedBytes::Known { bytes: 0 }, bytes),
-        Observed::Remains => (ObservedBytes::Known { bytes: 0 }, 0),
+    let retired_bytes = match observed {
+        Observed::NotAttempted => ObservedBytes::NotApplicable {
+            reason: ReasonCode::NotAttempted,
+        },
+        _ if !root => unknown(ReasonCode::Unprivileged),
+        Observed::Retired { bytes } => ObservedBytes::Known { bytes },
+        Observed::Remains => ObservedBytes::Known { bytes: 0 },
         // Gone, but the group didn't complete: not attributable to this run.
-        Observed::Gone { .. } => (
-            ObservedBytes::Unknown {
-                known_bytes: 0,
-                reason: ReasonCode::GroupStopped,
-            },
-            0,
-        ),
-        Observed::MayHaveMoved => (
-            ObservedBytes::Unknown {
-                known_bytes: 0,
-                reason: ReasonCode::MayHaveMoved,
-            },
-            0,
-        ),
+        Observed::Gone { .. } => unknown(ReasonCode::GroupStopped),
+        Observed::MayHaveMoved => unknown(ReasonCode::MayHaveMoved),
         // Unobservable is unprivileged-only; treat it as unknown regardless.
-        Observed::Unknown(_) | Observed::Unobservable => (
-            ObservedBytes::Unknown {
-                known_bytes: 0,
-                reason: ReasonCode::VerificationIncomplete,
-            },
-            0,
-        ),
+        Observed::Unknown(_) | Observed::Unobservable => {
+            unknown(ReasonCode::VerificationIncomplete)
+        }
     };
-    Retirement {
-        retired_bytes,
-        pending_bytes,
-    }
+    Retirement { retired_bytes }
 }
 
 /// One terminal operation per plan group, including groups the run never
@@ -1086,7 +1063,6 @@ pub struct Tally {
     unknown_bytes: u64,
     retired_bytes: u64,
     retirement_unknown_reasons: BTreeSet<ReasonCode>,
-    pending_bytes: u64,
     groups_failed: u64,
     groups_skipped: u64,
     groups_stopped: u64,
@@ -1137,7 +1113,6 @@ impl Tally {
                     }
                     ObservedBytes::NotApplicable { .. } => {}
                 }
-                self.pending_bytes += op.retirement.pending_bytes;
             }
             Event::Unretired(u) => *self.reason_counts.entry(u.reason).or_default() += 1,
             Event::RunStarted(start) => {
@@ -1199,7 +1174,6 @@ impl Tally {
                 deduped_bytes: self.deduped_bytes,
                 retired_bytes,
                 unknown_bytes: self.unknown_bytes,
-                pending_retired_bytes: self.pending_bytes,
                 predicted_retired_bytes: Estimate {
                     bytes: self.predicted_bytes,
                     basis: if root {
@@ -1622,24 +1596,10 @@ mod tests {
 
     #[test]
     fn retirement_observations_map_to_the_schema() {
-        let cases = [
-            (
-                Observed::Retired { bytes: 7 },
-                ObservedBytes::Known { bytes: 7 },
-                0,
-            ),
-            (Observed::Remains, ObservedBytes::Known { bytes: 0 }, 0),
-            (
-                Observed::Pending { bytes: 7 },
-                ObservedBytes::Known { bytes: 0 },
-                7,
-            ),
-        ];
-        for (observed, bytes, pending) in cases {
-            let r = retirement(observed, true);
+        for (observed, bytes) in [(Observed::Retired { bytes: 7 }, 7), (Observed::Remains, 0)] {
             assert_eq!(
-                (format!("{:?}", r.retired_bytes), r.pending_bytes),
-                (format!("{bytes:?}"), pending)
+                format!("{:?}", retirement(observed, true).retired_bytes),
+                format!("{:?}", ObservedBytes::Known { bytes })
             );
         }
         // An interrupted verify in unprivileged mode is still just unknown.

@@ -89,7 +89,7 @@ to find.
 jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 ```
 ```json
-{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"pending_retired_bytes":0,"predicted_retired_bytes":{"bytes":786432,"basis":"allocation"},"written_bytes":0,"predicted_written_bytes":0,"groups_failed":3,"groups_skipped":0,"groups_stopped":0}
+{"candidate_bytes":786432,"deduped_bytes":0,"retired_bytes":{"status":"known","bytes":0},"unknown_bytes":786432,"predicted_retired_bytes":{"bytes":786432,"basis":"allocation"},"written_bytes":0,"predicted_written_bytes":0,"groups_failed":3,"groups_skipped":0,"groups_stopped":0}
 ```
 
 - `retired_bytes.status` is `known`; `unknown` (unprivileged, or verification
@@ -98,8 +98,6 @@ jq -c 'select(.type == "run_finished") | .totals' run.jsonl
 - `written_bytes` is what `--copy-rest` wrote: subtract it from what was freed.
 - `unknown_bytes` counts bytes whose remap is unresolved: a failed call may
   have remapped part of its range.
-- `pending_retired_bytes` is freed once the btrfs cleaner finishes dropping
-  deleted subvolumes.
 - `groups_failed` counts groups that went wrong; `groups_skipped` those whose
   files changed after the scan or proved different (not failures); `groups_stopped` those an
   interrupted or stopped run didn't finish (not failures).

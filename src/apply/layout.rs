@@ -10,8 +10,7 @@
 use std::os::fd::BorrowedFd;
 
 use crate::layout::{self as shared, ExtentLookup, FileItem};
-use crate::sys::uapi::{BTRFS_ORPHAN_ITEM_KEY, BTRFS_ORPHAN_OBJECTID, BTRFS_ROOT_TREE_OBJECTID};
-use crate::sys::{self, ExtentRef, FiemapExtent, FiemapFlags, FileExtentKind, Key, Tree};
+use crate::sys::{self, ExtentRef, FiemapExtent, FiemapFlags, FileExtentKind};
 
 pub(super) use crate::layout::AllocAddr as AllocKey;
 
@@ -172,18 +171,6 @@ pub(super) fn census(
         shared::Census::Changed(ExtentLookup::Unparseable) => Err(sys::Errno::UCLEAN),
         shared::Census::Changed(_) | shared::Census::NotFound => Ok(Err(NoCensus::Allocation)),
     }
-}
-
-/// Whether subvolume `root` is deleted and waiting for the cleaner: its
-/// orphan item is in the root tree (`btrfs_delete_subvolume`).
-pub(super) fn pending_deletion(fd: BorrowedFd<'_>, root: u64) -> sys::Result<bool> {
-    let key = Key {
-        objectid: BTRFS_ORPHAN_OBJECTID,
-        item_type: BTRFS_ORPHAN_ITEM_KEY,
-        offset: root,
-    };
-    let mut search = sys::tree_search(fd, Tree::Id(BTRFS_ROOT_TREE_OBJECTID), key, key);
-    Ok(search.next()?.is_some())
 }
 
 /// Unprivileged mode: FIEMAP extents with flags that make a mapping

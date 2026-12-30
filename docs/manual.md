@@ -188,8 +188,8 @@ crash. It takes:
 - **1.1 GiB of free space**. The old extent goes only after the new copy is
   there, and a full btrfs is hard to get out of, so on a nearly full filesystem
   `--apply` refuses to start with this option. Run without it first: that frees
-  space without writing any data. Metadata needs room as well, which can run out
-  first, above all with devices of unequal size. If space runs low later, copying
+  space without writing any data. Metadata needs room as well: 128 MiB, free in
+  the block groups that it has. If space runs low later, copying
   ends there, the output says so, and the rest of the run goes on;
 - **no balance or conversion**, running, paused or left halfway (data in several
   profiles): what copying frees couldn't be told, or could be less than it takes;

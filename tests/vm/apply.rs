@@ -941,22 +941,29 @@ fn what_a_balance_moves_is_not_reported_as_retired() {
     // Nor if it was freed: it looks the same.
     assert_eq!(apply(false, Some(Stage::Verify)), Retirement::MayHaveMoved);
 
-    // What was seen to be gone before a balance was freed.
+    // That goes for the whole run, whatever was seen before.
     let fs = Btrfs::new();
     for name in ["a", "b", "c"] {
         fs.write(name, &data);
     }
     fs.sync();
-    let p = Planned::new(&fs, &["."]);
-    let hook = |stage| {
-        if stage == (Stage::Observe { group: 1 }) {
-            let root = fs.root().to_str().unwrap();
-            run("btrfs", &["balance", "start", "-d", root]);
+    for stage in [Stage::Preflight { group: 0 }, Stage::Observe { group: 1 }] {
+        let p = Planned::new(&fs, &["."]);
+        assert_eq!(p.plan.groups.len(), 2);
+        let hook = |now| {
+            if now == stage {
+                let root = fs.root().to_str().unwrap();
+                run("btrfs", &["balance", "start", "-m", root]);
+            }
+        };
+        let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+        let seen: Vec<_> = applied.groups.iter().map(|g| g.retirement).collect();
+        assert_eq!(seen, [Retirement::MayHaveMoved; 2]);
+        for name in ["a", "b", "c"] {
+            fs.write(name, &data);
         }
-    };
-    let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
-    let seen: Vec<_> = applied.groups.iter().map(|g| g.retirement).collect();
-    assert_eq!(seen, [retired, Retirement::MayHaveMoved]);
+        fs.sync();
+    }
 }
 
 /// A cancel during preflight leaves the group unstarted; one during

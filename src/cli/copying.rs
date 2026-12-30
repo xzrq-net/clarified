@@ -103,9 +103,9 @@ impl Directory {
                 iec_bytes(missing)
             ),
             Unready::Metadata => format!(
-                "there is little room for metadata, and not enough unallocated space to be \
-                 sure of more (see \"btrfs filesystem usage\"). {first}, or have a balance \
-                 compact the data"
+                "there is little room for metadata: less than {} is free in its block groups \
+                 (see \"btrfs filesystem usage\"). btrfs makes more as they fill up. {first}",
+                iec_bytes(UNCONFIRMED)
             ),
             Unready::Layout(Layout::Profiles) => "the filesystem's data is in several \
                  profiles (see \"btrfs filesystem usage\"), so a copy could take more space \
@@ -127,8 +127,8 @@ impl Directory {
                  what is copied to DIR's subvolume for as long as any file uses it. Run \
                  without --copy-rest"
                 .into(),
-            Unready::Unknown => "/sys/fs/btrfs doesn't tell about this filesystem's quotas, \
-                 metadata or balances. Run without --copy-rest"
+            Unready::Unknown => "/sys/fs/btrfs doesn't tell about this filesystem's quotas \
+                 or balances. Run without --copy-rest"
                 .into(),
         };
         Ok(Some((reason, problem)))

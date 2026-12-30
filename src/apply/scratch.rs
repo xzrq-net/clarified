@@ -15,8 +15,8 @@ use crate::plan::{AllocId, CopyRange, FileId, Group, Source};
 use crate::sys::uapi::{BTRFS_EXTENT_DATA_KEY, BTRFS_INODE_ITEM_KEY};
 use crate::sys::{self, Errno, FileExtentItem, FileExtentKind, InodeItem, Key, Tree};
 
-/// How much may be written without the space it is to free having been seen
-/// free: the size of btrfs's largest data extent, of which a copy is at most half.
+/// How much may be written before every copy so far has to be seen to have freed what
+/// it was for: the size of btrfs's largest data extent, of which a copy is at most half.
 pub const UNCONFIRMED: u64 = 128 << 20;
 
 /// The free space to leave alone: the most that a chunk takes of one device
@@ -57,7 +57,7 @@ pub enum NotCopied {
     /// The filesystem is no longer in a state to copy in ([`Unready`]), other than
     /// for its space. No later group copies.
     Unsettled,
-    /// Of what was written before, too much hasn't freed anything. No later group
+    /// Not all of what was written before is known to have freed something. No later group
     /// copies.
     Unconfirmed,
     /// btrfs stored it in more extents than were planned for, or compressed.
@@ -71,19 +71,13 @@ pub enum NotCopied {
     Write(Errno),
 }
 
-/// What was written for one group.
-struct Written {
-    bytes: u64,
-    /// What they are to free: `None` if the copy was given up, which frees itself.
-    frees: Option<AllocId>,
-    /// The look at `ctx.moves` before the group's preflight.
-    since: u64,
-}
-
 /// Copies for one group after the other.
 pub(super) struct Copier<'a> {
     copying: Copying<'a>,
-    unconfirmed: Vec<Written>,
+    /// Bytes written since the last time that all copies were seen to have freed
+    /// something, and what those in use since then are to free.
+    unconfirmed: u64,
+    awaited: Vec<AllocId>,
     /// No more copies, and why.
     ended: Option<NotCopied>,
 }
@@ -92,30 +86,25 @@ impl<'a> Copier<'a> {
     pub fn new(copying: Copying<'a>) -> Copier<'a> {
         Copier {
             copying,
-            unconfirmed: Vec::new(),
+            unconfirmed: 0,
+            awaited: Vec::new(),
             ended: None,
         }
     }
 
     /// Writes the copy that `group` needs, from its open files: a file that is on
-    /// disk as planned. `since`: the look at `ctx.moves` before its preflight.
+    /// disk as planned.
     pub fn stage(
         &mut self,
         ctx: &Context<'_>,
         group: &Group<Source>,
         files: &Files,
-        since: u64,
     ) -> Result<OwnedFd, NotCopied> {
         if let Some(why) = self.ended {
             return Err(why);
         }
-        let staged = self.charge(ctx, group, since).and_then(|()| {
-            let staged = write(ctx, &self.copying, group, files);
-            if staged.is_err() {
-                self.unconfirmed.last_mut().expect("just charged").frees = None;
-            }
-            staged
-        });
+        let staged =
+            (self.charge(ctx, group)).and_then(|()| write(ctx, &self.copying, group, files));
         use NotCopied::{NoChecksums, NoRoom, Unconfirmed, Unsettled};
         if let Err(why @ (NoRoom | Unsettled | Unconfirmed | NoChecksums)) = staged {
             self.ended = Some(why);
@@ -123,44 +112,37 @@ impl<'a> Copier<'a> {
         staged
     }
 
-    fn charge(
-        &mut self,
-        ctx: &Context<'_>,
-        group: &Group<Source>,
-        since: u64,
-    ) -> Result<(), NotCopied> {
+    /// Files reference the copy last made, which is to free `alloc`. (Otherwise closing it
+    /// gives everything back.)
+    pub fn used(&mut self, alloc: AllocId) {
+        self.awaited.push(alloc);
+    }
+
+    fn charge(&mut self, ctx: &Context<'_>, group: &Group<Source>) -> Result<(), NotCopied> {
         let fs = ctx.scan.inventory.scope().fs_info();
         match self.copying.unready(fs).map_err(NotCopied::Write)? {
             None => {}
             Some(Unready::Space { .. } | Unready::Metadata) => return Err(NotCopied::NoRoom),
             Some(_) => return Err(NotCopied::Unsettled),
         }
-        let fits = |charged: &[Written]| {
-            let sum: u64 = charged.iter().map(|w| w.bytes).sum();
-            sum + group.written_bytes <= self.copying.unconfirmed
-        };
-        if !fits(&self.unconfirmed) {
+        if self.unconfirmed + group.written_bytes > self.copying.unconfirmed {
             // Space is given back when the transaction commits.
             ctx.commit().map_err(NotCopied::Write)?;
-            let gone =
-                |alloc| matches!(verify::observe(ctx, alloc), Ok(Retirement::Retired { .. }));
-            (self.unconfirmed).retain(|w| match w.frees {
-                None => false,
-                Some(alloc) => {
-                    // What is gone may only have been moved.
-                    !(gone(alloc) && w.since == ctx.moves.look())
-                }
-            });
-            if !fits(&self.unconfirmed) {
+            let gone = |&alloc: &AllocId| {
+                matches!(verify::observe(ctx, alloc), Ok(Retirement::Retired { .. }))
+            };
+            // What is gone may only have been moved.
+            if !self.awaited.iter().all(gone) || ctx.moves.any() {
                 return Err(NotCopied::Unconfirmed);
             }
+            self.awaited.clear();
+            self.unconfirmed = 0;
         }
-        self.unconfirmed.push(Written {
-            bytes: group.written_bytes,
-            frees: Some(group.retires),
-            since,
-        });
-        Ok(())
+        self.unconfirmed += group.written_bytes;
+        match self.unconfirmed <= self.copying.unconfirmed {
+            true => Ok(()),
+            false => Err(NotCopied::Unconfirmed),
+        }
     }
 }
 

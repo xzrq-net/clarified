@@ -8,9 +8,24 @@ use super::{Errno, FsInfo, HeaderBuf, Result, ioctl};
 /// More than there are types and profiles: 3 (or 1, mixed) by 9, and the reserve.
 const SPACES: usize = 64;
 
-/// The flags (`BTRFS_BLOCK_GROUP_*`) of every type and profile that there are
-/// block groups of, also empty ones. Unprivileged.
-pub fn block_groups(fd: BorrowedFd<'_>) -> Result<Vec<u64>> {
+/// The block groups of one type and profile (`flags`: `BTRFS_BLOCK_GROUP_*`), in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub flags: u64,
+    pub total: u64,
+    pub used: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spaces {
+    /// Also of types and profiles whose block groups are empty.
+    pub groups: Vec<Space>,
+    /// The size of the global reserve, which is in the metadata's.
+    pub reserve: u64,
+}
+
+/// What space block groups have. Unprivileged.
+pub fn spaces(fd: BorrowedFd<'_>) -> Result<Spaces> {
     let args = BtrfsIoctlSpaceArgs {
         space_slots: SPACES as u64,
         total_spaces: 0,
@@ -19,20 +34,23 @@ pub fn block_groups(fd: BorrowedFd<'_>) -> Result<Vec<u64>> {
     // SAFETY: the header is followed by the space_slots items that it announces.
     unsafe { ioctl(fd, uapi::BTRFS_IOC_SPACE_INFO, buf.as_mut_ptr())? };
     let count = usize::try_from(buf.header().total_spaces).expect("at most space_slots");
-    let flags = buf
-        .payload_items::<BtrfsIoctlSpaceInfo>(count)
-        .iter()
-        .map(|i| i.flags);
-    // (The global reserve is listed as well, but isn't one of block groups.)
-    Ok(flags
-        .filter(|f| f & uapi::BTRFS_SPACE_INFO_GLOBAL_RSV == 0)
-        .collect())
+    let mut spaces = Spaces::default();
+    for info in buf.payload_items::<BtrfsIoctlSpaceInfo>(count) {
+        if info.flags & uapi::BTRFS_SPACE_INFO_GLOBAL_RSV != 0 {
+            spaces.reserve = info.total_bytes;
+        } else {
+            spaces.groups.push(Space {
+                flags: info.flags,
+                total: info.total_bytes,
+                used: info.used_bytes,
+            });
+        }
+    }
+    Ok(spaces)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
-    /// The bytes that no block group has.
-    pub unallocated: u64,
     /// The filesystem that it belongs to. Zero before Linux 6.3.
     pub fsid: [u8; 16],
 }
@@ -58,10 +76,7 @@ pub fn devices(fd: BorrowedFd<'_>, max_id: u64) -> Result<Vec<Device>> {
         }
         // A missing one has no path.
         if args.path[0] != 0 {
-            devices.push(Device {
-                unallocated: args.total_bytes.saturating_sub(args.bytes_used),
-                fsid: args.fsid,
-            });
+            devices.push(Device { fsid: args.fsid });
         }
     }
     Ok(devices)

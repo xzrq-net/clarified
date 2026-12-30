@@ -842,8 +842,7 @@ rule 7, and root-only deferral (rule 3).
   the model's references exactly, with nothing `Outside`. (One `Outside` settles
   it, so the list is then just that.) Refs from roots the
   cleaner is already dropping are omitted; they disappear when the cleaner
-  finishes, so retirement is only delayed, and verify reports it as
-  `pending`. Deleted subvolumes the cleaner hasn't started on still appear as
+  finishes, so retirement is only delayed. Deleted subvolumes the cleaner hasn't started on still appear as
   `Outside`, so their allocations are not planned (the safe direction).
 - `Unknown`: the census was truncated or returned `ENOENT`, the allocation
   changed meanwhile, or the census wasn't taken because a
@@ -1036,11 +1035,9 @@ preflight and its calls:
 1. See that the filesystem is in a state for it (`src/apply/room.rs`):
    - 1 GiB (the most that a chunk takes of a device) and the 128 MiB of the next
      point are free;
-   - metadata has 128 MiB free beyond what is reserved, more than a group can take
-     by the cost sum; or a data and a metadata chunk can still be made, on as many
-     devices as metadata is stored on. The free space that btrfs reports doesn't
-     tell, until making a chunk has failed. (A small filesystem can be refused
-     though it could still grow.);
+   - metadata has 128 MiB free in its block groups besides the global reserve, more
+     than a group can take by the cost sum. btrfs could make another, but whether it
+     will isn't known until it has tried;
    - the same data takes the same space wherever it is stored: one profile, which
      isn't RAID5 or RAID6 (their parity depends on how many devices a chunk is on),
      and no seed device (nothing on it can be freed);
@@ -1051,9 +1048,8 @@ preflight and its calls:
      address would pass for freed.
 2. See that what was written before did free something. Up to 128 MiB, the size
    of the largest extent, may be written without that; then a commit, and a look
-   at the allocations those copies were for. A copy that freed nothing counts for
-   the rest of the run, so failures can't add up, and so does one whose allocation
-   may only have been moved (see Verify).
+   at the allocations that those copies were for, but for copies that no file uses.
+   If one is still there, or any may only have been moved (see Verify), copying ends.
 3. Write the blocks, read from the group's destinations, to an unnamed file
    (`O_TMPFILE|O_EXCL`) in the directory given, and `fsync` it.
 4. Read its extent items: each stretch has to be one uncompressed extent, as
@@ -1088,19 +1084,22 @@ of which sysfs doesn't tell its state. A report-only run warns of it.
   anything may have been remapped, verify first commits with `syncfs`, which
   also writes back all dirty data on the filesystem. If that fails, retirement
   is unknown and the run ends as a fatal error (exit 1).
+  An allocation that is still there remains, whoever references it. That includes
+  subvolumes which were deleted, until btrfs has cleaned them up: how it tells of
+  those is its own affair.
 - **Moved or freed?** A balance, a device removal, shrinking and automatic reclaim move
   extents, and one that was moved is gone from its address, too. Normally
   nothing refers to it any more, but someone may have made a reflink or a snapshot after
-  preflight. So if one of these ran at any time from a group's preflight until its
-  allocation was looked at, retirement is unknown (`may_have_moved`), also of
-  what is pending. `src/apply/moves.rs` keeps sysfs's `exclusive_operation` open: btrfs
+  preflight. So if one of these ran at any time from the start of the first group until
+  the last look, retirement is unknown (`may_have_moved`) for every allocation that is
+  gone. `src/apply/moves.rs` keeps sysfs's `exclusive_operation` open: btrfs
   notifies its readers when an operation ends (`btrfs_exclop_finish`, fs.c), so one
   that starts and ends between two looks is seen as well. A paused balance counts, as it can
   resume. Two things remain: btrfs notifies just after it has
   ended the operation, so a look between the two misses it; and without sysfs, nothing
   that is gone is known to be freed.
 - Failed and stopped groups that may have remapped something are observed too:
-  their allocation may remain, be pending, or be gone. In the last case it is
+  their allocation may remain or be gone. In the last case it is
   not counted as retired by this run, which didn't redirect every reference: the
   amount is reported as unknown. Groups cancelled at preflight or never reached
   are not observed.
