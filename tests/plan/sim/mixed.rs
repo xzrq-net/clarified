@@ -216,7 +216,7 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
         if let Some(added) = alone_retirable(&model, maps, &sources, x, Some(&copies)) {
             let written = copies.writes.len() as u64 * model.block_size;
             let freed = model.allocations[x].disk_bytes.unwrap();
-            let leaves = leaves(&model, maps, &equal, x);
+            let leaves = leaves(&model, maps, &equal, x, true);
             assert!(
                 !affordable(freed, written, added, leaves),
                 "allocation {x} is still retirable by copying after {p:#?}"

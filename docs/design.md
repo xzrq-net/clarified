@@ -937,9 +937,10 @@ that. Then ordinary rounds go on.
 
 - What it may cost is one sum. The allocation's size on disk has to be at least
   twice the bytes written, plus 128 KiB for each piece added over all files (what
-  rule 3 has it for one file), plus four times the leaves of rule 3: for each, the
-  node above it may be copied as well, and btrfs by default stores metadata twice
-  but data once. A refusal gives the sum. Which sources a file may take is as in
+  rule 3 has it for one file), plus four times the leaves that snapshots stop
+  sharing: for each, the node above it may be copied as well, and btrfs by default
+  stores metadata twice but data once. Leaves count in full, not by rule 3's share,
+  which assumes that what else is in them will be redirected too. A refusal gives the sum. Which sources a file may take is as in
   rule 3.
 - The same sum decides where nothing has to be written, though rule 3 refused: so
   what is left of a group that ended early can be finished.
@@ -1039,12 +1040,16 @@ preflight and its calls:
 1. See that the filesystem is in a state for it (`src/apply/room.rs`):
    - 1 GiB (the most that a chunk takes of a device) and the 128 MiB of the next
      point are free;
-   - metadata has 128 MiB free beyond the global reserve, more than a group can
-     take by the cost sum; or a data and a metadata chunk can still be made, on as
-     many devices as metadata is stored on. The free space that btrfs reports
-     doesn't tell, until making a chunk has failed;
-   - all data is in one profile: otherwise a copy could be stored more often than
-     what it frees;
+   - metadata has 128 MiB free beyond what is reserved, more than a group can take
+     by the cost sum; or a data and a metadata chunk can still be made, on as many
+     devices as metadata is stored on. The free space that btrfs reports doesn't
+     tell, until making a chunk has failed. (A small filesystem can be refused
+     though it could still grow.);
+   - the same data takes the same space wherever it is stored: one profile, which
+     isn't RAID5 or RAID6 (their parity depends on how many devices a chunk is on),
+     and no seed device (nothing on it can be freed);
+   - there are no simple quotas, which charge an extent to the subvolume it was
+     written in for as long as it exists;
    - no balance, device removal or the like is running or paused (sysfs,
      `exclusive_operation`). They move extents, and one that is gone from its
      address would pass for freed. (Not seen: one that starts and ends between two
@@ -1064,17 +1069,17 @@ Up to here no file was touched, and closing scratch gives everything back.
 What is wrong with one group (3 and 4) skips that group; the wrong state, nothing
 freed or no checksums ends copying for the run, and the other groups go on.
 
-The calls redirect to the copy first, and to existing sources after that. If
+The calls redirect to the copy first, one allocation of it after the other, each
+with all that refers to it: so an interruption leaves at most one in use for less
+than all of it. Then they redirect to existing sources. If
 the group ends in between, what was copied has a source, so the next run with
 `--copy-rest` finishes it (but where files hold different parts of a copy, or may
 not take a source that the group had, it can remain). In the other order, the allocation would be left
 with only the blocks that nothing equals, which no run would ever look at again.
 
 At the start of an `--apply`, the first point and a trial file decide whether it
-runs at all: such a filesystem is refused rather than worked around. Simple quotas
-are refused always, as they charge an extent to the subvolume it was written in for
-as long as it exists; and so is a filesystem of which sysfs doesn't tell the kind of
-quotas, or whether it is being balanced.
+runs at all: such a filesystem is refused rather than worked around, and so is one
+of which sysfs doesn't tell its state. A report-only run warns of it.
 
 ### Verify
 

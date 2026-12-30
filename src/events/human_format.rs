@@ -78,7 +78,9 @@ pub(super) fn reason(code: ReasonCode) -> String {
         CopyCost => "copying the part without a copy would cost more than it frees",
         CopyRounds => "copying stopped at its limit of rounds",
         CopyNoRoom => "too little free space to go on copying",
-        CopyUnsettled => "a balance or conversion of the filesystem, so nothing can be copied",
+        CopyUnsettled => {
+            "the filesystem's state (quotas, a balance, how data is stored) rules out copying"
+        }
         CopyUnconfirmed => "earlier copies haven't freed enough space to go on copying",
         CopyStored => "btrfs stored the copy in more pieces than planned",
         CopyNoChecksums => "new files have no checksums, so copies can't be shared",

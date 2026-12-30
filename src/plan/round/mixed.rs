@@ -6,7 +6,8 @@
 //!
 //! - twice what is written, so that no more is written than is freed;
 //! - 128 KiB per piece added, over all files, as rule 3 has it for each file;
-//! - four times the leaves that rule 3 has it cost ([`METADATA`]).
+//! - four times the leaves that snapshots stop sharing ([`METADATA`]), each in full:
+//!   that more in it will be redirected, as rule 3 assumes, isn't certain.
 //!
 //! Which sources a file may take is rule 3's as well. Where nothing has to be
 //! written the sum is still the rule, though rule 3 may have refused: so what is
@@ -201,7 +202,7 @@ impl Candidate<'_> {
         // A normalized destination segment contributes at most one piece
         // per gap and copy. Touching gaps of consecutive allocation bytes in
         // the same file would already be one segment.
-        let ranges = in_parts(&ranges, COPY_LEN / bs);
+        let ranges = in_parts(&ranges, (COPY_LEN / bs).max(1));
         let mut parts = Vec::new();
         for p in &copies {
             let (start, end) = (p.dst_alloc_off, p.dst_alloc_off + p.len);
@@ -239,7 +240,7 @@ impl Candidate<'_> {
             pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &parts).ok_or(None)?);
         }
         let feet = footprints(st, refs, &pieces);
-        let metadata = METADATA * metadata_cost(st, refs, self.holding);
+        let metadata = METADATA * metadata_cost(st, refs, |refs| whole_leaves(st, refs));
         cost.layout = Some(LayoutCost {
             pieces: (feet.iter().map(|f| f.after.saturating_sub(f.now) as u64)).sum(),
             metadata: u64::try_from(metadata).unwrap_or(u64::MAX),
@@ -250,7 +251,14 @@ impl Candidate<'_> {
         // The copy first: should the rest not be done, that still has sources, so an
         // ordinary retirement can finish it. The other way around, what is left
         // would be data without any equal, for which nothing is ever retired.
-        pieces.sort_by_key(|p| p.src.is_some());
+        // And one part of the copy after the other, each with all that refers to it:
+        // then at most one is in use for less than all of it.
+        pieces.sort_by_key(|p| {
+            (
+                p.src.is_some(),
+                if p.src.is_none() { p.src_start } else { 0 },
+            )
+        });
         Ok((pieces, ranges))
     }
 }

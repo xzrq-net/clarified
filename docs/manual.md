@@ -187,7 +187,11 @@ crash. It takes:
 - **no balance or conversion**, running, paused or left halfway (data in several
   profiles): what copying frees couldn't be told, or could be less than it takes;
 - **no simple quotas** (`btrfs quota enable -s`), which would charge the copies to
-  DIR's subvolume for as long as anything uses them.
+  DIR's subvolume for as long as anything uses them;
+- **no RAID5 or RAID6 for data, and no seed device**, with which a copy could take
+  more than it frees.
+
+A report-only run warns if `--apply` would refuse.
 
 If an extent isn't freed after all, say because someone made a snapshot
 meanwhile, its copy has been written for nothing. At most 128 MiB are written

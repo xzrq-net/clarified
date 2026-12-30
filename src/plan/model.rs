@@ -320,9 +320,9 @@ pub struct Group<S = FileId> {
     /// What [`Group::copies`] takes on disk at most: whole blocks, each once
     /// however many references it has. 0 if nothing is copied.
     pub written_bytes: u64,
-    /// Those from scratch first, then the others, each in destination (file,
-    /// offset) order. Destination ranges are disjoint
-    /// and together are exactly the allocation's references.
+    /// Those from scratch first, one allocation there after the other, then the
+    /// rest; otherwise in destination (file, offset) order. Destination ranges are
+    /// disjoint and together are exactly the allocation's references.
     pub actions: Vec<Action<S>>,
 }
 

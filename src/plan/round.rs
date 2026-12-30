@@ -156,17 +156,23 @@ fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)], holding: &H
     };
     // At most, every reference is in a leaf of its own.
     let most = refs.len() as u128 * u128::from(st.node_size);
-    u128::from(freed) > most || u128::from(freed) > metadata_cost(st, refs, holding)
+    u128::from(freed) > most
+        || u128::from(freed) > metadata_cost(st, refs, |refs| leaf_share(st, refs, holding))
 }
 
-/// The bytes of leaves that [`worth_its_metadata`] weighs.
-fn metadata_cost(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
+/// The bytes of leaves that snapshots stop sharing if `refs` are redirected, by what
+/// `share` has the references of one file cost.
+fn metadata_cost(
+    st: &State,
+    refs: &[(usize, usize)],
+    share: impl Fn(&[(usize, usize)]) -> u128,
+) -> u128 {
     let mut files: Vec<_> = refs.chunk_by(|a, b| a.0 == b.0).collect();
     files.sort_by_key(|refs| st.files[refs[0].0].inode);
     let snapshots = files.chunk_by(|a, b| st.files[a[0].0].inode == st.files[b[0].0].inode);
     let several = snapshots.filter(|same| same.len() > 1);
     let copied = several.map(|same| {
-        let shares = same.iter().map(|refs| leaf_share(st, refs, holding));
+        let shares = same.iter().map(|refs| share(refs));
         let (sum, least) = shares.fold((0, u128::MAX), |(sum, least), share| {
             (sum + share, least.min(share))
         });
@@ -202,9 +208,14 @@ fn leaf_share(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
         let blocks: u128 = parts.iter().map(|&(_, len)| len).sum();
         node * blocks / u128::from(end - start)
     });
+    shares.sum::<u128>().min(whole_leaves(st, refs))
+}
+
+/// All of the leaves that a file's references are in.
+fn whole_leaves(st: &State, refs: &[(usize, usize)]) -> u128 {
     let mut leaves: Vec<_> = refs.iter().map(|&(_, i)| i / leaf_items(st)).collect();
     leaves.dedup();
-    shares.sum::<u128>().min(node * leaves.len() as u128)
+    u128::from(st.node_size) * leaves.len() as u128
 }
 
 /// The order in which allocations are tried. Each retirement keeps its

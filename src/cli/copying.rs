@@ -4,13 +4,13 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
-use clarified::apply::{Copying, NotCopied, RESERVE, UNCONFIRMED, Unready};
+use clarified::apply::{Copying, Layout, NotCopied, RESERVE, UNCONFIRMED, Unready};
 use clarified::events::{self, EventPath, ReasonCode, iec_bytes};
 use clarified::sys::{self, Errno, FsInfo};
 use clarified::walk::Scope;
 
+use super::Fatal;
 use super::report::strerror;
-use super::{Fatal, Quotas};
 
 /// A directory of the scanned filesystem.
 pub struct Directory {
@@ -20,7 +20,7 @@ pub struct Directory {
 
 impl Directory {
     /// Opens `dir`, and refuses what no run could copy with.
-    pub fn open(dir: &Path, scope: &Scope, quotas: Option<Quotas>) -> Result<Directory, Fatal> {
+    pub fn open(dir: &Path, scope: &Scope) -> Result<Directory, Fatal> {
         use rustix::fs::{Mode, OFlags};
         let shown = events::escape(dir.as_os_str().as_encoded_bytes());
         let failed = |errno: Errno| format!("--copy-rest {shown}: {}", strerror(errno));
@@ -44,20 +44,6 @@ impl Directory {
         if !scope.mode().is_root() {
             return Err(Fatal::usage(
                 "--copy-rest needs root: otherwise it can't be told what copying would free",
-            ));
-        }
-        if quotas == Some(Quotas::Unknown) {
-            return Err(Fatal::new(
-                "--copy-rest: /sys/fs/btrfs doesn't tell which kind of quotas this filesystem \
-                 has, and with simple ones copies would stay charged to DIR's subvolume. Run \
-                 without --copy-rest",
-            ));
-        }
-        if quotas == Some(Quotas::Simple) {
-            return Err(Fatal::new(
-                "--copy-rest: this filesystem has simple quotas, which would charge what is \
-                 copied to DIR's subvolume for as long as any file uses it. Run without \
-                 --copy-rest",
             ));
         }
         let path = sys::fd_path(fd.as_fd()).map_err(|errno| Fatal::new(failed(errno)))?;
@@ -106,9 +92,7 @@ impl Directory {
         };
         let reason = match unready {
             Unready::Space { .. } | Unready::Metadata => ReasonCode::CopyNoRoom,
-            Unready::Profiles | Unready::Relocating(_) | Unready::Unknown => {
-                ReasonCode::CopyUnsettled
-            }
+            _ => ReasonCode::CopyUnsettled,
         };
         let first = "Run without --copy-rest first, which frees space without writing any data";
         let problem = match unready {
@@ -119,21 +103,32 @@ impl Directory {
                 iec_bytes(missing)
             ),
             Unready::Metadata => format!(
-                "the filesystem is nearly full: there is little room for metadata, and too \
-                 little unallocated space to make more (see \"btrfs filesystem usage\"). \
-                 {first}, or have a balance compact the data"
+                "there is little room for metadata, and not enough unallocated space to be \
+                 sure of more (see \"btrfs filesystem usage\"). {first}, or have a balance \
+                 compact the data"
             ),
-            Unready::Profiles => "the filesystem's data is in several profiles (see \"btrfs \
-                 filesystem usage\"), so a copy could take more space than it frees. Finish \
-                 the conversion first, or run without --copy-rest"
+            Unready::Layout(Layout::Profiles) => "the filesystem's data is in several \
+                 profiles (see \"btrfs filesystem usage\"), so a copy could take more space \
+                 than it frees. Finish the conversion first, or run without --copy-rest"
+                .into(),
+            Unready::Layout(Layout::Parity) => "the filesystem's data is in RAID5 or RAID6, \
+                 which takes more or less space for the same data, so a copy could take more \
+                 than it frees. Run without --copy-rest"
+                .into(),
+            Unready::Layout(Layout::Seed) => "the filesystem has a seed device, on which \
+                 nothing can be freed. Run without --copy-rest"
                 .into(),
             Unready::Relocating(operation) => format!(
                 "btrfs is busy with an operation that can move data ({operation}), so it \
                  can't be told what copying frees. Wait until that is done, or run without \
                  --copy-rest"
             ),
-            Unready::Unknown => "/sys/fs/btrfs doesn't tell whether a balance is running, and \
-                 then it can't be told what copying frees. Run without --copy-rest"
+            Unready::SimpleQuotas => "this filesystem has simple quotas, which would charge \
+                 what is copied to DIR's subvolume for as long as any file uses it. Run \
+                 without --copy-rest"
+                .into(),
+            Unready::Unknown => "/sys/fs/btrfs doesn't tell about this filesystem's quotas, \
+                 metadata or balances. Run without --copy-rest"
                 .into(),
         };
         Ok(Some((reason, problem)))

@@ -538,7 +538,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
 | `copy_no_room` | skipped | Copying: the filesystem has too little free space left, for data or metadata, or a quota on DIR's subvolume is full. Nothing more is copied in this run. |
-| `copy_unsettled` | skipped | Copying: a balance or the like is running or paused, data is in several profiles, or sysfs doesn't tell. Nothing more is copied in this run. |
+| `copy_unsettled` | skipped | Copying: the filesystem's state rules it out: a balance or the like is running or paused, simple quotas are on, data is in several profiles or RAID5/6, there is a seed device, or sysfs doesn't tell. Nothing more is copied in this run. |
 | `copy_unconfirmed` | skipped | Copying: what was written before hasn't freed enough yet. Nothing more is copied in this run. |
 | `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed (`compress-force` does that). It was given up, at no cost. |
 | `copy_no_checksums` | skipped | Copying: new files have no checksums (mounted with `nodatasum`). Nothing more is copied in this run. |
@@ -586,7 +586,7 @@ coverage.
 | `readonly_mount` | A PATH is on a read-only mount, so files under it are source-only. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `copy_no_room` | Report-only with `--copy-rest`: there is too little free space to copy, so `--apply` would refuse to run with it. |
-| `copy_unsettled` | The same, for a filesystem that is being balanced or converted, or of which that can't be told. |
+| `copy_unsettled` | The same, for what else in the filesystem's state rules out copying (see the reason of that name for groups). |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt`, `cache_version` | The cache file was unusable and is being started over (`cache.entries` is 0). `cache_version`: another version of clarified wrote it, or it is for another checksum algorithm or block size than the filesystem's now. |

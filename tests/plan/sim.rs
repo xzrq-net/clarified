@@ -64,7 +64,8 @@ fn may_hold(
 /// but one, each at most one. A stretch of blocks that all have copies outside of
 /// what they reference costs one, and `x` as much of that as it has of the
 /// blocks; an extent of `x` that isn't all in one costs one by itself.
-fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> u64 {
+/// `whole`: with each leaf in full, as copying has it.
+fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize, whole: bool) -> u64 {
     let mut costs: HashMap<u64, Vec<u64>> = HashMap::new();
     for (d, map) in maps.iter().enumerate() {
         let own = |i: usize| alloc_of(map[i]);
@@ -114,7 +115,8 @@ fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> u64 
             }
         }
         let of_inode = costs.entry(model.files[d].inode).or_default();
-        of_inode.push(cost.min(model.node_size * leaves.len() as u64));
+        let full = model.node_size * leaves.len() as u64;
+        of_inode.push(if whole { full } else { cost.min(full) });
     }
     let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
     costs.values().map(but_one).sum()
@@ -122,7 +124,7 @@ fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> u64 
 
 /// Whether an ordinary retirement of `x` frees more than those.
 fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> bool {
-    let cost = leaves(model, maps, equal, x);
+    let cost = leaves(model, maps, equal, x, false);
     cost == 0
         || model.allocations[x]
             .disk_bytes
@@ -402,7 +404,7 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
             }
-            let shared = leaves(model, &before, &equal_to, x);
+            let shared = leaves(model, &before, &equal_to, x, true);
             let worth = worth_its_leaves(model, &before, &equal_to, x);
             costs.insert(x, (g.written_bytes, shared, worth));
             let copies = if g.written_bytes != 0 {
@@ -435,11 +437,14 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
                 }
             }
             let mut existing = false;
+            let mut part = 0;
             for a in &g.actions {
                 if a.src.into() != Source::Scratch {
                     existing = true;
-                } else if existing {
-                    return Err(ctx("scratch after an existing source".into()));
+                } else if existing || a.src_alloc.0 < part {
+                    return Err(ctx("a copy after another source, or out of order".into()));
+                } else {
+                    part = a.src_alloc.0;
                 }
                 let blocks = check_action(&world, &before, &equal, &retired, x, a, copies.as_ref())
                     .map_err(|e| ctx(format!("{a:?}: {e}")))?;

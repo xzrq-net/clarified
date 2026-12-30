@@ -423,7 +423,9 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
     let root = quotas.root().to_str().unwrap();
     run("btrfs", &["quota", "enable", "--simple", root]);
     let args = ["--no-cache", "--copy-rest", root, root];
-    refused(clarified(&args), 1, "simple quotas");
+    let mut applying = command(&args);
+    applying.arg("--apply");
+    refused(output(applying), 1, "simple quotas");
 }
 
 /// What is to be written goes in parts of what one call takes, so a run that ends
@@ -512,20 +514,13 @@ fn copying_is_refused_in_an_unsettled_filesystem() {
     let uuid = clarified::sys::fs_info(fs.root_fd()).unwrap().uuid();
     let state = format!("/sys/fs/btrfs/{uuid}");
     run("mount", &["-t", "tmpfs", "none", &state]);
-    refused(&fs, "doesn't tell whether a balance");
+    refused(&fs, "doesn't tell about");
     let operation = format!("{state}/exclusive_operation");
     fs::write(&operation, "balance\n").unwrap();
     refused(&fs, "can move data (balance)");
     fs::write(&operation, "none\n").unwrap();
     // Not a file that can be read.
     fs::create_dir_all(format!("{state}/qgroups/mode")).unwrap();
-    let root = fs.root().to_str().unwrap();
-    let out = clarified(&["--no-cache", "--copy-rest", root, root]);
-    assert_eq!(out.code(), 1, "{}", out.stderr);
-    assert!(
-        out.stderr.contains("which kind of quotas"),
-        "{}",
-        out.stderr
-    );
+    refused(&fs, "doesn't tell about");
     run("umount", &[&state]);
 }

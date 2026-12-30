@@ -174,7 +174,7 @@ the store writable, and to 2 to 3 GiB more on the others.
   - Data in several profiles, a balance or device removal (running or paused), metadata that can't
     grow, and sysfs that doesn't tell: refused up front, and copying ends if it comes up midway.
   - An interrupted group could be left for good by the bound on pieces: the cost sum now also decides
-    where nothing is left to write. 47 of 4,950 generated cuts remain unfinished (0.9 %).
+    where nothing is left to write. about 1 % of generated cuts remain unfinished.
   - A net loss is shown as one.
 
   Known and accepted: a relocation that starts and ends between two groups isn't seen.

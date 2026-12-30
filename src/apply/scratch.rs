@@ -54,8 +54,8 @@ impl<'a> Copying<'a> {
 pub enum NotCopied {
     /// Too little space is left, for data or metadata. No later group copies.
     NoRoom,
-    /// Extents are being moved or converted ([`Unready::Relocating`],
-    /// [`Unready::Profiles`]). No later group copies.
+    /// The filesystem is no longer in a state to copy in ([`Unready`]), other than
+    /// for its space. No later group copies.
     Unsettled,
     /// Of what was written before, too much hasn't freed anything. No later group
     /// copies.
@@ -122,9 +122,7 @@ impl<'a> Copier<'a> {
         match self.copying.unready(fs).map_err(NotCopied::Write)? {
             None => {}
             Some(Unready::Space { .. } | Unready::Metadata) => return Err(NotCopied::NoRoom),
-            Some(Unready::Profiles | Unready::Relocating(_) | Unready::Unknown) => {
-                return Err(NotCopied::Unsettled);
-            }
+            Some(_) => return Err(NotCopied::Unsettled),
         }
         let fits = |charged: &[(Option<AllocId>, u64)]| {
             let sum: u64 = charged.iter().map(|c| c.1).sum();
