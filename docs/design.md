@@ -385,12 +385,11 @@ from that without further I/O.
 **Order.** Each stage goes through its work in the order that btrfs stores what
 it reads: neighbours share leaves, and a disk seeks forward.
 
-- Admission and the layouts go by (subvolume, inode).
+- Admission, the reading and the layouts go by (subvolume, inode). Contents of
+  16 MiB or more are read first, the largest before the others, so that none is
+  left to one thread at the end. (Checksums are stored by address, but reading by
+  that was no faster on spinning disks with cold caches.)
 - Identifying allocations and the census go by address.
-- The reading goes, as root, by the address of a content's first data, which is
-  how checksums are stored, in steps of the 16 MiB that a leaf of them covers.
-  Contents of 16 MiB or more come first, the largest before the others, so that
-  none is left to one thread at the end. Without root it goes by inode.
 
 What comes of a stage doesn't depend on this order. Files are numbered by
 (subvolume, inode), whichever was read first, and what depends on an order, like the

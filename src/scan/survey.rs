@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::admit::Surveyed;
 use super::files::Files;
 use super::fingerprint::is_nodatasum;
-use super::layout::{CsumLeaf, Layout};
+use super::layout::Layout;
 use super::table::{Survey, Table};
 use super::{Code, ContentMarker, Pass, Phase, Problem, ScanError, Scanner, Stage, pool};
 use crate::sys;
@@ -100,18 +100,14 @@ fn survey(files: &Files<'_>, id: walk::FileId) -> Result<Survey, Problem> {
         return Err(ineligible(Reason::Nocow, None));
     }
     let block = files.block();
-    let (outline, csums) = if files.root {
+    let outline = if files.root {
         sys::sync_extents(fd)?;
         files.outline_of_items(fd, id)?
     } else {
         let layout = Layout::from_fiemap(fd, 0..u64::MAX, block)?;
-        (layout.outline(stat.size, block)?, CsumLeaf::default())
+        layout.outline(stat.size, block)?
     };
     let nodatasum = is_nodatasum(fd, &files.fs)?;
     files.still_unchanged(fd, id)?;
-    Ok(Survey {
-        nodatasum,
-        csums,
-        outline,
-    })
+    Ok(Survey { nodatasum, outline })
 }

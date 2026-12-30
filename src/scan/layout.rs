@@ -151,7 +151,7 @@ impl Layout {
         for e in &self.extents {
             outliner.extent(e, 0)?;
         }
-        let (outline, _) = outliner.finish()?;
+        let outline = outliner.finish()?;
         let shared = self.shared;
         Ok(Outline { shared, ..outline })
     }
@@ -235,22 +235,6 @@ pub(super) struct Outline {
     pub shared: bool,
 }
 
-/// Root mode: which leaf of the csum tree, about, has the csums of a file's
-/// first written data, for reading files in that order. Leaves are as large as
-/// they are by default, and csums are crc32c: it only has to be near.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct CsumLeaf(u32);
-
-impl CsumLeaf {
-    /// Bytes of data whose csums fill a leaf: 4 bytes per 4 KiB, in 16 KiB.
-    pub const DATA: u64 = 16 << 20;
-
-    fn of(address: u64) -> CsumLeaf {
-        // Up to 64 PiB.
-        CsumLeaf(u32::try_from(address / CsumLeaf::DATA).unwrap_or(u32::MAX))
-    }
-}
-
 /// Builds an [`Outline`] extent by extent, checking them on the way.
 pub(super) struct Outliner {
     block: u64,
@@ -261,7 +245,6 @@ pub(super) struct Outliner {
     hasher: blake3::Hasher,
     footprint: Footprint,
     outline: Outline,
-    csums: Option<CsumLeaf>,
 }
 
 impl Outliner {
@@ -278,7 +261,6 @@ impl Outliner {
             hasher,
             footprint: Footprint::new(end),
             outline: Outline::default(),
-            csums: None,
         }
     }
 
@@ -311,16 +293,12 @@ impl Outliner {
         if !e.prealloc && e.offset < self.end {
             self.outline.data += e.end().min(self.end) - e.offset;
             self.footprint.add(address, allocated);
-            // (Of a compressed extent, `offset` is into its decoded data, at
-            // most 128 KiB.)
-            (self.csums).get_or_insert_with(|| CsumLeaf::of(address.saturating_add(offset)));
         }
         Ok(())
     }
 
-    /// The outline, unless the data is [`super::Code::Amplified`]; and in root
-    /// mode where its csums are, which is no part of what tells files apart.
-    pub fn finish(self) -> Result<(Outline, CsumLeaf), Problem> {
+    /// The outline, unless the data is [`super::Code::Amplified`].
+    pub fn finish(self) -> Result<Outline, Problem> {
         if self.footprint.is_exceeded_by(self.outline.data) {
             return Err(super::Code::Amplified.into());
         }
@@ -329,11 +307,10 @@ impl Outliner {
             let half = digest.as_bytes()[at..at + 8].try_into();
             u64::from_le_bytes(half.expect("8 bytes"))
         });
-        let outline = Outline {
+        Ok(Outline {
             key,
             ..self.outline
-        };
-        Ok((outline, self.csums.unwrap_or_default()))
+        })
     }
 }
 
@@ -461,33 +438,7 @@ mod tests {
         for (e, generation) in extents {
             outliner.extent(e, *generation)?;
         }
-        outliner.finish().map(|(outline, _)| outline)
-    }
-
-    /// Of the first written data, wherever its extent starts; and it bears on
-    /// nothing else.
-    #[test]
-    fn csum_leaves_are_those_of_the_first_data() {
-        let at = |offset, disk_bytenr, from, prealloc| Extent {
-            place: Place::Item {
-                alloc: AllocAddr {
-                    disk_bytenr,
-                    disk_num_bytes: 64,
-                },
-                offset: from,
-            },
-            ..extent(offset, 4, prealloc)
-        };
-        let leaf = |extents: &[Extent]| {
-            let mut outliner = Outliner::new(16, 4);
-            let outlined = extents.iter().try_for_each(|e| outliner.extent(e, 1));
-            outlined.and_then(|()| outliner.finish()).ok().unwrap().1
-        };
-        let data = CsumLeaf::DATA;
-        assert_eq!(leaf(&[]), CsumLeaf(0));
-        let (hole, first) = (at(0, 9 * data, 0, true), at(4, 3 * data - 4, 4, false));
-        assert_eq!(leaf(&[hole, first, at(8, data, 0, false)]), CsumLeaf(3));
-        assert_eq!(leaf(&[at(0, u64::MAX - 63, 0, false)]), CsumLeaf(u32::MAX));
+        outliner.finish()
     }
 
     /// Whatever bears on which bytes a file holds makes another key.

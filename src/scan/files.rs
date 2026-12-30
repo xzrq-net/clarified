@@ -4,7 +4,7 @@
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::layout::{CsumLeaf, Outline, Outliner};
+use super::layout::{Outline, Outliner};
 use super::{BlockHashes, Cached, Code, ContentMarker, Digest, Options, Problem, Stage};
 use crate::layout as shared;
 use crate::plan::{Compat, Role};
@@ -174,7 +174,7 @@ impl<'a> Files<'a> {
         &self,
         fd: BorrowedFd<'_>,
         id: walk::FileId,
-    ) -> Result<(Outline, CsumLeaf), Problem> {
+    ) -> Result<Outline, Problem> {
         let mut outliner = Outliner::new(self.marker(id).size, self.block());
         let identity = self.inventory.file(id).identity;
         let mut items = shared::file_items(fd, identity.subvol, identity.ino, 0, u64::MAX);

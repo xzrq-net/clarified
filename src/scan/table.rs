@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use super::files::Files;
-use super::layout::{CsumLeaf, Outline};
+use super::layout::Outline;
 use super::model::Run;
 use super::{Compared, Digest, NotModelled, Unmodelled};
 use crate::plan::Role;
@@ -22,9 +22,6 @@ pub(super) struct Row {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Survey {
     pub nodatasum: bool,
-    /// Where to read it, not what it is: files with equal outlines have the
-    /// same, others may.
-    pub csums: CsumLeaf,
     pub outline: Outline,
 }
 

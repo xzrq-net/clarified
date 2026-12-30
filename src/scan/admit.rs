@@ -291,9 +291,8 @@ fn look_at_items(
     let mut finish = |current: Option<Current>| {
         if let Some(c) = current {
             let outline = c.outline.and_then(Outliner::finish);
-            let survey = outline.map(|(outline, csums)| Survey {
+            let survey = outline.map(|outline| Survey {
                 nodatasum: c.nodatasum,
-                csums,
                 outline,
             });
             looked[c.index] = Some(Looked::Found(c.found, Some(survey)));

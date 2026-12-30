@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::files::Files;
 use super::fingerprint::{BlockHash, Blocks, SequenceHasher, Stop};
-use super::layout::{CsumLeaf, Layout, Span};
+use super::layout::{Layout, Span};
 use super::table::{Contents, Row, seen};
 use super::{
     BlockHashes, Digest, Fingerprint, Pass, Phase, Problem, ScanError, Scanner, Stage, pool,
@@ -21,8 +21,8 @@ use crate::walk;
 /// Contents read by a thread at a time, unless they come to a [`LARGE`] one
 /// before.
 const BATCH: usize = 32;
-/// A content whose csums fill leaves of their own.
-const LARGE: u64 = CsumLeaf::DATA;
+/// Bytes of a content that is worth a thread's while alone.
+const LARGE: u64 = 16 << 20;
 
 /// What to read, for partial matching.
 pub(super) struct Sampling {
@@ -91,9 +91,8 @@ struct Read<'c> {
 
 impl<'a> Scanner<'a> {
     /// Reads the contents that a group compares and those to sample. The largest
-    /// come first, so that none is left for one thread at the end; the others in
-    /// the order of their csums, which is where those of small files lie
-    /// together, however far apart their inodes are.
+    /// come first, so that none is left for one thread at the end; the others by
+    /// inode.
     pub(super) fn read(
         &mut self,
         contents: &Contents,
@@ -123,12 +122,8 @@ impl<'a> Scanner<'a> {
         let first = |item: &Item| contents.rows_of(item.content as usize)[0].file;
         let size = |item: &Item| files.marker(first(item)).size;
         items.sort_unstable_by_key(|item| {
-            let large = Some(size(item)).filter(|&size| files.root && size >= LARGE);
-            (
-                Reverse(large),
-                contents.survey(item.content as usize).csums,
-                first(item),
-            )
+            let large = Some(size(item)).filter(|&size| size >= LARGE);
+            (Reverse(large), first(item))
         });
 
         self.stats.pass = Some(Pass::over(items.iter().map(size)));
