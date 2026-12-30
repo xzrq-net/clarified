@@ -211,7 +211,7 @@ In priority order. Each is a promise the tests check.
   - On an ID-mapped mount, or in a user namespace that doesn't map every uid,
     all owners without a mapping read as the overflow uid. A file that reads so
     takes no part in dedupe, even with `--cross-owner` (`unknown_owner`). If the
-    overflow uid can't be read, a warning says so and 65534 is assumed.
+    overflow uid can't be read there, nothing is run.
     Elsewhere that uid, `nobody`, is an owner like any other.
   - statx reports owners as the mount maps them, so two owners can read as
     the same uid through differently ID-mapped mounts. PATHs on more than one

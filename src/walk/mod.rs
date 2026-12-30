@@ -165,8 +165,6 @@ impl Plan {
 pub struct Walk {
     scope: Scope,
     rules: Arc<Rules>,
-    /// Told before anything else.
-    first: Vec<Diagnostic>,
     /// Fds for directories, and for looking at what is in them.
     fds: usize,
     threads: usize,
@@ -194,26 +192,10 @@ impl Walk {
             fd_budget > reserved,
             "fd budget {fd_budget} leaves no directory fd ({reserved} reserved)"
         );
-        let mut first = Vec::new();
-        let mut failed = |path: &str, errno| {
-            first.push(Diagnostic {
-                code: Code::Error,
-                path: path.into(),
-                errno: Some(errno),
-                owner: None,
-            });
-        };
-        let owners_mapped = all_uids_mapped() && !scope.roots().iter().any(|r| r.idmapped);
-        let unmapped_uid = (!owners_mapped).then(|| {
-            overflow_uid().unwrap_or_else(|errno| {
-                failed(OVERFLOW_UID, errno);
-                DEFAULT_OVERFLOW_UID
-            })
-        });
         let rules = Rules {
             unprivileged: !scope.mode().is_root(),
             euid: geteuid(),
-            unmapped_uid,
+            unmapped_uid: scope.unmapped_uid,
             excluded: scope.excludes.iter().filter_map(|e| e.key).collect(),
             root_dirs: (scope.roots().iter())
                 .filter(|r| r.is_dir())
@@ -224,7 +206,6 @@ impl Walk {
             fds: fd_budget - scope.held_fds(),
             scope,
             rules: Arc::new(rules),
-            first,
             threads: crate::THREADS,
             count_skipped: false,
             limit: u32::MAX as usize,
@@ -276,7 +257,6 @@ impl Walk {
         let Walk {
             scope,
             rules,
-            first,
             fds,
             threads,
             count_skipped,
@@ -344,29 +324,8 @@ impl Walk {
             complete: !cancelled && !shared.full.into_inner(),
         };
         drop(crew);
-        Ok(assemble::assemble(scope, rules, first, walked))
+        Ok(assemble::assemble(scope, rules, walked))
     }
-}
-
-const OVERFLOW_UID: &str = "/proc/sys/kernel/overflowuid";
-/// The kernel's default (`DEFAULT_OVERFLOWUID`, include/linux/highuid.h),
-/// assumed if the sysctl can't be read.
-const DEFAULT_OVERFLOW_UID: u32 = 65534;
-
-/// The uid statx reports for owners it can't map (`from_kuid_munged`).
-fn overflow_uid() -> sys::Result<u32> {
-    let text = sys::read_procfs(OVERFLOW_UID)?;
-    let text = std::str::from_utf8(&text).map_err(|_| Errno::INVAL)?;
-    text.trim().parse().map_err(|_| Errno::INVAL)
-}
-
-/// Whether this process's user namespace maps every uid to itself, as the
-/// initial one does.
-fn all_uids_mapped() -> bool {
-    sys::read_procfs("/proc/self/uid_map").is_ok_and(|map| {
-        let fields = map.split(u8::is_ascii_whitespace).filter(|f| !f.is_empty());
-        fields.eq([&b"0"[..], b"0", b"4294967295"])
-    })
 }
 
 fn geteuid() -> u32 {

@@ -77,8 +77,6 @@ pub(super) struct Skip {
 
 #[derive(Default)]
 pub(super) struct Notes {
-    /// From before the walk.
-    pub first: Vec<Diagnostic>,
     pub problems: Vec<Problem>,
     pub skipped: Vec<Skip>,
     pub skipped_names: Vec<u8>,
@@ -90,9 +88,6 @@ impl Notes {
     /// Tells all in walk order, each subvolume before what is in it, until
     /// `tell` returns `true`.
     pub fn tell(mut self, tree: &Tree, mut tell: impl FnMut(Event<'_>) -> bool) {
-        if (self.first.into_iter()).any(|d| tell(Event::Diagnostic(d))) {
-            return;
-        }
         self.problems.sort_by_key(|p| p.at);
         self.skipped.sort_unstable_by_key(|s| s.at);
         let mut told = std::collections::HashSet::new();

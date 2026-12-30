@@ -101,6 +101,9 @@ pub enum ScopeError {
     MixedIdMappings {
         path: Vec<u8>,
     },
+    /// Some owners may not be mapped, and the uid that the kernel shows for those can't
+    /// be read: they couldn't be told from an owner who has it.
+    UnmappedOwners(Errno),
     /// Probing the mode failed (not with `EPERM`, which means unprivileged).
     Probe(Errno),
     /// The kernel's statx lacks fields the tool requires.
@@ -121,6 +124,8 @@ pub struct Scope {
     fs: FsInfo,
     /// The filesystem instance every root is on.
     mode: Mode,
+    /// What statx reports for owners that aren't mapped, if there can be any.
+    pub(super) unmapped_uid: Option<u32>,
 }
 
 impl Scope {
@@ -155,6 +160,7 @@ impl Scope {
             return Err(ScopeError::NoPaths);
         };
         check_owners_comparable(&roots)?;
+        let unmapped_uid = unmapped_uid(&roots)?;
         let excludes = excludes
             .iter()
             .map(|p| resolve_exclude(p.as_ref().as_bytes(), superblock))
@@ -171,6 +177,7 @@ impl Scope {
             excludes,
             fs,
             mode,
+            unmapped_uid,
         })
     }
 
@@ -367,6 +374,31 @@ fn check_owners_comparable(roots: &[Root]) -> Result<(), ScopeError> {
         }),
         _ => Ok(()),
     }
+}
+
+/// The uid that stands for owners which can't be told apart, if there can be any: those
+/// that the process's user namespace or an ID-mapped mount doesn't map.
+fn unmapped_uid(roots: &[Root]) -> Result<Option<u32>, ScopeError> {
+    if all_uids_mapped() && !roots.iter().any(|r| r.idmapped) {
+        return Ok(None);
+    }
+    overflow_uid().map(Some).map_err(ScopeError::UnmappedOwners)
+}
+
+/// The uid statx reports for owners it can't map (`from_kuid_munged`).
+fn overflow_uid() -> sys::Result<u32> {
+    let text = sys::read_procfs("/proc/sys/kernel/overflowuid")?;
+    let text = std::str::from_utf8(&text).map_err(|_| Errno::INVAL)?;
+    text.trim().parse().map_err(|_| Errno::INVAL)
+}
+
+/// Whether this process's user namespace maps every uid to itself, as the
+/// initial one does.
+fn all_uids_mapped() -> bool {
+    sys::read_procfs("/proc/self/uid_map").is_ok_and(|map| {
+        let fields = map.split(u8::is_ascii_whitespace).filter(|f| !f.is_empty());
+        fields.eq([&b"0"[..], b"0", b"4294967295"])
+    })
 }
 
 /// Refuses a root that is, or lies under, an exclude: `ancestors` are the

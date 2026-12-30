@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use super::Place;
 use super::classify::Rules;
-use super::diag::Diagnostic;
 use super::listing::{Files, Listing};
 use super::notes::{At, Notes, Problem};
 use super::scope::Scope;
@@ -21,12 +20,7 @@ pub(super) struct Walked {
     pub complete: bool,
 }
 
-pub(super) fn assemble(
-    scope: Scope,
-    rules: Arc<Rules>,
-    first: Vec<Diagnostic>,
-    walked: Walked,
-) -> Listing {
+pub(super) fn assemble(scope: Scope, rules: Arc<Rules>, walked: Walked) -> Listing {
     let Walked {
         mut outputs,
         subvolumes,
@@ -68,10 +62,7 @@ pub(super) fn assemble(
     names.reserve_exact(base);
     let mut dirs: Vec<Option<DirNode>> = Vec::new();
     dirs.resize_with(order.0.len(), || None);
-    let mut notes = Notes {
-        first,
-        ..Notes::default()
-    };
+    let mut notes = Notes { ..Notes::default() };
     let mut files = None;
     let mut excluded = Vec::new();
     for output in outputs {

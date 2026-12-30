@@ -640,6 +640,12 @@ fn scope_error(error: ScopeError, args: &Args) -> Fatal {
              through one mount",
             path(&p)
         )),
+        ScopeError::UnmappedOwners(errno) => Fatal::new(format!(
+            "file owners can't be told apart: not all of them are mapped here, and reading \
+             /proc/sys/kernel/overflowuid, which says how those that aren't are shown, failed \
+             ({})",
+            strerror(errno)
+        )),
         ScopeError::Probe(errno) => {
             Fatal::new(format!("probing privileges failed: {}", strerror(errno)))
         }
