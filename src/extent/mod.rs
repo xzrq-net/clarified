@@ -10,9 +10,8 @@
 //!    A stretch is as long as the shortest match, or longer to fit memory
 //!    ([`stretch`]). Files are sampled on their own, in any order or thread, and
 //!    collected in any order: if not all fits, the files with the lowest ids get
-//!    the room. Blocks of equal key in files that may be paired form a bucket.
-//!    At most [`PER_FILE_CAP`] blocks of a file and [`BUCKET_CAP`] in all are
-//!    kept per bucket. Each is linked to the bucket's first block and to the
+//!    the room. Blocks of equal key in files that may be paired form a bucket,
+//!    with at most [`PER_FILE_CAP`] of each file. Each is linked to the bucket's first block and to the
 //!    one before it. A link nominates a *diagonal*: two files at one offset from
 //!    each other.
 //! 2. **Walk** ([`Index::find`]). From each link, the two files are compared
@@ -52,8 +51,6 @@ use crate::csum::Checksum;
 use crate::plan::{Compat, FileId, FilePos};
 use std::fmt;
 
-/// Blocks linked per bucket.
-pub const BUCKET_CAP: usize = 4096;
 /// Blocks of one key indexed per file.
 pub const PER_FILE_CAP: usize = 8;
 /// Comparisons allowed per written block of the later file of each pair: as
@@ -151,9 +148,9 @@ pub struct Coverage {
     pub written_blocks: u64,
     pub indexed_blocks: u64,
     /// Picked blocks not indexed or linked because their content is too
-    /// common ([`PER_FILE_CAP`], [`BUCKET_CAP`]), or made up to have far more
+    /// common ([`PER_FILE_CAP`]), or made up to have far more
     /// picked than its share.
-    pub common_blocks_dropped: u64,
+    pub repeats_dropped: u64,
     /// Picked blocks not indexed because the index was full.
     pub memory_blocks_dropped: u64,
     /// Block comparisons made.

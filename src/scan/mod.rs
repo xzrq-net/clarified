@@ -825,10 +825,7 @@ impl Scanner<'_> {
         }
         let contents = table.into_contents(files, &mut self.unmodelled);
 
-        let mut sampling = index_entries.map(|most| {
-            let held = files.inventory.bytes() + contents.bytes();
-            self.sampling(&contents, entries_beside(most, held))
-        });
+        let mut sampling = index_entries.map(|most| self.sampling(&contents, most));
         let hashed = self.read(&contents, sampling.as_mut())?;
         let mut whole = Vec::new();
         let mut partial = Vec::new();
@@ -949,30 +946,5 @@ impl Scanner<'_> {
         if (self.observer).left_out(self.files.inventory.tree(), &left) {
             self.diagnostics.push(Diagnostic::File(left));
         }
-    }
-}
-
-/// The entries that partial matching's index may have, of the `most` that the
-/// memory budget allows: fewer if the run already holds more than that budget
-/// again, but at least a quarter, as it can't do with none.
-fn entries_beside(most: usize, held: usize) -> usize {
-    let budget = most.saturating_mul(extent::BYTES_PER_ENTRY);
-    let left = budget.saturating_mul(2).saturating_sub(held);
-    (left / extent::BYTES_PER_ENTRY).clamp(most.div_ceil(4), most)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_index_gives_way_to_what_the_run_holds() {
-        let budget = 1000 * extent::BYTES_PER_ENTRY;
-        assert_eq!(entries_beside(1000, 0), 1000);
-        assert_eq!(entries_beside(1000, budget), 1000);
-        assert_eq!(entries_beside(1000, budget + budget / 2), 500);
-        assert_eq!(entries_beside(1000, 2 * budget), 250);
-        assert_eq!(entries_beside(1000, usize::MAX), 250);
-        assert_eq!(entries_beside(1, usize::MAX), 1);
     }
 }

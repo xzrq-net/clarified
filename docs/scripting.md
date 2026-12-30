@@ -63,7 +63,7 @@ jq -cnR '[inputs | fromjson? | select(.type == "run_finished")]
 ```json
 {"completion":"completed","coverage":"complete","why":[],"failed":0}
 {"completion":"completed","coverage":"complete","why":[],"failed":3}
-{"completion":"completed","coverage":"limited","why":["bucket_capped"],"failed":0}
+{"completion":"completed","coverage":"limited","why":["repeats_capped"],"failed":0}
 ```
 
 - `completion` is `completed`, `interrupted` or `fatal_error`. An interrupted
@@ -155,7 +155,7 @@ jq -c 'select(.type == "run_finished") | .reason_counts' run.jsonl   # authorita
 {"reason":"qgroups_enabled","message":"qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can refuse it"}
 {"no_source":2}
 {"quota":3}
-{"bucket_capped":4087,"no_source":4}
+{"repeats_capped":4087,"no_source":4}
 ```
 
 The first line is from the qgroup run; none of the three runs has a
@@ -163,7 +163,7 @@ warning-level diagnostic. The `reason_counts` lines are one per run.
 `reason_counts` also counts reasons that are not diagnostics: `quota` here
 counts failed actions, `no_source` counts `unretired` records.
 
-Limits (`bucket_capped`, `work_limit`, `class_size_limit`,
+Limits (`repeats_capped`, `work_limit`, `class_size_limit`,
 `other_owner_denied`) are info-level, so the diagnostic command doesn't list them;
 they show up in `reason_counts` and `coverage.reasons`. Routine info-level
 skips (symlinks, NOCOW files, …) come as one diagnostic per reason (with a

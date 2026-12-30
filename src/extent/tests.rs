@@ -465,7 +465,7 @@ fn a_periodic_file_is_matched_with_itself() {
     let (found, coverage) = w.find(options(32));
     let later: BTreeSet<u64> = pairs(&found).iter().map(|p| p.3).collect();
     assert_eq!(later, (32..3200).collect());
-    assert!(coverage.common_blocks_dropped > 0);
+    assert!(coverage.repeats_dropped > 0);
     // Matches that long would be 3169 blocks or more apart, and only multiples of
     // 32 are equal.
     assert_eq!(w.find(options(3169)).0, []);
@@ -489,16 +489,18 @@ fn a_decoy_does_not_hide_a_pair() {
     }
 }
 
+/// Every copy is linked, however many there are, and only repeats within a file are
+/// capped.
 #[test]
-fn common_content_is_capped_and_counted() {
-    let mut w = World::new((0..BUCKET_CAP + 10).map(|_| blocks([7, 8])));
-    let (found, coverage) = w.find(options(2));
-    assert_eq!(coverage.common_blocks_dropped, 10);
+fn common_content_is_capped_per_file() {
+    let copies = 5000;
+    let (found, coverage) = World::new((0..copies).map(|_| blocks([7, 8]))).find(options(2));
+    assert_eq!(coverage.repeats_dropped, 0);
     // Each but the first with that and with the one before it.
-    assert_eq!(found.len(), 2 * BUCKET_CAP - 3);
+    assert_eq!(found.len(), 2 * copies - 3);
     let (_, coverage) = World::new([blocks([7, 8].repeat(50))]).find(options(2));
     let kept = 2 * PER_FILE_CAP as u64;
-    assert_eq!(coverage.common_blocks_dropped, 99 - kept);
+    assert_eq!(coverage.repeats_dropped, 99 - kept);
 }
 
 #[test]
@@ -700,7 +702,7 @@ fn drops_are_counted_by_their_cause() {
         repeats.push(BlockHash::Unwritten);
     }
     let (_, coverage) = World::new([repeats]).find(full(8));
-    let dropped = |c: &Coverage| (c.common_blocks_dropped, c.memory_blocks_dropped);
+    let dropped = |c: &Coverage| (c.repeats_dropped, c.memory_blocks_dropped);
     assert_eq!(dropped(&coverage), (50, 0));
 
     let mut w = World::new([blocks(0..9), blocks(0..9)]);
@@ -759,7 +761,7 @@ fn no_file_fills_the_index() {
     for file in [crafted.clone(), [holes, crafted].concat()] {
         let (_, coverage) = World::new([file]).find(options);
         assert_eq!(
-            (coverage.indexed_blocks, coverage.common_blocks_dropped),
+            (coverage.indexed_blocks, coverage.repeats_dropped),
             (most, 1024 - 255 - most)
         );
     }
@@ -863,7 +865,7 @@ proptest! {
         let shuffled = run(&mut w, &order);
         prop_assert_eq!(&shuffled.0, &kept);
         prop_assert_eq!(shuffled.2.memory_blocks_dropped, no_room);
-        prop_assert_eq!(shuffled.2.common_blocks_dropped, common);
+        prop_assert_eq!(shuffled.2.repeats_dropped, common);
         prop_assert_eq!(shuffled, in_order);
     }
 }

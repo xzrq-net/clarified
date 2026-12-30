@@ -132,11 +132,6 @@ impl Tree {
         self.subvolumes.push(subvolume);
     }
 
-    /// Bytes held.
-    pub(super) fn bytes(&self) -> usize {
-        size_of_val(&self.dirs[..]) + self.names.len()
-    }
-
     /// The full display path of `place`.
     pub fn path(&self, place: Place) -> Vec<u8> {
         self.path_in(place.dir, self.name(place.name))

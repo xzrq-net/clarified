@@ -126,7 +126,6 @@ pub enum Cache {
 pub enum Sampling {
     Disabled,
     Enabled {
-        bucket_limit: u64,
         /// Occurrences of one hash indexed per file.
         per_file_limit: u64,
         /// Index entries this run's memory budget holds.
@@ -457,11 +456,11 @@ pub enum SamplingSummary {
         indexed: u64,
         /// Pairs of equal ranges found.
         matches: u64,
-        /// Blocks not indexed: over a hot bucket's or a file's
-        /// limit (`bucket_capped`, info), and over the memory budget
+        /// Blocks not indexed: over the limits for one file
+        /// (`repeats_capped`, info), and over the memory budget
         /// (`memory_limit`, warning). Pairs of files sharing a block but not
         /// compared further: over the work limit (`work_limit`, info).
-        bucket_dropped: u64,
+        repeats_dropped: u64,
         memory_dropped: u64,
         work_skipped: u64,
         /// Files left out because their extents didn't fit the memory
@@ -661,7 +660,7 @@ reason_codes! {
     AppendOnly => "append_only", Nocow => "nocow",
     Inline => "inline", Preallocated => "preallocated",
     AlreadyShared => "already_shared", Unsupported => "unsupported",
-    Changed => "changed", CensusUnknown => "census_unknown", BucketCapped => "bucket_capped",
+    Changed => "changed", CensusUnknown => "census_unknown", RepeatsCapped => "repeats_capped",
     MemoryLimit => "memory_limit",
     CacheCorrupt => "cache_corrupt", CacheVersion => "cache_version",
     QgroupsEnabled => "qgroups_enabled",
@@ -696,12 +695,12 @@ reason_codes! {
 impl ReasonCode {
     /// A stable consequence of the declared policy: coverage is `limited`,
     /// not `incomplete`, and the run exits 0. Partial matching's caps on
-    /// very common content and on work, the class size up to which its plan
+    /// content that a file repeats and on work, the class size up to which its plan
     /// converges, the rounds that copy, and files whose data is too large for what it takes on disk.
     pub fn is_limit(self) -> bool {
         matches!(
             self,
-            ReasonCode::BucketCapped
+            ReasonCode::RepeatsCapped
                 | ReasonCode::WorkLimit
                 | ReasonCode::ClassSizeLimit
                 | ReasonCode::CopyRounds

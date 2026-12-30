@@ -165,11 +165,6 @@ pub(super) struct Contents {
 }
 
 impl Contents {
-    /// Bytes held.
-    pub fn bytes(&self) -> usize {
-        size_of_val(&self.rows[..]) + size_of_val(&self.contents[..])
-    }
-
     /// The files of content `i`.
     pub fn files(&self, i: usize) -> impl ExactSizeIterator<Item = walk::FileId> + '_ {
         self.rows_of(i).iter().map(|row| row.file)

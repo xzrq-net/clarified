@@ -50,7 +50,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         MayHaveMoved => {
             "a balance or the like may have moved extents, which would look as if they were freed"
         }
-        BucketCapped => "partial matching skipped very common content",
+        RepeatsCapped => "partial matching skipped content that files repeat",
         MemoryLimit => "partial matching was short of memory",
         WorkLimit => "partial matching reached its work limit",
         ClassSizeLimit => "some pairings in large sets of copies were skipped",

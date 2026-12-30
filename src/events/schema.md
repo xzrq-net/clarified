@@ -120,10 +120,7 @@ Fields in serialization order:
 * `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`,
   `copy_rest` (the directory of `--copy-rest`, a path object, or null: nothing
   is copied). `whole_files` is false exactly when partial
-  (extent-level) matching runs: root mode without `--whole-files`, unless a
-  `memory_limit` warning in `run_started.warnings` says the memory budget
-  can't hold any index. Such a run still declared partial matching, so a
-  `memory_limit` diagnostic makes its coverage incomplete. `min_size` is the
+  (extent-level) matching runs: root mode without `--whole-files`. `min_size` is the
   shortest file or range of one that is matched (`--min-size`).
 * `cache`: one of
   - `status: disabled` (`--no-cache`);
@@ -135,12 +132,10 @@ Fields in serialization order:
   `status: enabled` with `memory_budget` (`bytes`, and `source`: `ram` for a
   quarter of physical memory, `cgroup` for a quarter of `memory.max` where
   that is lower, `bound` when capped at 16 GiB), `index_entries` (what fits in
-  it), `bucket_limit` and `per_file_limit`, which describe the matching for
+  it) and `per_file_limit`, which describe the matching for
   diagnosis (see `docs/design.md`).
 * `warnings`: startup notices with `reason`, `message` (see Reason codes).
-  They never affect coverage or `reason_counts`; when partial
-  matching can't start (`memory_limit`), a diagnostic reports the coverage
-  loss too.
+  They never affect coverage or `reason_counts`.
 
 ### `progress`
 
@@ -336,7 +331,7 @@ predicted allocation bytes.
 
   | field | meaning | reported as |
   |---|---|---|
-  | `bucket_dropped` | blocks picked for the index, but over its limits for equal ones, or (content made up to fill the index) for one file | `bucket_capped` (limit) |
+  | `repeats_dropped` | blocks picked for the index, but over its limits for one file: of equal ones, or (content made up to fill the index) of all | `repeats_capped` (limit) |
   | `memory_dropped` | blocks picked for the index, but over the memory budget | `memory_limit` |
   | `matches_dropped` | matches, and comparisons that could have found more, that the memory budget had no room for (a match takes some for every file sharing the extents of its two) | `memory_limit` |
   | `layouts_dropped` | files whose extents didn't fit the memory budget, left out | `memory_limit` |
@@ -359,7 +354,7 @@ it doesn't claim to find every possible duplicate. A `stretch` longer than
 `min_size` is not a coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
-  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`, `copy_rounds`, `amplified`), and in
+  nothing fixed: caps (`repeats_capped`, `work_limit`, `class_size_limit`, `copy_rounds`, `amplified`), and in
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
@@ -381,9 +376,7 @@ Grouped by where they appear. A code names one cause wherever it appears;
 only `error` is generic (its place and message say what failed). In
 particular:
 
-* `memory_limit`: the memory budget cost partial-matching coverage, some of
-  it (a diagnostic) or all of it (a `run_started` warning, together with a
-  diagnostic).
+* `memory_limit`: the memory budget cost partial-matching coverage.
 * `readonly_mount` (a read-only mount; EROFS): the same code whether the
   cause kept a file from its role (a preflight skip)
   or made a dedupe call fail. The record says which (a `skip` diagnostic, or
@@ -445,8 +438,8 @@ matching, the only one of their size and owner) are dropped without being opened
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index, files' extents or the matches found didn't fit, so some are missed; or no index fit at all, so only whole files were matched (`run_started` has a `memory_limit` warning and `policies.whole_files: true`). More memory (RAM, or the cgroup's `memory.max`) fixes it. |
-| `bucket_capped` | notice | info | **limited** | Blocks of very common content weren't indexed (over the bucket or per-file cap), or of content made up to fill the index. This is a fixed policy cap. |
+| `memory_limit` | notice | warning | incomplete | The memory budget cost partial matches: the index, files' extents or the matches found didn't fit, so some are missed. |
+| `repeats_capped` | notice | info | **limited** | Not all blocks that a file repeats were indexed, or of content made up to fill the index. This is a fixed policy cap. |
 | `work_limit` | notice | info | **limited** | `count` comparisons of two files at one relative offset were cut short: one of the files had already been compared for 32 times its data. This is a fixed policy cap. |
 | `error` | notice | warning | incomplete | Partial matching failed (a bug); only whole files were matched. `run_finished.sampling.status` is `stopped`. |
 
@@ -579,7 +572,6 @@ coverage.
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `copy_no_room` | Report-only with `--copy-rest`: there is too little free space to copy, so `--apply` would refuse to run with it. |
 | `copy_unsettled` | The same, for what else in the filesystem's state rules out copying (see the reason of that name for groups). |
-| `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt`, `cache_version` | The cache file was unusable and is being started over (`cache.entries` is 0). `cache_version`: another version of clarified wrote it, or it is for another checksum algorithm or block size than the filesystem's now. |
 

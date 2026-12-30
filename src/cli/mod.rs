@@ -160,25 +160,9 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         )));
     }
     let root = mode.is_root();
-    // Why partial matching, declared, can't run at all: then only whole
-    // files are matched, which the warning says up front and a diagnostic
-    // reports as lost coverage.
-    let mut partial_unavailable = None;
+    let partial = root && !args.whole_files;
     let budget = sampling::budget();
     let index_entries = budget.bytes / extent::BYTES_PER_ENTRY as u64;
-    let partial = root && !args.whole_files && {
-        if index_entries < 2 {
-            let problem = format!("{} can't hold an index", budget_text(budget));
-            warnings.push(Notice {
-                reason: ReasonCode::MemoryLimit,
-                message: format!(
-                    "partial matching disabled: {problem}; only whole files are matched"
-                ),
-            });
-            partial_unavailable = Some(problem);
-        }
-        partial_unavailable.is_none()
-    };
 
     // The walk needs a directory fd beyond what the scope holds (one per PATH
     // and --exclude) and its own transient ones; the scan after it needs more
@@ -225,7 +209,6 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         cache: cache.status.clone(),
         sampling: if partial {
             Sampling::Enabled {
-                bucket_limit: extent::BUCKET_CAP as u64,
                 per_file_limit: extent::PER_FILE_CAP as u64,
                 index_entries,
                 memory_budget: budget,
@@ -297,7 +280,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     };
     // Routine skips are counted, one aggregate per reason, unless
     // verbose: per-file events only then.
-    report::diagnostics(&scan, &plan, partial_unavailable.as_deref(), |d| {
+    report::diagnostics(&scan, &plan, |d| {
         if !args.verbose && report::Routine::is_routine(&d) {
             routine.count(&d);
             Ok(())
@@ -502,24 +485,6 @@ impl scan::Observer for ScanObserver<'_> {
         // Warnings are kept.
         severity != events::Severity::Info
             || !self.routine_of(reason, || report::left_out(tree, left))
-    }
-}
-
-/// "a 1 GiB budget (a quarter of the cgroup's memory.max)", say.
-fn budget_text(budget: events::MemoryBudget) -> String {
-    format!(
-        "this run's {} budget ({})",
-        events::iec_bytes(budget.bytes),
-        budget_source(budget.source)
-    )
-}
-
-/// What bounds the memory budget, in words.
-pub fn budget_source(source: events::BudgetSource) -> &'static str {
-    match source {
-        events::BudgetSource::Ram => "a quarter of physical memory",
-        events::BudgetSource::Cgroup => "a quarter of the cgroup's memory.max",
-        events::BudgetSource::Bound => "the budget's fixed bound",
     }
 }
 

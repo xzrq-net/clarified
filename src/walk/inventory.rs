@@ -257,11 +257,6 @@ impl Inventory {
         self.files.is_empty()
     }
 
-    /// Bytes held.
-    pub(crate) fn bytes(&self) -> usize {
-        size_of_val(&self.files[..]) + size_of_val(&self.by_inode[..]) + self.tree.bytes()
-    }
-
     pub fn file(&self, id: FileId) -> &FileRecord {
         &self.files[id.index()]
     }

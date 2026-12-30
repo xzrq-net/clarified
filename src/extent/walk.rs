@@ -2,7 +2,6 @@
 //! equal.
 use super::index::Seed;
 use super::*;
-use std::cmp::Reverse;
 
 /// Blocks `start..end` of file `a` equal those `delta` further on in file `b`.
 /// Files are positions in id order.
@@ -36,15 +35,10 @@ pub(super) fn walk_all<S: BlockSource>(
     let room = options.max_entries / ENTRIES_PER_MATCH;
     let mut runs: Vec<Run> = Vec::new();
     for seeds in seeds.chunk_by(|x, y| x.b == y.b) {
-        let mut diagonals: Vec<&[Seed]> = seeds
-            .chunk_by(|x, y| (x.a, x.delta) == (y.a, y.delta))
-            .collect();
-        // The likeliest matches first, in case the allowance runs out.
-        diagonals.sort_by_key(|d| (Reverse(d.len()), d[0].a, d[0].delta));
         walker.allowance = STEPS_PER_BLOCK * written[seeds[0].b as usize];
         walker.steps = 0;
         walker.cut_short = false;
-        for seeds in diagonals {
+        for seeds in seeds.chunk_by(|x, y| (x.a, x.delta) == (y.a, y.delta)) {
             let mut end = 0;
             for seed in seeds {
                 // Walked already.

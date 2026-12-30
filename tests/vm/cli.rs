@@ -1320,15 +1320,11 @@ fn unprivileged_reflinked_copies_share_something() {
 
 /// The status comes out before the scan starts (here: held at its first
 /// file); a signal during the scan ends the run cleanly with what was found
-/// so far, exit 1, and nothing planned. Coverage keeps what the run had
-/// already lost besides the interruption: here partial matching, for which
-/// the memory budget holds no index.
+/// so far, exit 1, and nothing planned.
 #[test]
 fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
     use rustix::process::Signal;
-    // With partial matching on, and with no index fitting the memory budget
-    // (partial matching off, its loss already a coverage reason).
-    for (json, no_index) in [(true, false), (false, false), (true, true), (false, true)] {
+    for json in [true, false] {
         // Compressed: reading it is worth remembering.
         let fs = Btrfs::with(Config {
             mount_options: vec!["compress-force=zstd"],
@@ -1350,9 +1346,6 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
         command
             .env("CLARIFIED_TEST_SCAN_PAUSE_DIR", &dir)
             .stdout(fs::File::create(&stdout).unwrap());
-        if no_index {
-            command.env("CLARIFIED_TEST_INDEX_BYTES", "0");
-        }
         let child = fixture::spawn(&mut command).unwrap();
         wait_for(&dir.join("paused"));
         let so_far = fs::read_to_string(&stdout).unwrap();
@@ -1384,19 +1377,11 @@ fn status_comes_first_and_a_signal_during_the_scan_stops_cleanly() {
             // What the scan established before the signal is kept.
             assert_eq!(finished["cache"]["status"], "saved", "{finished}");
             assert_eq!(finished["interruption"]["signal"], libc::SIGINT);
-            let (reasons, sampling) = if no_index {
-                (
-                    serde_json::json!(["memory_limit", "interrupted"]),
-                    "disabled",
-                )
-            } else {
-                (serde_json::json!(["interrupted"]), "stopped")
-            };
             assert_eq!(
                 finished["coverage"],
-                serde_json::json!({"status": "incomplete", "reasons": reasons})
+                serde_json::json!({"status": "incomplete", "reasons": ["interrupted"]})
             );
-            assert_eq!(finished["sampling"]["status"], sampling, "{finished}");
+            assert_eq!(finished["sampling"]["status"], "stopped", "{finished}");
         } else {
             let text = out.text();
             assert!(text.contains("interrupted by signal 2"), "{text}");

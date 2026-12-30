@@ -32,12 +32,10 @@ pub fn other_owner(root: bool, owner: Option<u32>) -> bool {
 /// The scan's and planner's findings, in the order the stream carries
 /// them, each passed to `emit` as it is built (no list of them is kept:
 /// routine skips can number millions). Those the scan's observer took
-/// as they happened are not among them. `unavailable`: why partial
-/// matching, declared, couldn't run at all (see [`partial_unavailable`]).
+/// as they happened are not among them.
 pub fn diagnostics<E>(
     scan: &Scan,
     plan: &Plan<Source>,
-    unavailable: Option<&str>,
     mut emit: impl FnMut(Diagnostic) -> Result<(), E>,
 ) -> Result<(), E> {
     let root = scan.inventory.scope().mode().is_root();
@@ -56,9 +54,6 @@ pub fn diagnostics<E>(
             continue;
         }
         emit(scan_diagnostic(scan, d))?;
-    }
-    if let Some(problem) = unavailable {
-        emit(partial_unavailable(problem))?;
     }
     if let Some(report) = &scan.sampling {
         for d in sampling_diagnostics(report) {
@@ -456,23 +451,6 @@ fn plan_diagnostic(scan: &Scan, d: &plan::Diagnostic) -> Diagnostic {
     }
 }
 
-/// The memory budget can't hold any partial-matching index (`problem` says
-/// why), so a run declared to match partially matches whole files only.
-/// The `run_started` warning announces that; this diagnostic reports the
-/// lost coverage (incomplete), like every other `memory_limit`
-/// (docs/design.md "Coverage").
-pub fn partial_unavailable(problem: &str) -> Diagnostic {
-    Diagnostic {
-        reason: ReasonCode::MemoryLimit,
-        severity: Severity::Warning,
-        kind: DiagnosticKind::Notice,
-        count: 1,
-        file: None,
-        errno: None,
-        message: format!("partial matching disabled: {problem}"),
-    }
-}
-
 fn notice(reason: ReasonCode, severity: Severity, count: u64, message: String) -> Diagnostic {
     Diagnostic {
         reason,
@@ -529,17 +507,15 @@ fn sampling_diagnostics(report: &scan::SamplingReport) -> Vec<Diagnostic> {
     }
     // Policy limits (coverage `limited`, exit 0): what every run with this
     // policy leaves, not something to fix.
-    let hot = c.common_blocks_dropped;
-    if hot != 0 {
+    if c.repeats_dropped != 0 {
         out.push(notice(
-            ReasonCode::BucketCapped,
+            ReasonCode::RepeatsCapped,
             Severity::Info,
-            hot,
+            c.repeats_dropped,
             format!(
-                "partial matching: {hot} blocks not indexed: their content is very common \
-                 (in more than {} places, or more than {} in one file), or made up to fill \
-                 the index; {missed}",
-                extent::BUCKET_CAP,
+                "partial matching: {} blocks not indexed: their content is in more than {} \
+                 places of one file, or made up to fill the index; {missed}",
+                c.repeats_dropped,
                 extent::PER_FILE_CAP
             ),
         ));
@@ -591,7 +567,7 @@ pub fn sampling(scan: &Scan, enabled: bool) -> SamplingSummary {
         mirrors: report.mirrors,
         indexed: c.indexed_blocks,
         matches: c.matches,
-        bucket_dropped: c.common_blocks_dropped,
+        repeats_dropped: c.repeats_dropped,
         memory_dropped: c.memory_blocks_dropped,
         work_skipped: c.diagonals_cut_short,
         layouts_dropped: report.layouts_over_budget,
@@ -1190,8 +1166,7 @@ mod tests {
 
     use clarified::apply::Failure;
     use clarified::events::{
-        Cache, Capabilities, Checker, Filesystem, Human, HumanOptions, Intent, Mode, Notice,
-        Policies, RunStarted, Sampling,
+        Cache, Capabilities, Checker, Filesystem, Intent, Mode, Policies, RunStarted, Sampling,
     };
 
     use super::*;
@@ -1662,65 +1637,6 @@ mod tests {
         assert_eq!(out[1].message, "3 entries (inline data); -v lists them");
     }
 
-    /// Partial matching declared but unable to start (no index fits the
-    /// memory budget): whole files only, said up front by a warning, and
-    /// coverage incomplete (exit 3) through a `memory_limit` diagnostic,
-    /// which both renderers accept alongside the whole-file policy.
-    #[test]
-    fn partial_matching_that_cannot_start_makes_coverage_incomplete() {
-        let mut start = started(true);
-        start.intent = Intent::ReportOnly;
-        start.warnings.push(Notice {
-            reason: ReasonCode::MemoryLimit,
-            message: "partial matching disabled: no index fits".into(),
-        });
-        let lost = partial_unavailable("no index fits");
-        assert_eq!(
-            (lost.reason, lost.severity, lost.count, lost.file.is_none()),
-            (ReasonCode::MemoryLimit, Severity::Warning, 1, true)
-        );
-        let mut events = vec![Event::RunStarted(start), Event::Diagnostic(lost)];
-        let mut tally = Tally::default();
-        for event in &events {
-            tally.record(event);
-        }
-        let coverage = tally.coverage(false);
-        assert!(
-            matches!(&coverage, Completeness::Incomplete { reasons } if *reasons == [ReasonCode::MemoryLimit]),
-            "{coverage:?}"
-        );
-        let finished = tally.finish(
-            coverage,
-            Completion::Completed,
-            None,
-            CacheSave::Unused,
-            SamplingSummary::Disabled,
-        );
-        assert_eq!(finished.exit_code(), 3);
-        assert_eq!(
-            finished.reason_counts.get(&ReasonCode::MemoryLimit),
-            Some(&1)
-        );
-        events.push(Event::RunFinished(finished));
-        let mut checker = Checker::default();
-        let mut human = Human::new(Vec::new(), Vec::new(), HumanOptions::default());
-        for event in &events {
-            checker
-                .accept(event)
-                .unwrap_or_else(|e| panic!("{e}: {event:?}"));
-            human
-                .emit(event)
-                .unwrap_or_else(|e| panic!("{e}: {event:?}"));
-        }
-        let out = String::from_utf8(human.into_inner().0).unwrap();
-        assert!(
-            out.contains("mode        root: whole-file matching\n")
-                && out.contains("warning     partial matching disabled: no index fits\n")
-                && out.contains("coverage incomplete: partial matching was short of memory\n"),
-            "{out}"
-        );
-    }
-
     /// An interrupted scan's coverage is `interrupted` plus whatever its
     /// diagnostics had already cost, limits included.
     #[test]
@@ -1740,7 +1656,6 @@ mod tests {
         start.intent = Intent::ReportOnly;
         start.policies.whole_files = false;
         start.sampling = Sampling::Enabled {
-            bucket_limit: 1,
             per_file_limit: 1,
             index_entries: 1,
             memory_budget: events::MemoryBudget {

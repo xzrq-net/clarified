@@ -87,17 +87,8 @@ impl Checker {
                 start.filesystem.block_size.is_power_of_two(),
                 "block size must be a power of two",
             )?;
-            if let Sampling::Enabled {
-                bucket_limit,
-                per_file_limit,
-                index_entries,
-                ..
-            } = start.sampling
-            {
-                require(
-                    bucket_limit != 0 && per_file_limit != 0 && index_entries != 0,
-                    "sampling parameters must be positive",
-                )?;
+            if let Sampling::Enabled { per_file_limit, .. } = start.sampling {
+                require(per_file_limit != 0, "sampling parameters must be positive")?;
             }
             let sampling = matches!(start.sampling, Sampling::Enabled { .. });
             require(

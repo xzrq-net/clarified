@@ -186,12 +186,9 @@ In priority order. Each is a promise the tests check.
   within a run (Plan, rule 6). A failed or skipped group is planned again, also
   one that the kernel finds different every time (see Equal checksums are taken
   for equal data). Exceptions, each reported but the last three:
-  - partial matching's losses: `memory_limit` (including partial matching
-    not running at all) and `work_limit`;
+  - partial matching's losses: `memory_limit`, `work_limit` and `repeats_capped`;
   - sets of copies stored in too many different ways (`class_size_limit`);
   - more than 32 rounds that copy (`copy_rounds`);
-  - blocks more than 4096 copies share (`bucket_capped`): once the first 4096
-    are deduped to one, a later run indexes others;
   - partial matching links an indexed block to two others with the same content,
     not to all. If a copy differs from both around that block but would match a
     third, a later run may find that, since deduping changes which copies are
@@ -697,15 +694,12 @@ block by block in both directions until they differ; and what is equal for
 
 - **Memory budget.** A quarter of the smaller of RAM and the lowest `memory.max`
   of the process's cgroup and its ancestors, at most 16 GiB. The index costs 80 B
-  per entry (`extent::BYTES_PER_ENTRY`). It gets the whole budget, unless what
-  the run already holds per file takes more than that again: then it gets what is
-  left of twice the budget, but at least a quarter. Layouts are read once the
+  per entry (`extent::BYTES_PER_ENTRY`). What the run holds per
+  file (a few hundred bytes) comes on top. Layouts are read once the
   index is gone, and count against the budget at 256 B per extent, as the survey
   counted them, before they are read. Whole-file classes come first and take
   what they need; other files that don't fit are left out with a `memory_limit`
-  warning. A budget that can't hold any index leaves
-  partial matching off for the run: whole files only, announced in
-  `run_started.warnings`, and coverage incomplete (`memory_limit`).
+  warning.
 - **Choosing the stretch.** That comes to about two indexed blocks per
   stretch's length of data. Once the files
   to match are surveyed, the run takes the shortest stretch from `--min-size` up
@@ -723,10 +717,11 @@ block by block in both directions until they differ; and what is equal for
 - **Memory.** The blocks indexed, the matches found (two entries each) and the
   members of all partial classes (files with the same extents included) are each
   limited to the entries the budget holds (`memory_limit` beyond). Of one file, at
-  most four times the expected number of blocks and 64 are indexed (`bucket_capped`
+  most four times the expected number of blocks and 64 are indexed (`repeats_capped`
   beyond), so no single file made up to have more picked can fill the index.
-- **Caps.** At most 8 blocks of one content are indexed per file, and 4096 in
-  all (`bucket_capped` beyond).
+- **Repeats.** At most 8 blocks of one content are indexed per file
+  (`repeats_capped` beyond). However many files have it, each is linked: that takes
+  two links for each block in the index.
 - **Changes during a run.** A file that changes or vanishes during lookups
   loses its matches, and so do files that equal it, if it was read for them, until
   the next run. Others keep theirs.
@@ -1111,21 +1106,19 @@ of which sysfs doesn't tell its state. A report-only run warns of it.
 ## Coverage
 
 Coverage says whether everything in scope was examined under the declared
-policy: the options, so partial matching in root mode unless `--whole-files`,
-even when the memory budget left it off. The rule: a limit reason makes it
-`limited`; any warning-level diagnostic emitted before apply (walk, scan, plan,
-or partial matching being off for lack of memory) makes it `incomplete`, except
+policy: the options, so partial matching in root mode unless `--whole-files`.
+The rule: a limit reason makes it
+`limited`; any warning-level diagnostic emitted before apply (walk, scan, plan)
+makes it `incomplete`, except
 `exclude_unreached`; an interrupted scan adds `interrupted` to those reasons.
 Info-level diagnostics that aren't limits, startup
-warnings (`run_started.warnings`) and apply outcomes don't affect it; when
-partial matching can't start, a `memory_limit` diagnostic reports that loss
-alongside the startup warning. A reason code names one cause wherever it
+warnings (`run_started.warnings`) and apply outcomes don't affect it. A reason code names one cause wherever it
 appears: `memory_limit` always means the memory budget cost partial-matching
-coverage, some or all of it.
+coverage.
 
 - **limited** (exit 0 if no group failed): known and not actionable; the limits
   are listed.
-  - `bucket_capped` and `work_limit` (partial matching), `class_size_limit` and
+  - `repeats_capped` and `work_limit` (partial matching), `class_size_limit` and
     `amplified`. A later run may still find more after these (see P5,
     which also excepts `memory_limit`);
   - in unprivileged mode, other users' entries closed to the user
@@ -1133,7 +1126,7 @@ coverage, some or all of it.
 - **incomplete** (exit 3 if nothing worse happened): transient or actionable
   causes, where a rerun or a fix can help. Examples: an interruption, the user's
   own unreadable entries, root-mode permission errors, `too_deep`, a census
-  too long to list, or `memory_limit` (including no index fitting at all).
+  too long to list, or `memory_limit`.
 
 Files in use don't affect it. Policing other programs is out of scope: a file
 that changes or vanishes during the scan is left out and counted (`changed`,

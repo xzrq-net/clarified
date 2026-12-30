@@ -394,7 +394,7 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
     let before = hash(&fs, "periodic");
 
     let started = Instant::now();
-    // Very common content is a limit of the policy, not a failure: exit 0,
+    // Content that a file repeats is a limit of the policy, not a failure: exit 0,
     // coverage `limited`, the limit listed.
     let applied = json(&fs, &["--apply"], 0);
     let elapsed = started.elapsed();
@@ -405,12 +405,12 @@ fn periodic_and_hot_content_is_bounded_and_reported() {
         reasons
             .as_array()
             .unwrap()
-            .contains(&"bucket_capped".into()),
+            .contains(&"repeats_capped".into()),
         "{reasons}"
     );
     let summary = &applied.finished()["sampling"];
     assert_eq!(summary["status"], "completed", "{summary}");
-    assert!(u64_of(&summary["bucket_dropped"]) > 0, "{summary}");
+    assert!(u64_of(&summary["repeats_dropped"]) > 0, "{summary}");
     assert_eq!(hash(&fs, "periodic"), before);
     for op in applied.operations() {
         for action in op["actions"].as_array().unwrap() {
@@ -909,45 +909,20 @@ fn matches_multiplied_by_clones_stay_within_the_memory_budget() {
     assert_eq!(reasons, serde_json::json!(["memory_limit"]));
 }
 
-/// A memory budget that can't hold any index leaves partial matching off:
-/// the run matches whole files only, says so up front, and reports the
-/// coverage lost as `memory_limit` (incomplete, exit 3), as it does when
-/// the budget costs some partial matches.
+/// With no memory for an index, whole files are still matched, and the output says how
+/// long a range had to be to be found.
 #[test]
-fn partial_matching_that_cannot_start_leaves_coverage_incomplete() {
+fn a_memory_budget_of_nothing_still_matches_whole_files() {
     let fs = Btrfs::new();
     let data = random_bytes(1040, 256 << 10);
     fs.write("a", &data);
     fs.write("b", &data);
     fs.sync();
-    let mut command = crate::cli::command(&[OsStr::new("--json"), fs.root().as_os_str()]);
-    command.env("CLARIFIED_TEST_INDEX_BYTES", "0");
-    let out = output(command);
-    assert_eq!(out.code(), 3, "{}", out.stderr);
-    let stream = Stream::parse(&out);
-    let started = stream.started();
-    assert_eq!(started["policies"]["whole_files"], true, "{started}");
-    assert_eq!(started["policies"]["min_size"], 128 << 10, "{started}");
-    assert_eq!(started["sampling"]["status"], "disabled", "{started}");
-    let warnings = started["warnings"].as_array().unwrap();
-    assert!(
-        warnings.iter().any(|w| w["reason"] == "memory_limit"),
-        "{warnings:?}"
-    );
-    let lost: Vec<&serde_json::Value> = (stream.of_type("diagnostic").into_iter())
-        .filter(|d| d["reason"] == "memory_limit")
-        .collect();
-    assert_eq!(lost.len(), 1, "{lost:?}");
-    assert_eq!(lost[0]["severity"], "warning");
-    let finished = stream.finished();
-    assert_eq!(
-        finished["coverage"],
-        serde_json::json!({"status": "incomplete", "reasons": ["memory_limit"]})
-    );
-    assert_eq!(finished["sampling"]["status"], "disabled");
-    assert_eq!(finished["reason_counts"]["memory_limit"], 1);
-    // Whole files are still matched.
+    let stream = json_budget(&fs, &[], 0);
+    assert_eq!(stream.started()["policies"]["whole_files"], false);
     assert_eq!(stream.candidates().len(), 1);
+    let sampling = &stream.finished()["sampling"];
+    assert!(u64_of(&sampling["stretch"]) >= 256 << 10, "{sampling}");
 }
 
 fn bytes_read(stream: &Stream) -> u64 {

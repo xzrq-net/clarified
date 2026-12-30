@@ -30,7 +30,7 @@ pub struct Sample {
     written: u64,
     /// Key and block, by block.
     blocks: Vec<(u128, u64)>,
-    common_dropped: u64,
+    repeats_dropped: u64,
     memory_dropped: u64,
 }
 
@@ -47,7 +47,7 @@ impl Sampler {
                 options,
                 written: 0,
                 blocks: Vec::new(),
-                common_dropped: 0,
+                repeats_dropped: 0,
                 memory_dropped: 0,
             },
         }
@@ -86,7 +86,7 @@ impl Sampler {
         let seen = self.seen.get(&key).copied().unwrap_or(0);
         let sampled = self.sample.blocks.len();
         if seen == PER_FILE_CAP || sampled as u64 >= pick::most_of(written, self.options.stretch) {
-            self.sample.common_dropped += 1;
+            self.sample.repeats_dropped += 1;
         } else if sampled >= self.options.max_entries {
             self.sample.memory_dropped += 1;
         } else {
@@ -179,7 +179,7 @@ impl Matcher {
         let id = sample.file.id;
         self.files.push(sample.file);
         self.written.push(sample.written);
-        self.coverage.common_blocks_dropped += sample.common_dropped;
+        self.coverage.repeats_dropped += sample.repeats_dropped;
         self.coverage.memory_blocks_dropped += sample.memory_dropped;
         // Cutting takes time in proportion to the index, so not for each file.
         let max = self.options.max_entries;
@@ -307,7 +307,7 @@ impl Index {
         coverage.written_blocks = written.iter().sum();
         coverage.indexed_blocks = occurrences.len() as u64;
         occurrences.sort_unstable();
-        let seeds = seeds(&occurrences, options, &mut coverage);
+        let seeds = seeds(&occurrences, options);
         drop(occurrences);
         let runs = walk::walk_all(&files, &written, seeds, options, source, &mut coverage)?;
         coverage.matches = runs.len() as u64;
@@ -329,17 +329,15 @@ impl Index {
 /// Links each block of a bucket to the bucket's first and to the one before
 /// it: linear in the bucket, and one diverging copy (even the first) doesn't
 /// cut the others off from each other.
-fn seeds(occurrences: &[Occurrence], options: Options, coverage: &mut Coverage) -> Vec<Seed> {
+fn seeds(occurrences: &[Occurrence], options: Options) -> Vec<Seed> {
     let buckets = || occurrences.chunk_by(|x, y| x.key == y.key);
     // Allocated once: growing would need the old and the new at a time.
-    let links = |bucket: &[Occurrence]| match bucket.len().min(BUCKET_CAP) {
+    let links = |bucket: &[Occurrence]| match bucket.len() {
         1 => 0,
         n => 2 * n - 3,
     };
     let mut seeds = Vec::with_capacity(buckets().map(links).sum());
     for bucket in buckets() {
-        coverage.common_blocks_dropped += bucket.len().saturating_sub(BUCKET_CAP) as u64;
-        let bucket = &bucket[..bucket.len().min(BUCKET_CAP)];
         let mut link = |a: Occurrence, b: Occurrence| {
             let delta = b.block as i64 - a.block as i64;
             // Closer than a match is long, a file only repeats itself.

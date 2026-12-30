@@ -490,7 +490,6 @@ fn partial(start: &mut RunStarted) {
     start.policies.whole_files = false;
     start.policies.min_size = 131_072;
     start.sampling = Sampling::Enabled {
-        bucket_limit: 4096,
         per_file_limit: 8,
         index_entries: 1 << 20,
         memory_budget: MemoryBudget {
@@ -559,7 +558,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
         mirrors: 0,
         indexed: 1000,
         matches: 2,
-        bucket_dropped: 0,
+        repeats_dropped: 0,
         memory_dropped: 0,
         work_skipped: 0,
         layouts_dropped: 0,
@@ -1003,7 +1002,6 @@ fn all_external_human_strings_are_escaped() {
     };
     start.policies.whole_files = false;
     start.sampling = Sampling::Enabled {
-        bucket_limit: 64,
         per_file_limit: 8,
         index_entries: 1024,
         memory_budget: MemoryBudget {
@@ -1306,7 +1304,7 @@ fn unknowns_and_policy_constraints_cannot_be_reported_as_complete() {
         unreachable!()
     };
     finish.coverage = Completeness::Incomplete {
-        reasons: vec![ReasonCode::BucketCapped],
+        reasons: vec![ReasonCode::RepeatsCapped],
     };
     assert_eq!(finish.exit_code(), 3);
     rejected(&events);
@@ -1964,7 +1962,7 @@ fn a_coarse_index_states_what_can_be_missed() {
             mirrors: 0,
             indexed: 1,
             matches: 0,
-            bucket_dropped: 0,
+            repeats_dropped: 0,
             memory_dropped: 0,
             work_skipped: 0,
             layouts_dropped: 0,
