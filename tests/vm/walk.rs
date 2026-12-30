@@ -242,10 +242,10 @@ fn special_files_are_never_opened() {
     assert_eq!(
         walked.diagnostics(),
         [
-            (Code::BlockDevice, &b"t/block"[..]),
-            (Code::Fifo, b"t/fifo"),
-            (Code::CharDevice, b"t/null"),
-            (Code::Socket, b"t/socket"),
+            (Code::Special, &b"t/block"[..]),
+            (Code::Special, b"t/fifo"),
+            (Code::Special, b"t/null"),
+            (Code::Special, b"t/socket"),
         ]
     );
     assert_eq!(opens.count(), 0, "the walk opened a special file");
@@ -1020,7 +1020,7 @@ fn reopen_by_admission_path() {
         let (fd, _) = opened(walked.reopen(weird));
         assert_eq!(content(fd), weird.as_bytes());
         assert!(matches!(walked.reopen("u/renamed"), Reopen::Gone));
-        assert!(matches!(walked.reopen("u/replaced"), Reopen::Replaced));
+        assert!(matches!(walked.reopen("u/replaced"), Reopen::Gone));
         assert!(matches!(walked.reopen("u/d/f"), Reopen::Gone));
         assert!(matches!(walked.reopen("u/e/g"), Reopen::Gone));
         assert!(matches!(walked.reopen("u/m/h"), Reopen::Gone));

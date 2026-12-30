@@ -580,7 +580,7 @@ pub enum GroupOutcome {
     /// `interrupted` or `run_stopped` (the group may have remapped part).
     Stopped,
     /// Nothing went wrong, but it no longer holds: something it rests on
-    /// changed after the scan ([`ReasonCode::is_concurrent`]), or the kernel
+    /// changed after the scan ([`ReasonCode::Changed`]), or the kernel
     /// found the data different (then the group may have remapped part).
     Skipped,
     /// Anything else: a failed action, or one skipped for a failure.
@@ -592,7 +592,7 @@ impl Operation {
         let overtaken = |a: &ActionOutcome| {
             a.outcome == Outcome::Skipped
                 && a.errno.is_none()
-                && a.reason.is_some_and(ReasonCode::is_concurrent)
+                && a.reason == Some(ReasonCode::Changed)
         };
         if !self.actions.is_empty() && self.actions.iter().all(overtaken) {
             return GroupOutcome::Skipped;
@@ -652,8 +652,7 @@ macro_rules! reason_codes {
 }
 
 reason_codes! {
-    Symlink => "symlink", Fifo => "fifo", CharDevice => "char_device",
-    BlockDevice => "block_device", Socket => "socket", UnknownType => "unknown_type",
+    Symlink => "symlink", SpecialFile => "special_file", UnknownType => "unknown_type",
     MountPoint => "mount_point", Excluded => "excluded", NestedRoot => "nested_root",
     TooDeep => "too_deep", Revisited => "revisited", Vanished => "vanished",
     PermissionDenied => "permission_denied", ExcludeUnreached => "exclude_unreached",
@@ -673,12 +672,12 @@ reason_codes! {
     ReportOnly => "report_only",
     IoError => "io_error",
     Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
-    NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
-    OwnerChanged => "owner_changed", Remapped => "remapped",
+    NotWritable => "not_writable", Amplified => "amplified",
+
     CopyCost => "copy_cost", CopyRounds => "copy_rounds",
     CopyNoRoom => "copy_no_room", CopyUnsettled => "copy_unsettled", CopyUnconfirmed => "copy_unconfirmed",
     CopyStored => "copy_stored", CopyNoChecksums => "copy_no_checksums",
-    AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
+    AllocationChanged => "allocation_changed",
     RunStopped => "run_stopped", NoSpace => "no_space",
     NotAttempted => "not_attempted",
     SourceOnly => "source_only", ReferencedElsewhere => "referenced_elsewhere",
@@ -708,30 +707,6 @@ impl ReasonCode {
                 | ReasonCode::CopyRounds
                 | ReasonCode::Amplified
                 | ReasonCode::OtherOwnerDenied
-        )
-    }
-
-    /// Why preflight (without an errno) leaves a group alone when someone else
-    /// changed what it rests on. That is normal on a filesystem in use, not a
-    /// failure.
-    pub fn is_concurrent(self) -> bool {
-        matches!(
-            self,
-            ReasonCode::Vanished
-                | ReasonCode::Replaced
-                | ReasonCode::Changed
-                | ReasonCode::OwnerChanged
-                | ReasonCode::Remapped
-                | ReasonCode::Shared
-                | ReasonCode::AllocationChanged
-                | ReasonCode::CensusChanged
-                // The file can no longer take its role.
-                | ReasonCode::Nocow
-                | ReasonCode::Immutable
-                | ReasonCode::AppendOnly
-                | ReasonCode::Verity
-                | ReasonCode::ReadonlyMount
-                | ReasonCode::NotWritable
         )
     }
 }

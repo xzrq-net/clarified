@@ -24,7 +24,7 @@ use clarified::lock::LockError;
 use clarified::plan::{self, Plan};
 use clarified::scan::{self, AllocIdentity, Scan};
 use clarified::sys::{Errno, FiemapFlags, dedupe_range, fiemap};
-use clarified::walk::{Reason, Scope, default_fd_budget};
+use clarified::walk::{Scope, default_fd_budget};
 
 use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, RunLock, USER, as_user, random_bytes, run};
 
@@ -370,7 +370,7 @@ fn reflink_before_preflight_changes_the_census() {
     assert_cancelled(
         &p,
         |dst, _| drop(fs.reflink(dst, "outside")),
-        |_, _, _| Mismatch::Census,
+        |_, _, _| Mismatch::Changed(None),
     );
     // Nothing was remapped: the destination keeps its own data.
     assert_eq!(physical(&fs, &dst), dst_before);
@@ -386,7 +386,7 @@ fn snapshot_before_preflight_changes_the_census() {
     assert_cancelled(
         &p,
         |_, _| drop(fs.snapshot("sv", "snap", true)),
-        |_, _, _| Mismatch::Census,
+        |_, _, _| Mismatch::Changed(None),
     );
 }
 
@@ -406,7 +406,7 @@ fn unprivileged_reflink_before_preflight_shows_shared() {
         assert_cancelled(
             &p,
             |dst, _| drop(fs.reflink(dst, "u/r")),
-            |_, _, dst| Mismatch::Shared(dst),
+            |_, _, dst| Mismatch::Changed(Some(dst)),
         );
     });
 }
@@ -426,7 +426,7 @@ fn source_remapped_before_preflight_is_a_mapping_mismatch() {
         let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, src.as_fd(), 0).unwrap();
         assert_eq!(statuses, clarified::sys::DedupeStatus::Same);
     };
-    assert_cancelled(&p, remap, |_, src, _| Mismatch::Mapping(src));
+    assert_cancelled(&p, remap, |_, src, _| Mismatch::Changed(Some(src)));
 }
 
 /// A destination grown after preflight: the kernel silently leaves out the
@@ -475,7 +475,7 @@ fn immutable_destination_before_preflight() {
     assert_cancelled(
         &p,
         |dst, _| fs.chattr(dst, "+i"),
-        |_, _, dst| Mismatch::Changed(dst),
+        |_, _, dst| Mismatch::Changed(Some(dst)),
     );
     fs.chattr(&dst, "-i"); // lets the fixture clean up
 }
@@ -490,10 +490,7 @@ fn readonly_remount_before_preflight() {
     assert_cancelled(
         &p,
         |_, _| fs.remount("ro"),
-        |_, _, dst| Mismatch::Role {
-            file: dst,
-            reasons: [Reason::ReadonlyMount].into_iter().collect(),
-        },
+        |_, _, dst| Mismatch::Changed(Some(dst)),
     );
 }
 
@@ -522,14 +519,7 @@ fn unprivileged_replaced_or_renamed_out_of_scope() {
                     fs.write(dst, &data);
                 }
             };
-            let expected = |_: &Planned, _, dst| {
-                if replace {
-                    Mismatch::Replaced(dst)
-                } else {
-                    Mismatch::Vanished(dst)
-                }
-            };
-            assert_cancelled(&p, race, expected);
+            assert_cancelled(&p, race, |_, _, dst| Mismatch::Changed(Some(dst)));
         });
         fs::remove_file(fs.path("u/moved")).unwrap();
     }
@@ -573,7 +563,7 @@ fn directory_renamed_out_of_scope() {
             // Both files moved; the first one reopened is reported.
             let state = applied.groups[0].state;
             assert!(
-                matches!(state, GroupState::Cancelled(Mismatch::Vanished(_))),
+                matches!(state, GroupState::Cancelled(Mismatch::Changed(Some(_)))),
                 "{state:?}"
             );
         } else {
@@ -830,7 +820,7 @@ fn destination_remapped_before_preflight_is_a_mapping_mismatch() {
         let statuses = dedupe_range(third.as_fd(), 0, 8 * BLOCK, dst.as_fd(), 0).unwrap();
         assert_eq!(statuses, clarified::sys::DedupeStatus::Same);
     };
-    assert_cancelled(&p, remap, |_, _, dst| Mismatch::Mapping(dst));
+    assert_cancelled(&p, remap, |_, _, dst| Mismatch::Changed(Some(dst)));
 }
 
 /// The scan's identity of the allocation no longer matches the extent
@@ -858,7 +848,7 @@ fn allocation_identity_mismatches() {
     };
     p.scan.allocations[retires.0] = with(Some(generation + 1));
     let state = p.apply().groups[0].state;
-    assert_eq!(state, GroupState::Cancelled(Mismatch::Allocation(retires)));
+    assert_eq!(state, GroupState::Cancelled(Mismatch::Changed(None)));
     p.scan.allocations[retires.0] = with(None);
     let state = p.apply().groups[0].state;
     assert_eq!(state, GroupState::Cancelled(Mismatch::CensusUnknown));

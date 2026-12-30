@@ -50,7 +50,7 @@ use crate::lock::RunLock;
 use crate::plan::{AllocId, FileId, Group, Plan, Source};
 use crate::scan::{AllocIdentity, ContentMarker, Scan};
 use crate::sys::Errno;
-use crate::walk::{self, Identity, Reasons};
+use crate::walk::{self, Identity};
 
 pub use calls::CHUNK_LEN;
 pub use room::{Layout, Unready};
@@ -200,29 +200,10 @@ fn stops_run(errno: Errno) -> bool {
 /// Why preflight cancelled a group. Files are model files of the scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mismatch {
-    /// Deleted, or (unprivileged) no longer at its admission path.
-    Vanished(FileId),
-    /// Unprivileged: another file now sits at the admission path.
-    Replaced(FileId),
-    /// Size, mtime or ctime differ from the scan's content marker.
-    Changed(FileId),
-    /// The owner differs from the walk's.
-    Owner(FileId),
-    /// Classified again, the file may no longer take its part in the group
-    /// (a destination must still be one): `reasons` is what limits it now.
-    Role { file: FileId, reasons: Reasons },
-    /// A range no longer maps what the plan expects (written data of the
-    /// planned allocation), or a destination has references to the
-    /// allocation that the group doesn't redirect.
-    Mapping(FileId),
-    /// Unprivileged: the destination's data shows as shared (FIEMAP
-    /// `SHARED`), so redirecting it would retire nothing.
-    Shared(FileId),
-    /// Root: an allocation the group names was freed or replaced.
-    Allocation(AllocId),
-    /// Root: the census of the allocation to retire lists references the
-    /// group doesn't redirect (a new reflink or snapshot, say).
-    Census,
+    /// Something that the plan rests on is no longer as it was scanned: this file (deleted
+    /// or replaced, written to, of another owner or with attributes that rule out its
+    /// part, or in other extents), or an allocation or its references.
+    Changed(Option<FileId>),
     /// Root: the census came back truncated or empty, so completeness is
     /// unknown.
     CensusUnknown,

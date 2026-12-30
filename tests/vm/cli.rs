@@ -1294,10 +1294,9 @@ fn reflinked_copies_are_already_shared() {
     );
 }
 
-/// Unprivileged, reflinked copies show the same FIEMAP extents: already
-/// shared too.
+/// Unprivileged, FIEMAP says that reflinked copies share their data, but not with what.
 #[test]
-fn unprivileged_reflinked_copies_are_already_shared() {
+fn unprivileged_reflinked_copies_share_something() {
     let fs = Btrfs::new();
     fs.mkdir("u");
     fs.chown("u", USER, USER);
@@ -1315,7 +1314,7 @@ fn unprivileged_reflinked_copies_are_already_shared() {
     assert!(stream.candidates().is_empty());
     let unretired = stream.of_type("unretired");
     assert_eq!(unretired.len(), 1, "{unretired:?}");
-    assert_eq!(unretired[0]["reason"], "already_shared");
+    assert_eq!(unretired[0]["reason"], "shared");
     assert_eq!(unretired[0]["allocation"], Value::Null);
 }
 
@@ -1575,7 +1574,7 @@ fn routine_skips_are_aggregated_unless_verbose() {
     assert_eq!(quiet.finished()["reason_counts"]["symlink"], 300);
     // A single one can be named.
     let fifos: Vec<&Value> = (quiet.diagnostics().into_iter())
-        .filter(|d| d["reason"] == "fifo")
+        .filter(|d| d["reason"] == "special_file")
         .collect();
     assert_eq!(fifos.len(), 1, "{fifos:?}");
     assert_eq!(fifos[0]["count"], 1);

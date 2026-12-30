@@ -197,7 +197,7 @@ impl<'a> Files<'a> {
     pub fn reopen(&self, id: walk::FileId) -> Result<(OwnedFd, Stat), Problem> {
         match self.inventory.reopen(id) {
             Ok(Reopen::Opened { fd, stat }) => Ok((fd, stat)),
-            Ok(Reopen::Gone | Reopen::Replaced) => Err(Code::Vanished.into()),
+            Ok(Reopen::Gone) => Err(Code::Vanished.into()),
             // Changed since the walk asked, or refused by more than the mode
             // and ACL.
             Err(errno @ (Errno::ACCESS | Errno::PERM)) => Err(Problem {

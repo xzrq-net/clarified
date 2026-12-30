@@ -245,14 +245,11 @@ fn destination(files: &Files<'_>, row: &Row) -> bool {
 }
 
 /// Whether the files of `rows`, of one size and compatibility, all reference
-/// the same data right now. Unprivileged, if FIEMAP shows them shared and
-/// nothing compressed: equal physical addresses observed in one scan are then
-/// the same blocks. (Address reuse in between could only mislabel files that
-/// are no destinations anyway.)
+/// the same data already. Unprivileged, that isn't known: FIEMAP has addresses,
+/// which can be used again from one file to the next.
 fn already_shared(files: &Files<'_>, rows: &[Row]) -> bool {
-    let first = seen(&rows[0]);
-    let known = files.root || (first.outline.shared && !first.outline.encoded);
-    known && first.outline.extents > 0 && (rows.iter()).all(|r| seen(r).outline == first.outline)
+    let first = &seen(&rows[0]).outline;
+    files.root && first.extents > 0 && rows.iter().all(|r| seen(r).outline == *first)
 }
 
 /// Whether a retirement may come of `rows`, files of one size and

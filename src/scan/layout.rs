@@ -23,12 +23,7 @@ pub(super) enum Place {
     /// so it can't tell an allocation from a later one at the same address
     /// (nor, for a compressed extent, which part of it is referenced).
     /// `physical` only estimates the disk space the data occupies.
-    Unidentified {
-        physical: u64,
-        /// FIEMAP `ENCODED` (compressed): `physical` is the start of the
-        /// whole allocation, whichever part of it the extent references.
-        encoded: bool,
-    },
+    Unidentified { physical: u64 },
 }
 
 /// One extent of the file: written data, or preallocated (reads as zeros).
@@ -114,7 +109,6 @@ impl Layout {
                 prealloc: has(FiemapFlags::UNWRITTEN),
                 place: Place::Unidentified {
                     physical: e.physical,
-                    encoded: has(FiemapFlags::ENCODED),
                 },
             });
         }
@@ -239,9 +233,6 @@ pub(super) struct Outline {
     pub prealloc: bool,
     /// Unprivileged mode: [`Layout::shared`].
     pub shared: bool,
-    /// Unprivileged mode: some extent is compressed, so that its address
-    /// doesn't say which part of the allocation it references.
-    pub encoded: bool,
 }
 
 /// Root mode: which leaf of the csum tree, about, has the csums of a file's
@@ -306,10 +297,7 @@ impl Outliner {
         self.reach = e.end();
         let (address, allocated, offset) = match e.place {
             Place::Item { alloc, offset } => (alloc.disk_bytenr, alloc.disk_num_bytes, offset),
-            Place::Unidentified { physical, encoded } => {
-                self.outline.encoded |= encoded;
-                (physical, 0, 0)
-            }
+            Place::Unidentified { physical } => (physical, 0, 0),
         };
         let fields = [e.offset, e.len, address, allocated, offset, item_generation];
         let mut record = [0; 49];
@@ -422,10 +410,7 @@ mod tests {
             offset,
             len,
             prealloc,
-            place: Place::Unidentified {
-                physical: offset,
-                encoded: false,
-            },
+            place: Place::Unidentified { physical: offset },
         }
     }
 
@@ -572,10 +557,7 @@ mod tests {
     fn physical_bytes_count_once() {
         // Physical ranges [100, 108) and [104, 112) overlap.
         let at = |offset, physical| Extent {
-            place: Place::Unidentified {
-                physical,
-                encoded: false,
-            },
+            place: Place::Unidentified { physical },
             ..extent(offset, 8, false)
         };
         let layout = checked(vec![at(0, 100), at(8, 104)], false, 4)

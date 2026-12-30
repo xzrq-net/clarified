@@ -9,7 +9,7 @@ use super::layout::{self, AllocKey};
 use super::{Context, Files, Mismatch, Options};
 use crate::plan::{AllocId, FileId, Group, Source};
 use crate::scan::ContentMarker;
-use crate::sys::{self, Errno, FiemapFlags, Stat};
+use crate::sys::{self, Errno, FiemapExtent, FiemapFlags, Stat};
 use crate::walk::{self, Attributes, Facts, Identity, Reason, Reasons, Reopen, Role};
 
 /// Opens the group's files and checks them; see the module docs of
@@ -64,25 +64,21 @@ fn open(ctx: &Context<'_>, file: FileId, needs: Role) -> Result<OwnedFd, Mismatc
         file: Some(file),
         errno,
     };
+    let changed = Mismatch::Changed(Some(file));
     let inventory = &ctx.scan.inventory;
     let (fd, stat) = match inventory.reopen(ctx.walk_id(file)).map_err(error)? {
         Reopen::Opened { fd, stat } => (fd, stat),
-        Reopen::Gone => return Err(Mismatch::Vanished(file)),
-        Reopen::Replaced => return Err(Mismatch::Replaced(file)),
+        Reopen::Gone => return Err(changed),
     };
-    let marker = ctx.marker(file);
-    if ContentMarker::of(&stat) != marker {
-        return Err(Mismatch::Changed(file));
-    }
     let record = ctx.record(file);
-    if stat.uid != record.uid {
-        return Err(Mismatch::Owner(file));
+    if ContentMarker::of(&stat) != ctx.marker(file) || stat.uid != record.uid {
+        return Err(changed);
     }
     // Admission decided the most a file may do; attributes since can only
     // narrow it.
     let reasons = classify(ctx, record.identity, fd.as_fd(), &stat).map_err(error)?;
     if Some(record.role).min(reasons.role()) < Some(needs) {
-        return Err(Mismatch::Role { file, reasons });
+        return Err(changed);
     }
     Ok(fd)
 }
@@ -166,11 +162,11 @@ fn mappings_root(
         if let Some(src) = file_of(a.src) {
             let (src_alloc, _) = ctx.extent(a.src_alloc);
             if !maps(src, a.src_offset, a.len, src_alloc, a.src_alloc_offset)? {
-                return Err(Mismatch::Mapping(src));
+                return Err(Mismatch::Changed(Some(src)));
             }
         }
         if !maps(a.dst, a.dst_offset, a.len, target, a.dst_alloc_offset)? {
-            return Err(Mismatch::Mapping(a.dst));
+            return Err(Mismatch::Changed(Some(a.dst)));
         }
     }
 
@@ -179,7 +175,7 @@ fn mappings_root(
     for alloc in sources {
         let (key, generation) = ctx.extent(alloc);
         if generation.is_none() || layout::generation(fs, key).map_err(error(None))? != generation {
-            return Err(Mismatch::Allocation(alloc));
+            return Err(Mismatch::Changed(None));
         }
     }
     let Some(target_generation) = target_generation else {
@@ -187,7 +183,7 @@ fn mappings_root(
     };
     let refs = match layout::census(fs, target, target_generation).map_err(error(None))? {
         Ok(refs) => refs,
-        Err(layout::NoCensus::Allocation) => return Err(Mismatch::Allocation(group.retires)),
+        Err(layout::NoCensus::Allocation) => return Err(Mismatch::Changed(None)),
         Err(layout::NoCensus::Unknown) => return Err(Mismatch::CensusUnknown),
     };
 
@@ -203,7 +199,7 @@ fn mappings_root(
     let mut held: HashMap<FileId, Vec<(u64, u64)>> = HashMap::new();
     for r in refs {
         let Some(&dst) = by_inode.get(&(r.root, r.inode)) else {
-            return Err(Mismatch::Census);
+            return Err(Mismatch::Changed(None));
         };
         let fd = files[&dst].as_fd();
         let item = layout::item_at(fd, r.root, r.inode, r.offset).map_err(error(Some(dst)))?;
@@ -211,12 +207,12 @@ fn mappings_root(
             Some(item) if item.alloc == target => {
                 held.entry(dst).or_default().push((item.offset, item.end()));
             }
-            _ => return Err(Mismatch::Census),
+            _ => return Err(Mismatch::Changed(None)),
         }
     }
     for (dst, redirected) in redirected(ctx, group) {
         if layout::union(held.remove(&dst).unwrap_or_default()) != redirected {
-            return Err(Mismatch::Mapping(dst));
+            return Err(Mismatch::Changed(Some(dst)));
         }
     }
     Ok(())
@@ -241,14 +237,9 @@ fn mappings_unprivileged(
     }
     for (dst, redirected) in redirected(ctx, group) {
         let dst_extents = &extents[&dst];
-        if dst_extents
-            .iter()
-            .any(|e| e.flags.contains(FiemapFlags::SHARED))
-        {
-            return Err(Mismatch::Shared(dst));
-        }
-        if dst_extents.iter().any(layout::unusable) {
-            return Err(Mismatch::Mapping(dst));
+        let shared = |e: &FiemapExtent| e.flags.contains(FiemapFlags::SHARED);
+        if dst_extents.iter().any(|e| shared(e) || layout::unusable(e)) {
+            return Err(Mismatch::Changed(Some(dst)));
         }
         let held = layout::union(
             (dst_extents.iter())
@@ -256,7 +247,7 @@ fn mappings_unprivileged(
                 .collect(),
         );
         if held != redirected {
-            return Err(Mismatch::Mapping(dst));
+            return Err(Mismatch::Changed(Some(dst)));
         }
     }
     // Sources: only the ranges read, so a source shared by many groups
@@ -270,7 +261,7 @@ fn mappings_unprivileged(
         let len = ctx.round_up(a.len);
         let src_extents = sys::fiemap(files[&src].as_fd(), a.src_offset, len).map_err(error)?;
         if !layout::covered(&src_extents, a.src_offset, a.src_offset + len) {
-            return Err(Mismatch::Mapping(src));
+            return Err(Mismatch::Changed(Some(src)));
         }
     }
     Ok(())

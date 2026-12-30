@@ -101,10 +101,10 @@ impl Rules {
         match file_type {
             FileType::Directory => Look::Dir,
             FileType::Symlink => Look::Skip(Code::Symlink),
-            FileType::Fifo => Look::Skip(Code::Fifo),
-            FileType::CharacterDevice => Look::Skip(Code::CharDevice),
-            FileType::BlockDevice => Look::Skip(Code::BlockDevice),
-            FileType::Socket => Look::Skip(Code::Socket),
+            FileType::Fifo
+            | FileType::CharacterDevice
+            | FileType::BlockDevice
+            | FileType::Socket => Look::Skip(Code::Special),
             FileType::RegularFile | FileType::Unknown => Look::Skip(Code::UnknownType),
         }
     }

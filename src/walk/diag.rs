@@ -36,10 +36,8 @@ pub enum Severity {
 pub enum Code {
     /// Symlinks are never followed.
     Symlink,
-    Fifo,
-    CharDevice,
-    BlockDevice,
-    Socket,
+    /// A FIFO, socket or device; never opened.
+    Special,
     /// A file type statx reports as none of the above.
     UnknownType,
     /// Something is mounted here (a mount point, or a bind-mounted file or
@@ -68,10 +66,7 @@ impl Code {
     pub fn severity(self) -> Severity {
         match self {
             Code::Symlink
-            | Code::Fifo
-            | Code::CharDevice
-            | Code::BlockDevice
-            | Code::Socket
+            | Code::Special
             | Code::MountPoint
             | Code::Excluded
             | Code::NestedRoot

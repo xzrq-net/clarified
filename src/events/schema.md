@@ -304,7 +304,7 @@ predicted allocation bytes.
   | `written_bytes` | the sum of the operations' |
   | `predicted_written_bytes` | the sum of the candidates' |
   | `groups_stopped` | groups the run's stop left unfinished: every non-ok action has reason `interrupted` or `run_stopped` (some may have remapped part first); only an interrupted or fatal run has them |
-  | `groups_skipped` | groups that no longer hold, which is not a failure. Either something they rest on changed after the scan: every action is `skipped`, without an `errno`, for a preflight reason other than `census_unknown`. Or the kernel found data different: every non-ok action has reason `different` or `group_stopped` (part may have been remapped) |
+  | `groups_skipped` | groups that no longer hold, which is not a failure. Either something they rest on changed after the scan: every action is `skipped` with reason `changed`. Or the kernel found data different: every non-ok action has reason `different` or `group_stopped` (part may have been remapped) |
   | `groups_failed` | the other groups with any non-ok action |
 
   Rounds can count a logical range again. Never add or subtract candidate,
@@ -405,11 +405,8 @@ its file.
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `symlink` | skip | info | none | A symlink; never followed. Nothing to do. This and the next four go by the type the directory lists, also if something is mounted on the entry. |
-| `fifo` | skip | info | none | A FIFO; not opened. |
-| `char_device` | skip | info | none | A character device; not opened. |
-| `block_device` | skip | info | none | A block device; not opened. |
-| `socket` | skip | info | none | A socket; not opened. |
+| `symlink` | skip | info | none | A symlink; never followed. Nothing to do. This and the next go by the type the directory lists, also if something is mounted on the entry. |
+| `special_file` | skip | info | none | A FIFO, socket or device; not opened. |
 | `unknown_type` | skip | warning | incomplete | statx reported a file type clarified doesn't know, so the entry wasn't examined. Investigate the entry. |
 | `mount_point` | skip | info | none | Something is mounted here, on a directory or a file, so the walk didn't cross it. To include it, pass it as its own PATH (if it is the same btrfs). |
 | `excluded` | skip | info | none | An `--exclude`d directory (not what is in it) or file. This is what you asked for. |
@@ -492,7 +489,7 @@ Sets of files left out before planning:
 
 | code | meaning |
 |---|---|
-| `already_shared` | The files already reference the same extents (`equality: extents`). Nothing to do. |
+| `already_shared` | Root: the files already reference the same extents (`equality: extents`). Nothing to do. |
 | `no_destination` | None of the files may be a destination (source-only, preallocated, or unprivileged FIEMAP `SHARED` where contents were compared). |
 | `shared` | See above (`equality: size_only` only). |
 
@@ -528,26 +525,18 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `quota` | error, partial, skipped | EDQUOT: a qgroup limit refused the dedupe. |
 | `io_error` | error, partial, skipped | EIO: data couldn't be read, so it couldn't be compared or remapped (a damaged block or failing disk). |
 | `no_space` | error, partial, skipped | ENOSPC. Stops the run. |
-| `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only, or the filesystem went read-only after an error. Stops the run. Without an `errno`, a preflight skip: the file is under a read-only mount. |
+| `readonly_mount` | error, partial, skipped | EROFS: the mount is read-only, or the filesystem went read-only after an error. Stops the run. |
 | `error` | error, partial, skipped | Any other errno (`errno` set). In preflight, EAGAIN means another process holds a write lease on a file of the group (retry later), and EMFILE that the group has more files than the fd budget. |
 | `interrupted` | skipped, partial | A signal stopped the run before or during this group. |
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
 | `group_stopped` | skipped | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
-| `vanished` | skipped | Preflight: a file of the group was deleted (or, when unprivileged, is no longer at its path). |
-| `replaced` | skipped | Preflight, unprivileged: another file now sits at the admission path. |
-| `changed` | skipped, ok | Preflight: a file's size, mtime or ctime changed since the scan, or its role changed for another reason. Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
-| `owner_changed` | skipped | Preflight: a file's owner changed. |
-| `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
-| `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
+| `changed` | skipped, ok | Preflight: something that the group rests on is no longer as it was scanned: a file (written to, renamed, deleted, or with another owner or attributes) or an extent (moved, freed, or with new references, from a snapshot, say). Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
 | `copy_no_room` | skipped | Copying: the filesystem has too little free space left, for data or metadata, or a quota on DIR's subvolume is full. Nothing more is copied in this run. |
 | `copy_unsettled` | skipped | Copying: the filesystem's state rules it out: a balance or the like is running or paused, simple quotas are on, data is in several profiles or RAID5/6, there is a seed device, or sysfs doesn't tell. Nothing more is copied in this run. |
 | `copy_unconfirmed` | skipped | Copying: what was written before hasn't freed enough yet. Nothing more is copied in this run. |
 | `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed (`compress-force` does that). It was given up, at no cost. |
 | `copy_no_checksums` | skipped | Copying: new files have no checksums (mounted with `nodatasum`). Nothing more is copied in this run. |
-| `allocation_changed` | skipped | Preflight, root: an allocation the group names was freed or reused. Rerun. |
-| `census_changed` | skipped | Preflight, root: the allocation to retire has new references (a new reflink or snapshot). Rerun. |
 | `census_unknown` | skipped | Preflight, root: the allocation's references couldn't all be listed. |
-| `nocow`, `immutable`, `append_only`, `verity`, `readonly_mount`, `not_writable` | skipped | Preflight re-classified a file and it can no longer take its role (an attribute was set since the scan). The code is the limiting attribute. |
 
 When a group is cancelled in preflight, every action in the group gets the
 same reason and `errno`.

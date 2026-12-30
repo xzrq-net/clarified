@@ -221,10 +221,7 @@ pub fn walk_reason(code: walk::Code, errno: Option<Errno>) -> (ReasonCode, &'sta
     use walk::Code;
     match code {
         Code::Symlink => (ReasonCode::Symlink, "symlink not followed"),
-        Code::Fifo => (ReasonCode::Fifo, "FIFO not opened"),
-        Code::CharDevice => (ReasonCode::CharDevice, "character device not opened"),
-        Code::BlockDevice => (ReasonCode::BlockDevice, "block device not opened"),
-        Code::Socket => (ReasonCode::Socket, "socket not opened"),
+        Code::Special => (ReasonCode::SpecialFile, "FIFO, socket or device not opened"),
         Code::UnknownType => (ReasonCode::UnknownType, "unknown file type"),
         Code::MountPoint => (ReasonCode::MountPoint, "mount point not crossed"),
         Code::Excluded => (ReasonCode::Excluded, "excluded"),
@@ -852,17 +849,7 @@ fn errno_reason(errno: Errno) -> ReasonCode {
 /// Why preflight cancelled a group, and the errno if one caused it.
 fn mismatch_reason(m: Mismatch) -> (ReasonCode, Option<Errno>) {
     let reason = match m {
-        Mismatch::Vanished(_) => ReasonCode::Vanished,
-        Mismatch::Replaced(_) => ReasonCode::Replaced,
         Mismatch::Changed(_) => ReasonCode::Changed,
-        Mismatch::Owner(_) => ReasonCode::OwnerChanged,
-        Mismatch::Role { reasons, .. } => {
-            limiting(reasons).map_or(ReasonCode::Changed, reason_code)
-        }
-        Mismatch::Mapping(_) => ReasonCode::Remapped,
-        Mismatch::Shared(_) => ReasonCode::Shared,
-        Mismatch::Allocation(_) => ReasonCode::AllocationChanged,
-        Mismatch::Census => ReasonCode::CensusChanged,
         Mismatch::CensusUnknown => ReasonCode::CensusUnknown,
         // Only the dedupe call says `EAGAIN` for a send. Reopening a file says
         // it while another process holds a write lease on it.
@@ -1486,27 +1473,9 @@ mod tests {
     #[test]
     fn preflight_mismatches_skip_with_their_reason() {
         let file = plan::FileId(0);
-        let nocow_and_immutable: walk::Reasons =
-            [Reason::Immutable, Reason::Nocow].into_iter().collect();
         let cases = [
-            (Mismatch::Vanished(file), ReasonCode::Vanished),
-            (Mismatch::Replaced(file), ReasonCode::Replaced),
-            (Mismatch::Changed(file), ReasonCode::Changed),
-            (Mismatch::Owner(file), ReasonCode::OwnerChanged),
-            (
-                Mismatch::Role {
-                    file,
-                    reasons: nocow_and_immutable,
-                },
-                ReasonCode::Nocow,
-            ),
-            (Mismatch::Mapping(file), ReasonCode::Remapped),
-            (Mismatch::Shared(file), ReasonCode::Shared),
-            (
-                Mismatch::Allocation(plan::AllocId(0)),
-                ReasonCode::AllocationChanged,
-            ),
-            (Mismatch::Census, ReasonCode::CensusChanged),
+            (Mismatch::Changed(Some(file)), ReasonCode::Changed),
+            (Mismatch::Changed(None), ReasonCode::Changed),
             (Mismatch::CensusUnknown, ReasonCode::CensusUnknown),
             (
                 Mismatch::Error {
@@ -1532,7 +1501,7 @@ mod tests {
                 (Outcome::Skipped, Some(reason), 0, 0),
             );
             // Someone else's change is no failure.
-            let concurrent = reason.is_concurrent();
+            let concurrent = reason == ReasonCode::Changed;
             assert_eq!(finished.totals.groups_skipped, u64::from(concurrent));
             assert_eq!(finished.exit_code(), if concurrent { 0 } else { 3 });
         }

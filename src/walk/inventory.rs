@@ -195,10 +195,8 @@ pub enum Reopen {
     /// The inode no longer exists or has no links left, or (unprivileged)
     /// is no longer reachable at its admission path by the walk's rules
     /// (renamed, or a directory on the way replaced by a symlink, a
-    /// non-directory or a mount).
+    /// non-directory or a mount), or another file is there now.
     Gone,
-    /// Unprivileged: a different file now sits at the admission path.
-    Replaced,
 }
 
 /// The files that take part, numbered in the order the walk came by them.
@@ -335,11 +333,9 @@ impl Inventory {
         let Some(pin) = pin else {
             return Ok(Err(Reopen::Gone));
         };
-        if !is_file(&pin, identity)? {
-            return Ok(Err(Reopen::Replaced));
-        }
-        if pin.stat().nlink == 0 {
-            return Ok(Err(Reopen::Gone)); // deleted, still pinned (a file root)
+        // Deleted, it can still be pinned (a file root).
+        if !is_file(&pin, identity)? || pin.stat().nlink == 0 {
+            return Ok(Err(Reopen::Gone));
         }
         Ok(Ok(pin))
     }

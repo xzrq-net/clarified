@@ -65,11 +65,7 @@ pub(super) fn reason(code: ReasonCode) -> String {
         CacheLocation => "no cache location: HOME is not an absolute path",
         NotWritable => "not writable by this user",
         Amplified => "data far larger than its disk footprint",
-        Replaced => "replaced by another file",
-        OwnerChanged => "owner changed",
-        Remapped => "extent mapping changed",
         AllocationChanged => "allocation freed or reused",
-        CensusChanged => "new references to the allocation",
         RunStopped => "run stopped before this group",
         NotAttempted => "nothing remapped",
         Nocow => "NOCOW",
@@ -117,10 +113,7 @@ pub fn skipped(code: ReasonCode, n: u64) -> String {
     use ReasonCode::*;
     match code {
         Symlink => count(n, "symlink", "symlinks"),
-        Fifo => count(n, "FIFO", "FIFOs"),
-        Socket => count(n, "socket", "sockets"),
-        CharDevice => count(n, "character device", "character devices"),
-        BlockDevice => count(n, "block device", "block devices"),
+        SpecialFile => count(n, "FIFO, socket or device", "FIFOs, sockets or devices"),
         MountPoint => count(n, "mount point", "mount points"),
         Excluded => count(n, "excluded path", "excluded paths"),
         Vanished => count(n, "vanished path", "vanished paths"),
