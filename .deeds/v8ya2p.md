@@ -96,3 +96,9 @@ What the narrower choice of blocks costs, at 256 KiB per extent but for the last
     No loop was seen. Left out for now.
 
   Next: apply.
+- 2026-12-29 clarified: All of `/files/backup` (16M files, four machines; the older simulation, which copies any block
+  without a permitted source): 426 GiB planned now; 110 net more for 26 written at a net gain of
+  half, of a ceiling of 159. One machine's backups alone had shown 5 and 0.7: what they
+  have in common with each other is where the near-copies are. Bytes freed for each more written:
+  4.2 from 90 to 75 %, 1.3 from 75 to 50, 0.5 from 50 to 25, as elsewhere. 256 KiB per extent keeps
+  75 % of the gain here, less than on the others.
