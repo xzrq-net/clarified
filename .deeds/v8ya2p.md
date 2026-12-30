@@ -40,8 +40,13 @@ present rules for fragmentation, sources and metadata:
   is missing, and that a run without the flag frees space without writing any data.
   If room runs low during the run (others write, too), copying ends there and the
   output says so; it doesn't go on to look for extents that still fit.
-- Existing sources are deduped before anything is redirected to a copy: those are
-  the comparisons that can fail.
+- **Order within a group:** preflight; write the copy to scratch, sync it and read its layout;
+  dedupe onto existing sources; then onto the copy; close scratch. Writing comes first because
+  what can go wrong with it (no space, more extents than planned) then leaves every file
+  as it was, and closing scratch gives the space back. Existing sources come before the copy
+  because those comparisons can fail.
+- A copy that is stored otherwise than planned skips the group. Scratch is set not to
+  compress, which `compress-force` overrides for data that compresses.
 - What is written and not yet seen to be freed is bounded, over the whole run. A failed
   group's share is not given back, so that failures can't add up.
 
@@ -130,3 +135,9 @@ the store writable, and to 2 to 3 GiB more on the others.
   The wider choice's failure is explained: an equal run that was only sampled (more than 32
   layouts) hides uses of a source elsewhere in the file, so the source looks wasteful and is
   refused. The committed rule isn't affected, as it goes by known copies, permitted or not.
+- 2026-12-29 clarified: The steps of a group, tried by hand on btrfs (Linux 7.3.0, in the VM): an 8 MiB extent with a
+  unique tail that ends within a block, in a file and its read-only snapshot, is freed by writing
+  12 KiB. An unnamed file (`O_TMPFILE|O_EXCL`) leaves no orphan once closed. 1 MiB written at once is
+  one extent, also with `compress=zstd`; with `compress-force=zstd`, text is stored in 128 KiB
+  extents in spite of the no-compress flag. On a full filesystem, the write itself fails with
+  `ENOSPC`.
