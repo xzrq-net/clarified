@@ -1668,6 +1668,23 @@ fn copies_are_shown_with_what_they_cost() {
     assert!(out.contains(line), "{out}");
 }
 
+/// A run that was stopped after it wrote, but before anything was freed.
+#[test]
+fn a_loss_is_shown_as_one() {
+    let mut events = copying_example();
+    let Event::RunFinished(finish) = &mut events[4] else {
+        unreachable!()
+    };
+    finish.totals.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    let Event::Operation(result) = &mut events[3] else {
+        unreachable!()
+    };
+    result.retirement.retired_bytes = ObservedBytes::Known { bytes: 0 };
+    let (out, _) = human_output(&events, false);
+    let line = "4 KiB written: 4 KiB more than was retired\n";
+    assert!(out.contains(line), "{out}");
+}
+
 /// The option isn't suggested to those who gave it.
 #[test]
 fn copying_is_not_suggested_when_it_is_done() {

@@ -818,6 +818,11 @@ impl<O: Write, E: Write> Human<O, E> {
                             bytes(retired - written)
                         )
                     }
+                    ObservedBytes::Known { bytes: retired } => format!(
+                        "{} written: {} more than was retired",
+                        bytes(written),
+                        bytes(written - retired)
+                    ),
                     _ => format!("{} written", bytes(written)),
                 });
             }

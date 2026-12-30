@@ -166,7 +166,8 @@ An extent is copied from only if what it takes on disk is at least the sum of
 
 - twice the bytes written;
 - 128 KiB for every piece that files end up in more than before;
-- the metadata that snapshots would no longer share (an estimate).
+- the metadata that snapshots would no longer share (an estimate, rather too high
+  than too low).
 
 So at least as much is gained as is written. What fails this is listed as
 "copying the part without a copy would cost more than it frees", with the sum
@@ -180,15 +181,20 @@ crash. It takes:
 - **1.1 GiB of free space**. The old extent goes only after the new copy is
   there, and a full btrfs is hard to get out of, so on a nearly full filesystem
   `--apply` refuses to start with this option. Run without it first: that frees
-  space without writing any data. If space runs low later, copying ends there,
-  the output says so, and the rest of the run goes on;
+  space without writing any data. Metadata needs room as well, which can run out
+  first, above all with devices of unequal size. If space runs low later, copying
+  ends there, the output says so, and the rest of the run goes on;
+- **no balance or conversion**, running, paused or left halfway (data in several
+  profiles): what copying frees couldn't be told, or could be less than it takes;
 - **no simple quotas** (`btrfs quota enable -s`), which would charge the copies to
   DIR's subvolume for as long as anything uses them.
 
 If an extent isn't freed after all, say because someone made a snapshot
 meanwhile, its copy has been written for nothing. At most 128 MiB are written
 before clarified sees that such space did come free; if it doesn't, copying
-ends. A group that is interrupted midway is normally finished by the next run.
+ends. A group that is interrupted midway is normally finished by the next run with
+`--copy-rest`; until then, up to 16 MiB for each interruption may be taken for
+nothing.
 
 With `compress-force`, btrfs compresses the copies that it can, which puts them
 in more pieces than was weighed. Those are given up before anything is changed,

@@ -937,14 +937,21 @@ that. Then ordinary rounds go on.
 
 - What it may cost is one sum. The allocation's size on disk has to be at least
   twice the bytes written, plus 128 KiB for each piece added over all files (what
-  rule 3 has it for one file), plus the metadata of rule 3. A refusal
-  gives the sum. Which sources a file may take is as in rule 3.
+  rule 3 has it for one file), plus four times the leaves of rule 3: for each, the
+  node above it may be copied as well, and btrfs by default stores metadata twice
+  but data once. A refusal gives the sum. Which sources a file may take is as in
+  rule 3.
+- The same sum decides where nothing has to be written, though rule 3 refused: so
+  what is left of a group that ended early can be finished.
 - Only blocks without any known equal copy are written, wherever it is and whether
   or not it may be used. ("Known" goes by what was compared, so not in files of
   other owners.) So no other group ever reads a copy or retires one, and copying
   can't undo or repeat itself. Every round lowers the sum of the
   sizes of referenced allocations, so it ends.
 - Every reference to a written block moves to the copy; it is written once.
+- A copy is in allocations of at most 16 MiB, which is what one call takes. One
+  reference to a part of an allocation keeps all of it, so a long copy of which only
+  the first call was made would mostly be waste, again with every interrupted run.
 - A partial last block can be deduped only between the ends of two files, and
   scratch has one end: so there is at most one per group, of one length.
 - Copying is done in at most 32 rounds, as a crafted filesystem could need one per
@@ -1029,9 +1036,19 @@ within a group has to be finished by the next, but for few exceptions.
 `src/apply/scratch.rs`. For a group with blocks that have no source, between its
 preflight and its calls:
 
-1. See that there is room: 1 GiB (the largest data chunk of btrfs) and the
-   128 MiB of the next point have to be free. btrfs reports no free space once
-   metadata can't grow (`btrfs_statfs`), so that is covered as well.
+1. See that the filesystem is in a state for it (`src/apply/room.rs`):
+   - 1 GiB (the most that a chunk takes of a device) and the 128 MiB of the next
+     point are free;
+   - metadata has 128 MiB free beyond the global reserve, more than a group can
+     take by the cost sum; or a data and a metadata chunk can still be made, on as
+     many devices as metadata is stored on. The free space that btrfs reports
+     doesn't tell, until making a chunk has failed;
+   - all data is in one profile: otherwise a copy could be stored more often than
+     what it frees;
+   - no balance, device removal or the like is running or paused (sysfs,
+     `exclusive_operation`). They move extents, and one that is gone from its
+     address would pass for freed. (Not seen: one that starts and ends between two
+     groups. It takes a new reference to the old extent as well to matter.)
 2. See that what was written before did free something. Up to 128 MiB, the size
    of the largest extent, may be written without that; then a commit, and a look
    at the allocations those copies were for. A copy that freed nothing counts for
@@ -1044,18 +1061,20 @@ preflight and its calls:
    get more pieces than were weighed.
 
 Up to here no file was touched, and closing scratch gives everything back.
-What is wrong with one group (3 and 4) skips that group; no room, nothing freed
-or no checksums ends copying for the run, and the other groups go on.
+What is wrong with one group (3 and 4) skips that group; the wrong state, nothing
+freed or no checksums ends copying for the run, and the other groups go on.
 
 The calls redirect to the copy first, and to existing sources after that. If
-the group ends in between, what is left has sources for every block, so the next
-run retires it like any other. In the other order, the allocation would be left
+the group ends in between, what was copied has a source, so the next run with
+`--copy-rest` finishes it (but where files hold different parts of a copy, or may
+not take a source that the group had, it can remain). In the other order, the allocation would be left
 with only the blocks that nothing equals, which no run would ever look at again.
 
 At the start of an `--apply`, the first point and a trial file decide whether it
-runs at all: a nearly full filesystem is refused rather than worked around.
-Simple quotas are refused always, as they charge an extent to the subvolume it
-was written in for as long as it exists.
+runs at all: such a filesystem is refused rather than worked around. Simple quotas
+are refused always, as they charge an extent to the subvolume it was written in for
+as long as it exists; and so is a filesystem of which sysfs doesn't tell the kind of
+quotas, or whether it is being balanced.
 
 ### Verify
 

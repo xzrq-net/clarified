@@ -677,7 +677,7 @@ reason_codes! {
     NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
     OwnerChanged => "owner_changed", Remapped => "remapped",
     CopyCost => "copy_cost", CopyRounds => "copy_rounds",
-    CopyNoRoom => "copy_no_room", CopyUnconfirmed => "copy_unconfirmed",
+    CopyNoRoom => "copy_no_room", CopyUnsettled => "copy_unsettled", CopyUnconfirmed => "copy_unconfirmed",
     CopyStored => "copy_stored", CopyNoChecksums => "copy_no_checksums",
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
     RunStopped => "run_stopped", NoSpace => "no_space",

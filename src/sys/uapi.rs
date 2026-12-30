@@ -139,6 +139,58 @@ pub const BTRFS_CSUM_TYPE_SHA256: u16 = 2;
 pub const BTRFS_CSUM_TYPE_BLAKE2: u16 = 3;
 
 // ---------------------------------------------------------------------------
+// BTRFS_IOC_SPACE_INFO, BTRFS_IOC_DEV_INFO
+// (include/uapi/linux/btrfs.h:692-702, :245-262, :1183, :1198)
+
+/// Header of the SPACE_INFO argument; `space_slots` infos follow it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtrfsIoctlSpaceArgs {
+    pub space_slots: u64,
+    pub total_spaces: u64,
+}
+layout!(BtrfsIoctlSpaceArgs, size 16, space_slots @ 0, total_spaces @ 8);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BtrfsIoctlSpaceInfo {
+    pub flags: u64,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+layout!(BtrfsIoctlSpaceInfo, size 24, flags @ 0, total_bytes @ 8, used_bytes @ 16);
+pub const BTRFS_IOC_SPACE_INFO: Opcode =
+    opcode::read_write::<BtrfsIoctlSpaceArgs>(BTRFS_IOCTL_MAGIC, 20);
+
+// include/uapi/linux/btrfs_tree.h:1163-1212
+pub const BTRFS_BLOCK_GROUP_DATA: u64 = 1 << 0;
+pub const BTRFS_BLOCK_GROUP_METADATA: u64 = 1 << 2;
+pub const BTRFS_BLOCK_GROUP_RAID1: u64 = 1 << 4;
+pub const BTRFS_BLOCK_GROUP_RAID10: u64 = 1 << 6;
+pub const BTRFS_BLOCK_GROUP_RAID5: u64 = 1 << 7;
+pub const BTRFS_BLOCK_GROUP_RAID6: u64 = 1 << 8;
+pub const BTRFS_BLOCK_GROUP_RAID1C3: u64 = 1 << 9;
+pub const BTRFS_BLOCK_GROUP_RAID1C4: u64 = 1 << 10;
+pub const BTRFS_SPACE_INFO_GLOBAL_RSV: u64 = 1 << 49;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BtrfsIoctlDevInfoArgs {
+    pub devid: u64,
+    pub uuid: [u8; 16],
+    pub bytes_used: u64,
+    pub total_bytes: u64,
+    pub fsid: [u8; 16],
+    pub unused: [u64; 377],
+    pub path: [u8; 1024],
+}
+layout!(BtrfsIoctlDevInfoArgs, size 4096,
+    devid @ 0, uuid @ 8, bytes_used @ 24, total_bytes @ 32, fsid @ 40, unused @ 56,
+    path @ 3072);
+pub const BTRFS_IOC_DEV_INFO: Opcode =
+    opcode::read_write::<BtrfsIoctlDevInfoArgs>(BTRFS_IOCTL_MAGIC, 30);
+
+// ---------------------------------------------------------------------------
 // BTRFS_IOC_GET_CSUMS (include/uapi/linux/btrfs.h:1103-1133, :1261)
 
 /// Header of the GET_CSUMS argument; entries and csum bytes follow it.

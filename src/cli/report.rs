@@ -875,6 +875,7 @@ fn not_copied_reason(why: clarified::apply::NotCopied) -> (ReasonCode, Option<Er
     use clarified::apply::NotCopied;
     match why {
         NotCopied::NoRoom => (ReasonCode::CopyNoRoom, None),
+        NotCopied::Unsettled => (ReasonCode::CopyUnsettled, None),
         NotCopied::Unconfirmed => (ReasonCode::CopyUnconfirmed, None),
         NotCopied::Stored => (ReasonCode::CopyStored, None),
         NotCopied::NoChecksums => (ReasonCode::CopyNoChecksums, None),

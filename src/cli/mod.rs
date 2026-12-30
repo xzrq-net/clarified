@@ -140,10 +140,10 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     };
     if let Some(dir) = &copy_rest {
         if args.apply {
-            dir.check()?;
-        } else if let Some(problem) = dir.no_room()? {
+            dir.check(&fs)?;
+        } else if let Some((reason, problem)) = dir.unready(&fs)? {
             warnings.push(Notice {
-                reason: ReasonCode::CopyNoRoom,
+                reason,
                 message: format!("--apply would refuse --copy-rest: {problem}"),
             });
         }
@@ -551,6 +551,8 @@ fn raise_soft_limit(resource: libc::__rlimit_resource_t, name: &str) {
 enum Quotas {
     Qgroups,
     Simple,
+    /// One or the other.
+    Unknown,
 }
 
 /// The kind of quotas, if they are on: then there is
@@ -561,10 +563,12 @@ fn quotas(fs: &FsInfo) -> Option<Quotas> {
     if !qgroups.is_dir() {
         return None;
     }
-    let mode = std::fs::read_to_string(qgroups.join("mode")).unwrap_or_default();
-    Some(match mode.trim() {
-        "squota" => Quotas::Simple,
-        _ => Quotas::Qgroups,
+    Some(match std::fs::read_to_string(qgroups.join("mode")) {
+        Ok(mode) if mode.trim() == "squota" => Quotas::Simple,
+        Ok(_) => Quotas::Qgroups,
+        // Kernels before 6.7 have the one kind only.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Quotas::Qgroups,
+        Err(_) => Quotas::Unknown,
     })
 }
 
@@ -576,7 +580,7 @@ impl Quotas {
                 "simple quotas enabled: data shared between subvolumes stays charged to the one \
                  it was written in, even once that is deleted, and a limit can refuse a dedupe"
             }
-            Quotas::Qgroups => {
+            Quotas::Qgroups | Quotas::Unknown => {
                 "qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can \
                  refuse it"
             }

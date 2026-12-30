@@ -37,6 +37,7 @@
 mod calls;
 mod layout;
 mod preflight;
+mod room;
 mod scratch;
 mod verify;
 
@@ -51,6 +52,7 @@ use crate::sys::Errno;
 use crate::walk::{self, Identity, Reasons};
 
 pub use calls::CHUNK_LEN;
+pub use room::Unready;
 pub use scratch::{Copying, NotCopied, RESERVE, UNCONFIRMED};
 
 /// How to run.

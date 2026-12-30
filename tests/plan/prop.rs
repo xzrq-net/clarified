@@ -569,9 +569,10 @@ proptest! {
         prop_assert!(replan.groups.is_empty(), "{replan:#?} after {p:#?}");
 
         let ordinary = plan(&w.model()).unwrap();
-        let prefix = p.groups.iter().take_while(|g|g.written_bytes==0).collect::<Vec<_>>();
-        prop_assert_eq!(prefix.len(),ordinary.groups.len());
-        for (g,o) in prefix.into_iter().zip(ordinary.groups) {
+        prop_assert!(p.groups.len() >= ordinary.groups.len());
+        let prefix = &p.groups[..ordinary.groups.len()];
+        prop_assert!(prefix.iter().all(|g| g.written_bytes == 0));
+        for (g,o) in prefix.iter().zip(ordinary.groups) {
             prop_assert_eq!((g.round,g.retires,g.retired_bytes,g.actions.len()),(o.round,o.retires,o.retired_bytes,o.actions.len()));
             for (a,b) in g.actions.iter().zip(o.actions) {
                 prop_assert_eq!(*a, clarified::plan::Action {

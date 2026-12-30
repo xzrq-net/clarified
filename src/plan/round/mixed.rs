@@ -6,9 +6,11 @@
 //!
 //! - twice what is written, so that no more is written than is freed;
 //! - 128 KiB per piece added, over all files, as rule 3 has it for each file;
-//! - the metadata that rule 3 has it cost.
+//! - four times the leaves that rule 3 has it cost ([`METADATA`]).
 //!
-//! Which sources a file may take is rule 3's as well.
+//! Which sources a file may take is rule 3's as well. Where nothing has to be
+//! written the sum is still the rule, though rule 3 may have refused: so what is
+//! left of a group that ended early, with its copy in use, can be finished.
 
 use super::*;
 use crate::plan::holding::{merged, without};
@@ -112,6 +114,7 @@ impl Candidate<'_> {
         // Classify before choosing sources. A competing retirement or a
         // tighter holding budget may block this group, never enlarge a gap.
         let mut edges = Vec::new();
+        // (Where in scratch is settled once all that is to be copied is known.)
         let mut copies = Vec::new();
         let mut known = Vec::new();
         let mut room = 8;
@@ -159,7 +162,7 @@ impl Candidate<'_> {
                     dst_alloc_off: a,
                     len,
                     src: None,
-                    src_start: a + 1,
+                    src_start: 0,
                     src_alloc: first,
                     src_alloc_off: 0,
                     continues: false,
@@ -191,21 +194,35 @@ impl Candidate<'_> {
                 .map(|p| (p.dst_alloc_off, p.dst_alloc_off + p.len))
                 .collect(),
         );
-        if !any_source
-            || copies.is_empty()
-            || ranges != unknown
-            || !one_tail(&tails, &copies, &ranges)
-        {
+        if !any_source || ranges != unknown || !one_tail(&tails, &copies, &ranges) {
             return Err(None);
         }
 
         // A normalized destination segment contributes at most one piece
-        // per gap. Touching gaps of consecutive allocation bytes in the
-        // same file would already be one segment.
-        for p in &mut copies {
-            let i = ranges.partition_point(|r| r.1 <= p.dst_alloc_off);
-            p.src_alloc = first + i;
-            p.src_alloc_off = p.dst_alloc_off - ranges[i].0;
+        // per gap and copy. Touching gaps of consecutive allocation bytes in
+        // the same file would already be one segment.
+        let ranges = in_parts(&ranges, COPY_LEN / bs);
+        let mut parts = Vec::new();
+        for p in &copies {
+            let (start, end) = (p.dst_alloc_off, p.dst_alloc_off + p.len);
+            let first_part = ranges.partition_point(|r| r.1 <= start);
+            for (i, &(a, b)) in ranges.iter().enumerate().skip(first_part) {
+                if a >= end {
+                    break;
+                }
+                let (from, to) = (a.max(start), b.min(end));
+                parts.push(Piece {
+                    dst_start: p.dst_start + (from - start),
+                    dst_alloc_off: from,
+                    len: to - from,
+                    // Not at 0, where data could be inline, and a block apart from
+                    // the next, so that btrfs stores each by itself.
+                    src_start: 1 + from + i as u64,
+                    src_alloc: first + i,
+                    src_alloc_off: from - a,
+                    ..*p
+                });
+            }
         }
         let mut pieces = Vec::new();
         for (d, segs) in stretches(st, refs) {
@@ -219,10 +236,10 @@ impl Candidate<'_> {
                 edges: Vec::new(),
                 memo: BTreeMap::new(),
             };
-            pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &copies).ok_or(None)?);
+            pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &parts).ok_or(None)?);
         }
         let feet = footprints(st, refs, &pieces);
-        let metadata = metadata_cost(st, refs, self.holding);
+        let metadata = METADATA * metadata_cost(st, refs, self.holding);
         cost.layout = Some(LayoutCost {
             pieces: (feet.iter().map(|f| f.after.saturating_sub(f.now) as u64)).sum(),
             metadata: u64::try_from(metadata).unwrap_or(u64::MAX),
@@ -236,6 +253,25 @@ impl Candidate<'_> {
         pieces.sort_by_key(|p| p.src.is_some());
         Ok((pieces, ranges))
     }
+}
+
+/// What a leaf that snapshots stop sharing counts for. The node above it may be
+/// copied as well, and btrfs by default stores metadata twice, but data once.
+/// (Nodes further up have so many leaves below them that they don't matter.)
+const METADATA: u128 = 4;
+
+/// The longest allocation to copy to: what one dedupe call takes. So a
+/// group that ends between two calls leaves no part of a copy in use and the rest
+/// taking space for nothing, unless files reference different parts of it.
+const COPY_LEN: u64 = 16 << 20;
+
+/// `ranges` in parts of at most `len` blocks.
+fn in_parts(ranges: &[Interval], len: u64) -> Vec<Interval> {
+    (ranges.iter())
+        .flat_map(|&(a, b)| {
+            (0..(b - a).div_ceil(len)).map(move |n| (a + n * len, b.min(a + (n + 1) * len)))
+        })
+        .collect()
 }
 
 /// Whether scratch can hold the partial last blocks among `copies`. The kernel

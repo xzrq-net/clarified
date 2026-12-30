@@ -193,8 +193,46 @@ fn scattered_references_cost_all_their_leaves() {
         w
     };
     assert_eq!(check_copies(&world(2048, false)).0.groups.len(), 1);
-    assert_eq!(check_copies(&world(100, true)).0.groups.len(), 1);
+    assert_eq!(check_copies(&world(50, true)).0.groups.len(), 1);
     assert!(check_copies(&world(2048, true)).0.groups.is_empty());
+}
+
+/// A copy is no longer than what one dedupe call takes, so that a run that ends
+/// between two leaves no large one that is hardly used.
+#[test]
+fn long_copies_are_made_in_parts() {
+    // 16 MiB are 256 blocks.
+    let mut w = prefix(1000, 700, 2);
+    // This one starts within a part.
+    let e = w.rw(500, &[data(0, 500, AllocId(0), 450)]);
+    w.equal(e, 0, clarified::plan::FileId(0), 450, 250);
+    let (p, after) = check_copies(&w);
+    let g = &p.groups[0];
+    assert_eq!(g.written_bytes, 300 * B);
+    let sizes: Vec<_> = after.content[2..].iter().map(Vec::len).collect();
+    assert_eq!(sizes, [256, 44]);
+    let at: Vec<_> = g.copies().iter().map(|c| c.scratch_offset / B).collect();
+    assert_eq!(at, [701, 958]);
+}
+
+/// What is left of a group whose copy is in use is finished under the rules for
+/// copying, though the ordinary ones find too many pieces for that.
+#[test]
+fn a_rest_that_needs_no_copy_goes_by_the_same_sum() {
+    let mut w = World::with_block_size(4096);
+    let x = w.plain(&(0..2048).collect::<Vec<_>>());
+    let d = w.rw(64, &[data(0, 64, x, 0)]);
+    for i in 0..4 {
+        let y = w.plain(&(16 * i..16 * i + 16).collect::<Vec<_>>());
+        let s = w.file(16 * 4096, Role::SourceOnly, owner(0), &[data(0, 16, y, 0)]);
+        w.equal(d, 16 * u64::from(i), s, 0, 16);
+    }
+    assert!(plan(&w.model()).unwrap().groups.is_empty());
+    let (p, _) = check_copies(&w);
+    assert_eq!((p.groups.len(), p.groups[0].written_bytes), (1, 0));
+    // Three pieces more, at 128 KiB each.
+    w.model.allocations[0].disk_bytes = Some(3 * 131072 - 4096);
+    assert!(check_copies(&w).0.groups.is_empty());
 }
 
 /// Each retirement makes the source for the next: a round for every one.

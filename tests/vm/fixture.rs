@@ -121,6 +121,9 @@ pub struct Config {
     pub image_bytes: u64,
     /// `mkfs.btrfs --nodesize` (default 16 KiB).
     pub nodesize: Option<u32>,
+    /// A second device of this size, for metadata to be mirrored on. Data is on
+    /// either.
+    pub mirror_bytes: Option<u64>,
 }
 
 impl Default for Config {
@@ -132,6 +135,7 @@ impl Default for Config {
             uuid: None,
             image_bytes: 1 << 30,
             nodesize: None,
+            mirror_bytes: None,
         }
     }
 }
@@ -161,6 +165,8 @@ pub struct Btrfs {
     mnt: PathBuf,
     /// The `mount -o` items.
     options: String,
+    /// The loop device of the second image.
+    mirror: Option<String>,
     root: Option<File>,
 }
 
@@ -179,11 +185,13 @@ impl Btrfs {
         let scratch = PathBuf::from(format!("/tmp/clarified-{}-{n}", std::process::id()));
         fs::create_dir(&scratch).unwrap();
 
-        let image = scratch.join("image");
-        File::create(&image)
-            .unwrap()
-            .set_len(config.image_bytes)
-            .unwrap();
+        let sized = |name: &str, bytes: u64| {
+            let image = scratch.join(name);
+            File::create(&image).unwrap().set_len(bytes).unwrap();
+            image
+        };
+        let image = sized("image", config.image_bytes);
+        let mirror = config.mirror_bytes.map(|bytes| sized("mirror", bytes));
         let mut mkfs = vec!["-q", "--csum", config.csum];
         for feature in &config.features {
             mkfs.extend(["-O", feature]);
@@ -196,18 +204,28 @@ impl Btrfs {
             mkfs.extend(["--nodesize", n]);
         }
         mkfs.push(image.to_str().unwrap());
+        if let Some(mirror) = &mirror {
+            mkfs.extend(["-d", "single", "-m", "raid1", mirror.to_str().unwrap()]);
+        }
         let loop_guard = lock_loop_devices();
         run("mkfs.btrfs", &mkfs);
 
         let mnt = scratch.join("mnt");
         fs::create_dir(&mnt).unwrap();
         // `loop` sets up an autoclear loop device, detached by umount.
-        let options = ["loop"].iter().chain(&config.mount_options).copied();
+        let mirror = mirror.map(|image| {
+            let args = ["--find", "--show", image.to_str().unwrap()];
+            run("losetup", &args).trim().to_owned()
+        });
+        let device = mirror.as_ref().map(|m| format!("device={m}"));
+        let options =
+            (["loop"].iter().chain(&config.mount_options).copied()).chain(device.as_deref());
         let options = options.collect::<Vec<_>>().join(",");
         let mut fs = Btrfs {
             scratch,
             mnt,
             options,
+            mirror,
             root: None,
         };
         fs.mount();
@@ -467,6 +485,11 @@ impl Drop for Btrfs {
                 panic!("{msg}");
             }
             return;
+        }
+        if let Some(mirror) = &self.mirror {
+            let loop_guard = lock_loop_devices();
+            run("losetup", &["--detach", mirror]);
+            drop(loop_guard);
         }
         fs::remove_dir_all(&self.scratch).unwrap();
     }

@@ -2,6 +2,7 @@
 //! ground-truth world and checks every rule on the way, using nothing of the
 //! planner but its public types.
 
+use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 
 mod mixed;
@@ -345,11 +346,13 @@ pub struct Simulated {
     pub remapped_again: usize,
 }
 
-/// Applies `plan` to `world`, checking the rules.
-pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
+/// Applies `plan` to `world`, checking the rules: those for copying as well if its
+/// sources can be scratch.
+pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
     world: &World,
     plan: &Plan<S>,
 ) -> Result<Simulated, String> {
+    let copying = TypeId::of::<S>() == TypeId::of::<Source>();
     let mut world = world.clone();
     let model = &world.model;
     let bs = model.block_size;
@@ -376,7 +379,7 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
             return Err("an allocation retired twice in a round".into());
         }
         let mut remapped = HashSet::new();
-        // Per allocation retired with copies: bytes written, and leaves.
+        // Per allocation: bytes written, leaves, and whether those alone are worth it.
         let mut costs = HashMap::new();
         // Per destination file.
         let mut sources: HashMap<usize, Sources> = HashMap::new();
@@ -399,8 +402,10 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
             }
-            let written = g.written_bytes;
-            let copies = if written != 0 {
+            let shared = leaves(model, &before, &equal_to, x);
+            let worth = worth_its_leaves(model, &before, &equal_to, x);
+            costs.insert(x, (g.written_bytes, shared, worth));
+            let copies = if g.written_bytes != 0 {
                 let choices: Vec<_> = (0..before.len())
                     .map(|d| sources_of(model, &before, &equal_to, d))
                     .collect();
@@ -409,15 +414,10 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     .ok_or_else(|| ctx("not eligible for copying".into()))?;
                 copies.stage(&mut world, &before, g).map_err(ctx)?;
                 *model = world.model();
-                let leaves = leaves(model, &before, &equal_to, x);
-                costs.insert(x, (written, leaves));
                 Some(copies)
             } else {
                 None
             };
-            if copies.is_none() && !worth_its_leaves(model, &before, &equal_to, x) {
-                return Err(ctx("costs snapshots more metadata than it frees".into()));
-            }
             let mut takes: Vec<(usize, usize)> = (g.actions.iter())
                 .map(|a| (a.dst.0, a.src_alloc.0))
                 .collect();
@@ -477,6 +477,7 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                 })
                 .collect();
             footprints.sort();
+            let (written, leaves, mut ordinary) = costs[&x];
             let mut added = 0;
             for file in footprints.chunk_by(|a, b| a.0 == b.0) {
                 let d = file[0].0;
@@ -487,17 +488,19 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     now += pieces(&cur[d], &blocks);
                 }
                 added += now.saturating_sub(was);
-                if g.written_bytes == 0 && !bounded(bs, file.len() as u64, was, now) {
-                    return Err(format!(
-                        "round {}: retiring {x} fragments file {d} from {was} to {now} pieces",
-                        g.round
-                    ));
-                }
+                ordinary &= bounded(bs, file.len() as u64, was, now);
             }
-            if let Some(&(written, leaves)) = costs.get(&x)
-                && !mixed::affordable(g.retired_bytes.unwrap(), written, added, leaves)
-            {
-                return Err(format!("retiring {x} costs more than it frees"));
+            // By the ordinary rules, or by the sum for copying, which may also find
+            // that nothing has to be written.
+            let affordable = || {
+                (g.retired_bytes)
+                    .is_some_and(|freed| mixed::affordable(freed, written, added, leaves))
+            };
+            if !(written == 0 && ordinary || copying && affordable()) {
+                return Err(format!(
+                    "round {}: retiring {x} fragments files or costs more than it frees",
+                    g.round
+                ));
             }
         }
     }
@@ -584,7 +587,6 @@ fn check_action<S: Copy + Into<Source>>(
     } else if s_end > copies.map_or(0, |c| c.size)
         || (!a.len.is_multiple_of(bs)
             && (d_end != dst.size || Some(s_end) != copies.map(|c| c.size)))
-        || a.src_offset != a.dst_alloc_offset + bs
     {
         return Err("invalid scratch range".into());
     }
@@ -601,7 +603,8 @@ fn check_action<S: Copy + Into<Source>>(
         let want_src = Block::Data(a.src_alloc.0, a.src_alloc_offset / bs + k);
         let copy = copies.and_then(|c| c.redirects.get(&(a.dst.0, d as usize)));
         match source {
-            Source::Scratch if copy == Some(&want_src) => (),
+            Source::Scratch
+                if copy == Some(&want_src) && copies.unwrap().at(s) == Some(want_src) => {}
             Source::Scratch => return Err("wrong copy".into()),
             Source::File(f) => {
                 if copy.is_some() || before[f.0][s as usize] != want_src {

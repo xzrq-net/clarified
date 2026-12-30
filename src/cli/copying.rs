@@ -4,9 +4,9 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
-use clarified::apply::{Copying, NotCopied, RESERVE, UNCONFIRMED};
-use clarified::events::{self, EventPath, iec_bytes};
-use clarified::sys::{self, Errno};
+use clarified::apply::{Copying, NotCopied, RESERVE, UNCONFIRMED, Unready};
+use clarified::events::{self, EventPath, ReasonCode, iec_bytes};
+use clarified::sys::{self, Errno, FsInfo};
 use clarified::walk::Scope;
 
 use super::report::strerror;
@@ -46,6 +46,13 @@ impl Directory {
                 "--copy-rest needs root: otherwise it can't be told what copying would free",
             ));
         }
+        if quotas == Some(Quotas::Unknown) {
+            return Err(Fatal::new(
+                "--copy-rest: /sys/fs/btrfs doesn't tell which kind of quotas this filesystem \
+                 has, and with simple ones copies would stay charged to DIR's subvolume. Run \
+                 without --copy-rest",
+            ));
+        }
         if quotas == Some(Quotas::Simple) {
             return Err(Fatal::new(
                 "--copy-rest: this filesystem has simple quotas, which would charge what is \
@@ -67,9 +74,9 @@ impl Directory {
 
     /// Whether copying could start now. That creates an unnamed file, so it is
     /// for runs that apply.
-    pub fn check(&self) -> Result<(), Fatal> {
+    pub fn check(&self, fs: &FsInfo) -> Result<(), Fatal> {
         let shown = events::escape(&self.path);
-        if let Some(problem) = self.no_room()? {
+        if let Some((_, problem)) = self.unready(fs)? {
             return Err(Fatal::new(format!("--copy-rest: {problem}")));
         }
         (self.copying().check()).map_err(|why| {
@@ -86,22 +93,49 @@ impl Directory {
         })
     }
 
-    /// What to say if there is too little free space.
-    pub fn no_room(&self) -> Result<Option<String>, Fatal> {
-        let missing = (self.copying().missing()).map_err(|errno| {
+    /// What to say if the filesystem is in no state to copy in.
+    pub fn unready(&self, fs: &FsInfo) -> Result<Option<(ReasonCode, String)>, Fatal> {
+        let unready = (self.copying().unready(fs)).map_err(|errno| {
             Fatal::new(format!(
                 "--copy-rest: read the free space: {}",
                 strerror(errno)
             ))
         })?;
-        Ok((missing != 0).then(|| {
-            format!(
+        let Some(unready) = unready else {
+            return Ok(None);
+        };
+        let reason = match unready {
+            Unready::Space { .. } | Unready::Metadata => ReasonCode::CopyNoRoom,
+            Unready::Profiles | Unready::Relocating(_) | Unready::Unknown => {
+                ReasonCode::CopyUnsettled
+            }
+        };
+        let first = "Run without --copy-rest first, which frees space without writing any data";
+        let problem = match unready {
+            Unready::Space { missing } => format!(
                 "the filesystem is nearly full: copying takes {} of free space, {} more than \
-                 there is. Run without --copy-rest first, which frees space without \
-                 writing any data",
+                 there is. {first}",
                 iec_bytes(RESERVE + UNCONFIRMED),
                 iec_bytes(missing)
-            )
-        }))
+            ),
+            Unready::Metadata => format!(
+                "the filesystem is nearly full: there is little room for metadata, and too \
+                 little unallocated space to make more (see \"btrfs filesystem usage\"). \
+                 {first}, or have a balance compact the data"
+            ),
+            Unready::Profiles => "the filesystem's data is in several profiles (see \"btrfs \
+                 filesystem usage\"), so a copy could take more space than it frees. Finish \
+                 the conversion first, or run without --copy-rest"
+                .into(),
+            Unready::Relocating(operation) => format!(
+                "btrfs is busy with an operation that can move data ({operation}), so it \
+                 can't be told what copying frees. Wait until that is done, or run without \
+                 --copy-rest"
+            ),
+            Unready::Unknown => "/sys/fs/btrfs doesn't tell whether a balance is running, and \
+                 then it can't be told what copying frees. Run without --copy-rest"
+                .into(),
+        };
+        Ok(Some((reason, problem)))
     }
 }

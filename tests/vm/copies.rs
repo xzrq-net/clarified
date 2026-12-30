@@ -136,7 +136,13 @@ fn a_copy_stored_otherwise_is_given_up() {
     let before = free(&fs);
     let applied = planned.apply(&fs, 8 << 20, None);
     assert_eq!(states(&applied), [GroupState::NotCopied(NotCopied::Stored)]);
-    assert_eq!(free(&fs), before);
+    // All of it comes back, though btrfs may leave an inode's last reference, and so
+    // its extents, to a thread of its own (`btrfs_add_delayed_iput`).
+    let all_back = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        free(&fs) == before
+    });
+    assert!(all_back, "{} of {before}", free(&fs));
     assert!(read(&fs, "f") == content);
 }
 
@@ -418,4 +424,108 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
     run("btrfs", &["quota", "enable", "--simple", root]);
     let args = ["--no-cache", "--copy-rest", root, root];
     refused(clarified(&args), 1, "simple quotas");
+}
+
+/// What is to be written goes in parts of what one call takes, so a run that ends
+/// between two leaves nothing in use that isn't needed.
+#[test]
+fn an_interruption_wastes_no_long_copy() {
+    let mut fs = roomy();
+    let data = random_bytes(1, 64 * MIB);
+    fs.write("f.src", &data[..40 * MIB]);
+    fs.write("f", &data);
+    fs.sync();
+    fs.chattr("f.src", "+i");
+    let before = free(&fs);
+    let planned = plan(&fs);
+    let written = |p: &Planned| p.plan.groups.iter().map(|g| g.written_bytes).sum::<u64>();
+    assert_eq!(written(&planned), 24 * MIB as u64);
+    let hook = |stage| {
+        if stage == (Stage::Call { group: 0, call: 1 }) {
+            fs.sync();
+            fs.shutdown();
+        }
+    };
+    planned.apply(&fs, 64 << 20, Some(&hook));
+    drop(planned);
+    fs.restart();
+    let again = plan(&fs);
+    assert_eq!(written(&again), 8 * MIB as u64);
+    for state in states(&again.apply(&fs, 64 << 20, None)) {
+        assert_eq!(state, GroupState::Completed);
+    }
+    assert!(read(&fs, "f") == data);
+    let freed = free(&fs) - before;
+    assert!(freed >= 39 * MIB as u64, "{freed}");
+    assert_eq!(plan(&fs).plan.groups, []);
+}
+
+/// States of the filesystem in which copying may take more than it frees, or in
+/// which that can't be told.
+#[test]
+fn copying_is_refused_in_an_unsettled_filesystem() {
+    let refused = |fs: &Btrfs, why: &str| {
+        let root = fs.root().to_str().unwrap();
+        let args = ["--no-cache", "--copy-rest", root, root];
+        let mut applying = command(&args);
+        applying.arg("--apply");
+        let out = output(applying);
+        let usage = || run("btrfs", &["filesystem", "usage", "--raw", root]);
+        assert_eq!(out.code(), 1, "{why}: {}{}", out.stderr, usage());
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+        // Without --apply it is a warning.
+        let out = clarified(&args);
+        assert_eq!(out.code(), 0, "{}", out.stderr);
+        assert!(out.text().contains(why), "{}", out.text());
+    };
+
+    // A conversion that has got to one of two block groups.
+    let fs = roomy();
+    near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    fs.write("more", &random_bytes(3, 32 * MIB));
+    fs.sync();
+    let root = fs.root().to_str().unwrap();
+    let planned = plan(&fs);
+    run(
+        "btrfs",
+        &["balance", "start", "-dconvert=dup,limit=1", root],
+    );
+    refused(&fs, "several profiles");
+    let applied = planned.apply(&fs, 1 << 20, None);
+    let unsettled = GroupState::NotCopied(NotCopied::Unsettled);
+    assert_eq!(states(&applied), [unsettled]);
+    drop(planned);
+
+    // Data has much room, metadata none beyond the second device.
+    let fs = Btrfs::with(Config {
+        image_bytes: 4 << 30,
+        mirror_bytes: Some(128 << 20),
+        ..Config::default()
+    });
+    near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    refused(&fs, "little room for metadata");
+
+    // What sysfs tells, with another directory mounted over the filesystem's.
+    // (Not in a mount namespace, which would hold on to the other tests' mounts.)
+    let fs = roomy();
+    near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    let uuid = clarified::sys::fs_info(fs.root_fd()).unwrap().uuid();
+    let state = format!("/sys/fs/btrfs/{uuid}");
+    run("mount", &["-t", "tmpfs", "none", &state]);
+    refused(&fs, "doesn't tell whether a balance");
+    let operation = format!("{state}/exclusive_operation");
+    fs::write(&operation, "balance\n").unwrap();
+    refused(&fs, "can move data (balance)");
+    fs::write(&operation, "none\n").unwrap();
+    // Not a file that can be read.
+    fs::create_dir_all(format!("{state}/qgroups/mode")).unwrap();
+    let root = fs.root().to_str().unwrap();
+    let out = clarified(&["--no-cache", "--copy-rest", root, root]);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("which kind of quotas"),
+        "{}",
+        out.stderr
+    );
+    run("umount", &[&state]);
 }

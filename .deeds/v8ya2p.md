@@ -165,3 +165,18 @@ the store writable, and to 2 to 3 GiB more on the others.
     26,730 groups, 13 rounds, 71 s of planning, 4.4 GiB peak memory for the whole run (6,707 s).
 
   Left: an independent review of everything since `cdc58287`, and a first `--apply` on a real filesystem.
+- 2026-12-29 clarified: A second review (GPT, on the finished option) found no way to lose or change contents, and none for another
+  group to read or retire a copy. It did find ways to take more space than is freed, all of them now
+  fixed or refused, with tests:
+
+  - Interrupted runs pinned a long copy each: copies are in parts of at most 16 MiB (one call).
+  - Snapshot metadata was estimated too low: leaves count four times (the node above, and DUP).
+  - Data in several profiles, a balance or device removal (running or paused), metadata that can't
+    grow, and sysfs that doesn't tell: refused up front, and copying ends if it comes up midway.
+  - An interrupted group could be left for good by the bound on pieces: the cost sum now also decides
+    where nothing is left to write. 47 of 4,950 generated cuts remain unfinished (0.9 %).
+  - A net loss is shown as one.
+
+  Known and accepted: a relocation that starts and ends between two groups isn't seen.
+
+  Left: a first `--apply` on a real filesystem, which needs the user's go-ahead.

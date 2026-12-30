@@ -516,5 +516,16 @@ ordinary dedupe frees:
   comparing with those can fail. But a power cut in the VM showed that a run which
   ends in between leaves an allocation with only its unique blocks, which nothing
   equals and no run looks at again. Of 5,030 cuts in generated plans, that lost the
-  gain in 1,931, and in 58 with the copy first (where an ordinary retirement may
-  add fewer pieces to a file than one that copies).
+  gain in 1,931, and in 58 with the copy first (47 since the rules for copying also
+  decide where nothing is left to copy).
+
+A review found ways for a group to take more space than it freed, all reproduced in
+the VM and refused since:
+
+- **Interrupted runs**, each leaving a long copy of which hardly any was in use: four
+  took 152 MiB to free 128. Copies are now in parts of 16 MiB.
+- **Metadata of snapshots.** The nodes above the leaves came to as much as the leaves
+  with 23 snapshots, and are stored twice. Counting leaves four times costs nothing
+  on the workstation (69.6 GiB net with either).
+- **Data in several profiles**, a **balance** that made an extent look freed, and
+  **metadata without room to grow** while btrfs reported gigabytes free.

@@ -413,8 +413,8 @@ impl<S: Copy + Into<Source>> Group<S> {
     }
 
     /// The writes to stage, in scratch order, each byte exactly once.
-    /// Scratch offsets are allocation offsets plus one sector (no inline
-    /// data). Each maximal contiguous interval is one fresh allocation. Only
+    /// They leave a block free at the start of scratch (so no data is inline)
+    /// and between fresh allocations, each of which is one contiguous interval. Only
     /// the last write can end in a partial block, which must then be the end of
     /// scratch.
     ///

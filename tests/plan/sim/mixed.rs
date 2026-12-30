@@ -3,12 +3,12 @@
 
 use super::*;
 use crate::world::Kind;
-use clarified::plan::Group;
+use clarified::plan::{Group, Unretired};
 use std::collections::BTreeMap;
 
 pub(super) struct Copies {
-    /// Scratch block -> fresh data block.
-    writes: BTreeMap<u64, Block>,
+    /// Scratch block -> fresh data block, and the block of the original it is of.
+    writes: BTreeMap<u64, (Block, u64)>,
     /// Each destination block that must take scratch, and where.
     pub redirects: HashMap<(usize, usize), Block>,
     /// Expected reads, by original allocation block.
@@ -77,32 +77,40 @@ impl Copies {
         if 2 * written > disk {
             return Some(Err((disk, written)));
         }
-        if gaps.is_empty() || !has_source || gaps.iter().any(|g| known.contains(&g.2)) {
+        if !has_source || gaps.iter().any(|g| known.contains(&g.2)) {
             return None;
         }
         // A dedupe of part of a block needs both files to end there. So every
         // block but the last is needed whole, and all want the same of that.
-        let (&last, _) = lengths.last_key_value().unwrap();
-        if (lengths.iter()).any(|(&o, n)| n.len() != 1 || (o != last && !n.contains(&bs))) {
+        let last = lengths.last_key_value().map(|(&o, _)| o);
+        if (lengths.iter()).any(|(&o, n)| n.len() != 1 || (Some(o) != last && !n.contains(&bs))) {
             return None;
         }
-        let size = (last + 1) * bs + lengths[&last].iter().sum::<u64>();
         let mut content = Vec::<Vec<u32>>::new();
         let mut writes = BTreeMap::new();
         let mut redirects = HashMap::new();
         gaps.sort_unstable_by_key(|g| g.2);
+        // By original block: where in scratch, and as what.
+        let mut placed = BTreeMap::<u64, (u64, Block)>::new();
         for (d, i, o) in gaps {
-            if !writes.contains_key(&(o + 1)) {
-                if !writes.contains_key(&o) {
+            if !placed.contains_key(&o) {
+                // One call of the kernel takes 16 MiB: no copy is longer.
+                let full = |data: &Vec<u32>| data.len() as u64 * bs == 16 << 20;
+                if o == 0 || !placed.contains_key(&(o - 1)) || content.last().is_some_and(full) {
                     content.push(Vec::new());
                 }
                 let y = model.allocations.len() + content.len() - 1;
+                // Every copy has an unused block before it.
+                let at = o + content.len() as u64;
                 let data = content.last_mut().unwrap();
-                writes.insert(o + 1, Block::Data(y, data.len() as u64));
+                let block = Block::Data(y, data.len() as u64);
                 data.push(world.content[x][o as usize]);
+                writes.insert(at, (block, o));
+                placed.insert(o, (at, block));
             }
-            redirects.insert((d, i), writes[&(o + 1)]);
+            redirects.insert((d, i), placed[&o].1);
         }
+        let size = last.map_or(0, |o| placed[&o].0 * bs + lengths[&o].iter().sum::<u64>());
         Some(Ok(Self {
             writes,
             redirects,
@@ -136,8 +144,10 @@ impl Copies {
                 let at = c.scratch_offset / bs + k;
                 let block = Block::Data(c.alloc.0, c.alloc_offset / bs + k);
                 let i = c.from.offset / bs + k;
-                if writes.next() != Some((&at, &block))
-                    || before[f][i as usize] != Block::Data(g.retires.0, at - 1)
+                let write = writes.next();
+                if write.map(|(&at, w)| (at, w.0)) != Some((at, block))
+                    || Some(before[f][i as usize])
+                        != write.map(|(_, w)| Block::Data(g.retires.0, w.1))
                     || self.redirects.get(&(f, i as usize)) != Some(&block)
                 {
                     return Err(format!("wrong scratch write at {at}: {c:?}"));
@@ -157,6 +167,11 @@ impl Copies {
         Ok(())
     }
 
+    /// What is in a block of scratch.
+    pub fn at(&self, block: u64) -> Option<Block> {
+        self.writes.get(&block).map(|w| w.0)
+    }
+
     pub fn made(&self, y: usize) -> bool {
         (self.first..self.first + self.content.len()).contains(&y)
     }
@@ -172,10 +187,11 @@ impl Copies {
 }
 
 /// What is left of the freed space after the writes and leaves has to be as much
-/// again as was written, and 128 KiB for each piece that files gain.
+/// again as was written, and 128 KiB for each piece that files gain. A leaf is
+/// four tree blocks: itself and the node above it, each stored twice.
 pub(super) fn affordable(freed: u64, written: u64, added: u64, leaves: u64) -> bool {
     freed
-        .checked_sub(written + leaves)
+        .checked_sub(written + 4 * leaves)
         .is_some_and(|net| net >= written && (net - written) / (128 * 1024) >= added)
 }
 
@@ -205,7 +221,7 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
                 !affordable(freed, written, added, leaves),
                 "allocation {x} is still retirable by copying after {p:#?}"
             );
-            costs.insert(x, (freed, written, Some((added, leaves))));
+            costs.insert(x, (freed, written, Some((added, 4 * leaves))));
         }
     }
     for u in &p.unretired {
@@ -217,9 +233,14 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
         assert_eq!((cost.written, layout_found), (written, layout), "{u:?}");
         assert!(cost.total() > freed, "{u:?}");
     }
-    // The rest have no equal data anywhere else.
+    // The rest have no equal data anywhere else, or need nothing written: then it
+    // is an ordinary rule that they fail, too.
+    let ordinary = [Obstacle::Fragmentation, Obstacle::Metadata];
+    let explained = |u: &Unretired| {
+        (costs.get(&u.alloc.0)).is_none_or(|c| c.1 == 0 && ordinary.contains(&u.obstacle))
+    };
     assert!(
-        p.unretired.iter().all(|u| !costs.contains_key(&u.alloc.0)),
+        p.unretired.iter().all(explained),
         "not explained: {costs:?} by {p:#?}"
     );
 }

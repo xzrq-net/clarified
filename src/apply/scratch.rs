@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{IFlags, Mode, OFlags};
 
-use super::{Context, Files, Retirement, verify};
+use super::{Context, Files, Retirement, Unready, verify};
 use crate::layout::FileItem;
 use crate::plan::{AllocId, CopyRange, FileId, Group, Source};
 use crate::sys::uapi::{BTRFS_EXTENT_DATA_KEY, BTRFS_INODE_ITEM_KEY};
@@ -19,9 +19,8 @@ use crate::sys::{self, Errno, FileExtentItem, FileExtentKind, InodeItem, Key, Tr
 /// free: the size of btrfs's largest data extent, of which a copy is at most half.
 pub const UNCONFIRMED: u64 = 128 << 20;
 
-/// The free space to leave alone: btrfs's largest data chunk. (Where metadata has
-/// no room to grow, btrfs reports no free space at all: `btrfs_statfs`,
-/// fs/btrfs/super.c.)
+/// The free space to leave alone: the most that a chunk takes of one device
+/// (`max_stripe_size`, fs/btrfs/volumes.c), if it doesn't store data twice there.
 pub const RESERVE: u64 = 1 << 30;
 
 /// Where to copy to.
@@ -43,14 +42,6 @@ impl<'a> Copying<'a> {
         }
     }
 
-    /// How much more free space it takes to copy anything: 0 if there is
-    /// enough.
-    pub fn missing(&self) -> sys::Result<u64> {
-        let fs = rustix::fs::fstatvfs(self.dir)?;
-        let free = fs.f_bavail.saturating_mul(fs.f_frsize);
-        Ok((self.reserve + self.unconfirmed).saturating_sub(free))
-    }
-
     /// Whether files can be created in the directory, and could share data with
     /// those that have checksums.
     pub fn check(&self) -> Result<(), NotCopied> {
@@ -61,8 +52,11 @@ impl<'a> Copying<'a> {
 /// Why a group's copy wasn't used. No reference was redirected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotCopied {
-    /// The free space has come too close to [`RESERVE`]. No later group copies.
+    /// Too little space is left, for data or metadata. No later group copies.
     NoRoom,
+    /// Extents are being moved or converted ([`Unready::Relocating`],
+    /// [`Unready::Profiles`]). No later group copies.
+    Unsettled,
     /// Of what was written before, too much hasn't freed anything. No later group
     /// copies.
     Unconfirmed,
@@ -114,15 +108,24 @@ impl<'a> Copier<'a> {
             }
             staged
         });
-        if let Err(why @ (NotCopied::NoRoom | NotCopied::Unconfirmed | NotCopied::NoChecksums)) =
-            staged
-        {
+        use NotCopied::{NoChecksums, NoRoom, Unconfirmed, Unsettled};
+        if let Err(why @ (NoRoom | Unsettled | Unconfirmed | NoChecksums)) = staged {
             self.ended = Some(why);
         }
         staged
     }
 
     fn charge(&mut self, ctx: &Context<'_>, group: &Group<Source>) -> Result<(), NotCopied> {
+        // Before anything is taken to be free: an extent that was moved is gone
+        // from its address, too.
+        let fs = ctx.scan.inventory.scope().fs_info();
+        match self.copying.unready(fs).map_err(NotCopied::Write)? {
+            None => {}
+            Some(Unready::Space { .. } | Unready::Metadata) => return Err(NotCopied::NoRoom),
+            Some(Unready::Profiles | Unready::Relocating(_) | Unready::Unknown) => {
+                return Err(NotCopied::Unsettled);
+            }
+        }
         let fits = |charged: &[(Option<AllocId>, u64)]| {
             let sum: u64 = charged.iter().map(|c| c.1).sum();
             sum + group.written_bytes <= self.copying.unconfirmed
@@ -138,9 +141,6 @@ impl<'a> Copier<'a> {
             if !fits(&self.unconfirmed) {
                 return Err(NotCopied::Unconfirmed);
             }
-        }
-        if self.copying.missing().map_err(NotCopied::Write)? > 0 {
-            return Err(NotCopied::NoRoom);
         }
         (self.unconfirmed).push((Some(group.retires), group.written_bytes));
         Ok(())
