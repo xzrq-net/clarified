@@ -859,8 +859,8 @@ rule 7, and root-only deferral (rule 3).
      many small ones can't each keep a piece of a large one as their source.
      Ties: the one serving fewer logical blocks first, then the higher
      `disk_bytenr`, so the lower-address copy tends to stay. The order depends
-     only on layout, never on walk order (but for ties in unprivileged mode,
-     where layouts have no comparable addresses).
+     only on layout, never on walk order (ties in unprivileged mode,
+     where layouts have no comparable addresses, go by inode).
    - Each round starts by marking kept allocations (see Concepts).
    - **Source preference.** At each block, the planner takes the source that
      reaches furthest, which gives the fewest pieces; then one in a kept

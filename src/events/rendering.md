@@ -78,9 +78,9 @@ Human output
   first ten of them by the first range that failed, with the number of others
   that failed for the same reason. A
   retirement shortfall after successful requests is reported separately
-  from action failures and does not cause exit 3. With no cause available,
-  it says the allocations remain present and the cause is unknown; it does
-  not infer a race.
+  from action failures and does not cause exit 3. It says that something
+  still references the rest, and that this may be a deleted subvolume; what it is
+  isn't known, and no race is inferred.
 * Skip summaries count `kind: skip` diagnostics (inline files only if
   verbose: they can't be shared); general reason counts
   may also include notices and failures and are not all labelled as skips. A
