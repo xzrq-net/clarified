@@ -141,3 +141,13 @@ the store writable, and to 2 to 3 GiB more on the others.
   one extent, also with `compress=zstd`; with `compress-force=zstd`, text is stored in 128 KiB
   extents in spite of the no-compress flag. On a full filesystem, the write itself fails with
   `ENOSPC`.
+- 2026-12-29 clarified: The library's half of apply is done (src/apply/scratch.rs), and tested on btrfs in the VM: a copy shared
+  by a file and its snapshot; one stored in more extents than planned, which is given up with
+  every file as it was; no room; no checksums; a write that comes between; and the bound on
+  unconfirmed writes, with and without someone else holding on to what was to be freed.
+  Free space has to exceed 1 GiB (btrfs's largest data chunk) plus the 128 MiB that may be
+  unconfirmed. btrfs reports none once metadata can't grow, so that is covered as well.
+
+  Left: the option and its refusals up front (a nearly full filesystem, simple quotas, not root), what
+  is reported (written and net bytes, `SCHEMA_VERSION`), the documents, and tests of a power cut
+  midway and of a later group that reads from a copy. Then a review of all of it.

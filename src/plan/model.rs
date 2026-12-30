@@ -342,6 +342,27 @@ pub struct CopyRange {
 }
 
 impl<S: Copy + Into<Source>> Group<S> {
+    /// The same group, with sources that may be scratch.
+    pub fn sourced(&self) -> Group<Source> {
+        let sourced = |a: &Action<S>| Action {
+            src: a.src.into(),
+            src_offset: a.src_offset,
+            dst: a.dst,
+            dst_offset: a.dst_offset,
+            len: a.len,
+            src_alloc: a.src_alloc,
+            src_alloc_offset: a.src_alloc_offset,
+            dst_alloc_offset: a.dst_alloc_offset,
+        };
+        Group {
+            round: self.round,
+            retires: self.retires,
+            retired_bytes: self.retired_bytes,
+            written_bytes: self.written_bytes,
+            actions: self.actions.iter().map(sourced).collect(),
+        }
+    }
+
     /// The writes to stage, in scratch order, each byte exactly once.
     /// Scratch offsets are allocation offsets plus one sector (no inline
     /// data). Each maximal contiguous interval is one fresh allocation. Only

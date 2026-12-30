@@ -7,8 +7,8 @@ use rustix::fs::StatVfsMountFlags;
 
 use super::layout::{self, AllocKey};
 use super::{Context, Files, Mismatch, Options};
-use crate::plan::{AllocId, FileId, Group};
-use crate::scan::{AllocIdentity, ContentMarker};
+use crate::plan::{AllocId, FileId, Group, Source};
+use crate::scan::ContentMarker;
 use crate::sys::{self, Errno, FiemapFlags, Stat};
 use crate::walk::{self, Attributes, Facts, Identity, Reason, Reasons, Reopen, Role};
 
@@ -21,12 +21,13 @@ use crate::walk::{self, Attributes, Facts, Identity, Reason, Reasons, Reopen, Ro
 /// refused up front with `EMFILE`, rather than failing partway through.
 pub(super) fn check(
     ctx: &Context<'_>,
-    group: &Group,
+    group: &Group<Source>,
     options: &Options<'_>,
 ) -> Result<Option<Files>, Mismatch> {
     let dsts: BTreeSet<FileId> = group.actions.iter().map(|a| a.dst).collect();
     let all: BTreeSet<FileId> = (group.actions.iter())
-        .flat_map(|a| [a.src, a.dst])
+        .flat_map(|a| [file_of(a.src), Some(a.dst)])
+        .flatten()
         .collect();
     if all.len() > walk::default_fd_budget() {
         return Err(Mismatch::Error {
@@ -108,25 +109,21 @@ fn classify(
     Ok(reasons)
 }
 
-fn extent_key(ctx: &Context<'_>, alloc: AllocId) -> (AllocKey, Option<u64>) {
-    match ctx.scan.allocations[alloc.0] {
-        AllocIdentity::Extent {
-            disk_bytenr,
-            disk_num_bytes,
-            generation,
-        } => (
-            AllocKey {
-                disk_bytenr,
-                disk_num_bytes,
-            },
-            generation,
-        ),
-        AllocIdentity::FileData { .. } => panic!("plan does not fit the scan: mode"),
+/// The file that `source` is, unless it is scratch, which is written only after
+/// these checks.
+fn file_of(source: Source) -> Option<FileId> {
+    match source {
+        Source::File(file) => Some(file),
+        Source::Scratch => None,
     }
 }
 
+fn extent_key(ctx: &Context<'_>, alloc: AllocId) -> Result<(AllocKey, Option<u64>), Mismatch> {
+    ctx.extent(alloc).ok_or(Mismatch::Allocation(alloc))
+}
+
 /// Per destination, in id order, the union of the ranges `group` redirects.
-fn redirected(ctx: &Context<'_>, group: &Group) -> BTreeMap<FileId, Vec<(u64, u64)>> {
+fn redirected(ctx: &Context<'_>, group: &Group<Source>) -> BTreeMap<FileId, Vec<(u64, u64)>> {
     let mut ranges: BTreeMap<FileId, Vec<(u64, u64)>> = BTreeMap::new();
     for a in &group.actions {
         let range = (a.dst_offset, a.dst_offset + ctx.round_up(a.len));
@@ -144,7 +141,7 @@ fn redirected(ctx: &Context<'_>, group: &Group) -> BTreeMap<FileId, Vec<(u64, u6
 /// so the cost doesn't grow with the size of the files.
 fn mappings_root(
     ctx: &Context<'_>,
-    group: &Group,
+    group: &Group<Source>,
     files: &Files,
     dsts: &BTreeSet<FileId>,
 ) -> Result<(), Mismatch> {
@@ -162,11 +159,24 @@ fn mappings_root(
     for (&file, fd) in files {
         sys::sync_extents(fd.as_fd()).map_err(error(Some(file)))?;
     }
-    let (target, target_generation) = extent_key(ctx, group.retires);
+    let existing = |a: &&crate::plan::Action<Source>| a.src != Source::Scratch;
+    let mut sources: Vec<AllocId> = (group.actions.iter().filter(existing))
+        .map(|a| a.src_alloc)
+        .collect();
+    sources.sort();
+    sources.dedup();
+    // An allocation made by an earlier copy is looked up like any other.
+    let made = |alloc: &AllocId| ctx.made.contains_key(alloc);
+    if !ctx.committed.get() && (made(&group.retires) || sources.iter().any(made)) {
+        ctx.commit().map_err(error(None))?;
+    }
+    let (target, target_generation) = extent_key(ctx, group.retires)?;
     for a in &group.actions {
-        let (src_alloc, _) = extent_key(ctx, a.src_alloc);
-        if !maps(a.src, a.src_offset, a.len, src_alloc, a.src_alloc_offset)? {
-            return Err(Mismatch::Mapping(a.src));
+        if let Some(src) = file_of(a.src) {
+            let (src_alloc, _) = extent_key(ctx, a.src_alloc)?;
+            if !maps(src, a.src_offset, a.len, src_alloc, a.src_alloc_offset)? {
+                return Err(Mismatch::Mapping(src));
+            }
         }
         if !maps(a.dst, a.dst_offset, a.len, target, a.dst_alloc_offset)? {
             return Err(Mismatch::Mapping(a.dst));
@@ -175,11 +185,8 @@ fn mappings_root(
 
     // The allocations are the planned ones (not freed, not reallocated at
     // the same address).
-    let mut sources: Vec<AllocId> = group.actions.iter().map(|a| a.src_alloc).collect();
-    sources.sort();
-    sources.dedup();
     for alloc in sources {
-        let (key, generation) = extent_key(ctx, alloc);
+        let (key, generation) = extent_key(ctx, alloc)?;
         if generation.is_none() || layout::generation(fs, key).map_err(error(None))? != generation {
             return Err(Mismatch::Allocation(alloc));
         }
@@ -228,7 +235,7 @@ fn mappings_root(
 /// exactly what the group redirects; sources are written data where read.
 fn mappings_unprivileged(
     ctx: &Context<'_>,
-    group: &Group,
+    group: &Group<Source>,
     files: &Files,
     dsts: &BTreeSet<FileId>,
 ) -> Result<(), Mismatch> {
@@ -264,14 +271,15 @@ fn mappings_unprivileged(
     // Sources: only the ranges read, so a source shared by many groups
     // costs each of them only its range.
     for a in &group.actions {
+        let src = file_of(a.src).expect("only root mode copies");
         let error = |errno| Mismatch::Error {
-            file: Some(a.src),
+            file: Some(src),
             errno,
         };
         let len = ctx.round_up(a.len);
-        let src_extents = sys::fiemap(files[&a.src].as_fd(), a.src_offset, len).map_err(error)?;
+        let src_extents = sys::fiemap(files[&src].as_fd(), a.src_offset, len).map_err(error)?;
         if !layout::covered(&src_extents, a.src_offset, a.src_offset + len) {
-            return Err(Mismatch::Mapping(a.src));
+            return Err(Mismatch::Mapping(src));
         }
     }
     Ok(())

@@ -516,6 +516,10 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
+| `copy_no_room` | skipped | Copying: the filesystem has too little free space left. Nothing more is copied in this run. |
+| `copy_unconfirmed` | skipped | Copying: what was written before hasn't freed enough yet. Nothing more is copied in this run. |
+| `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed. It was given up. |
+| `copy_no_checksums` | skipped | Copying: new files have no checksums (mounted with `nodatasum`). Nothing more is copied in this run. |
 | `allocation_changed` | skipped | Preflight, root: an allocation the group names was freed or reused. Rerun. |
 | `census_changed` | skipped | Preflight, root: the allocation to retire has new references (a new reflink or snapshot). Rerun. |
 | `census_unknown` | skipped | Preflight, root: the allocation's references couldn't all be listed. |

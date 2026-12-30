@@ -10,6 +10,7 @@ mod admit;
 mod apply;
 mod cli;
 mod cli_cache;
+mod copies;
 mod csum;
 mod csums;
 mod dedupe;

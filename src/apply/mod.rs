@@ -34,19 +34,22 @@
 mod calls;
 mod layout;
 mod preflight;
+mod scratch;
 mod verify;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::lock::RunLock;
-use crate::plan::{AllocId, FileId, Group, Plan};
+use crate::plan::{AllocId, FileId, Group, Plan, Source};
 use crate::scan::{AllocIdentity, ContentMarker, Scan};
 use crate::sys::Errno;
 use crate::walk::{self, Identity, Reasons};
 
 pub use calls::CHUNK_LEN;
+pub use scratch::{Copying, NotCopied, RESERVE, UNCONFIRMED};
 
 /// How to run.
 pub struct Options<'a> {
@@ -55,6 +58,8 @@ pub struct Options<'a> {
     pub cancel: &'a AtomicBool,
     /// Called before each group with the number of groups done.
     pub progress: &'a dyn Fn(u64),
+    /// Where to copy to: needed for a plan that copies.
+    pub copying: Option<Copying<'a>>,
     /// Test hook: called at each stage boundary, before the stage.
     #[cfg(feature = "vm-tests")]
     #[doc(hidden)]
@@ -66,6 +71,7 @@ impl<'a> Options<'a> {
         Options {
             cancel,
             progress: &|_| {},
+            copying: None,
             #[cfg(feature = "vm-tests")]
             hook: None,
         }
@@ -144,6 +150,9 @@ pub enum GroupState {
     /// Preflight found the filesystem no longer as planned; nothing was
     /// issued.
     Cancelled(Mismatch),
+    /// Root: what the group has no source for couldn't be copied; nothing was
+    /// issued.
+    NotCopied(NotCopied),
     /// Every call reported `Same`.
     Completed,
     /// The group stopped before its last call. Earlier calls' remaps stand
@@ -292,17 +301,32 @@ pub fn file_size_limit() -> Option<u64> {
 /// ids out of range, an empty group, overlapping destination ranges, an
 /// action reading from the allocation its group retires or between files
 /// that aren't pair-compatible, or a range not block aligned that doesn't
-/// end at both files' EOF. (Plans from [`crate::plan::plan`] of `scan.model` fit.)
-pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) -> Applied {
-    let ctx = Context::new(scan);
+/// end at both files' EOF. (Plans from [`crate::plan`] of `scan.model` fit.) Also if the plan copies, and
+/// [`Options::copying`] is `None` or the scan isn't in root mode.
+pub fn apply<S: Copy + Into<Source>>(
+    scan: &Scan,
+    plan: &Plan<S>,
+    lock: &RunLock,
+    options: &Options<'_>,
+) -> Applied {
+    let mut ctx = Context::new(scan);
+    let mut copier = options.copying.map(scratch::Copier::new);
     assert_eq!(file_size_limit(), None, "RLIMIT_FSIZE is set");
     assert_eq!(
         lock.fsid(),
         scan.inventory.scope().fs_info().fsid,
         "the run lock is for another filesystem"
     );
+    let mut allocations = scan.allocations.len();
     for group in &plan.groups {
-        ctx.check_shape(group);
+        assert!(
+            group.written_bytes == 0 || (ctx.root && copier.is_some()),
+            "the plan copies, and has nowhere to"
+        );
+        for copy in group.copies() {
+            allocations = allocations.max(copy.alloc.0 + 1);
+        }
+        ctx.check_shape(&group.sourced(), allocations);
     }
     let mut groups: Vec<GroupResult> = (plan.groups.iter())
         .map(|g| GroupResult {
@@ -319,6 +343,7 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         }
         (options.progress)(g as u64);
         options.hook(Stage::Preflight { group: g });
+        let group = &group.sourced();
         let files = match preflight::check(&ctx, group, options) {
             Ok(Some(files)) => files,
             Ok(None) => {
@@ -336,7 +361,25 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
                 continue;
             }
         };
-        let ran = calls::run(&ctx, g, group, &files, options, &mut groups[g].actions);
+        let mut scratch = None;
+        if group.written_bytes != 0 {
+            let copier = copier.as_mut().expect("checked above");
+            match copier.stage(&ctx, group, &files) {
+                Ok(staged) => {
+                    for (alloc, key, generation) in staged.made {
+                        ctx.made.insert(alloc, (key, generation));
+                    }
+                    ctx.committed.set(false);
+                    scratch = Some(staged.file);
+                }
+                Err(why) => {
+                    groups[g].state = GroupState::NotCopied(why);
+                    continue;
+                }
+            }
+        }
+        let results = &mut groups[g].actions;
+        let ran = calls::run(&ctx, g, group, &files, scratch.as_ref(), options, results);
         groups[g].state = ran.state;
         if let Some(stop) = ran.stop {
             stopped = Some(stop);
@@ -344,7 +387,8 @@ pub fn apply(scan: &Scan, plan: &Plan, lock: &RunLock, options: &Options<'_>) ->
         }
     }
     options.hook(Stage::Verify);
-    let commit_failed = verify::run(&ctx, plan, options, &mut groups);
+    let retires = plan.groups.iter().map(|g| g.retires);
+    let commit_failed = verify::run(&ctx, retires, options, &mut groups);
     Applied {
         groups,
         stopped,
@@ -365,6 +409,11 @@ struct Context<'a> {
     scan: &'a Scan,
     root: bool,
     block: u64,
+    /// The allocations that copies made so far, with their generations.
+    made: HashMap<AllocId, (layout::AllocKey, u64)>,
+    /// The extent tree has all of those: it gets them when the transaction
+    /// commits.
+    committed: Cell<bool>,
 }
 
 impl<'a> Context<'a> {
@@ -373,6 +422,36 @@ impl<'a> Context<'a> {
             scan,
             root: scan.inventory.scope().mode().is_root(),
             block: u64::from(scan.inventory.scope().fs_info().sectorsize),
+            made: HashMap::new(),
+            committed: Cell::new(true),
+        }
+    }
+
+    /// Commits the transaction, which also frees what nothing references any
+    /// more.
+    fn commit(&self) -> crate::sys::Result<()> {
+        rustix::fs::syncfs(self.scan.inventory.scope().fs_fd())?;
+        self.committed.set(true);
+        Ok(())
+    }
+
+    /// Root mode: where allocation `alloc` is, and its generation, if known.
+    /// `None` if it was to be made by a copy that wasn't.
+    fn extent(&self, alloc: AllocId) -> Option<(layout::AllocKey, Option<u64>)> {
+        match self.scan.allocations.get(alloc.0) {
+            Some(&AllocIdentity::Extent {
+                disk_bytenr,
+                disk_num_bytes,
+                generation,
+            }) => {
+                let key = layout::AllocKey {
+                    disk_bytenr,
+                    disk_num_bytes,
+                };
+                Some((key, generation))
+            }
+            Some(AllocIdentity::FileData { .. }) => panic!("plan does not fit the scan: mode"),
+            None => (self.made.get(&alloc)).map(|&(key, generation)| (key, Some(generation))),
         }
     }
 
@@ -405,18 +484,19 @@ impl<'a> Context<'a> {
     /// Asserts the group is shaped as the planner makes them: actions of
     /// block-aligned ranges (but for a partial block at both EOFs) between
     /// pair-compatible files.
-    fn check_shape(&self, group: &Group) {
+    /// `allocations`: how many there are, with those that copies make up to it.
+    fn check_shape(&self, group: &Group<Source>, allocations: usize) {
         assert!(
-            group.retires.0 < self.scan.allocations.len() && !group.actions.is_empty(),
+            group.retires.0 < allocations && !group.actions.is_empty(),
             "plan does not fit the scan"
         );
         let compat = |f: FileId| self.scan.model.files[f.0].compat;
         // Unprivileged allocations stand for one file's data, so they bind
         // to the files the actions name. (Root mode binds allocations to
         // ranges at preflight, by mapping.)
-        let holder = |alloc: AllocId| match self.scan.allocations[alloc.0] {
-            AllocIdentity::FileData { file } => Some(file),
-            AllocIdentity::Extent { .. } => None,
+        let holder = |alloc: AllocId| match self.scan.allocations.get(alloc.0) {
+            Some(&AllocIdentity::FileData { file }) => Some(file),
+            Some(AllocIdentity::Extent { .. }) | None => None,
         };
         // Allocations are extent items in root mode, file data otherwise.
         let of_mode = |alloc: AllocId| self.root == holder(alloc).is_none();
@@ -433,6 +513,11 @@ impl<'a> Context<'a> {
                 .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1),
             "plan does not fit the scan: overlapping destinations"
         );
+        let from_scratch = group.actions.iter().filter(|a| a.src == Source::Scratch);
+        let scratch_end = (from_scratch
+            .map(|a| a.src_offset.saturating_add(a.len))
+            .max())
+        .unwrap_or(0);
         for a in &group.actions {
             let aligned = |n: u64| n.is_multiple_of(self.block);
             // The ranges, rounded up to whole blocks, fit in u64.
@@ -440,16 +525,17 @@ impl<'a> Context<'a> {
                 let len = a.len.checked_next_multiple_of(self.block);
                 len.and_then(|len| offset.checked_add(len)).is_some()
             };
-            let at_eofs = || {
-                a.src_offset + a.len == self.size(a.src) && a.dst_offset + a.len == self.size(a.dst)
+            // (Scratch ends where the last action that reads it does.)
+            let src_size = match a.src {
+                Source::File(src) => self.size(src),
+                Source::Scratch => scratch_end,
             };
+            let at_eofs =
+                || a.src_offset + a.len == src_size && a.dst_offset + a.len == self.size(a.dst);
             let fit = |check: bool, what: &str| {
                 assert!(check, "plan does not fit the scan: {what}: {a:?}");
             };
-            fit(
-                a.src_alloc.0 < self.scan.allocations.len(),
-                "no such allocation",
-            );
+            fit(a.src_alloc.0 < allocations, "no such allocation");
             fit(
                 a.len > 0 && fits(a.src_offset) && fits(a.dst_offset),
                 "range overflows",
@@ -469,11 +555,13 @@ impl<'a> Context<'a> {
             );
             fit(of_mode(a.src_alloc), "allocation kind vs mode");
             fit(
-                holder(a.src_alloc).is_none_or(|f| f == a.src)
+                holder(a.src_alloc).is_none_or(|f| Source::File(f) == a.src)
                     && holder(group.retires).is_none_or(|f| f == a.dst),
                 "allocation of another file",
             );
-            fit(compat(a.src) == compat(a.dst), "files not pair-compatible");
+            if let Source::File(src) = a.src {
+                fit(compat(src) == compat(a.dst), "files not pair-compatible");
+            }
         }
     }
 }

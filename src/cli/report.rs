@@ -847,6 +847,21 @@ fn mismatch_reason(m: Mismatch) -> (ReasonCode, Option<Errno>) {
     (reason, None)
 }
 
+/// Why a group's copy wasn't used, and the errno if one caused it.
+fn not_copied_reason(why: clarified::apply::NotCopied) -> (ReasonCode, Option<Errno>) {
+    use clarified::apply::NotCopied;
+    match why {
+        NotCopied::NoRoom => (ReasonCode::CopyNoRoom, None),
+        NotCopied::Unconfirmed => (ReasonCode::CopyUnconfirmed, None),
+        NotCopied::Stored => (ReasonCode::CopyStored, None),
+        NotCopied::NoChecksums => (ReasonCode::CopyNoChecksums, None),
+        NotCopied::Changed(_) => (ReasonCode::Changed, None),
+        NotCopied::Read(_, errno) | NotCopied::Write(errno) => {
+            (error_reason(Some(errno)), Some(errno))
+        }
+    }
+}
+
 /// One action's terminal record.
 fn action_outcome(
     action_id: u64,
@@ -873,6 +888,10 @@ fn action_outcome(
         }
         GroupState::Cancelled(mismatch) => {
             let (reason, errno) = mismatch_reason(mismatch);
+            (Outcome::Skipped, Some(reason), errno)
+        }
+        GroupState::NotCopied(why) => {
+            let (reason, errno) = not_copied_reason(why);
             (Outcome::Skipped, Some(reason), errno)
         }
         GroupState::Completed | GroupState::Stopped(_) => match result.outcome {

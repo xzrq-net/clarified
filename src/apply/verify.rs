@@ -5,8 +5,7 @@ use std::os::fd::BorrowedFd;
 
 use super::layout::{self, AllocKey};
 use super::{Context, GroupResult, GroupState, Options, Retirement, Stage};
-use crate::plan::{AllocId, Plan};
-use crate::scan::AllocIdentity;
+use crate::plan::AllocId;
 use crate::sys::{self, Errno, LogicalIno};
 
 /// Observes retirement, group by group. A cancel set during
@@ -15,7 +14,7 @@ use crate::sys::{self, Errno, LogicalIno};
 /// if the commit before them failed: then no retirement is observed.
 pub(super) fn run(
     ctx: &Context<'_>,
-    plan: &Plan,
+    retires: impl Iterator<Item = AllocId>,
     options: &Options<'_>,
     groups: &mut [GroupResult],
 ) -> Option<Errno> {
@@ -25,10 +24,10 @@ pub(super) fn run(
     // The old references are dropped by delayed refs, which run when the
     // transaction commits.
     let committed = match (ctx.root, remapped) {
-        (true, true) => rustix::fs::syncfs(ctx.scan.inventory.scope().fs_fd()),
+        (true, true) => ctx.commit(),
         _ => Ok(()),
     };
-    for (g, (group, result)) in plan.groups.iter().zip(groups.iter_mut()).enumerate() {
+    for (g, (alloc, result)) in retires.zip(groups.iter_mut()).enumerate() {
         if !result.may_have_remapped() {
             continue; // NotAttempted
         }
@@ -43,7 +42,7 @@ pub(super) fn run(
             Retirement::Unknown(errno)
         } else {
             let completed = result.state == GroupState::Completed;
-            match observe(ctx, group.retires) {
+            match observe(ctx, alloc) {
                 Ok(Retirement::Retired { bytes }) if !completed => Retirement::Gone { bytes },
                 Ok(observed) => observed,
                 Err(errno) => Retirement::Unknown(errno),
@@ -54,19 +53,10 @@ pub(super) fn run(
 }
 
 /// Root mode: whether planned allocation `alloc` is gone.
-fn observe(ctx: &Context<'_>, alloc: AllocId) -> sys::Result<Retirement> {
-    let AllocIdentity::Extent {
-        disk_bytenr,
-        disk_num_bytes,
-        generation: Some(generation),
-    } = ctx.scan.allocations[alloc.0]
-    else {
+pub(super) fn observe(ctx: &Context<'_>, alloc: AllocId) -> sys::Result<Retirement> {
+    let Some((key, Some(generation))) = ctx.extent(alloc) else {
         // Preflight lets no such group through.
         unreachable!("a remapped group retires an identified allocation")
-    };
-    let key = AllocKey {
-        disk_bytenr,
-        disk_num_bytes,
     };
     retirement(ctx.scan.inventory.scope().fs_fd(), key, generation)
 }

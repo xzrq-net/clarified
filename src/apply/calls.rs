@@ -1,12 +1,12 @@
 //! Issuing a group's dedupe calls and recording their outcomes.
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 
 use super::{
     ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Stage, Stop,
     stops_run,
 };
-use crate::plan::{Action, FileId, Group};
+use crate::plan::{Action, FileId, Group, Source};
 use crate::scan::ContentMarker;
 use crate::sys::{self, DedupeStatus, Errno};
 
@@ -24,7 +24,7 @@ pub(super) struct Ran {
 /// The dedupe calls for `actions`, as (index of the action, where in it, length):
 /// one action after the other, in chunks of at most `chunk` bytes (a multiple of
 /// the block size, so only an action's last chunk can end in a partial block).
-fn calls(actions: &[Action], chunk: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+fn calls<S>(actions: &[Action<S>], chunk: u64) -> impl Iterator<Item = (usize, u64, u64)> {
     (actions.iter().enumerate()).flat_map(move |(i, action)| {
         let chunks = (0..action.len.div_ceil(chunk)).map(move |n| n * chunk);
         chunks.map(move |at| (i, at, chunk.min(action.len - at)))
@@ -37,8 +37,9 @@ fn calls(actions: &[Action], chunk: u64) -> impl Iterator<Item = (usize, u64, u6
 pub(super) fn run(
     ctx: &Context<'_>,
     g: usize,
-    group: &Group,
+    group: &Group<Source>,
     files: &Files,
+    scratch: Option<&OwnedFd>,
     options: &Options<'_>,
     results: &mut [ActionResult],
 ) -> Ran {
@@ -51,8 +52,12 @@ pub(super) fn run(
             };
         }
         let (action, result) = (&group.actions[i], &mut results[i]);
+        let src = match action.src {
+            Source::File(src) => &files[&src],
+            Source::Scratch => scratch.expect("a group that copies has scratch"),
+        };
         let status = sys::dedupe_range(
-            files[&action.src].as_fd(),
+            src.as_fd(),
             action.src_offset + at,
             len,
             files[&action.dst].as_fd(),
@@ -62,7 +67,11 @@ pub(super) fn run(
             Ok(DedupeStatus::Same) => {
                 // If not, the kernel may have left out a partial last block.
                 let whole = len.is_multiple_of(ctx.block)
-                    || (unchanged(ctx, files, action.src) && unchanged(ctx, files, action.dst));
+                    || (unchanged(ctx, files, action.dst)
+                        && match action.src {
+                            Source::File(src) => unchanged(ctx, files, src),
+                            Source::Scratch => true, // nobody else has it
+                        });
                 let tail = if whole { 0 } else { len % ctx.block };
                 result.deduped += len - tail;
                 result.uncertain += tail;

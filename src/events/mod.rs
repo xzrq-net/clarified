@@ -650,6 +650,8 @@ reason_codes! {
     Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
     NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
     OwnerChanged => "owner_changed", Remapped => "remapped",
+    CopyNoRoom => "copy_no_room", CopyUnconfirmed => "copy_unconfirmed",
+    CopyStored => "copy_stored", CopyNoChecksums => "copy_no_checksums",
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
     RunStopped => "run_stopped", NoSpace => "no_space",
     NotAttempted => "not_attempted",
