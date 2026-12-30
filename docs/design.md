@@ -1065,9 +1065,10 @@ every run until the file changes or the cache is deleted.
 - **Replacement.** A save writes `<uuid>.cache.tmp`, fsyncs it and renames it, so
   a crash leaves the old file or the new one.
 - **Contents** (`src/cache/format.rs` is the byte-level contract). The cache keeps
-  what took reading file data to find out. What stored checksums tell is not
-  worth keeping: asking for it again costs about what a record does. Each
-  record is keyed by identity and content marker, and used only while both
+  what took reading file data to find out. Stored checksums are not kept.
+  They come from metadata, a thousandth of the size of the data. With that
+  uncached on spinning disks, a cache on an SSD would be faster, but it would
+  take 1 GiB per TiB of data to save some 30 s in a run. Each record is keyed by identity and content marker, and used only while both
   match. There is one per content, under the file it was read through, and of one
   kind:
   - **Block hashes**: the native csums of blocks that can only be hashed by

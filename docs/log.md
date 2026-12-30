@@ -475,3 +475,19 @@ copies and, together with other cuts, 40 % on the archives.
 | | 40 | 80 MiB | 12.6 MiB | refused | planned |
 | 40 files of 128 KiB among 4,000 | 10 | 5 MiB | 14 MiB | refused | refused |
 | | 40 | 5 MiB | 58 MiB | refused | refused |
+
+Stored checksums aren't cached, which used to be put down to a lookup costing as
+much. With cold metadata on spinning disks it doesn't. Report only, seconds, on a
+five-disk raid10 and an NVMe drive, the page cache dropped before each cold run:
+
+| | cold | warm |
+|---|---|---|
+| disks: 236 GB in large files | 8.3–9.4 | 1.1 |
+| the same, file extents cached, checksums not | 7.7–8.9 | |
+| disks: 15 root backups | 97 | 10.6 |
+| NVMe: `/nix/store` and `/home` | 4.6 | 1.6 |
+
+So reading checksums takes about 7 s for 236 GB of large files, 30 s per TiB. In
+the backups it is some 15 s of the 97; the rest is mostly listing directories and
+reading inodes and extents, which a cache would have to check anyway. It stays as
+it is: a cache would need 1 GiB per TiB, and a format that isn't loaded whole.
