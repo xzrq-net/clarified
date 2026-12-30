@@ -1,8 +1,8 @@
 //! Mixed retirement boundaries. With 64 KiB sectors, every two blocks
 //! saved buy one additional physical piece.
-use clarified::plan::{AllocId, Role, Source, plan};
+use clarified::plan::{AllocId, Role, Source, plan, plan_with_copies};
 
-use crate::sim::check_copies;
+use crate::sim::{check_copies, simulate};
 use crate::world::{Kind, World, data, owner, prealloc};
 
 const B: u64 = 65536;
@@ -171,4 +171,49 @@ fn mixed_retirement_can_enable_an_ordinary_one() {
         .map(|g| (g.round, g.retires, g.written_bytes))
         .collect();
     assert_eq!(groups, [(0, x, B), (1, z, 0)]);
+}
+
+/// Scattered references are in many leaves, and a snapshot gets all of them
+/// anew, though nothing ends up in more pieces.
+#[test]
+fn scattered_references_cost_all_their_leaves() {
+    let world = |n: u64, snapshot: bool| {
+        let mut w = World::with_block_size(4096);
+        let x = w.plain(&(0..33).collect::<Vec<_>>());
+        let y = w.plain(&(0..32).collect::<Vec<_>>());
+        let s = w.file(32 * 4096, Role::SourceOnly, owner(0), &[data(0, 32, y, 0)]);
+        let mut exts = vec![data(0, 32, x, 0)];
+        exts.extend((0..n).map(|i| data(33 + 2 * i, 1, x, 32)));
+        let d = w.rw(33 + 2 * n, &exts);
+        w.equal(d, 0, s, 0, 32);
+        if snapshot {
+            let e = w.rw(33 + 2 * n, &exts);
+            w.model.files[e.0].inode = w.model.files[d.0].inode;
+            w.equal(e, 0, s, 0, 32);
+        }
+        w
+    };
+    assert_eq!(check_copies(&world(2048, false)).0.groups.len(), 1);
+    assert_eq!(check_copies(&world(100, true)).0.groups.len(), 1);
+    assert!(check_copies(&world(2048, true)).0.groups.is_empty());
+}
+
+/// Each retirement makes the source for the next: a round for every one.
+#[test]
+fn rounds_that_copy_are_bounded() {
+    let mut w = World::with_block_size(B);
+    let y = w.plain(&[1]);
+    let mut prev = w.file(B, Role::SourceOnly, owner(0), &[data(0, 1, y, 0)]);
+    for i in 0..40 {
+        let mut content = vec![0; 8];
+        (content[0], content[1]) = (1, i + 2);
+        let x = w.plain(&content);
+        let d = w.rw(3, &[data(0, 1, x, 0), data(2, 1, x, 1)]);
+        w.equal(d, 0, prev, 0, 1);
+        prev = d;
+    }
+    let p = plan_with_copies(&w.model()).unwrap();
+    assert!(p.copies_cut_short);
+    assert_eq!(p.groups.len(), 32);
+    simulate(&w, &p).unwrap();
 }

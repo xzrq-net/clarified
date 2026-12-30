@@ -92,6 +92,7 @@ impl Candidate<'_> {
         let mut edges = Vec::new();
         let mut copies = Vec::new();
         let mut known = Vec::new();
+        let mut room = 8;
         let mut any_source = false;
         // Partial last blocks to copy: which of `x`'s, and their bytes.
         let mut tails = Vec::new();
@@ -107,6 +108,11 @@ impl Candidate<'_> {
                     any_source = true;
                 }
             });
+            // Many references can see the same ranges: keep their union.
+            if known.len() > room {
+                known = merged(known);
+                room = room.max(2 * known.len());
+            }
             let whole = (seg.alloc_off, seg.alloc_off + seg.len);
             for (a, b) in without(&[whole], &merged(covered)) {
                 let start = seg.start + (a - seg.alloc_off);
@@ -193,6 +199,7 @@ impl Candidate<'_> {
     }
 
     /// A known alternative anywhere disqualifies the whole copied interval.
+    /// (Known in pair-compatible files, that is: others are never compared.)
     /// This includes a different offset in x and any reference taking an
     /// ordinary source, even one that has no edge from the other aliases.
     fn may_copy(&self, copies: &[Piece], ranges: &[Interval], known: &[Interval]) -> bool {

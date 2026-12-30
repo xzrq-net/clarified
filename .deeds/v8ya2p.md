@@ -102,3 +102,28 @@ What the narrower choice of blocks costs, at 256 KiB per extent but for the last
   have in common with each other is where the near-copies are. Bytes freed for each more written:
   4.2 from 90 to 75 %, 1.3 from 75 to 50, 0.5 from 50 to 25, as elsewhere. 256 KiB per extent keeps
   75 % of the gain here, less than on the others.
+- 2026-12-29 clarified: Independent review of the planner stage: no wrong plan and no endless loop found, but costs
+  that weren't bounded, and things that apply has to handle. Fixed in the planner:
+
+  - Metadata was charged as one leaf per snapshot and file, however many leaves the references
+    are in. With 2,048 scattered references, freeing 128 KiB of data cost 288 KiB of metadata on a
+    real filesystem. All leaves count now, for ordinary retirements too. Leaves are assumed full,
+    so it is still an estimate and can be too low.
+  - Memory for known copies grew with references times blocks. Only their union is kept.
+  - A chain of extents can need a copying round for each. At most 32 rounds copy;
+    `copies_cut_short` says that it ended there, and the output should.
+  - Random worlds rarely led to a copy (0.8 %). tests/plan/near.rs makes near-copies: 37 % do.
+
+  For apply:
+
+  - Scratch may be stored in more extents than were planned: always above 128 KiB with
+    compress-force, and whenever space is fragmented or writeback starts early. Then files get more
+    pieces than the bound allows. Write, sync, read the layout of scratch, and only then
+    redirect; otherwise skip the group, or weigh it again with the real layout.
+  - Copying a partial last block can change its stored checksum, if the file was once
+    longer. The next scan may then match that block and retire the copy: one more small group, and none
+    after that. Accepted; "a second run finds nothing" has to be worded with that exception.
+
+  The wider choice's failure is explained: an equal run that was only sampled (more than 32
+  layouts) hides uses of a source elsewhere in the file, so the source looks wasteful and is
+  refused. The committed rule isn't affected, as it goes by known copies, permitted or not.

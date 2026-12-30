@@ -86,6 +86,11 @@ pub use model::{
 };
 pub use state::ModelError;
 
+/// The most rounds that copy. Each takes time in proportion to the model, and a
+/// crafted one can need as many as it has allocations, each for a few blocks.
+/// Real filesystems have been seen to take ten rounds of both kinds.
+const COPY_ROUNDS: usize = 32;
+
 /// Plans every retirement reachable from `model`, in rounds (rule 6).
 pub fn plan(model: &Model) -> Result<Plan, ModelError> {
     run(model, None)
@@ -104,6 +109,8 @@ pub fn plan_with_copies(model: &Model) -> Result<Plan<Source>, ModelError> {
 fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan<S>, ModelError> {
     let (mut state, diagnostics) = build::build(model)?;
     let mut groups = Vec::new();
+    let mut copy_rounds = 0;
+    let mut copies_cut_short = false;
     // Every round strictly decreases the sum of referenced allocation
     // sizes. Unknown sizes count as one: they can only disappear. Each
     // retirement introducing fresh allocations writes at most half the
@@ -111,7 +118,11 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
     for round in 0.. {
         let mut retirements = round::plan_round(&state);
         if retirements.is_empty() && scratch.is_some() {
-            retirements = round::mixed(&mut state, model);
+            copies_cut_short = copy_rounds == COPY_ROUNDS;
+            if !copies_cut_short {
+                retirements = round::mixed(&mut state, model);
+                copy_rounds += 1;
+            }
         }
         if retirements.is_empty() {
             break;
@@ -133,6 +144,7 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
         groups,
         unretired,
         diagnostics,
+        copies_cut_short,
         sparse_runs: state.sparse_runs.values().sum(),
     })
 }

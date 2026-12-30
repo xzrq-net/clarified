@@ -3,6 +3,7 @@
 
 mod copies;
 mod diverged;
+mod near;
 mod prop;
 mod scale;
 mod sim;

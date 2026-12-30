@@ -111,8 +111,19 @@ fn worth_its_leaves(
             model.node_size * blocks / (to - from) as u64
         };
         let cost: u64 = parts.iter().map(cost).sum();
+        // Each piece is an item; as many as fit are in one leaf.
+        let fit = ((model.node_size.max(101) - 101) / 78).max(1);
+        let mut item = 0;
+        let mut leaves = HashSet::new();
+        for (i, block) in map.iter().enumerate() {
+            let starts = i == 0 || !continues(i);
+            item += u64::from(starts && *block != Block::Hole);
+            if own(i) == Some(x) {
+                leaves.insert((item - 1) / fit);
+            }
+        }
         let of_inode = costs.entry(model.files[d].inode).or_default();
-        of_inode.push(cost.min(model.node_size));
+        of_inode.push(cost.min(model.node_size * leaves.len() as u64));
     }
     let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
     let copied: u64 = costs.values().map(but_one).sum();

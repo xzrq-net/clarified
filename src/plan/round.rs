@@ -161,16 +161,17 @@ fn worth_metadata_for(st: &State, refs: &[(usize, usize)], holding: &Holding, fr
     let mut files: Vec<_> = refs.chunk_by(|a, b| a.0 == b.0).collect();
     files.sort_by_key(|refs| st.files[refs[0].0].inode);
     let snapshots = files.chunk_by(|a, b| st.files[a[0].0].inode == st.files[b[0].0].inode);
-    let copies = |same: &[_]| same.len() as u128 - 1;
-    let most: u128 = snapshots.clone().map(copies).sum();
+    let several = snapshots.filter(|same| same.len() > 1);
+    // At most, every reference is in a leaf of its own.
+    let references = |same: &[&[_]]| same.iter().map(|refs| refs.len() as u128).sum::<u128>();
+    let most: u128 = several.clone().map(references).sum();
     let (freed, node) = (u128::from(freed), u128::from(st.node_size));
     if freed > most * node {
         return true;
     }
-    let several = snapshots.filter(|same| copies(same) != 0);
     let copied = several.map(|same| {
         let shares = same.iter().map(|refs| leaf_share(st, refs, holding));
-        let (sum, least) = shares.fold((0, node), |(sum, least), share| {
+        let (sum, least) = shares.fold((0, u128::MAX), |(sum, least), share| {
             (sum + share, least.min(share))
         });
         sum - least
@@ -178,12 +179,20 @@ fn worth_metadata_for(st: &State, refs: &[(usize, usize)], holding: &Holding, fr
     freed > copied.sum()
 }
 
-/// Of the leaf that a file's references to an allocation, `refs`, are in, the
+/// The file extent items that fit in a leaf: its size without the header, by that
+/// of a `btrfs_item` and a `btrfs_file_extent_item`. Leaves are seldom full, so a
+/// file's items take more of them than this tells.
+fn leaf_items(st: &State) -> usize {
+    (st.node_size.saturating_sub(101) / (25 + 53)).max(1) as usize
+}
+
+/// Of the leaves that a file's references to an allocation, `refs`, are in, the
 /// bytes that the allocation bears. Neighbouring references are in the same leaf:
 /// where a stretch of the file has copies elsewhere, it is taken to be redirected
 /// as one, at the cost of a leaf, and the allocation bears as much of that as it
 /// has of the stretch. That matters for compressed files, whose allocations are
-/// small however long the file is.
+/// small however long the file is. At most, it bears all the leaves that its
+/// references are in: many scattered ones are in many.
 fn leaf_share(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
     let node = u128::from(st.node_size);
     let in_stretches: Vec<((u64, u64), u128)> = (refs.iter())
@@ -197,7 +206,9 @@ fn leaf_share(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
         let blocks: u128 = parts.iter().map(|&(_, len)| len).sum();
         node * blocks / u128::from(end - start)
     });
-    shares.sum::<u128>().min(node)
+    let mut leaves: Vec<_> = refs.iter().map(|&(_, i)| i / leaf_items(st)).collect();
+    leaves.dedup();
+    shares.sum::<u128>().min(node * leaves.len() as u128)
 }
 
 /// The order in which allocations are tried. Each retirement keeps its

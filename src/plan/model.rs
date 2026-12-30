@@ -170,6 +170,8 @@ pub struct Plan<S = FileId> {
     /// take only two of those as sources, so more might be retired. If this is
     /// 0, every pairing was considered.
     pub sparse_runs: usize,
+    /// Copying ended at the bound on its rounds: the next run may find more.
+    pub copies_cut_short: bool,
 }
 
 impl<S> Default for Plan<S> {
@@ -179,6 +181,7 @@ impl<S> Default for Plan<S> {
             unretired: Vec::new(),
             diagnostics: Vec::new(),
             sparse_runs: 0,
+            copies_cut_short: false,
         }
     }
 }
@@ -344,6 +347,12 @@ impl<S: Copy + Into<Source>> Group<S> {
     /// data). Each maximal contiguous interval is one fresh allocation. Only
     /// the last write can end in a partial block, which must then be the end of
     /// scratch.
+    ///
+    /// btrfs may store an interval in several allocations: always if it
+    /// compresses, and whenever it finds no contiguous space or writes back early.
+    /// Then the destinations end up in more pieces than were weighed here. So
+    /// the layout of scratch has to be read once it is written back, before
+    /// anything is redirected, and the group left alone if it isn't as planned.
     pub fn copies(&self) -> Vec<CopyRange> {
         let mut reads: Vec<_> = self
             .actions
