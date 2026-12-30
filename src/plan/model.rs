@@ -160,9 +160,9 @@ pub struct EqualRun {
 /// The planner's output: retirement groups in execution order, the
 /// allocations with equal content elsewhere that no group retires (and why),
 /// and what was left out of the model as malformed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Plan {
-    pub groups: Vec<Group>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan<S = FileId> {
+    pub groups: Vec<Group<S>>,
     pub unretired: Vec<Unretired>,
     pub diagnostics: Vec<Diagnostic>,
     /// Runs (counted per [`Compat`]) whose copies, once the plan is done, still reference their data in
@@ -170,6 +170,17 @@ pub struct Plan {
     /// take only two of those as sources, so more might be retired. If this is
     /// 0, every pairing was considered.
     pub sparse_runs: usize,
+}
+
+impl<S> Default for Plan<S> {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            unretired: Vec::new(),
+            diagnostics: Vec::new(),
+            sparse_runs: 0,
+        }
+    }
 }
 
 /// An allocation that still holds data with an equal copy in another
@@ -262,17 +273,21 @@ pub enum Diagnostic {
 /// their [`Action`]s state the mappings they expect, so a preflight can tell
 /// when an earlier failure invalidated them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Group {
+pub struct Group<S = FileId> {
     pub round: u32,
     pub retires: AllocId,
     /// Predicted retired bytes: the allocation's `disk_bytes`, if known.
     pub retired_bytes: Option<u64>,
-    /// In destination (file, offset) order. Destination ranges are disjoint
+    /// What [`Group::copies`] takes on disk at most: whole blocks, each once
+    /// however many references it has. 0 if nothing is copied.
+    pub written_bytes: u64,
+    /// Existing sources first, then scratch, each in destination (file,
+    /// offset) order. Destination ranges are disjoint
     /// and together are exactly the allocation's references.
-    pub actions: Vec<Action>,
+    pub actions: Vec<Action<S>>,
 }
 
-impl Group {
+impl<S> Group<S> {
     /// Logical bytes redirected, the unprivileged stand-in for retired bytes.
     pub fn logical_bytes(&self) -> u64 {
         self.actions.iter().map(|a| a.len).sum()
@@ -282,8 +297,8 @@ impl Group {
 /// One dedupe request: make `dst` range reference the bytes `src` range
 /// references. Both sides map contiguously into a single allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Action {
-    pub src: FileId,
+pub struct Action<S = FileId> {
+    pub src: S,
     pub src_offset: u64,
     pub dst: FileId,
     pub dst_offset: u64,
@@ -296,4 +311,66 @@ pub struct Action {
     /// Expected at preflight: `dst` range references the group's allocation
     /// from `dst_alloc_offset`.
     pub dst_alloc_offset: u64,
+}
+
+/// Sources in a plan made by [`super::plan_with_copies`]. Only the creating
+/// group reads scratch. Later groups read through ordinary file references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    File(FileId),
+    Scratch,
+}
+
+impl From<FileId> for Source {
+    fn from(file: FileId) -> Self {
+        Self::File(file)
+    }
+}
+
+/// A write to this group's scratch file. Read from a destination before any
+/// remaps. One fresh allocation may need reads through several references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyRange {
+    pub from: FilePos,
+    pub scratch_offset: u64,
+    pub len: u64,
+    pub alloc: AllocId,
+    pub alloc_offset: u64,
+}
+
+impl<S: Copy + Into<Source>> Group<S> {
+    /// The writes to stage, in scratch order, each byte exactly once.
+    /// Scratch offsets are allocation offsets plus one sector (no inline
+    /// data). Each maximal contiguous interval is one fresh allocation. Only
+    /// the last write can end in a partial block, which must then be the end of
+    /// scratch.
+    pub fn copies(&self) -> Vec<CopyRange> {
+        let mut reads: Vec<_> = self
+            .actions
+            .iter()
+            .filter(|a| a.src.into() == Source::Scratch)
+            .collect();
+        reads.sort_unstable_by_key(|a| {
+            (a.src_offset, std::cmp::Reverse(a.len), a.dst, a.dst_offset)
+        });
+        let mut end = 0u64;
+        let mut out = Vec::new();
+        for a in reads {
+            let skip = end.saturating_sub(a.src_offset);
+            if skip < a.len {
+                out.push(CopyRange {
+                    from: FilePos {
+                        file: a.dst,
+                        offset: a.dst_offset + skip,
+                    },
+                    scratch_offset: a.src_offset + skip,
+                    len: a.len - skip,
+                    alloc: a.src_alloc,
+                    alloc_offset: a.src_alloc_offset + skip,
+                });
+                end = a.src_offset + a.len;
+            }
+        }
+        out
+    }
 }

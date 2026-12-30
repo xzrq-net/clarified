@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use clarified::plan::{Action, Census, Model, Plan, Role, plan};
+mod mixed;
+
+use clarified::plan::{Action, Census, Model, Plan, Role, Source, plan, plan_with_copies};
 
 use crate::world::{Block, World, alloc_of, block_maps};
 
@@ -25,6 +27,7 @@ fn may_hold(
     d: usize,
     x: usize,
     y: usize,
+    written: u64,
 ) -> bool {
     if model.allocations[y].census == Census::Unidentified {
         return false;
@@ -52,7 +55,8 @@ fn may_hold(
         .filter(|&i| alloc_of(maps[d][i]) == Some(x))
         .collect();
     let served = of.iter().filter(|&&i| has(i)).count();
-    u128::from(held.saturating_sub(used)) * of.len() as u128 <= u128::from(freed) * served as u128
+    u128::from(held.saturating_sub(used)) * of.len() as u128
+        <= u128::from(freed - written) * served as u128
 }
 
 /// Whether retiring `x` frees more than the tree blocks that snapshots stop
@@ -60,7 +64,13 @@ fn may_hold(
 /// but one, each at most one. A stretch of blocks that all have copies outside of
 /// what they reference costs one, and `x` as much of that as it has of the
 /// blocks; an extent of `x` that isn't all in one costs one by itself.
-fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> bool {
+fn worth_its_leaves(
+    model: &Model,
+    maps: &[Vec<Block>],
+    equal: &Related,
+    x: usize,
+    written: u64,
+) -> bool {
     let Some(freed) = model.allocations[x].disk_bytes else {
         return true;
     };
@@ -106,7 +116,7 @@ fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usiz
     }
     let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
     let copied: u64 = costs.values().map(but_one).sum();
-    copied == 0 || freed > copied
+    copied == 0 || freed - written > copied
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -127,6 +137,25 @@ pub fn check(world: &World) -> Plan {
         panic!("allocation {x} is still retirable after {p:#?}");
     }
     p
+}
+
+/// Check mixed plans against the same simulator, then rescan with no
+/// record of which allocations originated as scratch.
+pub fn check_copies(world: &World) -> (Plan<Source>, World) {
+    let p = plan_with_copies(&world.model()).unwrap();
+    let after = simulate(world, &p).unwrap_or_else(|e| panic!("{e}\nplan: {p:#?}"));
+    let replan = plan_with_copies(&after.after.model()).unwrap();
+    assert!(
+        replan.groups.is_empty(),
+        "not a fixed point: {replan:#?} after {p:#?}"
+    );
+    if p.sparse_runs == 0 {
+        assert!(retirable(&after.after, &after.maps).is_empty());
+        if let Some(x) = mixed::remaining(&after.after, &after.maps) {
+            panic!("mixed allocation {x} still retirable after {p:#?}");
+        }
+    }
+    (p, after.after)
 }
 
 /// Block pairings (file a, block, file b, block, blocks), each stated once.
@@ -173,13 +202,20 @@ pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
         .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
-        .filter(|&x| worth_its_leaves(&model, maps, &equal, x))
-        .filter(|&x| alone_retirable(&model, maps, &sources, x))
+        .filter(|&x| worth_its_leaves(&model, maps, &equal, x, 0))
+        .filter(|&x| alone_retirable(&model, maps, &sources, x, 0))
         .collect()
 }
 
-fn alone_retirable(model: &Model, maps: &[Vec<Block>], sources: &[Sources], x: usize) -> bool {
+fn alone_retirable(
+    model: &Model,
+    maps: &[Vec<Block>],
+    sources: &[Sources],
+    x: usize,
+    written: u64,
+) -> bool {
     let bs = model.block_size;
+    let mut added = 0;
     let mut any = false;
     for (d, map) in maps.iter().enumerate() {
         let file = &model.files[d];
@@ -205,7 +241,8 @@ fn alone_retirable(model: &Model, maps: &[Vec<Block>], sources: &[Sources], x: u
         }
         let mut allowed = sources[d].clone();
         for of_block in &mut allowed {
-            of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y));
+            of_block
+                .retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y, written));
         }
         let (mut was, mut now) = (0, 0);
         for run in &runs {
@@ -217,11 +254,13 @@ fn alone_retirable(model: &Model, maps: &[Vec<Block>], sources: &[Sources], x: u
             }
         }
         let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
+        added += now.saturating_sub(was);
         if !bounded(bs, footprint, was, now) {
             return false;
         }
     }
-    any
+    any && (written == 0
+        || added * 128 * 1024 <= model.allocations[x].disk_bytes.unwrap() - written)
 }
 
 /// Per block of a file, the bytes (allocation, offset) that some valid source
@@ -286,12 +325,18 @@ fn min_pieces(all: &[Vec<(usize, u64)>]) -> Option<usize> {
 pub struct Simulated {
     /// The final block maps.
     pub maps: Vec<Vec<Block>>,
+    /// Includes the actual contents and census evidence of fresh allocations.
+    pub after: World,
     /// Destination blocks remapped in more than one round.
     pub remapped_again: usize,
 }
 
 /// Applies `plan` to `world`, checking the rules.
-pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
+pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
+    world: &World,
+    plan: &Plan<S>,
+) -> Result<Simulated, String> {
+    let mut world = world.clone();
     let model = &world.model;
     let bs = model.block_size;
     let original = block_maps(model);
@@ -310,6 +355,8 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
     }
     for round in plan.groups.chunk_by(|a, b| a.round == b.round) {
         let before = cur.clone();
+        let mut model = world.model();
+        let model = &mut model;
         let retired: HashSet<usize> = round.iter().map(|g| g.retires.0).collect();
         if retired.len() != round.len() {
             return Err("an allocation retired twice in a round".into());
@@ -336,7 +383,20 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
             }
-            if !worth_its_leaves(model, &before, &equal_to, x) {
+            let written = g.written_bytes;
+            let copies = if written != 0 {
+                let choices: Vec<_> = (0..before.len())
+                    .map(|d| sources_of(model, &before, &equal_to, d))
+                    .collect();
+                let copies = mixed::Copies::derive(&world, &before, &choices, x)
+                    .ok_or_else(|| ctx("not eligible for copying".into()))?;
+                copies.stage(&mut world, &before, g).map_err(ctx)?;
+                *model = world.model();
+                Some(copies)
+            } else {
+                None
+            };
+            if !worth_its_leaves(model, &before, &equal_to, x, written) {
                 return Err(ctx("costs snapshots more metadata than it frees".into()));
             }
             let mut takes: Vec<(usize, usize)> = (g.actions.iter())
@@ -348,14 +408,23 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 let d = takes[0].0;
                 let sources =
                     (sources.entry(d)).or_insert_with(|| sources_of(model, &before, &equal_to, d));
+                if let Some(c) = &copies {
+                    c.add_sources(d, sources);
+                }
                 for &(_, y) in takes {
-                    if !may_hold(model, &before, sources, d, x, y) {
+                    if !may_hold(model, &before, sources, d, x, y, written) {
                         return Err(ctx(format!("file {d} takes hold of allocation {y}")));
                     }
                 }
             }
+            let mut scratch = false;
             for a in &g.actions {
-                let blocks = check_action(world, &before, &equal, &retired, x, a)
+                if a.src.into() == Source::Scratch {
+                    scratch = true;
+                } else if scratch {
+                    return Err(ctx("existing source after scratch".into()));
+                }
+                let blocks = check_action(&world, &before, &equal, &retired, x, a, copies.as_ref())
                     .map_err(|e| ctx(format!("{a:?}: {e}")))?;
                 for (d, s) in blocks {
                     if !remapped.insert((a.dst.0, d)) {
@@ -364,7 +433,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                     if !remapped_ever.insert((a.dst.0, d)) {
                         remapped_again += 1;
                     }
-                    cur[a.dst.0][d as usize] = before[a.src.0][s as usize];
+                    cur[a.dst.0][d as usize] = s;
                 }
             }
         }
@@ -391,6 +460,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                 })
                 .collect();
             footprints.sort();
+            let mut added = 0;
             for file in footprints.chunk_by(|a, b| a.0 == b.0) {
                 let d = file[0].0;
                 let (mut was, mut now) = (0, 0);
@@ -399,12 +469,17 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
                     was += pieces(&before[d], &blocks);
                     now += pieces(&cur[d], &blocks);
                 }
+                added += now.saturating_sub(was);
                 if !bounded(bs, file.len() as u64, was, now) {
                     return Err(format!(
                         "round {}: retiring {x} fragments file {d} from {was} to {now} pieces",
                         g.round
                     ));
                 }
+            }
+            let written = g.written_bytes;
+            if written != 0 && added * 128 * 1024 > g.retired_bytes.unwrap() - written {
+                return Err(format!("retiring {x} adds too many pieces across files"));
             }
         }
     }
@@ -419,7 +494,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
             if matches!(o, Block::Hole | Block::Prealloc(..)) && o != n {
                 return Err(format!("file {f} block {i}: {o:?} became {n:?}"));
             }
-            let eof = model.files[f].size.div_ceil(bs);
+            let eof = world.model.files[f].size.div_ceil(bs);
             if (i as u64) < eof
                 && world.content_at(f, orig, i as u64) != world.content_at(f, now, i as u64)
             {
@@ -428,6 +503,7 @@ pub fn simulate(world: &World, plan: &Plan) -> Result<Simulated, String> {
         }
     }
     Ok(Simulated {
+        after: world.with_maps(&cur),
         maps: cur,
         remapped_again,
     })
@@ -447,39 +523,52 @@ fn pieces(map: &[Block], blocks: &[u64]) -> u64 {
 }
 
 /// Checks one action against the state before its round; returns its
-/// (destination, source) block pairs.
-fn check_action(
+/// destination blocks and their new mappings.
+fn check_action<S: Copy + Into<Source>>(
     world: &World,
     before: &[Vec<Block>],
     equal: &Pairs,
     retired: &HashSet<usize>,
     x: usize,
-    a: &Action,
-) -> Result<Vec<(u64, u64)>, String> {
+    a: &Action<S>,
+    copies: Option<&mixed::Copies>,
+) -> Result<Vec<(u64, Block)>, String> {
     let model = &world.model;
     let bs = model.block_size;
-    let (Some(src), Some(dst)) = (model.files.get(a.src.0), model.files.get(a.dst.0)) else {
-        return Err("no such file".into());
-    };
+    let dst = model.files.get(a.dst.0).ok_or("no such destination")?;
     if dst.role != Role::Both {
         return Err("destination is source-only".into());
     }
-    if src.compat != dst.compat {
-        return Err("incompatible pair".into());
-    }
     // Rule 4 and the kernel's range rules.
     let (s_end, d_end) = (a.src_offset + a.len, a.dst_offset + a.len);
-    if a.len == 0 || !a.src_offset.is_multiple_of(bs) || !a.dst_offset.is_multiple_of(bs) {
+    if !(a.src_alloc_offset | a.dst_alloc_offset).is_multiple_of(bs)
+        || a.len == 0
+        || !a.src_offset.is_multiple_of(bs)
+        || !a.dst_offset.is_multiple_of(bs)
+    {
         return Err("empty or unaligned".into());
     }
-    if s_end > src.size || d_end > dst.size {
-        return Err("past EOF".into());
+    if d_end > dst.size || retired.contains(&a.src_alloc.0) {
+        return Err("past EOF or retired source".into());
     }
-    if !a.len.is_multiple_of(bs) && (s_end != src.size || d_end != dst.size) {
-        return Err("unaligned length not at both EOFs".into());
-    }
-    if a.src == a.dst && a.src_offset < d_end && a.dst_offset < s_end {
-        return Err("same-file ranges overlap".into());
+    let source = a.src.into();
+    if let Source::File(f) = source {
+        let src = model.files.get(f.0).ok_or("no such source")?;
+        if src.compat != dst.compat || s_end > src.size {
+            return Err("incompatible source or past EOF".into());
+        }
+        if !a.len.is_multiple_of(bs) && (s_end != src.size || d_end != dst.size) {
+            return Err("unaligned length not at both EOFs".into());
+        }
+        if f == a.dst && a.src_offset < d_end && a.dst_offset < s_end {
+            return Err("same-file ranges overlap".into());
+        }
+    } else if s_end > copies.map_or(0, |c| c.size)
+        || (!a.len.is_multiple_of(bs)
+            && (d_end != dst.size || Some(s_end) != copies.map(|c| c.size)))
+        || a.src_offset != a.dst_alloc_offset + bs
+    {
+        return Err("invalid scratch range".into());
     }
     let mut out = Vec::new();
     for k in 0..a.len.div_ceil(bs) {
@@ -492,26 +581,25 @@ fn check_action(
             ));
         }
         let want_src = Block::Data(a.src_alloc.0, a.src_alloc_offset / bs + k);
-        let got_src = before[a.src.0][s as usize];
-        if got_src != want_src {
-            return Err(format!(
-                "src block {s} is {got_src:?}, expected {want_src:?}"
-            ));
+        let copy = copies.and_then(|c| c.redirects.get(&(a.dst.0, d as usize)));
+        match source {
+            Source::Scratch if copy == Some(&want_src) => (),
+            Source::Scratch => return Err("wrong copy".into()),
+            Source::File(f) => {
+                if copy.is_some() || before[f.0][s as usize] != want_src {
+                    return Err(format!("wrong source for {d}, expected {want_src:?}"));
+                }
+                if !covers(equal, f.0, s, a.dst.0, d) {
+                    return Err(format!("no equal run for src {s} / dst {d}"));
+                }
+                if world.content_at(f.0, &before[f.0], s)
+                    != world.content_at(a.dst.0, &before[a.dst.0], d)
+                {
+                    return Err(format!("content differs at src {s} / dst {d}"));
+                }
+            }
         }
-        if retired.contains(&a.src_alloc.0) {
-            return Err("source allocation retired in the same round".into());
-        }
-        if !covers(equal, a.src.0, s, a.dst.0, d) {
-            return Err(format!("no equal run for src {s} / dst {d}"));
-        }
-        let (cs, cd) = (
-            world.content_at(a.src.0, &before[a.src.0], s),
-            world.content_at(a.dst.0, &before[a.dst.0], d),
-        );
-        if cs != cd {
-            return Err(format!("content differs at src {s} / dst {d}"));
-        }
-        out.push((d, s));
+        out.push((d, want_src));
     }
     Ok(out)
 }

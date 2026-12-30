@@ -5,7 +5,7 @@
 //! allocation, however many source files the actions making it read from.
 
 /// The largest extent btrfs writes compressed data in.
-const COMPRESSED_EXTENT: u64 = 128 * 1024;
+pub(super) const COMPRESSED_EXTENT: u64 = 128 * 1024;
 
 /// Whether the blocks of one file that reference the allocation being
 /// retired, `footprint_blocks` in `now` pieces, may end up in `after` pieces:

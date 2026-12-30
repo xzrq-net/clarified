@@ -11,7 +11,8 @@
 //!    in a [`Role::Both`] file, is written data and lies within EOF
 //!    (`round::redirectable`), and every block of every reference gets a
 //!    source: equal content (per [`Model::equal`]), pair compatible, written
-//!    data (`round::piece_at`).
+//!    data (`round::piece_at`), or a fresh copy of the very bytes being
+//!    redirected ([`plan_with_copies`]).
 //! 2. No allocation is both retired and a source within a round.
 //!    (`round::plan_round`, `round::piece_at`)
 //! 3. Retired bytes are maximized greedily, trying the largest allocations
@@ -79,25 +80,47 @@ mod round;
 mod state;
 
 pub use model::{
-    Action, AllocId, Allocation, Census, CensusRef, Compat, Diagnostic, EqualRun, Extent,
-    ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Plan, Role, Shortfall, Unretired,
+    Action, AllocId, Allocation, Census, CensusRef, Compat, CopyRange, Diagnostic, EqualRun,
+    Extent, ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Plan, Role, Shortfall,
+    Source, Unretired,
 };
 pub use state::ModelError;
 
 /// Plans every retirement reachable from `model`, in rounds (rule 6).
 pub fn plan(model: &Model) -> Result<Plan, ModelError> {
+    run(model, None)
+}
+
+/// Give ordinary retirements priority. At each ordinary fixed point, try
+/// one round that writes the unmatched parts to scratch, then try ordinary
+/// retirements again. Only listed, identified allocations of checksummed
+/// files may be copied. See [`Group::copies`] for the required writes.
+///
+/// The distinct source type keeps these plans out of ordinary apply.
+pub fn plan_with_copies(model: &Model) -> Result<Plan<Source>, ModelError> {
+    run(model, Some(Source::Scratch))
+}
+
+fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan<S>, ModelError> {
     let (mut state, diagnostics) = build::build(model)?;
     let mut groups = Vec::new();
-    // Terminates: a round retires at least one referenced allocation, and
-    // remaps only add references to allocations that already have some, so
-    // every round leaves fewer referenced allocations (`State::apply`
-    // asserts the first half).
+    // Every round strictly decreases the sum of referenced allocation
+    // sizes. Unknown sizes count as one: they can only disappear. Each
+    // retirement introducing fresh allocations writes at most half the
+    // known size it retires. No remap revives an unreferenced allocation.
     for round in 0.. {
-        let retirements = round::plan_round(&state);
+        let mut retirements = round::plan_round(&state);
+        if retirements.is_empty() && scratch.is_some() {
+            retirements = round::mixed(&mut state, model);
+        }
         if retirements.is_empty() {
             break;
         }
-        groups.extend(retirements.iter().map(|r| state.to_group(round, r)));
+        groups.extend(
+            retirements
+                .iter()
+                .map(|r| state.to_group(round, r, scratch)),
+        );
         state.apply(&retirements);
         // Runs are linked by what their members reference, which has changed:
         // link them again, as a fresh plan of the remapped model would (P5).

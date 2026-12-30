@@ -1,6 +1,9 @@
 //! One plan round: choose allocations to retire and a source for every block
 //! of their references, without retiring any allocation the round reads from.
 
+mod mixed;
+pub(super) use mixed::mixed;
+
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -33,7 +36,8 @@ pub(super) struct Piece {
     pub dst_start: u64,
     pub dst_alloc_off: u64,
     pub len: u64,
-    pub src: usize,
+    /// None for this group's scratch inode.
+    pub src: Option<usize>,
     pub src_start: u64,
     pub src_alloc: usize,
     pub src_alloc_off: u64,
@@ -150,6 +154,10 @@ fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)], holding: &H
     let Some(freed) = st.allocs[x].disk_bytes else {
         return true;
     };
+    worth_metadata_for(st, refs, holding, freed)
+}
+
+fn worth_metadata_for(st: &State, refs: &[(usize, usize)], holding: &Holding, freed: u64) -> bool {
     let mut files: Vec<_> = refs.chunk_by(|a, b| a.0 == b.0).collect();
     files.sort_by_key(|refs| st.files[refs[0].0].inode);
     let snapshots = files.chunk_by(|a, b| st.files[a[0].0].inode == st.files[b[0].0].inode);
@@ -276,10 +284,11 @@ fn cover_all(
             x,
             retired,
             holding,
+            written: 0,
             edges: Vec::new(),
             memo: BTreeMap::new(),
         };
-        pieces.extend(cover(&mut starts, kept, prefer)?);
+        pieces.extend(cover(&mut starts, kept, prefer, &[])?);
     }
     Some(pieces)
 }
@@ -343,13 +352,26 @@ fn within_bound(st: &State, refs: &[(usize, usize)], pieces: &[Piece]) -> bool {
 /// expansion step is a lookup ([`Starts`]), and the winner's reach bounds
 /// every expansion, so the work is linear in the stretch for a given number
 /// of candidates per position. `None` if some block has no valid source.
-fn cover(starts: &mut Starts, kept: &[bool], prefer: Prefer) -> Option<Vec<Piece>> {
+fn cover(
+    starts: &mut Starts,
+    kept: &[bool],
+    prefer: Prefer,
+    copies: &[Piece],
+) -> Option<Vec<Piece>> {
     let segs = starts.segs;
     let end = segs[segs.len() - 1].end();
     let mut pos = segs[0].start;
     let mut out = Vec::new();
     while pos < end {
         let mut firsts: Vec<Piece> = starts.at(pos).values().copied().collect();
+        if firsts.is_empty() {
+            let i = copies
+                .binary_search_by_key(&(starts.d, pos), |p| (p.dst, p.dst_start))
+                .ok()?;
+            out.push(copies[i]);
+            pos += copies[i].len;
+            continue;
+        }
         if prefer == Prefer::Kept && firsts.iter().any(|p| kept[p.src_alloc]) {
             firsts.retain(|p| kept[p.src_alloc]);
         }
@@ -376,6 +398,7 @@ struct Starts<'a> {
     x: usize,
     retired: &'a [bool],
     holding: Option<&'a Holding<'a>>,
+    written: u64,
     edges: Vec<Edge>,
     memo: BTreeMap<u64, BTreeMap<(usize, u64), Piece>>,
 }
@@ -387,7 +410,10 @@ impl Starts<'_> {
             let seg = &self.segs[self.segs.partition_point(|s| s.end() <= pos)];
             st.edges[d].covering(pos, &mut self.edges);
             let mut by_bytes: BTreeMap<(usize, u64), Piece> = BTreeMap::new();
-            let allowed = |p: &Piece| self.holding.is_none_or(|h| h.allows(d, x, p.src_alloc));
+            let allowed = |p: &Piece| {
+                self.holding
+                    .is_none_or(|h| h.allows(d, x, p.src_alloc, self.written))
+            };
             let pieces =
                 (self.edges.iter()).filter_map(|e| piece_at(st, d, seg, x, retired, e, pos));
             for p in pieces.filter(allowed) {
@@ -466,7 +492,7 @@ fn piece_at(
         dst_start: pos,
         dst_alloc_off: seg.alloc_off + (pos - seg.start),
         len,
-        src: s,
+        src: Some(s),
         src_start: s_block,
         src_alloc: src_seg.alloc,
         src_alloc_off: src_seg.alloc_off + (s_block - src_seg.start),
@@ -564,28 +590,11 @@ fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
         if seg.kind != ExtentKind::Data {
             continue;
         }
-        st.edges[d].overlapping(seg.start, seg.end(), &mut edges);
-        for e in &edges {
-            let (start, end) = (e.start.max(seg.start), e.end.min(seg.end()));
-            if start >= end {
-                continue;
+        alternatives(st, d, seg, &mut edges, |a, b, y, _| {
+            if y != x {
+                copied.push((a, b));
             }
-            // The source blocks of the overlap, and the segments over them.
-            let from = e.src_start + (start - e.start);
-            let to = from + (end - start);
-            let segs = &st.files[e.src].segs;
-            let first = segs.partition_point(|s| s.end() <= from);
-            for s in segs[first..].iter().take_while(|s| s.start < to) {
-                if s.alloc == x || s.kind != ExtentKind::Data {
-                    continue;
-                }
-                // Back to this reference's blocks, then to `x`'s.
-                let (a, b) = (s.start.max(from), s.end().min(to));
-                let (a, b) = (start + (a - from), start + (b - from));
-                let off = |pos: u64| seg.alloc_off + (pos - seg.start);
-                copied.push((off(a), off(b)));
-            }
-        }
+        });
     }
     copied.sort_unstable();
     let (mut total, mut reach) = (0, 0);
@@ -594,4 +603,36 @@ fn copied_elsewhere(st: &State, x: usize, refs: &[(usize, usize)]) -> u64 {
         reach = reach.max(b);
     }
     total
+}
+
+/// Equal written ranges of this reference, in allocation coordinates:
+/// [a, b) in the destination maps to allocation y at offset o.
+fn alternatives(
+    st: &State,
+    d: usize,
+    seg: &Seg,
+    edges: &mut Vec<Edge>,
+    mut visit: impl FnMut(u64, u64, usize, u64),
+) {
+    st.edges[d].overlapping(seg.start, seg.end(), edges);
+    for e in edges {
+        let start = e.start.max(seg.start);
+        let end = e.end.min(seg.end());
+        let from = e.src_start + (start - e.start);
+        let to = from + (end - start);
+        let segs = &st.files[e.src].segs;
+        let first = segs.partition_point(|s| s.end() <= from);
+        for s in segs[first..].iter().take_while(|s| s.start < to) {
+            if s.kind == ExtentKind::Data {
+                let at = from.max(s.start);
+                let a = seg.alloc_off + (start - seg.start) + (at - from);
+                visit(
+                    a,
+                    a + (to.min(s.end()) - at),
+                    s.alloc,
+                    s.alloc_off + (at - s.start),
+                );
+            }
+        }
+    }
 }

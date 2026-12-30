@@ -78,3 +78,21 @@ What the narrower choice of blocks costs, at 256 KiB per extent but for the last
   the same time (bees, `docs/btrfs-kernel.md`); keep them apart.
 
 `temp/competitive/bees.md` has what went wrong there.
+
+## Log
+
+- 2026-12-29 clarified: Planner stage done (`plan_with_copies`, src/plan/round/mixed.rs); nothing acts on it yet.
+  The simulator in tests/plan derives copies on its own, block by block, and replans the result
+  without knowing what was copied: 240,000 cases pass, and each of five planted faults is found.
+
+  - Refusing to copy a partial last block cost more than half of the gain, as most files end
+    within one. It is allowed as the end of scratch, once per group.
+  - Real plans, 128 KiB per extent, net GiB / GiB written: 39.9 / 2.8 with the store
+    source-only, 101.3 / 5.7 with it writable, 5.1 / 0.3 for one machine's backups. The largest
+    single write is 62 MiB. Planning takes 2 to 21 s more.
+  - Copying any block without a *permitted* source instead (the wider choice): 169 net for 23
+    written with the store writable, 2 to 3 GiB more elsewhere. One case in 180,000 failed: it copied a block
+    that had a permitted source (cause not established; that model has many allocations).
+    No loop was seen. Left out for now.
+
+  Next: apply.

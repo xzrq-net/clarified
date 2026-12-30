@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::edges::EdgeIndex;
+use super::holding::merged;
 use super::model::{Action, AllocId, Compat, ExtentKind, FileId, Group, Role, Shortfall};
 use super::round::Retirement;
 
@@ -186,8 +187,18 @@ impl State {
     }
 
     /// The public form of a retirement, in bytes.
-    pub fn to_group(&self, round: u32, r: &Retirement) -> Group {
+    pub fn to_group<S: Copy + From<FileId>>(
+        &self,
+        round: u32,
+        r: &Retirement,
+        scratch: Option<S>,
+    ) -> Group<S> {
         let bs = self.block_size;
+        let copied = (r.pieces.iter())
+            .filter(|p| p.src.is_none())
+            .map(|p| (p.src_start, p.src_start + p.len))
+            .collect();
+        let written: u64 = merged(copied).iter().map(|(a, b)| b - a).sum();
         let actions = r
             .pieces
             .iter()
@@ -195,9 +206,15 @@ impl State {
                 let len = self.byte_len(p.dst, p.dst_start, p.len);
                 // Runs only match a partial EOF block with one of the same
                 // length, so both sides agree.
-                assert_eq!(len, self.byte_len(p.src, p.src_start, p.len));
+                let src = match p.src {
+                    Some(f) => {
+                        assert_eq!(len, self.byte_len(f, p.src_start, p.len));
+                        S::from(FileId(f))
+                    }
+                    None => scratch.expect("copy in ordinary plan"),
+                };
                 Action {
-                    src: FileId(p.src),
+                    src,
                     src_offset: p.src_start * bs,
                     dst: FileId(p.dst),
                     dst_offset: p.dst_start * bs,
@@ -212,6 +229,7 @@ impl State {
             round,
             retires: AllocId(r.alloc),
             retired_bytes: self.allocs[r.alloc].disk_bytes,
+            written_bytes: written * bs,
             actions,
         }
     }

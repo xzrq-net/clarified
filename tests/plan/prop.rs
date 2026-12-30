@@ -10,13 +10,14 @@
 //! files.
 
 use clarified::plan::{
-    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Plan, Role, plan,
+    AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Plan, Role, Source,
+    plan, plan_with_copies,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 
-use crate::sim::{check, simulate};
+use crate::sim::{check, check_copies, simulate};
 use crate::world::{Block, Ext, Kind, World, block_maps, owner};
 
 const CASES: u32 = 10_000;
@@ -558,6 +559,42 @@ proptest! {
         prop_assert!(replan.groups.is_empty(), "{replan:#?}");
     }
 
+    #[test]
+    fn copies_are_valid_and_a_fixed_point(spec in spec()) {
+        let w = build(&spec);
+        let (p, after) = check_copies(&w);
+        check_unretired(&w.model(), &p);
+        let renumbered = renumber(&after, p.sparse_runs > 0, &mut Choices { v: &spec.choices, i: 7 });
+        let replan = plan_with_copies(&renumbered.model()).unwrap();
+        prop_assert!(replan.groups.is_empty(), "{replan:#?} after {p:#?}");
+
+        let ordinary = plan(&w.model()).unwrap();
+        let prefix = p.groups.iter().take_while(|g|g.written_bytes==0).collect::<Vec<_>>();
+        prop_assert_eq!(prefix.len(),ordinary.groups.len());
+        for (g,o) in prefix.into_iter().zip(ordinary.groups) {
+            prop_assert_eq!((g.round,g.retires,g.retired_bytes,g.actions.len()),(o.round,o.retires,o.retired_bytes,o.actions.len()));
+            for (a,b) in g.actions.iter().zip(o.actions) {
+                prop_assert_eq!(*a, clarified::plan::Action {
+                    src: Source::File(b.src), src_offset: b.src_offset,
+                    dst: b.dst, dst_offset: b.dst_offset, len: b.len,
+                    src_alloc: b.src_alloc, src_alloc_offset: b.src_alloc_offset,
+                    dst_alloc_offset: b.dst_alloc_offset,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn copies_ignore_walk_order_and_cuts(spec in spec()) {
+        let w = build(&spec);
+        let mut ch = Choices {v:&spec.choices, i:11};
+        let permuted = permute_files(&w,&mut ch);
+        let p = plan_with_copies(&w.model()).unwrap();
+        let retired = |p:&Plan<Source>| p.groups.iter().map(|g| (g.round,g.retires,g.written_bytes)).collect::<Vec<_>>();
+        prop_assert_eq!(retired(&p),retired(&plan_with_copies(&permuted.model()).unwrap()));
+        prop_assert_eq!(p,plan_with_copies(&recut(&w.model(),&mut ch)).unwrap());
+    }
+
     /// Each of two models that have nothing in common is planned as it is
     /// alone, round by round, whatever the other still has to do.
     #[test]
@@ -587,7 +624,7 @@ proptest! {
 /// Unretired allocations are distinct, in order, not retired, and name
 /// files that exist; a blamed file is among those referencing it and has
 /// the role or reference the obstacle says.
-fn check_unretired(model: &Model, p: &Plan) {
+fn check_unretired<S: std::fmt::Debug>(model: &Model, p: &Plan<S>) {
     let retired: std::collections::BTreeSet<usize> = p.groups.iter().map(|g| g.retires.0).collect();
     let ids: Vec<usize> = p.unretired.iter().map(|u| u.alloc.0).collect();
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");

@@ -1,0 +1,186 @@
+//! Independent block oracle for mixed retirements. Classify each reference
+//! against every pair, then number the distinct copied blocks in disk order.
+
+use super::*;
+use crate::world::Kind;
+use clarified::plan::Group;
+use std::collections::BTreeMap;
+
+pub(super) struct Copies {
+    /// Scratch block -> fresh data block.
+    writes: BTreeMap<u64, Block>,
+    /// Each destination block that must take scratch, and where.
+    pub redirects: HashMap<(usize, usize), Block>,
+    /// Expected reads, by original allocation block.
+    content: Vec<Vec<u32>>,
+    /// The size of scratch: it ends with the last block written, or within it.
+    pub size: u64,
+}
+
+impl Copies {
+    pub fn derive(
+        world: &World,
+        maps: &[Vec<Block>],
+        sources: &[Sources],
+        x: usize,
+    ) -> Option<Self> {
+        if world.census[x] != Kind::Complete {
+            return None;
+        }
+        let model = world.model();
+        let bs = model.block_size;
+        let disk = model.allocations[x].disk_bytes?;
+        let mut compat = None;
+        let mut gaps = Vec::new();
+        let mut known = HashSet::new();
+        let mut has_source = false;
+        // Per copied block, the lengths that its references need of it.
+        let mut lengths = BTreeMap::<u64, HashSet<u64>>::new();
+        for (d, map) in maps.iter().enumerate() {
+            let f = &model.files[d];
+            for (i, &b) in map
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| alloc_of(**b) == Some(x))
+            {
+                let Block::Data(_, o) = b else { return None };
+                let at = i as u64 * bs;
+                if at >= f.size
+                    || f.role != Role::Both
+                    || f.compat.nodatasum
+                    || *compat.get_or_insert(f.compat) != f.compat
+                {
+                    return None;
+                }
+                let alternatives = &sources[d][i];
+                if alternatives.iter().any(|&p| p != (x, o)) {
+                    known.insert(o);
+                }
+                if alternatives
+                    .iter()
+                    .any(|&(y, _)| y != x && may_hold(&model, maps, &sources[d], d, x, y, 0))
+                {
+                    has_source = true;
+                } else {
+                    lengths.entry(o).or_default().insert(bs.min(f.size - at));
+                    gaps.push((d, i, o));
+                }
+            }
+        }
+        if gaps.is_empty() || !has_source || gaps.iter().any(|g| known.contains(&g.2)) {
+            return None;
+        }
+        // A dedupe of part of a block needs both files to end there. So every
+        // block but the last is needed whole, and all want the same of that.
+        let (&last, _) = lengths.last_key_value().unwrap();
+        if (lengths.iter()).any(|(&o, n)| n.len() != 1 || (o != last && !n.contains(&bs))) {
+            return None;
+        }
+        let size = (last + 1) * bs + lengths[&last].iter().sum::<u64>();
+        let mut content = Vec::<Vec<u32>>::new();
+        let mut writes = BTreeMap::new();
+        let mut redirects = HashMap::new();
+        gaps.sort_unstable_by_key(|g| g.2);
+        for (d, i, o) in gaps {
+            if !writes.contains_key(&(o + 1)) {
+                if !writes.contains_key(&o) {
+                    content.push(Vec::new());
+                }
+                let y = model.allocations.len() + content.len() - 1;
+                let data = content.last_mut().unwrap();
+                writes.insert(o + 1, Block::Data(y, data.len() as u64));
+                data.push(world.content[x][o as usize]);
+            }
+            redirects.insert((d, i), writes[&(o + 1)]);
+        }
+        if writes.len() as u64 * bs > disk / 2 {
+            return None;
+        }
+        Some(Self {
+            writes,
+            redirects,
+            content,
+            size,
+        })
+    }
+
+    /// Actually read the plan's witnesses from the old maps. Build the
+    /// allocations from those reads, checking the independent prediction.
+    pub fn stage<S: Copy + Into<Source>>(
+        &self,
+        world: &mut World,
+        before: &[Vec<Block>],
+        g: &Group<S>,
+    ) -> Result<(), String> {
+        let bs = world.bs();
+        let mut writes = self.writes.iter();
+        let mut actual = vec![Vec::new(); self.content.len()];
+        for c in g.copies() {
+            let f = c.from.file.0;
+            if !(c.from.offset | c.scratch_offset | c.alloc_offset).is_multiple_of(bs)
+                || c.len == 0
+                || !(c.len.is_multiple_of(bs) || c.scratch_offset + c.len == self.size)
+                || c.from.offset + c.len > world.model.files[f].size
+            {
+                return Err(format!("invalid copy {c:?}"));
+            }
+            for k in 0..c.len.div_ceil(bs) {
+                let at = c.scratch_offset / bs + k;
+                let block = Block::Data(c.alloc.0, c.alloc_offset / bs + k);
+                let i = c.from.offset / bs + k;
+                if writes.next() != Some((&at, &block))
+                    || before[f][i as usize] != Block::Data(g.retires.0, at - 1)
+                    || self.redirects.get(&(f, i as usize)) != Some(&block)
+                {
+                    return Err(format!("wrong scratch write at {at}: {c:?}"));
+                }
+                actual[c.alloc.0 - world.content.len()].push(world.content_at(f, &before[f], i).0);
+            }
+        }
+        if actual != self.content
+            || writes.next().is_some()
+            || g.written_bytes != self.writes.len() as u64 * bs
+        {
+            return Err("wrong scratch contents or write total".into());
+        }
+        for data in actual {
+            world.plain(&data);
+        }
+        Ok(())
+    }
+
+    /// Add exactly the new sources for a file. The ordinary holding oracle
+    /// now counts distinct scratch bytes used, including repeated aliases.
+    pub fn add_sources(&self, d: usize, sources: &mut Sources) {
+        for (i, choices) in sources.iter_mut().enumerate() {
+            if let Some(&Block::Data(y, o)) = self.redirects.get(&(d, i)) {
+                choices.push((y, o));
+            }
+        }
+    }
+}
+
+/// Could a mixed group alone retire anything at the final fixed point?
+pub(super) fn remaining(world: &World, maps: &[Vec<Block>]) -> Option<usize> {
+    let equal = related(&equal_pairs(&world.model));
+    let sources: Vec<_> = (0..maps.len())
+        .map(|d| sources_of(&world.model, maps, &equal, d))
+        .collect();
+    (0..world.content.len()).find(|&x| {
+        let Some(copies) = Copies::derive(world, maps, &sources, x) else {
+            return false;
+        };
+        let mut w = world.clone();
+        for data in &copies.content {
+            w.plain(data);
+        }
+        let mut choices = sources.clone();
+        for (d, s) in choices.iter_mut().enumerate() {
+            copies.add_sources(d, s);
+        }
+        let model = w.model();
+        let written = copies.writes.len() as u64 * w.bs();
+        worth_its_leaves(&model, maps, &equal, x, written)
+            && alone_retirable(&model, maps, &choices, x, written)
+    })
+}
