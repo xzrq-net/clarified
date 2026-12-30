@@ -76,7 +76,7 @@ pub use tree::{Place, Subvolume, Tree};
 
 use crate::sys::{self, Errno};
 use assemble::Walked;
-use crew::{Crew, Fds, StopOnPanic};
+use crew::{Crew, StopOnPanic};
 use worker::{Job, Shared, Worker};
 
 /// `(subvol, ino)`: an inode of the scope's filesystem.
@@ -128,35 +128,30 @@ const TICK: Duration = Duration::from_millis(50);
 #[doc(hidden)]
 pub type ListedHook = dyn Fn(&[u8]) + Sync;
 
-/// How a walk divides the fds it has for directories.
+/// How a walk divides its fds: each thread has as many as another, whatever they
+/// come to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
-    /// Directories on the way to one, itself included: what the walk can enter
-    /// depends on it, so it follows from the fds alone.
+    /// Directories on the way to one, itself included.
     max_depth: usize,
-    /// Slots for whichever threads come first ([`Fds`]). One thread may go
-    /// beyond, by `max_depth`.
-    shared: usize,
     threads: usize,
 }
 
 impl Plan {
-    /// Levels that a walk can always do with, fds permitting, before it keeps
-    /// any for more threads.
+    /// A walk that could enter fewer levels than this has one thread, for all the
+    /// fds.
     const DEPTH: usize = 64;
 
     fn new(fds: usize, threads: usize) -> Plan {
-        let max_depth = (fds - TRANSIENT_FDS).min((fds / 2).max(Plan::DEPTH));
-        let shared = |threads: usize| (fds - max_depth).checked_sub(threads * TRANSIENT_FDS);
-        // Threads that would only wait for an fd are no use.
-        let (threads, shared) = match shared(threads) {
-            Some(shared) if shared >= threads => (threads, shared),
-            _ => (1, shared(1).expect("left by the depth")),
-        };
+        // Besides the directories on its way, there is one for each thread that
+        // waits to be taken by another.
+        let max_depth = (fds / threads).saturating_sub(TRANSIENT_FDS + 1);
+        if threads > 1 && max_depth >= Plan::DEPTH {
+            return Plan { max_depth, threads };
+        }
         Plan {
-            max_depth,
-            shared,
-            threads,
+            max_depth: fds - TRANSIENT_FDS,
+            threads: 1,
         }
     }
 }
@@ -265,8 +260,7 @@ impl Walk {
             hook,
         } = self;
         let plan = Plan::new(fds, threads);
-        let fds = Fds::new(plan.shared);
-        let crew = Crew::new(&fds, (0..scope.roots().len()).map(Job::Root));
+        let crew = Crew::new((0..scope.roots().len()).map(Job::Root));
         let shared = Shared {
             scope: &scope,
             rules: &rules,
@@ -287,10 +281,9 @@ impl Walk {
             let _stop = StopOnPanic(&crew);
             let mut running = Vec::new();
             for _ in 0..plan.threads {
-                let share = fds.share();
                 let work = || {
                     let _stop = StopOnPanic(&crew);
-                    Worker::new(&shared, share).run()
+                    Worker::new(&shared).run()
                 };
                 match thread::Builder::new().spawn_scoped(scope, work) {
                     Ok(thread) => running.push(thread),
@@ -340,22 +333,16 @@ mod tests {
 
     #[test]
     fn a_walk_has_fds_for_all_it_does() {
-        let mut last = 0;
         for fds in TRANSIENT_FDS + 1..5000 {
             for threads in [1, 2, 8, 16] {
                 let plan = Plan::new(fds, threads);
-                let most = plan.shared + plan.max_depth + plan.threads * TRANSIENT_FDS;
+                let given = if plan.threads > 1 { 1 } else { 0 };
+                let most = plan.threads * (plan.max_depth + TRANSIENT_FDS + given);
                 assert!(most <= fds, "{plan:?} of {fds}");
-                assert!(plan.threads == 1 || plan.shared >= threads);
-                assert_eq!(plan.max_depth, Plan::new(fds, 1).max_depth);
+                assert!(plan.max_depth >= Plan::DEPTH.min(fds - TRANSIENT_FDS));
+                let enough = threads * (Plan::DEPTH + TRANSIENT_FDS + 1);
+                assert_eq!(plan.threads > 1, threads > 1 && fds >= enough);
             }
-            let plan = Plan::new(fds, 8);
-            assert!(plan.max_depth >= last.max(1), "more fds, less depth");
-            last = plan.max_depth;
-            assert_eq!(
-                plan.threads == 8,
-                fds >= Plan::DEPTH + 8 * (TRANSIENT_FDS + 1)
-            );
         }
     }
 }

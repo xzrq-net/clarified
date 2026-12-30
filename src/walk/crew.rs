@@ -1,14 +1,10 @@
-//! How the threads of a walk share its work and its fds.
+//! How the threads of a walk share its work.
 //!
 //! Work isn't divided up front, as no one knows where a tree is large. Each
 //! thread goes depth-first through what it has ([`Crew::next`]), and gives some
-//! away once another has nothing left ([`Crew::wants`]).
-//!
-//! Each open directory takes a [`Slot`] of the [`Fds`]. There are `shared` slots
-//! for whoever comes first, and once they are taken, threads wait for one. If
-//! all did, none would ever finish and give one back: so the last one goes on,
-//! alone, with slots of its own, until there are shared ones again. That is a
-//! walk on one thread, which needs as many as the tree is deep.
+//! away once another has nothing left ([`Crew::wants`]). Fewer jobs than there are
+//! threads wait to be taken: of those that see one wanted, each gives one before it
+//! looks again.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -20,153 +16,8 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The fds for open directories.
-pub(super) struct Fds {
-    shared: usize,
-    open: AtomicUsize,
-    /// Threads waiting for a slot: as in `state`, to be read without the lock.
-    waiting: AtomicUsize,
-    state: Mutex<FdState>,
-    freed: Condvar,
-}
-
-#[derive(Default)]
-struct FdState {
-    /// Threads with work, whether or not they wait.
-    working: usize,
-    waiting: usize,
-    /// A thread goes on beyond the shared slots.
-    beyond: bool,
-    stopped: bool,
-}
-
-/// The fd of an open directory: free again once this is dropped.
-pub(super) struct Slot<'f>(&'f Fds);
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        let open = self.0.open.fetch_sub(1, SeqCst);
-        // Either this sees a thread that begins to wait, or that sees the slot:
-        // it looks once more after it is counted.
-        if open <= self.0.shared && self.0.waiting.load(SeqCst) != 0 {
-            drop(lock(&self.0.state));
-            self.0.freed.notify_all();
-        }
-    }
-}
-
-/// What a thread has of the [`Fds`].
-pub(super) struct Share<'f> {
-    fds: &'f Fds,
-    working: bool,
-    /// It is the one that goes on beyond the shared slots.
-    beyond: bool,
-}
-
-impl Fds {
-    pub fn new(shared: usize) -> Fds {
-        Fds {
-            shared,
-            open: AtomicUsize::new(0),
-            waiting: AtomicUsize::new(0),
-            state: Mutex::default(),
-            freed: Condvar::new(),
-        }
-    }
-
-    pub fn share(&self) -> Share<'_> {
-        Share {
-            fds: self,
-            working: false,
-            beyond: false,
-        }
-    }
-
-    fn take_shared(&self) -> bool {
-        let take = |open: usize| (open < self.shared).then_some(open + 1);
-        self.open.try_update(SeqCst, SeqCst, take).is_ok()
-    }
-
-    /// Whether a shared slot is free.
-    fn has_room(&self) -> bool {
-        self.open.load(SeqCst) < self.shared
-    }
-
-    fn stop(&self) {
-        lock(&self.state).stopped = true;
-        self.freed.notify_all();
-    }
-}
-
-impl<'f> Share<'f> {
-    /// The thread has work from now on, or none (and holds no slot any more).
-    fn set_working(&mut self, working: bool) {
-        if self.working == working {
-            return;
-        }
-        self.working = working;
-        let mut state = lock(&self.fds.state);
-        if working {
-            state.working += 1;
-            return;
-        }
-        state.working -= 1;
-        if std::mem::take(&mut self.beyond) {
-            state.beyond = false;
-        }
-        if state.waiting != 0 {
-            // One of those may be the last now.
-            self.fds.freed.notify_all();
-        }
-    }
-
-    /// Waits for a slot to open a directory with; `None` if the walk was
-    /// stopped.
-    pub fn open(&mut self) -> Option<Slot<'f>> {
-        debug_assert!(self.working);
-        let fds = self.fds;
-        if fds.take_shared() {
-            if std::mem::take(&mut self.beyond) {
-                lock(&fds.state).beyond = false;
-            }
-            return Some(Slot(fds));
-        }
-        if !self.beyond {
-            let mut state = lock(&fds.state);
-            state.waiting += 1;
-            fds.waiting.store(state.waiting, SeqCst);
-            let slot = loop {
-                if state.stopped {
-                    break None;
-                }
-                if fds.take_shared() {
-                    break Some(Slot(fds));
-                }
-                if !state.beyond && state.waiting == state.working {
-                    state.beyond = true;
-                    self.beyond = true;
-                    break None;
-                }
-                state = wait(&fds.freed, state);
-            };
-            state.waiting -= 1;
-            fds.waiting.store(state.waiting, SeqCst);
-            if !self.beyond {
-                return slot;
-            }
-        }
-        fds.open.fetch_add(1, SeqCst);
-        Some(Slot(fds))
-    }
-}
-
 /// The threads of a walk, and the jobs `J` that they have for each other.
-pub(super) struct Crew<'f, J> {
-    fds: &'f Fds,
+pub(super) struct Crew<J> {
     jobs: Mutex<Jobs<J>>,
     added: Condvar,
     ended: Condvar,
@@ -188,10 +39,9 @@ impl<J> Jobs<J> {
     }
 }
 
-impl<'f, J> Crew<'f, J> {
-    pub fn new(fds: &'f Fds, jobs: impl IntoIterator<Item = J>) -> Self {
+impl<J> Crew<J> {
+    pub fn new(jobs: impl IntoIterator<Item = J>) -> Self {
         Crew {
-            fds,
             jobs: Mutex::new(Jobs {
                 queue: jobs.into_iter().collect(),
                 idle: 0,
@@ -205,44 +55,39 @@ impl<'f, J> Crew<'f, J> {
         }
     }
 
-    /// The next job, for a thread that is done with the one it had. `None` once
-    /// all are done, and no thread can add another, or if the walk was stopped.
-    pub fn next(&self, share: &mut Share<'_>) -> Option<J> {
-        let was_working = share.working;
-        share.set_working(false);
+    /// The next job, for a thread that is done with the one it `had`, if any.
+    /// `None` once all are done, and no thread can add another, or if the walk was
+    /// stopped.
+    pub fn next(&self, had: bool) -> Option<J> {
         let mut jobs = lock(&self.jobs);
-        jobs.working -= usize::from(was_working);
-        let job = loop {
+        jobs.working -= usize::from(had);
+        loop {
             if jobs.over || self.is_stopped() {
-                break None;
+                return None;
             }
             if let Some(job) = jobs.queue.pop_front() {
                 jobs.working += 1;
                 // The queue has one less for those that wait still.
                 self.wanted.store(jobs.wanted(), SeqCst);
-                break Some(job);
+                return Some(job);
             }
             if jobs.working == 0 {
                 jobs.over = true;
                 self.added.notify_all();
                 self.ended.notify_all();
-                break None;
+                return None;
             }
             jobs.idle += 1;
             self.wanted.store(jobs.wanted(), SeqCst);
-            jobs = wait(&self.added, jobs);
+            jobs = (self.added.wait(jobs)).unwrap_or_else(PoisonError::into_inner);
             jobs.idle -= 1;
             self.wanted.store(jobs.wanted(), SeqCst);
-        };
-        drop(jobs);
-        share.set_working(job.is_some());
-        job
+        }
     }
 
-    /// Whether another thread has nothing to do, and could do something: not
-    /// without fds.
+    /// Whether another thread has nothing to do.
     pub fn wants(&self) -> bool {
-        self.wanted.load(SeqCst) != 0 && self.fds.has_room()
+        self.wanted.load(SeqCst) != 0
     }
 
     pub fn give(&self, job: J) {
@@ -256,7 +101,6 @@ impl<'f, J> Crew<'f, J> {
     /// Lets every thread end as soon as it looks.
     pub fn stop(&self) {
         self.stopped.store(true, SeqCst);
-        self.fds.stop();
         // So that none is between looking and waiting.
         drop(lock(&self.jobs));
         self.added.notify_all();
@@ -280,9 +124,9 @@ impl<'f, J> Crew<'f, J> {
 
 /// Stops the crew if the thread that holds this panics: the others would wait
 /// for it.
-pub(super) struct StopOnPanic<'a, 'f, J>(pub &'a Crew<'f, J>);
+pub(super) struct StopOnPanic<'a, J>(pub &'a Crew<J>);
 
-impl<J> Drop for StopOnPanic<'_, '_, J> {
+impl<J> Drop for StopOnPanic<'_, J> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.stop();
@@ -319,55 +163,69 @@ mod tests {
         }
     }
 
+    /// Counts itself while it is there, as the fd of an open directory.
+    struct Open<'c>(&'c AtomicUsize);
+
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+
     /// An open node, and children to go to.
-    type Frame<'f> = (Arc<Slot<'f>>, Vec<usize>);
+    type Frame<'c> = (Arc<Open<'c>>, Vec<usize>);
 
     /// Goes through the tree as the walk does, and returns how often each node
     /// was visited, and the most that were open at once.
-    fn go(nodes: &Nodes, threads: usize, shared: usize) -> (Vec<usize>, usize) {
-        enum Job<'f> {
+    fn go(nodes: &Nodes, threads: usize) -> (Vec<usize>, usize) {
+        enum Job<'c> {
             Root,
-            Frame(Frame<'f>),
+            Frame(Frame<'c>),
         }
-        let fds = Fds::new(shared);
-        let crew = Crew::new(&fds, [Job::Root]);
+        // Before the crew, whose jobs have it.
+        let open = &AtomicUsize::new(0);
+        let crew = Crew::new([Job::Root]);
         let visits: Vec<AtomicUsize> = nodes.0.iter().map(|_| AtomicUsize::new(0)).collect();
         let most = AtomicUsize::new(0);
-        let visit = |slot, node: usize| {
+        let visit = |node: usize| {
             visits[node].fetch_add(1, SeqCst);
-            most.fetch_max(fds.open.load(SeqCst), SeqCst);
+            most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
             thread::yield_now();
-            (Arc::new(slot), nodes.0[node].clone())
+            (Arc::new(Open(open)), nodes.0[node].clone())
         };
         thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
                     let _stop = StopOnPanic(&crew);
-                    let mut share = fds.share();
-                    while let Some(job) = crew.next(&mut share) {
+                    let mut had = false;
+                    while let Some(job) = crew.next(had) {
+                        had = true;
                         let mut stack = vec![match job {
-                            Job::Root => visit(share.open().unwrap(), 0),
+                            Job::Root => visit(0),
                             Job::Frame(frame) => frame,
                         }];
-                        while let Some((_, children)) = stack.last_mut() {
+                        while !stack.is_empty() {
+                            if stack.len() > 1 && crew.wants() {
+                                crew.give(Job::Frame(stack.remove(0)));
+                            }
+                            let (open, children) = stack.last_mut().unwrap();
                             if children.len() > 1 && crew.wants() {
                                 let half = children.split_off(children.len() / 2);
-                                let (slot, _) = stack.last().unwrap();
-                                crew.give(Job::Frame((Arc::clone(slot), half)));
+                                crew.give(Job::Frame((Arc::clone(open), half)));
                                 continue;
                             }
                             let Some(child) = children.pop() else {
                                 stack.pop();
                                 continue;
                             };
-                            stack.push(visit(share.open().unwrap(), child));
+                            stack.push(visit(child));
                         }
                     }
                 });
             }
             assert!(crew.wait_for_end(Duration::from_secs(60)), "stuck");
         });
-        assert_eq!(fds.open.load(SeqCst), 0);
+        assert_eq!(open.load(SeqCst), 0);
         let visits = visits.iter().map(|v| v.load(SeqCst)).collect();
         (visits, most.into_inner())
     }
@@ -375,25 +233,24 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// Whatever the shape, threads and fds, everything is done once, no
-        /// thread waits forever, and no more is open than there are shared
-        /// slots and levels.
+        /// Whatever the shape and threads, everything is done once, no thread waits
+        /// forever, and no more is open than the levels for each thread, and one
+        /// each to give away.
         #[test]
         fn all_is_done_within_the_fds(
             // Each node's parent, some nodes back: from a chain to a star.
             back in prop::collection::vec(0usize..100, 1..300),
             reach in prop::sample::select(vec![1usize, 2, 3, 10, 100]),
             threads in 1usize..9,
-            shared in 0usize..12,
         ) {
             let parents: Vec<usize> = (back.iter().enumerate())
                 .map(|(i, b)| i - (b % reach).min(i))
                 .collect();
             let nodes = Nodes::new(&parents);
-            let (visits, most) = go(&nodes, threads, shared);
+            let (visits, most) = go(&nodes, threads);
             prop_assert!(visits.iter().all(|&v| v == 1));
             let depth = nodes.depth(0);
-            prop_assert!(most <= shared + depth, "{} open, {} deep", most, depth);
+            prop_assert!(most <= threads * (depth + 1), "{} open, {} deep", most, depth);
         }
     }
 
@@ -405,32 +262,22 @@ mod tests {
         }
     }
 
-    /// One thread has the only slot, another waits for it, and two for a job.
+    /// Two threads have a job each, and two wait for one.
     #[test]
     fn stopping_wakes_everyone() {
-        let fds = Fds::new(1);
-        let crew = Crew::new(&fds, [0, 1]);
-        let took = AtomicBool::new(false);
+        let crew = Crew::new([0, 1]);
         thread::scope(|scope| {
             let _stop = StopOnPanic(&crew);
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let mut share = fds.share();
-                    while crew.next(&mut share).is_some() {
-                        let slot = share.open();
-                        // The one that waits gets none.
-                        let first = !took.swap(true, SeqCst);
-                        assert_eq!(slot.is_some(), first);
+                    let mut had = false;
+                    while crew.next(had).is_some() {
+                        had = true;
                         wait_until("not stopped", || crew.is_stopped());
-                        // Nor by this one's.
-                        wait_until("still waits", || lock(&fds.state).waiting == 0);
-                        drop(slot);
                     }
                 });
             }
-            wait_until("not all wait", || {
-                lock(&crew.jobs).idle == 2 && lock(&fds.state).waiting == 1
-            });
+            wait_until("not all wait", || lock(&crew.jobs).idle == 2);
             assert!(!crew.wait_for_end(Duration::from_millis(5)));
             crew.stop();
             assert!(crew.wait_for_end(Duration::ZERO));
@@ -440,14 +287,14 @@ mod tests {
     /// A thread that still waits when another has got a job is wanted for more.
     #[test]
     fn those_left_waiting_are_known() {
-        let fds = Fds::new(1);
-        let crew = Crew::new(&fds, [0]);
+        let crew = Crew::new([0]);
         thread::scope(|scope| {
             let _stop = StopOnPanic(&crew);
             for _ in 0..3 {
                 scope.spawn(|| {
-                    let mut share = fds.share();
-                    while crew.next(&mut share).is_some() {
+                    let mut had = false;
+                    while crew.next(had).is_some() {
+                        had = true;
                         wait_until("not stopped", || crew.is_stopped());
                     }
                 });

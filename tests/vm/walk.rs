@@ -101,18 +101,17 @@ fn reasons(list: &[Reason]) -> Reasons {
 fn walk_with(fs: &Btrfs, paths: &[&str], excludes: &[&str], dir_levels: Option<usize>) -> Walked {
     next_tick();
     let scope = resolve(fs, paths, excludes).unwrap();
-    let budget = dir_levels.map_or_else(default_fd_budget, |levels| budget_for(&scope, levels));
+    let budget = dir_levels.map_or_else(default_fd_budget, |levels| budget_for(&scope, levels, 8));
     collect(fs, Walk::new(scope, budget))
 }
 
-/// The fds with which a walk of `scope` goes through this many levels, and no
-/// more: above 64, it keeps as many for more threads (docs/design.md "Walk and
-/// scope").
-fn budget_for(scope: &Scope, levels: usize) -> usize {
-    let dirs = if levels <= 62 {
+/// The fds with which a walk of `scope` on this many threads goes through this many
+/// levels, and no more. Below 64, it has one thread (docs/design.md "Walk and scope").
+fn budget_for(scope: &Scope, levels: usize, threads: usize) -> usize {
+    let dirs = if levels < 64 || threads == 1 {
         levels + TRANSIENT_FDS
     } else {
-        2 * levels
+        threads * (levels + TRANSIENT_FDS + 1)
     };
     scope.held_fds() + dirs
 }
@@ -1233,11 +1232,11 @@ fn threads_change_nothing() {
     let both = || {
         let walk = |levels: Option<usize>, threads| {
             let scope = resolve(&fs, &paths, &excludes).unwrap();
-            let budget = levels.map_or_else(default_fd_budget, |l| budget_for(&scope, l));
+            let budget = levels.map_or_else(default_fd_budget, |l| budget_for(&scope, l, threads));
             outcome(Walk::new(scope, budget).threads(threads))
         };
-        // 90 cuts "deep" short; it leaves the threads 74 slots or more. 64
-        // leaves the most threads that take part one each.
+        // 90 and 64 cut "deep" short, with as many threads as there are to be; with
+        // 20 there is one.
         for levels in [None, Some(90), Some(64), Some(20)] {
             let one = walk(levels, 1);
             assert!(one.files.len() > 4000, "{}", one.files.len());
@@ -1253,8 +1252,8 @@ fn threads_change_nothing() {
     as_user(USER, USER, both);
 }
 
-/// What a walk can enter follows from its fds, not from its threads or what
-/// they do; and it never has more open.
+/// What a walk can enter follows from its fds, not from what its threads do; and it
+/// never has more open.
 #[test]
 fn walks_stay_within_the_fd_budget() {
     let fs = Btrfs::new();
@@ -1280,7 +1279,7 @@ fn walks_stay_within_the_fd_budget() {
     };
     for (levels, threads) in [(30, 8), (64, 8), (70, 1), (100, 8), (102, 8), (102, 32)] {
         let scope = resolve(&fs, &["t"], &[]).unwrap();
-        let budget = budget_for(&scope, levels);
+        let budget = budget_for(&scope, levels, threads);
         let most = std::sync::Arc::new(AtomicUsize::new(0));
         let (seen, open) = (most.clone(), open.clone());
         let walk = Walk::new(scope, budget).threads(threads).hooked(move |_| {

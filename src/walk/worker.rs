@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use rustix::fs::{FileType, RawDir};
 
 use super::classify::{Facts, Rules};
-use super::crew::{Crew, Share, Slot, lock};
+use super::crew::{Crew, lock};
 use super::diag::{Code, Severity};
 use super::inventory::{ContentMarker, Found};
 use super::listing::{Files, Link};
@@ -29,12 +29,12 @@ use crate::sys::{Pin, Stat};
 const LIST: usize = 16 << 10;
 
 /// What the threads of a walk share.
-pub(super) struct Shared<'a, 'f> {
+pub(super) struct Shared<'a> {
     pub scope: &'a Scope,
     pub rules: &'a Rules,
     /// [`super::Walk::counting_skipped`].
     pub count_skipped: bool,
-    pub crew: &'a Crew<'f, Job<'f>>,
+    pub crew: &'a Crew<Job>,
     /// Directories on the way to one, itself included, that may be open.
     pub max_depth: usize,
     /// Names of files, and directories, that there may be: ids have 32 bits.
@@ -52,7 +52,7 @@ pub(super) struct Shared<'a, 'f> {
     pub hook: Option<&'a super::ListedHook>,
 }
 
-impl Shared<'_, '_> {
+impl Shared<'_> {
     fn subvol(&self, id: u64) -> Subvol {
         let mut subvolumes = lock(&self.subvolumes);
         let index = subvolumes.len() as u32;
@@ -76,27 +76,25 @@ pub(super) struct Subvol {
     pub id: u64,
 }
 
-pub(super) enum Job<'f> {
+pub(super) enum Job {
     /// By its position in the scope.
     Root(usize),
-    Frame(Frame<'f>),
+    Frame(Frame),
 }
 
 /// An open directory.
-struct Opened<'f> {
+struct Opened {
     dir: Dir,
     id: DirId,
     /// 1 for a root.
     depth: usize,
     root: u32,
     subvol: Subvol,
-    /// Declared after `dir`, which is closed first.
-    _slot: Slot<'f>,
 }
 
 /// Entries of a directory to look at, all or some of them.
-pub(super) struct Frame<'f> {
-    opened: Arc<Opened<'f>>,
+pub(super) struct Frame {
+    opened: Arc<Opened>,
     ahead: Ahead,
 }
 
@@ -181,11 +179,10 @@ pub(super) struct Output {
     pub excluded: Vec<InodeKey>,
 }
 
-pub(super) struct Worker<'a, 'f> {
-    shared: &'a Shared<'a, 'f>,
-    share: Share<'f>,
+pub(super) struct Worker<'a> {
+    shared: &'a Shared<'a>,
     /// Each has entries ahead.
-    stack: Vec<Frame<'f>>,
+    stack: Vec<Frame>,
     out: Output,
 }
 
@@ -215,7 +212,7 @@ impl Here {
     }
 }
 
-impl Opened<'_> {
+impl Opened {
     fn entry(&self, number: u32) -> Here {
         Here {
             dir: self.id,
@@ -226,11 +223,10 @@ impl Opened<'_> {
     }
 }
 
-impl<'a, 'f> Worker<'a, 'f> {
-    pub fn new(shared: &'a Shared<'a, 'f>, share: Share<'f>) -> Self {
+impl<'a> Worker<'a> {
+    pub fn new(shared: &'a Shared<'a>) -> Self {
         Worker {
             shared,
-            share,
             stack: Vec::new(),
             out: Output {
                 names: Vec::new(),
@@ -249,7 +245,9 @@ impl<'a, 'f> Worker<'a, 'f> {
     }
 
     pub fn run(mut self) -> Output {
-        while let Some(job) = self.shared.crew.next(&mut self.share) {
+        let mut had = false;
+        while let Some(job) = self.shared.crew.next(had) {
+            had = true;
             match job {
                 Job::Root(root) => self.start_root(root),
                 Job::Frame(frame) => self.stack.push(frame),
@@ -421,9 +419,6 @@ impl<'a, 'f> Worker<'a, 'f> {
             return self.take(&here, look, b"", no_name);
         }
         lock(&self.shared.visited).insert((subvol.id, stat.ino));
-        let Some(slot) = self.share.open() else {
-            return;
-        };
         match look::open_dir(pin.as_fd()) {
             Ok(fd) => self.list(Opened {
                 dir: Dir {
@@ -434,7 +429,6 @@ impl<'a, 'f> Worker<'a, 'f> {
                 depth: 1,
                 root: number,
                 subvol,
-                _slot: slot,
             }),
             Err(errno) => self.not_opened(At::end(id), b"", errno, &stat),
         }
@@ -442,7 +436,7 @@ impl<'a, 'f> Worker<'a, 'f> {
 
     /// Goes into the directory `pin`, entry `name` of `parent`, unless there is
     /// something against it.
-    fn enter(&mut self, parent: &Opened<'f>, at: At, pin: Pin, name: &[u8], stored: Name) {
+    fn enter(&mut self, parent: &Opened, at: At, pin: Pin, name: &[u8], stored: Name) {
         let shared = self.shared;
         let stat = *pin.stat();
         let Some(subvol) = stat.subvol else {
@@ -475,9 +469,6 @@ impl<'a, 'f> Worker<'a, 'f> {
         if too_deep {
             return self.note(at, Code::TooDeep, name, None);
         }
-        let Some(slot) = self.share.open() else {
-            return;
-        };
         let fd = match look::open_dir(pin.as_fd()) {
             Ok(fd) => fd,
             Err(errno) => return self.not_opened(at, name, errno, &stat),
@@ -508,7 +499,6 @@ impl<'a, 'f> Worker<'a, 'f> {
             depth: parent.depth + 1,
             root: parent.root,
             subvol,
-            _slot: slot,
         });
     }
 
@@ -577,7 +567,7 @@ impl<'a, 'f> Worker<'a, 'f> {
 
     /// Lists a directory to its end. That settles all but the entries it puts
     /// on the stack.
-    fn list(&mut self, opened: Opened<'f>) {
+    fn list(&mut self, opened: Opened) {
         let opened = Arc::new(opened);
         let mut ahead = Ahead::default();
         let mut buf = [MaybeUninit::uninit(); LIST];

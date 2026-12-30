@@ -462,11 +462,9 @@ with their inode numbers; unprivileged, the files as `statx` showed them.
 - **Fds.** The budget is half the fd limit. An open directory holds one as long
   as something in it is ahead. Directories nested too deep for the budget are
   skipped with a diagnostic (`too_deep`), never silently. That depth is set
-  before the walk, whatever the threads do: half the budget, or 64 levels if
-  that is more, as far as there are fds for it. The threads share what the depth
-  and their pins leave. When that is taken, they wait, except the last one that
-  still runs: it goes on alone, down to the full depth, so that a walk always
-  ends. A budget too small for eight threads gets one.
+  before the walk, whatever the threads do: each has an eighth of the budget, all
+  its own, and goes as deep as that allows. If that would be fewer than 64 levels,
+  one thread walks with the whole budget.
 - An entry listed as a symlink, FIFO, device or socket is skipped by that: it
   would not be opened whatever it is by now.
 - A directory is pinned first, with `openat2(parent, name, O_PATH | O_NOFOLLOW)`
