@@ -45,6 +45,28 @@ present rules for fragmentation, sources and metadata:
 - What is written and not yet seen to be freed is bounded, over the whole run. A failed
   group's share is not given back, so that failures can't add up.
 
+- **Fragments: one extent added per 128 KiB freed, net**, summed over all files of a
+  group, beside the present bound for each file. That is the present constant, what
+  compressed data has anyway, so there is no new one to tune.
+- **Metadata** is weighed against the net gain, too. That refuses nothing more on the data
+  below.
+- **Which blocks are copied:** at first only those without a known equal block at another
+  physical place, and only if every reference to them moves to the copy. It is one
+  predicate, to be relaxed if the property tests still hold: termination doesn't rest
+  on it, as every retirement lowers the sum of allocation sizes.
+- Scratch: an unnamed file in a directory that the operator names, on the same
+  filesystem. Refused with simple quotas, which charge an extent to where it was
+  written for as long as it lives.
+
+What the narrower choice of blocks costs, at 256 KiB per extent but for the last column
+(net GiB / GiB written / extents added):
+
+| data | any block without a permitted source | only without a known copy | the same, 128 KiB |
+|---|---|---|---|
+| workstation, store source-only | 40.4 / 4.4 / 30k | 38.2 / 3.8 / 27k | 41.9 / 4.6 / 49k |
+| the same, store writable | 194.7 / 40.9 / 281k | 98.9 / 7.2 / 63k | 104.9 / 8.5 / 97k |
+| backups of one machine | 4.7 / 0.3 / 4k | 4.6 / 0.3 / 4k | 5.2 / 0.4 / 8k |
+
 ## What can blow up
 
 - Space: the old allocation is freed only with its last reference, and only when
