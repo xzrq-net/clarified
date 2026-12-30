@@ -1,0 +1,46 @@
+---
+tier: objective
+---
+# Copy the unique rest of mostly duplicated extents (opt-in)
+
+Asked for: the feature "with sensible bounds and an eye toward blowups", opt-in
+if it seems risky. It does at first: clarified would write data for the first time.
+
+The planner retires an allocation only if every block of it has a copy
+elsewhere, so one unique block holds on to up to 128 MiB. Instead, the blocks
+without a source can be written to a scratch file, and the references redirected
+to that and to the sources, all by `FIDEDUPERANGE`. The kernel still compares
+everything, so contents can't change.
+
+## Evidence
+
+A simulation on top of the finished plan (report only, 128 KiB `--min-size`),
+retiring where the net gain is at least half of the allocation, under the
+present rules for fragmentation, sources and metadata:
+
+| data | plan now | more, net | written | share of the redundancy left that it frees |
+|---|---|---|---|---|
+| workstation, `/nix/store` source-only | 27 GiB | 45 GiB | 5.9 GiB | 77 % |
+| the same, store writable | 184 GiB | 205 GiB | 45 GiB | 68 % |
+| backups of one machine | 45 GiB | 5.6 GiB | 0.5 GiB | 77 % |
+| backups of another | 15 GiB | 0.7 GiB | 0.3 GiB | 78 % |
+
+- **Write bound.** Relaxing the least net gain from 75 to 50 % frees 1.5 to 1.6
+  bytes for each more written, on all four; from 50 to 25 %, 0.2 to 0.6. So: never write
+  more than is freed. bees came to the same rule (its commit 24b08ef).
+- **Fragments.** Asking for 256 KiB freed per extent added keeps 83 to 94 % of
+  the gain and avoids 29 to 94 % of the extents. 1 MiB keeps 42 to 93 %.
+- Of 12,000 blocks to copy per run, compared with what the source has there, 1 to
+  2 % were equal, so the matcher isn't what leaves them.
+
+## What can blow up
+
+- Space: the old allocation is freed only with its last reference, and only when
+  the transaction commits. Bound what is written and not yet freed; keep a reserve.
+- A group that fails midway leaves both the old allocation and the copy.
+- Metadata and fragments, above all with many snapshots.
+- Repeated runs: a copy must not become work for the next run.
+- The kernel can hang when `LOGICAL_INO` and dedupe or clone run on one extent at
+  the same time (bees, `docs/btrfs-kernel.md`); keep them apart.
+
+`temp/competitive/bees.md` has what went wrong there.
