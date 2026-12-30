@@ -612,7 +612,6 @@ pub fn scan_with(
     let (inventory, surveys) = control.admit(
         listing,
         worth,
-        cached,
         #[cfg(feature = "vm-tests")]
         options.hook,
     )?;
@@ -701,7 +700,7 @@ pub fn admitted(
         partial: false,
         all: true,
     };
-    let (inventory, _) = control.admit(listing, worth, None, None)?;
+    let (inventory, _) = control.admit(listing, worth, None)?;
     Ok((inventory, control.walk_diagnostics, control.diagnostics))
 }
 

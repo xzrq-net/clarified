@@ -317,62 +317,14 @@ fn age(fs: &Btrfs, seconds: u64) {
         hashes,
         ..
     } = &mut cache.data;
-    let last_seen = (fingerprints.iter_mut().map(|e| &mut e.last_seen))
-        .chain(hashes.iter_mut().map(|e| &mut e.last_seen));
-    last_seen.for_each(|at| *at -= seconds);
+    let learned = (fingerprints.iter_mut().map(|e| &mut e.learned))
+        .chain(hashes.iter_mut().map(|e| &mut e.learned));
+    learned.for_each(|at| *at -= seconds);
     let _ = cache.save().unwrap();
 }
 
-/// What is known of a file stays for as long as the file does, also while runs
-/// have no use for it: nothing equals it any more, or it is excluded.
-#[test]
-fn entries_of_files_dropped_early_are_renewed() {
-    for whole_files in [false, true] {
-        let args: &[&str] = if whole_files { &["--whole-files"] } else { &[] };
-        let fs = compressed();
-        let data = compressible(230, 256 * BLOCK_USIZE);
-        for name in ["alone", "gone", "excluded", "changed"] {
-            fs.write(name, &data);
-        }
-        fs.sync();
-        let first = json(&fs, args, 0);
-        assert_eq!(first.finished()["cache"]["entries"], 4);
-        fs::remove_file(fs.path("gone")).unwrap();
-        // No longer of the same size, and changed.
-        fs.write("changed", &data[BLOCK_USIZE..]);
-        fs.sync();
-        age(&fs, MAX_AGE / 2 + 1);
-        let excluded = fs.path("excluded");
-        let dropping = ["--whole-files", "--exclude", excluded.to_str().unwrap()];
-        let renewing = json(&fs, &dropping, 0);
-        assert_eq!(reads(&renewing), (0, 0));
-        assert_eq!(renewing.finished()["cache"]["status"], "saved");
-        let cache = cache(&fs);
-        let newest = (cache.data.fingerprints.iter().map(|e| e.last_seen))
-            .chain(cache.data.hashes.iter().map(|e| e.last_seen))
-            .max()
-            .unwrap();
-        let renewed = |ino: u64| {
-            let fingerprints = cache.data.fingerprints.iter();
-            let hashes = cache.data.hashes.iter();
-            (fingerprints.map(|e| (e.value.identity.ino, e.last_seen)))
-                .chain(hashes.map(|e| (e.value.identity.ino, e.last_seen)))
-                .find(|e| e.0 == ino)
-                .is_some_and(|e| newest - e.1 < MAX_AGE / 4)
-        };
-        assert!(renewed(ino(&fs, "alone")));
-        assert!(renewed(ino(&fs, "excluded")));
-        assert!(!renewed(ino(&fs, "changed")));
-        let current = [ino(&fs, "alone"), ino(&fs, "excluded")];
-        let fresh = (cache.data.fingerprints.iter().map(|e| e.value.identity.ino))
-            .chain(cache.data.hashes.iter().map(|e| e.value.identity.ino))
-            .filter(|&ino| renewed(ino));
-        assert!(fresh.into_iter().all(|ino| current.contains(&ino)));
-    }
-}
-
-/// A run that learns nothing leaves the cache file alone, until its entries
-/// are past half their life; then it renews them.
+/// A run that learns nothing leaves the cache file alone, until its entries have
+/// expired: then it reads their files again.
 #[test]
 fn the_cache_is_saved_only_with_something_new() {
     let fs = compressed();
@@ -396,16 +348,22 @@ fn the_cache_is_saved_only_with_something_new() {
     );
     assert_eq!(inode(), before);
 
-    age(&fs, MAX_AGE / 2 + 1);
-    let renewing = json(&fs, &[], 0);
-    assert_eq!(reads(&renewing).1, 2, "still used");
-    assert_eq!(renewing.finished()["cache"]["status"], "saved");
-    assert_eq!(json(&fs, &[], 0).finished()["cache"]["status"], "unchanged");
+    age(&fs, MAX_AGE - 1000);
+    let old = json(&fs, &[], 0);
+    assert_eq!(reads(&old).1, 2, "still used");
+    assert_eq!(old.finished()["cache"]["status"], "unchanged");
 
-    // Not seen for 30 days.
+    age(&fs, 1000);
+    let renewed = json(&fs, &[], 0);
+    assert!(reads(&renewed).0 > 0, "read again");
+    assert_eq!(
+        renewed.finished()["cache"],
+        serde_json::json!({"status": "saved", "entries": 2, "expired": 0, "evicted": 0})
+    );
+
     let mut old = cache(&fs);
     for h in &mut old.data.hashes {
-        h.last_seen -= MAX_AGE;
+        h.learned -= MAX_AGE;
     }
     assert_eq!(old.save().unwrap().expired, 2);
 }

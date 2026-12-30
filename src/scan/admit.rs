@@ -2,12 +2,11 @@
 //! (docs/design.md "Admission"): each is classified and surveyed, and most are
 //! dropped again.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::layout::Outliner;
 use super::table::Survey;
-use super::{Cached, Code, Control, Diagnostic, Left, Pass, Phase, Problem, ScanError, pool};
+use super::{Code, Control, Diagnostic, Left, Pass, Phase, Problem, ScanError, pool};
 use crate::layout::{self as shared, InodePart};
 use crate::sys::{InodeItem, Timestamp};
 use crate::walk::{
@@ -40,12 +39,11 @@ enum Looked {
     Gone(Left),
 }
 
-/// The files kept so far, and what is noted of the others.
-struct Kept<'a> {
-    cached: Option<&'a Cached<'a>>,
+/// The files kept so far, and those left out.
+#[derive(Default)]
+struct Kept {
     files: Vec<(FileRecord, Surveyed)>,
     left_out: Vec<Left>,
-    observed: HashMap<Identity, ContentMarker>,
 }
 
 impl Control<'_> {
@@ -56,18 +54,12 @@ impl Control<'_> {
         &mut self,
         listing: Listing,
         worth: Worth,
-        cached: Option<&Cached<'_>>,
         #[cfg(feature = "vm-tests")] hook: Option<super::Hook>,
     ) -> Result<(Inventory, Vec<Surveyed>), ScanError> {
         // So far it counted names.
         self.stats.considered = 0;
         let (tree, files) = listing.resolve(self);
-        let mut kept = Kept {
-            cached,
-            files: Vec::new(),
-            left_out: Vec::new(),
-            observed: HashMap::new(),
-        };
+        let mut kept = Kept::default();
         if !self.cancel_now() {
             match files {
                 walk::Files::Links(links) => {
@@ -123,7 +115,7 @@ impl Control<'_> {
         links: &[Link],
         trusted_before: Option<Timestamp>,
         worth: Worth,
-        kept: &mut Kept<'_>,
+        kept: &mut Kept,
     ) -> Result<(), ScanError> {
         self.stats.pass = Some(Pass {
             files_total: links.len() as u64,
@@ -155,9 +147,8 @@ impl Control<'_> {
 
     /// Keeps `found` if it may take part and has enough data that can be
     /// shared.
-    fn take(&mut self, found: Found, survey: Surveyed, worth: Worth, kept: &mut Kept<'_>) {
+    fn take(&mut self, found: Found, survey: Surveyed, worth: Worth, kept: &mut Kept) {
         let Some(role) = found.reasons.role() else {
-            kept.observe(found.identity, found.marker());
             let problem = Code::Ineligible(found.reasons).into();
             kept.left_out.push(Left::of(&found, problem));
             return;
@@ -166,7 +157,6 @@ impl Control<'_> {
         self.stats.considered += 1;
         self.stats.considered_bytes = self.stats.considered_bytes.saturating_add(size);
         if !worth.all && size < worth.min_size {
-            kept.observe(found.identity, found.marker());
             return;
         }
         // Of other problems, the file's use has to show whether they matter.
@@ -174,7 +164,6 @@ impl Control<'_> {
             .and_then(|survey| survey.as_ref().err())
             .filter(|problem| problem.code == Code::Inline);
         if !worth.all && (size == 0 || inline.is_some()) {
-            kept.observe(found.identity, found.marker());
             if let Some(&problem) = inline {
                 kept.left_out.push(Left::of(&found, problem));
             }
@@ -184,16 +173,7 @@ impl Control<'_> {
     }
 }
 
-impl Kept<'_> {
-    /// Notes the marker of a file dropped, if the cache has data of it.
-    fn observe(&mut self, identity: Identity, marker: ContentMarker) {
-        let has_data =
-            |c: &Cached<'_>| c.files.contains_key(&identity) || c.hashes.contains_key(&identity);
-        if self.cached.is_some_and(has_data) {
-            self.observed.insert(identity, marker);
-        }
-    }
-
+impl Kept {
     /// Drops the files that have nothing to be compared with: the only ones of
     /// their size (and owner), unless partial matching looks at them. Then
     /// numbers the others by inode.
@@ -213,22 +193,14 @@ impl Kept<'_> {
             }
         }
         drop(by_size);
-        for i in (0..keep.len()).filter(|&i| !keep[i]) {
-            let file = &self.files[i].0;
-            self.observe(file.identity, file.marker());
-        }
-        let Kept {
-            mut files,
-            observed,
-            ..
-        } = self;
         let mut kept = keep.iter();
-        files.retain(|_| *kept.next().expect("one per file"));
+        self.files.retain(|_| *kept.next().expect("one per file"));
         drop(keep);
+        let mut files = self.files;
         files.shrink_to_fit();
         files.sort_unstable_by_key(|(file, _)| file.key());
         let (files, surveys) = files.into_iter().unzip();
-        (Inventory::new(tree, files, observed), surveys)
+        (Inventory::new(tree, files), surveys)
     }
 }
 

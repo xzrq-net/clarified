@@ -570,9 +570,7 @@ that far.
 those shorter than `--min-size`, so nearly all inline ones, are just dropped. Partial matching
 wants all the rest. Without it they are grouped by size and owner, and one
 alone in its group is dropped. The others get an entry in the inventory,
-by subvolume and inode. For a dropped file that the cache knows something of,
-its marker is noted, so that what the cache has of it is renewed or goes like
-that of others (see Cache).
+by subvolume and inode.
 
 **Survey.** It takes, for each file kept, its `NODATASUM` flag and an outline of
 its extents: a digest of them all, how much data they hold, how many there are.
@@ -1135,7 +1133,7 @@ run looks again.
 
 The cache holds hints only. It is never an input to correctness or
 authorization. A wrong entry costs a wasted compare or a missed opportunity, on
-every run until the file changes or the cache is deleted.
+every run until the file changes or the entry expires.
 
 - **Location.** Root uses `/var/cache/clarified/`; users use
   `$XDG_CACHE_HOME/clarified/` when it is absolute, else
@@ -1176,10 +1174,9 @@ every run until the file changes or the cache is deleted.
   fsid without touching inode times) is reported and started over.
 - **Size.** Capped at 1 GiB. When over it, fingerprints are evicted first, then
   block hashes, which say more and took as much reading; each oldest first.
-- **Expiry.** What is known of a file goes once no run has seen it unchanged for
-  30 days. A run renews the entries that still hold, but only past half that
-  time: one that learns nothing new then has nothing to save. A save also drops
-  the entries of files that the run saw changed.
+- **Expiry.** An entry goes 30 days after it was learned, whether or not runs use
+  it: the file is then read again. So nothing has to track which files still
+  exist, and a wrong entry doesn't last. A run that learns nothing doesn't save.
 - **Save timing.** The cache is saved and let go right after the scan, before any
   reporting: only the scan learns anything, and a broken output pipe doesn't
   discard it.

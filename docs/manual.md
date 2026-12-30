@@ -247,8 +247,8 @@ files' checksums come from the filesystem on every run, so on an uncompressed
 filesystem the cache stays nearly empty.
 
 The cache holds only hints: a wrong entry can cost savings, never data. One that
-is damaged or from another version is started over. What is known of a file goes
-30 days after a run last saw it unchanged. To reset it, delete the file, which
+is damaged or from another version is started over. An entry lasts for 30 days;
+then a run reads the file again. To reset the cache, delete its file, which
 the output names at the top.
 
 Only one `--apply` per user per filesystem runs at a time; a second exits 1 at

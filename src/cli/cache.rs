@@ -10,7 +10,6 @@ use clarified::events::{self, CacheSave, EventPath, Notice, ReasonCode};
 use clarified::lock::LockError;
 use clarified::scan::{self, Learned};
 use clarified::sys::FsInfo;
-use clarified::walk::Inventory;
 
 /// How the cache began, for `run_started`.
 pub struct Opened {
@@ -67,13 +66,12 @@ impl Opened {
 
     /// Folds in what the scan `learned`, saves, and lets go of the cache: what
     /// became of it, for `run_finished`.
-    pub fn save(self, inventory: &Inventory, learned: Learned) -> CacheSave {
+    pub fn save(self, learned: Learned) -> CacheSave {
         let Some(mut cache) = self.cache else {
             return CacheSave::Unused;
         };
-        let seen_with = |file, marker| inventory.seen_with(file, marker);
         let replaced = matches!(cache.load_status(), LoadStatus::Ignored(_));
-        if !cache.record(learned, seen_with) && !replaced {
+        if !cache.record(learned) && !replaced {
             return CacheSave::Unchanged {
                 entries: entries(&cache.data),
             };

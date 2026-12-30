@@ -921,7 +921,7 @@ impl<O: Write, E: Write> Human<O, E> {
             } if expired + evicted != 0 => {
                 let mut dropped = Vec::new();
                 if *expired != 0 {
-                    dropped.push(format!("{expired} not seen for 30 days"));
+                    dropped.push(format!("{expired} older than 30 days"));
                 }
                 if *evicted != 0 {
                     dropped.push(format!("{evicted} oldest, to fit 1 GiB"));

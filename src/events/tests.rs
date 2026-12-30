@@ -1850,7 +1850,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             "  128 KiB in 1 allocation: also referenced by source-only files (immutable)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
             "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
-            "cache: 14 entries saved; dropped 1 not seen for 30 days, 2 oldest, to fit 1 GiB\n",
+            "cache: 14 entries saved; dropped 1 older than 30 days, 2 oldest, to fit 1 GiB\n",
         )),
         "{out}"
     );

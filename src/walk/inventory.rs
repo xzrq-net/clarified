@@ -2,7 +2,6 @@
 //! they were reached by, and reopening them later (docs/design.md "Apply",
 //! step 1).
 
-use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::FileType;
@@ -208,27 +207,16 @@ pub struct Inventory {
     tree: Tree,
     /// In the order of [`FileRecord::key`].
     files: Vec<FileRecord>,
-    /// The markers of files seen that aren't among `files`, of those that were
-    /// asked for.
-    observed: HashMap<Identity, ContentMarker>,
 }
 
 impl Inventory {
     /// Of `files` in the order of their `(subvol, ino)`, each once.
-    pub(crate) fn new(
-        tree: Tree,
-        files: Vec<FileRecord>,
-        observed: HashMap<Identity, ContentMarker>,
-    ) -> Inventory {
+    pub(crate) fn new(tree: Tree, files: Vec<FileRecord>) -> Inventory {
         assert!(
             files.is_sorted_by(|a, b| a.key() < b.key()),
             "each file is there once, by inode"
         );
-        Inventory {
-            tree,
-            files,
-            observed,
-        }
+        Inventory { tree, files }
     }
 
     /// What the walk went through.
@@ -268,18 +256,6 @@ impl Inventory {
     pub fn find(&self, subvol: u64, ino: u64) -> Option<FileId> {
         let i = (self.files).binary_search_by_key(&(subvol, ino), FileRecord::key);
         Some(FileId(i.ok()? as u32))
-    }
-
-    /// Whether file `identity` was seen with `marker`, if it was seen: any file
-    /// that takes part, and those left out that the scan was asked about (by
-    /// the cache's entries).
-    pub fn seen_with(&self, identity: Identity, marker: ContentMarker) -> Option<bool> {
-        let id = self.find(identity.subvol, identity.ino);
-        let seen = match id.map(|id| self.file(id)) {
-            Some(record) if record.identity == identity => record.marker(),
-            _ => *self.observed.get(&identity)?,
-        };
-        Some(seen == marker)
     }
 
     /// The full display path the file was admitted under.

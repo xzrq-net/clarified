@@ -4,27 +4,23 @@
 use std::collections::HashSet;
 
 use super::storage::now;
-use super::{Cache, Data, MAX_AGE, Seen};
-use crate::scan::{Cached, ContentMarker, Learned};
+use super::{Cache, Data, Dated, MAX_AGE};
+use crate::scan::{Cached, Learned};
 use crate::walk::Identity;
 
 impl Cache {
     /// [`Data::record`], as of now.
-    pub fn record(
-        &mut self,
-        learned: Learned,
-        seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
-    ) -> bool {
-        self.data.record(now(), learned, seen_with)
+    pub fn record(&mut self, learned: Learned) -> bool {
+        self.data.record(now(), learned)
     }
 }
 
 impl Data {
     /// The entries not yet expired at time `now`.
     pub fn hints(&self, now: u64) -> Cached<'_> {
-        fn live<T>(entries: &[Seen<T>], now: u64) -> impl Iterator<Item = &T> {
+        fn live<T>(entries: &[Dated<T>], now: u64) -> impl Iterator<Item = &T> {
             (entries.iter())
-                .filter(move |e| now.saturating_sub(e.last_seen) < MAX_AGE)
+                .filter(move |e| now.saturating_sub(e.learned) < MAX_AGE)
                 .map(|e| &e.value)
         }
         Cached {
@@ -35,64 +31,32 @@ impl Data {
         }
     }
 
-    /// Folds in what a run `learned`, at time `now`. `seen_with`: whether a file
-    /// has that marker, if the run saw it. Returns whether anything is worth saving.
-    ///
-    /// - What is learned replaces its file's entry, of either kind.
-    /// - Entries go once their file is seen changed (a marker never comes back:
-    ///   ctime only moves on). That alone is not worth saving.
-    /// - Entries are renewed while they still hold.
-    pub fn record(
-        &mut self,
-        now: u64,
-        learned: Learned,
-        seen_with: impl Fn(Identity, ContentMarker) -> Option<bool>,
-    ) -> bool {
+    /// Folds in what a run `learned`, at time `now`: it replaces its files'
+    /// entries, of either kind. Returns whether anything is worth saving.
+    pub fn record(&mut self, now: u64, learned: Learned) -> bool {
         let Learned {
             fingerprints,
             hashes,
         } = learned;
-        let holds = |file, marker| seen_with(file, marker) == Some(true);
-        let renewed = renew(&mut self.fingerprints, now, |f| {
-            holds(f.identity, f.fingerprint.marker)
-        }) | renew(&mut self.hashes, now, |h| holds(h.identity, h.marker));
         if fingerprints.is_empty() && hashes.is_empty() {
-            return renewed;
+            return false;
         }
-
-        let changed = |file, marker| seen_with(file, marker) == Some(false);
         let replaced: HashSet<Identity> = (fingerprints.iter().map(|f| f.identity))
             .chain(hashes.iter().map(|h| h.identity))
             .collect();
-        let stays = |file, marker| !replaced.contains(&file) && !changed(file, marker);
-        (self.fingerprints).retain(|e| stays(e.value.identity, e.value.fingerprint.marker));
-        (self.hashes).retain(|e| stays(e.value.identity, e.value.marker));
-
-        (self.fingerprints).extend(fingerprints.into_iter().map(seen(now)));
-        self.hashes.extend(hashes.into_iter().map(seen(now)));
+        (self.fingerprints).retain(|e| !replaced.contains(&e.value.identity));
+        (self.hashes).retain(|e| !replaced.contains(&e.value.identity));
+        (self.fingerprints).extend(fingerprints.into_iter().map(dated(now)));
+        self.hashes.extend(hashes.into_iter().map(dated(now)));
         true
     }
 }
 
-fn seen<T>(now: u64) -> impl Fn(T) -> Seen<T> {
-    move |value| Seen {
-        last_seen: now,
+fn dated<T>(now: u64) -> impl Fn(T) -> Dated<T> {
+    move |value| Dated {
+        learned: now,
         value,
     }
-}
-
-/// Dates entries past half their life now, if they still hold. Whether there
-/// were any. Not expired ones: the run didn't use them.
-fn renew<T>(entries: &mut [Seen<T>], now: u64, holds: impl Fn(&T) -> bool) -> bool {
-    let mut renewed = false;
-    for entry in entries {
-        let age = now.saturating_sub(entry.last_seen);
-        if (MAX_AGE / 2..MAX_AGE).contains(&age) && holds(&entry.value) {
-            entry.last_seen = now;
-            renewed = true;
-        }
-    }
-    renewed
 }
 
 #[cfg(test)]
@@ -100,7 +64,7 @@ mod tests {
     use super::*;
     use crate::cache::{FileFingerprint, FileHashes};
     use crate::csum::Checksum;
-    use crate::scan::{BlockHashes, Digest, Fingerprint};
+    use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
     use crate::sys::Timestamp;
 
     fn identity(ino: u64) -> Identity {
@@ -152,25 +116,17 @@ mod tests {
         }
     }
 
-    /// (file, last changed, last seen) of the fingerprints and block hashes.
+    /// (file, last changed, when learned) of the fingerprints and block hashes.
     fn entries(data: &Data) -> Vec<(u64, i64, u64)> {
         let fingerprints = (data.fingerprints.iter()).map(|e| {
             let marker = e.value.fingerprint.marker;
-            (e.value.identity.ino, marker.mtime.sec, e.last_seen)
+            (e.value.identity.ino, marker.mtime.sec, e.learned)
         });
         let hashes = (data.hashes.iter())
-            .map(|e| (e.value.identity.ino, e.value.marker.mtime.sec, e.last_seen));
+            .map(|e| (e.value.identity.ino, e.value.marker.mtime.sec, e.learned));
         let mut entries: Vec<_> = fingerprints.chain(hashes).collect();
         entries.sort_unstable();
         entries
-    }
-
-    /// The files that a run saw, and when each last changed.
-    fn current(files: &[(u64, i64)]) -> impl Fn(Identity, ContentMarker) -> Option<bool> + '_ {
-        |file, known| {
-            let found = files.iter().find(|(ino, _)| *ino == file.ino)?;
-            Some(marker(found.1) == known)
-        }
     }
 
     #[test]
@@ -178,10 +134,8 @@ mod tests {
         for unchanged in [2, 3] {
             for changed in [1, 4] {
                 let mut data = Data::default();
-                let first = [(changed, 1), (unchanged, 1)];
-                assert!(data.record(10, learned(&first), current(&first)));
-                let second = [(changed, 2), (unchanged, 1)];
-                assert!(data.record(20, learned(&second[..1]), current(&second)));
+                assert!(data.record(10, learned(&[(changed, 1), (unchanged, 1)])));
+                assert!(data.record(20, learned(&[(changed, 2)])));
                 let mut expected = [(changed, 2, 20), (unchanged, 1, 10)];
                 expected.sort_unstable();
                 assert_eq!(entries(&data), expected);
@@ -192,50 +146,25 @@ mod tests {
     #[test]
     fn a_file_has_one_entry() {
         let mut data = Data::default();
-        let files = [(1, 1)];
         let read = |fingerprints, hashes| Learned {
             fingerprints,
             hashes,
         };
-        data.record(10, read(vec![fingerprint(1, 1)], vec![]), current(&files));
-        data.record(20, read(vec![], vec![hashes(1, 1)]), current(&files));
+        data.record(10, read(vec![fingerprint(1, 1)], vec![]));
+        data.record(20, read(vec![], vec![hashes(1, 1)]));
         assert_eq!((data.fingerprints.len(), data.hashes.len()), (0, 1));
-        data.record(30, read(vec![fingerprint(1, 1)], vec![]), current(&files));
+        data.record(30, read(vec![fingerprint(1, 1)], vec![]));
         assert_eq!((data.fingerprints.len(), data.hashes.len()), (1, 0));
     }
 
-    /// Not even if nothing was learned of it again.
+    /// However much they are used.
     #[test]
-    fn entries_of_changed_files_go() {
+    fn entries_last_from_when_they_were_learned() {
         let mut data = Data::default();
-        let old = [(1, 1), (2, 1), (3, 1), (4, 1)];
-        data.record(10, learned(&old), current(&old));
-        // 3 and 4 weren't seen; 5 is new.
-        let now = [(1, 2), (2, 2), (5, 1)];
-        data.record(20, learned(&now[2..]), current(&now));
-        assert_eq!(entries(&data), [(3, 1, 10), (4, 1, 10), (5, 1, 20)]);
-    }
-
-    #[test]
-    fn entries_live_while_their_files_do() {
-        let mut data = Data::default();
-        let half = MAX_AGE / 2;
-        let all = [(1, 1), (2, 1), (3, 1), (4, 1)];
-        data.record(0, learned(&all), current(&all));
-        // The others are gone, or changed.
-        let left = [(1, 1), (2, 1), (3, 2)];
-        // Nothing learned and nothing past half its life: nothing to save.
-        assert!(!data.record(half - 1, Learned::default(), current(&left)));
-        assert_eq!(entries(&data), all.map(|(file, t)| (file, t, 0)));
-        assert!(data.record(half, Learned::default(), current(&left)));
-        assert_eq!(
-            entries(&data),
-            [(1, 1, half), (2, 1, half), (3, 1, 0), (4, 1, 0)]
-        );
+        data.record(0, learned(&[(1, 1), (2, 1)]));
+        assert!(!data.record(MAX_AGE - 1, Learned::default()));
+        assert_eq!(entries(&data), [(1, 1, 0), (2, 1, 0)]);
         let count = |now| (data.hints(now).files.len(), data.hints(now).hashes.len());
-        assert_eq!((count(MAX_AGE - 1), count(MAX_AGE)), ((2, 2), (1, 1)));
-        assert!(data.hints(MAX_AGE).files.contains_key(&identity(1)));
-        // Expired entries were no hints, and don't come back.
-        assert!(!data.record(half + MAX_AGE, Learned::default(), current(&all)));
+        assert_eq!((count(MAX_AGE - 1), count(MAX_AGE)), ((1, 1), (0, 0)));
     }
 }

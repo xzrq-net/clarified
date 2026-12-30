@@ -34,9 +34,9 @@ fn example(age: u64) -> Data {
         hashes
     };
     let mut data = Data::default();
-    for (ino, last_seen, blocks) in [(42, NOW, &[5, 6][..]), (43, NOW - age, &[0, 2, 3][..])] {
-        data.fingerprints.push(Seen {
-            last_seen,
+    for (ino, learned, blocks) in [(42, NOW, &[5, 6][..]), (43, NOW - age, &[0, 2, 3][..])] {
+        data.fingerprints.push(Dated {
+            learned,
             value: FileFingerprint {
                 identity: identity(ino),
                 fingerprint: Fingerprint {
@@ -46,8 +46,8 @@ fn example(age: u64) -> Data {
                 },
             },
         });
-        data.hashes.push(Seen {
-            last_seen,
+        data.hashes.push(Dated {
+            learned,
             value: FileHashes {
                 identity: identity(ino),
                 marker,
@@ -144,7 +144,7 @@ fn a_cache_for_something_else_is_not_used() {
 fn entries_expire_after_30_days() {
     let mut data = example(MAX_AGE);
     // From a clock that was ahead.
-    data.fingerprints[0].last_seen = NOW + 5;
+    data.fingerprints[0].learned = NOW + 5;
     let report = prepare(&mut data, NOW, MAX_FILE_BYTES);
     assert_eq!((report.expired, report.evicted), (2, 0));
     let mut kept = example(MAX_AGE);
@@ -175,5 +175,5 @@ fn the_oldest_entries_make_room() {
     // The older of the two went.
     let mut data = example(1);
     let _ = prepare(&mut data, NOW, whole - 1);
-    assert_eq!(data.fingerprints[0].last_seen, NOW);
+    assert_eq!(data.fingerprints[0].learned, NOW);
 }

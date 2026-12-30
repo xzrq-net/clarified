@@ -483,7 +483,7 @@ pub enum CacheSave {
     /// records.
     Unchanged { entries: u64 },
     /// Replaced atomically, holding `entries` records, without the `expired`
-    /// ones (their files not seen for 30 days) and the `evicted` ones (the
+    /// ones (learned 30 days ago or earlier) and the `evicted` ones (the
     /// oldest, to fit 1 GiB).
     Saved {
         entries: u64,

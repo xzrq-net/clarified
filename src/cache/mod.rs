@@ -20,15 +20,15 @@ pub use storage::Cache;
 
 /// The largest file written or read (1 GiB).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
-/// Entries whose file no run has seen unchanged for this many seconds expire.
+/// Entries expire this many seconds after they were learned.
 pub const MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
     /// Digests of files whose data had to be read for it, unless their block
     /// hashes are here.
-    pub fingerprints: Vec<Seen<FileFingerprint>>,
-    pub hashes: Vec<Seen<FileHashes>>,
+    pub fingerprints: Vec<Dated<FileFingerprint>>,
+    pub hashes: Vec<Dated<FileHashes>>,
 }
 
 /// Records a save dropped: too old, or to fit the size limit.
@@ -39,12 +39,10 @@ pub struct SaveReport {
     pub evicted: usize,
 }
 
-/// A record, and when (UTC seconds since 1970) a run last saw its files. A
-/// run renews it only once it is past half of [`MAX_AGE`], so that one that
-/// learns nothing new seldom has to save.
+/// A record, and when it was learned, in UTC seconds since 1970.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seen<T> {
-    pub last_seen: u64,
+pub struct Dated<T> {
+    pub learned: u64,
     pub value: T,
 }
 

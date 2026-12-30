@@ -316,7 +316,7 @@ predicted allocation bytes.
 * `cache`: `status: unused` exactly when `run_started.cache` is not `ready`;
   `status: unchanged` with `entries` when the run learned nothing worth saving;
   `status: saved` with `entries` (records now in the file) and those dropped:
-  `expired` (their files not seen unchanged for 30 days) and `evicted` (to fit
+  `expired` (learned 30 days ago or earlier) and `evicted` (to fit
   1 GiB); or `status: failed` with `reason` and `message` (the cache file is
   unchanged). The cache only holds hints, so none of this affects coverage or the
   exit code.

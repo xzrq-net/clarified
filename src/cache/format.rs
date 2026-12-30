@@ -1,12 +1,12 @@
-//! The cache file, format version 8. All integers are little endian, without
+//! The cache file, format version 9. All integers are little endian, without
 //! padding.
 //!
 //! - Header, 76 bytes: magic\[16\], version:u32, csum_type:u32,
 //!   sector_size:u32, fsid\[16\], then the number of records of each kind
 //!   below, 4 × u64.
-//! - Fingerprints, 93 bytes each: last_seen:u64, identity, marker,
+//! - Fingerprints, 93 bytes each: learned:u64, identity, marker,
 //!   nodatasum:u8, digest\[32\].
-//! - Files with block hashes, 78 bytes each: last_seen:u64, identity, marker,
+//! - Files with block hashes, 78 bytes each: learned:u64, identity, marker,
 //!   nodatasum:u8, width:u8 (bytes per csum), spans:u64, blocks:u64.
 //! - Their spans in turn, 16 bytes each: first_block:u64, blocks:u64.
 //! - Their csums in turn, counted in bytes.
@@ -22,14 +22,14 @@
 use std::io::{self, Write};
 
 use super::{
-    Data, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport, Seen,
+    Data, Dated, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport,
 };
 use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
 
 const MAGIC: &[u8; 16] = b"CLARIFIED-CACHE\0";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const HEADER: usize = 76;
 const FINGERPRINT: usize = 93;
 const HASHES: usize = 78;
@@ -102,8 +102,8 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
 
     let mut data = Data::default();
     while !fingerprints.0.is_empty() {
-        data.fingerprints.push(Seen {
-            last_seen: fingerprints.u64()?,
+        data.fingerprints.push(Dated {
+            learned: fingerprints.u64()?,
             value: FileFingerprint {
                 identity: fingerprints.identity()?,
                 fingerprint: Fingerprint {
@@ -115,7 +115,7 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         });
     }
     while !files.0.is_empty() {
-        let last_seen = files.u64()?;
+        let learned = files.u64()?;
         let identity = files.identity()?;
         let marker = files.marker()?;
         let nodatasum = files.u8()? != 0;
@@ -129,8 +129,8 @@ pub(super) fn decode(bytes: &[u8], owner: Owner) -> Result<Data, Invalid> {
         let own = csums.records(blocks, usize::from(width))?;
         let hashes =
             BlockHashes::from_parts(list, own.0.to_vec(), width).ok_or(corrupt("block hashes"))?;
-        data.hashes.push(Seen {
-            last_seen,
+        data.hashes.push(Dated {
+            learned,
             value: FileHashes {
                 identity,
                 marker,
@@ -153,21 +153,21 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
     SaveReport { expired, evicted }
 }
 
-fn expire<T>(entries: &mut Vec<Seen<T>>, now: u64) -> usize {
+fn expire<T>(entries: &mut Vec<Dated<T>>, now: u64) -> usize {
     let before = entries.len();
     entries.retain_mut(|e| {
         // A clock set back must not make an entry immortal.
-        e.last_seen = e.last_seen.min(now);
-        now - e.last_seen < MAX_AGE
+        e.learned = e.learned.min(now);
+        now - e.learned < MAX_AGE
     });
     before - entries.len()
 }
 
-fn evict<T>(entries: &mut Vec<Seen<T>>, excess: &mut usize, size: fn(&T) -> usize) -> usize {
+fn evict<T>(entries: &mut Vec<Dated<T>>, excess: &mut usize, size: fn(&T) -> usize) -> usize {
     if *excess == 0 {
         return 0;
     }
-    entries.sort_by_key(|e| e.last_seen);
+    entries.sort_by_key(|e| e.learned);
     let mut n = 0;
     while *excess > 0 && n < entries.len() {
         *excess = excess.saturating_sub(size(&entries[n].value));
@@ -209,16 +209,16 @@ pub(super) fn encode(data: &Data, owner: Owner, out: &mut impl Write) -> io::Res
     w.u64(data.hashes.len() as u64);
     w.u64(hashes().map(|h| h.spans().len() as u64).sum());
     w.u64(hashes().map(|h| h.csums().len() as u64).sum());
-    for Seen { last_seen, value } in &data.fingerprints {
-        w.u64(*last_seen);
+    for Dated { learned, value } in &data.fingerprints {
+        w.u64(*learned);
         w.identity(value.identity);
         w.marker(value.fingerprint.marker);
         w.bytes(&[u8::from(value.fingerprint.nodatasum)]);
         w.bytes(&value.fingerprint.digest.0);
     }
-    for Seen { last_seen, value } in &data.hashes {
+    for Dated { learned, value } in &data.hashes {
         let width = value.hashes.width();
-        w.u64(*last_seen);
+        w.u64(*learned);
         w.identity(value.identity);
         w.marker(value.marker);
         w.bytes(&[u8::from(value.nodatasum), width]);

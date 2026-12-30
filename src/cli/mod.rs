@@ -263,7 +263,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     // What the scan established is kept whatever comes after, also if it was
     // interrupted or couldn't be reported.
     let learned = std::mem::take(&mut scan.learned);
-    let cache_save = cache.save(&scan.inventory, learned);
+    let cache_save = cache.save(learned);
     if let Some(fatal) = error {
         return Err(fatal);
     }
