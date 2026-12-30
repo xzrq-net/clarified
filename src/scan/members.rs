@@ -79,7 +79,7 @@ impl Scanner<'_> {
     ) -> Result<(Vec<(walk::FileId, ModelFile)>, u64), ScanError> {
         let files = self.files;
         members.retain(|m| !self.left.contains(&m.file));
-        members.sort_unstable_by_key(|m| files.inventory.file(m.file).identity);
+        members.sort_unstable_by_key(|m| m.file);
         let bytes = |m: &Member| (m.extents as usize).saturating_mul(EXTENT_BYTES);
         let whole = members.iter().filter(|m| m.whole).map(bytes);
         let mut room = budget.saturating_sub(whole.fold(0, usize::saturating_add));

@@ -33,10 +33,8 @@ impl<'a> Scanner<'a> {
             .map(compat)
             .collect();
         let mut sampled: Vec<u32> = all.filter(|&c| useful.contains(&compat(c))).collect();
-        // Which files are compared depends on their order. That of the walk, which
-        // also decides which is a content's first, must not show.
-        let identity = |id| files.inventory.file(id).identity;
-        sampled.sort_by_cached_key(|&c| contents.files(c as usize).map(identity).min());
+        // Which files are compared depends on their order.
+        sampled.sort_unstable_by_key(|&c| first(c).file);
 
         let block = files.block();
         let data = |&c: &u32| contents.survey(c as usize).outline.data / block;

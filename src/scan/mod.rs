@@ -225,7 +225,7 @@ pub struct Learned {
 /// can come of them, and how far they were compared before that was clear.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unmodelled {
-    /// In walk order.
+    /// By id.
     pub files: Vec<walk::FileId>,
     /// Each file's size.
     pub size: u64,
@@ -922,7 +922,7 @@ impl Scanner<'_> {
         self.cancelled
     }
 
-    /// Leaves out the files that several threads came by, in walk order
+    /// Leaves out the files that several threads came by, by id,
     /// whatever order that was.
     fn leave_out_all(&mut self, mut files: Vec<(walk::FileId, Problem)>) {
         files.sort_by_key(|&(file, _)| file);

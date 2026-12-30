@@ -392,17 +392,16 @@ it reads: neighbours share leaves, and a disk seeks forward.
   Contents of 16 MiB or more come first, the largest before the others, so that
   none is left to one thread at the end. Without root it goes by inode.
 
-What comes of a stage doesn't depend on this order. Partial matching, whose
-limits and links do depend on one, numbers files by (subvolume, inode), whichever
-was read first.
+What comes of a stage doesn't depend on this order. Files are numbered by
+(subvolume, inode), whichever was read first, and what depends on an order, like the
+limits and links of partial matching, goes by that.
 
 **Threads.** All these stages share one scheme (`src/scan/pool.rs`): threads
 take batches of work, and the main thread takes the results as they are done, so
 a large file holds up no other. Each result is stored under what it is of, so
 the outcome doesn't depend on timing. Few results wait for the main thread,
 which bounds their memory, and it alone reports and polls for cancellation.
-Admission takes its results in order, as it numbers files by it. There, threads
-wait once they are a thousand batches ahead of a slow one. The walk divides its
+The walk divides its
 work in another way (below). Comparing for partial matching, planning and
 applying run on the main thread.
 
@@ -572,7 +571,7 @@ that far.
 those shorter than `--min-size`, so nearly all inline ones, are just dropped. Partial matching
 wants all the rest. Without it they are grouped by size and owner, and one
 alone in its group is dropped. The others get an entry in the inventory,
-in the order of the walk. For a dropped file that the cache knows something of,
+by subvolume and inode. For a dropped file that the cache knows something of,
 its marker is noted, so that what the cache has of it is renewed or goes like
 that of others (see Cache).
 

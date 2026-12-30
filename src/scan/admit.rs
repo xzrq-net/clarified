@@ -43,8 +43,8 @@ enum Looked {
 /// The files kept so far, and what is noted of the others.
 struct Kept<'a> {
     cached: Option<&'a Cached<'a>>,
-    files: Vec<FileRecord>,
-    surveys: Vec<Surveyed>,
+    files: Vec<(FileRecord, Surveyed)>,
+    left_out: Vec<Left>,
     observed: HashMap<Identity, ContentMarker>,
 }
 
@@ -65,7 +65,7 @@ impl Control<'_> {
         let mut kept = Kept {
             cached,
             files: Vec::new(),
-            surveys: Vec::new(),
+            left_out: Vec::new(),
             observed: HashMap::new(),
         };
         if !self.cancel_now() {
@@ -82,16 +82,20 @@ impl Control<'_> {
                         }
                     }
                     kept.files.reserve_exact(links.len());
-                    kept.surveys.reserve_exact(links.len());
                     self.by_items(&tree, &links, trusted_before, worth, &mut kept)?;
                 }
                 walk::Files::Found(found) => {
                     for found in found {
-                        self.take(&tree, found, None, worth, &mut kept);
+                        self.take(found, None, worth, &mut kept);
                     }
                     self.observer.progress(Phase::Survey, &self.stats);
                 }
             }
+        }
+        // Threads may have come by them in any order.
+        kept.left_out.sort_unstable_by_key(|left| left.place);
+        for left in std::mem::take(&mut kept.left_out) {
+            self.leave_out(&tree, left);
         }
         Ok(kept.select(tree, worth))
     }
@@ -135,14 +139,11 @@ impl Control<'_> {
             true => Vec::new(),
             false => look(tree, batch, trusted_before),
         };
-        pool::in_order(batches, work, |looked| {
-            if self.cancelled {
-                return;
-            }
-            for looked in looked.into_iter().flatten() {
+        pool::unordered(batches, work, |looked| {
+            for looked in looked.into_iter().flat_map(|(_, looked)| looked) {
                 match looked {
-                    Looked::Found(found, survey) => self.take(tree, found, survey, worth, kept),
-                    Looked::Gone(left) => self.leave_out(tree, left),
+                    Looked::Found(found, survey) => self.take(found, survey, worth, kept),
+                    Looked::Gone(left) => kept.left_out.push(left),
                 }
                 self.stats.done(0);
             }
@@ -154,18 +155,11 @@ impl Control<'_> {
 
     /// Keeps `found` if it may take part and has enough data that can be
     /// shared.
-    fn take(
-        &mut self,
-        tree: &Tree,
-        found: Found,
-        survey: Surveyed,
-        worth: Worth,
-        kept: &mut Kept<'_>,
-    ) {
+    fn take(&mut self, found: Found, survey: Surveyed, worth: Worth, kept: &mut Kept<'_>) {
         let Some(role) = found.reasons.role() else {
             kept.observe(found.identity, found.marker());
             let problem = Code::Ineligible(found.reasons).into();
-            self.leave_out(tree, Left::of(&found, problem));
+            kept.left_out.push(Left::of(&found, problem));
             return;
         };
         let size = found.marker().size;
@@ -182,12 +176,11 @@ impl Control<'_> {
         if !worth.all && (size == 0 || inline.is_some()) {
             kept.observe(found.identity, found.marker());
             if let Some(&problem) = inline {
-                self.leave_out(tree, Left::of(&found, problem));
+                kept.left_out.push(Left::of(&found, problem));
             }
             return;
         }
-        kept.files.push(FileRecord::new(found, role));
-        kept.surveys.push(survey);
+        kept.files.push((FileRecord::new(found, role), survey));
     }
 }
 
@@ -203,11 +196,11 @@ impl Kept<'_> {
 
     /// Drops the files that have nothing to be compared with: the only ones of
     /// their size (and owner), unless partial matching looks at them. Then
-    /// numbers the others in the order the walk came by them.
+    /// numbers the others by inode.
     fn select(mut self, tree: Tree, worth: Worth) -> (Inventory, Vec<Surveyed>) {
         let mut by_size: Vec<(u64, u32, u32)> = (0..)
             .zip(&self.files)
-            .map(|(i, file)| {
+            .map(|(i, (file, _))| {
                 let owner = if worth.cross_owner { 0 } else { file.uid };
                 (file.marker().size, owner, i)
             })
@@ -221,50 +214,21 @@ impl Kept<'_> {
         }
         drop(by_size);
         for i in (0..keep.len()).filter(|&i| !keep[i]) {
-            self.observe(self.files[i].identity, self.files[i].marker());
+            let file = &self.files[i].0;
+            self.observe(file.identity, file.marker());
         }
         let Kept {
             mut files,
-            mut surveys,
             observed,
             ..
         } = self;
         let mut kept = keep.iter();
         files.retain(|_| *kept.next().expect("one per file"));
-        let mut kept = keep.iter();
-        surveys.retain(|_| *kept.next().expect("one per file"));
         drop(keep);
-
-        // Both came by inode.
-        let mut order: Vec<u32> = (0..files.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| files[i as usize].place());
-        let mut by_inode = vec![0; order.len()];
-        for (rank, &i) in (0..).zip(&order) {
-            by_inode[i as usize] = rank;
-        }
-        reorder(order, |a, b| {
-            files.swap(a, b);
-            surveys.swap(a, b);
-        });
         files.shrink_to_fit();
-        surveys.shrink_to_fit();
-        (Inventory::new(tree, files, by_inode, observed), surveys)
-    }
-}
-
-/// Puts item `from[i]` at `i`, for all `i`, by swaps: the items can take up
-/// much of the memory there is.
-fn reorder(mut from: Vec<u32>, mut swap: impl FnMut(usize, usize)) {
-    for start in 0..from.len() {
-        let mut at = start;
-        loop {
-            let next = std::mem::replace(&mut from[at], at as u32) as usize;
-            if next == start {
-                break;
-            }
-            swap(at, next);
-            at = next;
-        }
+        files.sort_unstable_by_key(|(file, _)| file.key());
+        let (files, surveys) = files.into_iter().unzip();
+        (Inventory::new(tree, files, observed), surveys)
     }
 }
 
@@ -388,25 +352,4 @@ fn by_item(tree: &Tree, link: &Link, subvol: u64, inode: &InodeItem) -> Found {
     let reasons = tree.reasons(link.place(), key, inode.uid, attributes);
     let marker = ContentMarker::of_item(inode);
     Found::new(identity, inode.uid, reasons, marker, link.place())
-}
-
-#[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
-
-    use super::reorder;
-
-    proptest! {
-        #[test]
-        fn reordering_puts_each_item_where_it_belongs(
-            order in (0..50u32).prop_flat_map(|n| {
-                Just((0..n).collect::<Vec<u32>>()).prop_shuffle()
-            })
-        ) {
-            let mut items: Vec<u32> = (0..order.len() as u32).map(|i| i * 3).collect();
-            reorder(order.clone(), |a, b| items.swap(a, b));
-            let expected: Vec<u32> = order.iter().map(|i| i * 3).collect();
-            prop_assert_eq!(items, expected);
-        }
-    }
 }

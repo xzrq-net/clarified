@@ -41,9 +41,8 @@ impl Scanner<'_> {
         if order.is_empty() {
             return Ok(());
         }
-        let identity = |file| files.inventory.file(file).identity;
         let size = |file| files.marker(file).size;
-        order.sort_unstable_by_key(|&i| identity(table.rows[i as usize].file));
+        order.sort_unstable_by_key(|&i| table.rows[i as usize].file);
         let ids: Vec<walk::FileId> = (order.iter())
             .map(|&i| table.rows[i as usize].file)
             .collect();
@@ -57,24 +56,23 @@ impl Scanner<'_> {
                 .map(|&id| survey(files, id))
                 .collect()
         };
-        let mut rows = order.iter().zip(&ids);
-        pool::in_order(batches, work, |surveyed| {
-            // Batches may be cut short from now on.
-            if self.cancelled {
-                return;
-            }
-            for found in surveyed.into_iter().flatten() {
-                let (&row, &id) = rows.next().expect("one per file");
-                match found {
-                    Ok(seen) => table.rows[row as usize].seen = Some(seen),
-                    Err(problem) => self.leave_out(id, problem),
+        let mut left_out = Vec::new();
+        pool::unordered(batches, work, |surveyed| {
+            if let Some((batch, found)) = surveyed {
+                for (i, found) in (batch * BATCH..).zip(found) {
+                    match found {
+                        Ok(seen) => table.rows[order[i] as usize].seen = Some(seen),
+                        Err(problem) => left_out.push((ids[i], problem)),
+                    }
+                    self.stats.done(size(ids[i]));
                 }
-                self.stats.done(size(id));
             }
             self.observer.progress(Phase::Survey, &self.stats);
             cancelled.store(self.cancel_now(), Ordering::Relaxed);
         })
-        .map_err(ScanError::Thread)
+        .map_err(ScanError::Thread)?;
+        self.leave_out_all(left_out);
+        Ok(())
     }
 }
 

@@ -147,6 +147,10 @@ impl FileRecord {
     pub fn place(&self) -> Place {
         self.place
     }
+
+    pub(crate) fn key(&self) -> super::InodeKey {
+        (self.identity.subvol, self.identity.ino)
+    }
 }
 
 /// A [`ContentMarker`] without padding: there can be tens of millions.
@@ -199,39 +203,32 @@ pub enum Reopen {
     Gone,
 }
 
-/// The files that take part, numbered in the order the walk came by them.
+/// The files that take part, numbered by subvolume and inode.
 pub struct Inventory {
     tree: Tree,
+    /// In the order of [`FileRecord::key`].
     files: Vec<FileRecord>,
-    /// By `(subvol, ino)`, to look up backrefs, which carry no generation.
-    by_inode: Vec<FileId>,
     /// The markers of files seen that aren't among `files`, of those that were
     /// asked for.
     observed: HashMap<Identity, ContentMarker>,
 }
 
 impl Inventory {
-    /// `by_inode[i]` is the index in `files` of the one with the `i`th
-    /// `(subvol, ino)`.
+    /// Of `files` in the order of their `(subvol, ino)`, each once.
     pub(crate) fn new(
         tree: Tree,
         files: Vec<FileRecord>,
-        by_inode: Vec<u32>,
         observed: HashMap<Identity, ContentMarker>,
     ) -> Inventory {
-        let inventory = Inventory {
+        assert!(
+            files.is_sorted_by(|a, b| a.key() < b.key()),
+            "each file is there once, by inode"
+        );
+        Inventory {
             tree,
             files,
-            by_inode: by_inode.into_iter().map(FileId).collect(),
             observed,
-        };
-        let key = |id: &FileId| inventory.inode_of(*id);
-        assert!(
-            inventory.by_inode.len() == inventory.files.len()
-                && inventory.by_inode.is_sorted_by(|a, b| key(a) < key(b)),
-            "each file is indexed, once"
-        );
-        inventory
+        }
     }
 
     /// What the walk went through.
@@ -265,17 +262,12 @@ impl Inventory {
         (0..).map(FileId).zip(&self.files)
     }
 
-    fn inode_of(&self, id: FileId) -> (u64, u64) {
-        let identity = self.file(id).identity;
-        (identity.subvol, identity.ino)
-    }
-
     /// The record for inode `ino` of subvolume `subvol`, if it takes part.
-    /// Callers holding a generation compare it with the record's identity.
+    /// (Backrefs carry no generation.) Callers holding one compare it with the
+    /// record's identity.
     pub fn find(&self, subvol: u64, ino: u64) -> Option<FileId> {
-        let key = |&id: &FileId| self.inode_of(id);
-        let i = self.by_inode.binary_search_by_key(&(subvol, ino), key);
-        Some(self.by_inode[i.ok()?])
+        let i = (self.files).binary_search_by_key(&(subvol, ino), FileRecord::key);
+        Some(FileId(i.ok()? as u32))
     }
 
     /// Whether file `identity` was seen with `marker`, if it was seen: any file

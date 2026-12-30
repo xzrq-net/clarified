@@ -127,7 +127,7 @@ impl<'a> Scanner<'a> {
             (
                 Reverse(large),
                 contents.survey(item.content as usize).csums,
-                files.inventory.file(first(item)).identity,
+                first(item),
             )
         });
 

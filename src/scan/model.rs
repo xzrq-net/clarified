@@ -81,7 +81,7 @@ impl Use {
 
 impl Draft {
     /// Of `runs` over `files`: their members exactly, by id. (Model files are in
-    /// walk order, so planner tie-breaks follow it.)
+    /// the order of their inodes, so planner tie-breaks follow it.)
     pub fn new(
         files: &[(walk::FileId, ModelFile)],
         runs: &[Run],
