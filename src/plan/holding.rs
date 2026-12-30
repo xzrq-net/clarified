@@ -38,7 +38,7 @@ struct Known {
     /// Per allocation it has equal data for.
     uses: HashMap<usize, Use>,
     /// Per allocation to retire and source.
-    allowed: HashMap<(usize, usize, u64), bool>,
+    allowed: HashMap<(usize, usize), bool>,
     /// [`Known::elsewhere`], once asked for.
     elsewhere: Option<Vec<(u64, u64)>>,
 }
@@ -82,7 +82,7 @@ impl<'a> Holding<'a> {
     /// Sizes that aren't known don't count against a source. (Nor does all of
     /// a compressed one that is used in part, since that is compared by its
     /// size on disk.)
-    pub fn allows(&self, d: usize, x: usize, source: usize, written: u64) -> bool {
+    pub fn allows(&self, d: usize, x: usize, source: usize) -> bool {
         let allocs = &self.st.allocs;
         if allocs[source].unfit {
             return false;
@@ -92,7 +92,7 @@ impl<'a> Holding<'a> {
         };
         let mut asked = self.asked.borrow_mut();
         let file = asked.about(self.st, d);
-        *(file.allowed.entry((x, source, written))).or_insert_with(|| {
+        *(file.allowed.entry((x, source))).or_insert_with(|| {
             if file.refs.contains_key(&source) {
                 return true;
             }
@@ -104,7 +104,7 @@ impl<'a> Holding<'a> {
                 return true;
             }
             let (of, served) = (blocks(refs), common(refs, &used.own));
-            u128::from(waste) * u128::from(of) <= u128::from(freed - written) * u128::from(served)
+            u128::from(waste) * u128::from(of) <= u128::from(freed) * u128::from(served)
         })
     }
 

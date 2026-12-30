@@ -27,7 +27,6 @@ fn may_hold(
     d: usize,
     x: usize,
     y: usize,
-    written: u64,
 ) -> bool {
     if model.allocations[y].census == Census::Unidentified {
         return false;
@@ -55,25 +54,14 @@ fn may_hold(
         .filter(|&i| alloc_of(maps[d][i]) == Some(x))
         .collect();
     let served = of.iter().filter(|&&i| has(i)).count();
-    u128::from(held.saturating_sub(used)) * of.len() as u128
-        <= u128::from(freed - written) * served as u128
+    u128::from(held.saturating_sub(used)) * of.len() as u128 <= u128::from(freed) * served as u128
 }
 
-/// Whether retiring `x` frees more than the tree blocks that snapshots stop
-/// sharing by it: of the files with the same inode number that reference it, all
+/// The bytes of tree blocks that snapshots stop sharing when `x` is retired: of the files with the same inode number that reference it, all
 /// but one, each at most one. A stretch of blocks that all have copies outside of
 /// what they reference costs one, and `x` as much of that as it has of the
 /// blocks; an extent of `x` that isn't all in one costs one by itself.
-fn worth_its_leaves(
-    model: &Model,
-    maps: &[Vec<Block>],
-    equal: &Related,
-    x: usize,
-    written: u64,
-) -> bool {
-    let Some(freed) = model.allocations[x].disk_bytes else {
-        return true;
-    };
+fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> u64 {
     let mut costs: HashMap<u64, Vec<u64>> = HashMap::new();
     for (d, map) in maps.iter().enumerate() {
         let own = |i: usize| alloc_of(map[i]);
@@ -126,8 +114,16 @@ fn worth_its_leaves(
         of_inode.push(cost.min(model.node_size * leaves.len() as u64));
     }
     let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
-    let copied: u64 = costs.values().map(but_one).sum();
-    copied == 0 || freed - written > copied
+    costs.values().map(but_one).sum()
+}
+
+/// Whether an ordinary retirement of `x` frees more than those.
+fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> bool {
+    let cost = leaves(model, maps, equal, x);
+    cost == 0
+        || model.allocations[x]
+            .disk_bytes
+            .is_none_or(|freed| freed > cost)
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -213,8 +209,8 @@ pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
         .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
-        .filter(|&x| worth_its_leaves(&model, maps, &equal, x, 0))
-        .filter(|&x| alone_retirable(&model, maps, &sources, x, 0))
+        .filter(|&x| worth_its_leaves(&model, maps, &equal, x))
+        .filter(|&x| alone_retirable(&model, maps, &sources, x, None))
         .collect()
 }
 
@@ -223,7 +219,7 @@ fn alone_retirable(
     maps: &[Vec<Block>],
     sources: &[Sources],
     x: usize,
-    written: u64,
+    copies: Option<(&mixed::Copies, u64)>,
 ) -> bool {
     let bs = model.block_size;
     let mut added = 0;
@@ -252,8 +248,10 @@ fn alone_retirable(
         }
         let mut allowed = sources[d].clone();
         for of_block in &mut allowed {
-            of_block
-                .retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y, written));
+            of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y));
+        }
+        if let Some((c, _)) = copies {
+            c.add_sources(d, &mut allowed);
         }
         let (mut was, mut now) = (0, 0);
         for run in &runs {
@@ -266,12 +264,12 @@ fn alone_retirable(
         }
         let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
         added += now.saturating_sub(was);
-        if !bounded(bs, footprint, was, now) {
+        if copies.is_none() && !bounded(bs, footprint, was, now) {
             return false;
         }
     }
-    any && (written == 0
-        || added * 128 * 1024 <= model.allocations[x].disk_bytes.unwrap() - written)
+    let freed = model.allocations[x].disk_bytes;
+    any && copies.is_none_or(|(c, leaves)| c.affordable(bs, freed.unwrap(), added, leaves))
 }
 
 /// Per block of a file, the bytes (allocation, offset) that some valid source
@@ -373,6 +371,8 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
             return Err("an allocation retired twice in a round".into());
         }
         let mut remapped = HashSet::new();
+        // Per allocation retired with copies: bytes written, and leaves.
+        let mut costs = HashMap::new();
         // Per destination file.
         let mut sources: HashMap<usize, Sources> = HashMap::new();
         for g in round {
@@ -403,11 +403,13 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     .ok_or_else(|| ctx("not eligible for copying".into()))?;
                 copies.stage(&mut world, &before, g).map_err(ctx)?;
                 *model = world.model();
+                let leaves = leaves(model, &before, &equal_to, x);
+                costs.insert(x, (written, leaves));
                 Some(copies)
             } else {
                 None
             };
-            if !worth_its_leaves(model, &before, &equal_to, x, written) {
+            if copies.is_none() && !worth_its_leaves(model, &before, &equal_to, x) {
                 return Err(ctx("costs snapshots more metadata than it frees".into()));
             }
             let mut takes: Vec<(usize, usize)> = (g.actions.iter())
@@ -419,11 +421,9 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                 let d = takes[0].0;
                 let sources =
                     (sources.entry(d)).or_insert_with(|| sources_of(model, &before, &equal_to, d));
-                if let Some(c) = &copies {
-                    c.add_sources(d, sources);
-                }
                 for &(_, y) in takes {
-                    if !may_hold(model, &before, sources, d, x, y, written) {
+                    let copy = copies.as_ref().is_some_and(|c| c.made(y));
+                    if !copy && !may_hold(model, &before, sources, d, x, y) {
                         return Err(ctx(format!("file {d} takes hold of allocation {y}")));
                     }
                 }
@@ -481,16 +481,17 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     now += pieces(&cur[d], &blocks);
                 }
                 added += now.saturating_sub(was);
-                if !bounded(bs, file.len() as u64, was, now) {
+                if g.written_bytes == 0 && !bounded(bs, file.len() as u64, was, now) {
                     return Err(format!(
                         "round {}: retiring {x} fragments file {d} from {was} to {now} pieces",
                         g.round
                     ));
                 }
             }
-            let written = g.written_bytes;
-            if written != 0 && added * 128 * 1024 > g.retired_bytes.unwrap() - written {
-                return Err(format!("retiring {x} adds too many pieces across files"));
+            if let Some(&(written, leaves)) = costs.get(&x)
+                && !mixed::affordable(g.retired_bytes.unwrap(), written, added, leaves)
+            {
+                return Err(format!("retiring {x} costs more than it frees"));
             }
         }
     }

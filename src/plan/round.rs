@@ -154,21 +154,17 @@ fn worth_its_metadata(st: &State, x: usize, refs: &[(usize, usize)], holding: &H
     let Some(freed) = st.allocs[x].disk_bytes else {
         return true;
     };
-    worth_metadata_for(st, refs, holding, freed)
+    // At most, every reference is in a leaf of its own.
+    let most = refs.len() as u128 * u128::from(st.node_size);
+    u128::from(freed) > most || u128::from(freed) > metadata_cost(st, refs, holding)
 }
 
-fn worth_metadata_for(st: &State, refs: &[(usize, usize)], holding: &Holding, freed: u64) -> bool {
+/// The bytes of leaves that [`worth_its_metadata`] weighs.
+fn metadata_cost(st: &State, refs: &[(usize, usize)], holding: &Holding) -> u128 {
     let mut files: Vec<_> = refs.chunk_by(|a, b| a.0 == b.0).collect();
     files.sort_by_key(|refs| st.files[refs[0].0].inode);
     let snapshots = files.chunk_by(|a, b| st.files[a[0].0].inode == st.files[b[0].0].inode);
     let several = snapshots.filter(|same| same.len() > 1);
-    // At most, every reference is in a leaf of its own.
-    let references = |same: &[&[_]]| same.iter().map(|refs| refs.len() as u128).sum::<u128>();
-    let most: u128 = several.clone().map(references).sum();
-    let (freed, node) = (u128::from(freed), u128::from(st.node_size));
-    if freed > most * node {
-        return true;
-    }
     let copied = several.map(|same| {
         let shares = same.iter().map(|refs| leaf_share(st, refs, holding));
         let (sum, least) = shares.fold((0, u128::MAX), |(sum, least), share| {
@@ -176,7 +172,7 @@ fn worth_metadata_for(st: &State, refs: &[(usize, usize)], holding: &Holding, fr
         });
         sum - least
     });
-    freed > copied.sum()
+    copied.sum()
 }
 
 /// The file extent items that fit in a leaf: its size without the header, by that
@@ -295,7 +291,6 @@ fn cover_all(
             x,
             retired,
             holding,
-            written: 0,
             edges: Vec::new(),
             memo: BTreeMap::new(),
         };
@@ -409,7 +404,6 @@ struct Starts<'a> {
     x: usize,
     retired: &'a [bool],
     holding: Option<&'a Holding<'a>>,
-    written: u64,
     edges: Vec<Edge>,
     memo: BTreeMap<u64, BTreeMap<(usize, u64), Piece>>,
 }
@@ -421,10 +415,7 @@ impl Starts<'_> {
             let seg = &self.segs[self.segs.partition_point(|s| s.end() <= pos)];
             st.edges[d].covering(pos, &mut self.edges);
             let mut by_bytes: BTreeMap<(usize, u64), Piece> = BTreeMap::new();
-            let allowed = |p: &Piece| {
-                self.holding
-                    .is_none_or(|h| h.allows(d, x, p.src_alloc, self.written))
-            };
+            let allowed = |p: &Piece| self.holding.is_none_or(|h| h.allows(d, x, p.src_alloc));
             let pieces =
                 (self.edges.iter()).filter_map(|e| piece_at(st, d, seg, x, retired, e, pos));
             for p in pieces.filter(allowed) {

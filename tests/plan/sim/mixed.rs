@@ -13,6 +13,8 @@ pub(super) struct Copies {
     pub redirects: HashMap<(usize, usize), Block>,
     /// Expected reads, by original allocation block.
     content: Vec<Vec<u32>>,
+    /// The first allocation that is a copy.
+    first: usize,
     /// The size of scratch: it ends with the last block written, or within it.
     pub size: u64,
 }
@@ -58,7 +60,7 @@ impl Copies {
                 }
                 if alternatives
                     .iter()
-                    .any(|&(y, _)| y != x && may_hold(&model, maps, &sources[d], d, x, y, 0))
+                    .any(|&(y, _)| y != x && may_hold(&model, maps, &sources[d], d, x, y))
                 {
                     has_source = true;
                 } else {
@@ -100,6 +102,7 @@ impl Copies {
             writes,
             redirects,
             content,
+            first: model.allocations.len(),
             size,
         })
     }
@@ -149,8 +152,15 @@ impl Copies {
         Ok(())
     }
 
-    /// Add exactly the new sources for a file. The ordinary holding oracle
-    /// now counts distinct scratch bytes used, including repeated aliases.
+    pub fn made(&self, y: usize) -> bool {
+        (self.first..self.first + self.content.len()).contains(&y)
+    }
+
+    pub fn affordable(&self, bs: u64, freed: u64, added: u64, leaves: u64) -> bool {
+        affordable(freed, self.writes.len() as u64 * bs, added, leaves)
+    }
+
+    /// Add exactly the new sources for a file.
     pub fn add_sources(&self, d: usize, sources: &mut Sources) {
         for (i, choices) in sources.iter_mut().enumerate() {
             if let Some(&Block::Data(y, o)) = self.redirects.get(&(d, i)) {
@@ -160,27 +170,26 @@ impl Copies {
     }
 }
 
+/// What is left of the freed space after the writes and leaves has to be as much
+/// again as was written, and 128 KiB for each piece that files gain.
+pub(super) fn affordable(freed: u64, written: u64, added: u64, leaves: u64) -> bool {
+    freed
+        .checked_sub(written + leaves)
+        .is_some_and(|net| net >= written && (net - written) / (128 * 1024) >= added)
+}
+
 /// Could a mixed group alone retire anything at the final fixed point?
 pub(super) fn remaining(world: &World, maps: &[Vec<Block>]) -> Option<usize> {
-    let equal = related(&equal_pairs(&world.model));
+    let model = world.model();
+    let equal = related(&equal_pairs(&model));
     let sources: Vec<_> = (0..maps.len())
-        .map(|d| sources_of(&world.model, maps, &equal, d))
+        .map(|d| sources_of(&model, maps, &equal, d))
         .collect();
     (0..world.content.len()).find(|&x| {
         let Some(copies) = Copies::derive(world, maps, &sources, x) else {
             return false;
         };
-        let mut w = world.clone();
-        for data in &copies.content {
-            w.plain(data);
-        }
-        let mut choices = sources.clone();
-        for (d, s) in choices.iter_mut().enumerate() {
-            copies.add_sources(d, s);
-        }
-        let model = w.model();
-        let written = copies.writes.len() as u64 * w.bs();
-        worth_its_leaves(&model, maps, &equal, x, written)
-            && alone_retirable(&model, maps, &choices, x, written)
+        let leaves = leaves(&model, maps, &equal, x);
+        alone_retirable(&model, maps, &sources, x, Some((&copies, leaves)))
     })
 }

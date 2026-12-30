@@ -27,44 +27,44 @@ fn prefix(n: u64, matched: u64, refs: usize) -> World {
 }
 
 #[test]
-fn writes_at_most_the_net_saving_once_across_snapshots() {
-    let mut w = prefix(8, 4, 2);
+fn snapshots_share_what_is_written() {
+    let mut w = prefix(13, 9, 2);
     w.model.files[2].inode = w.model.files[1].inode;
     assert!(plan(&w.model()).unwrap().groups.is_empty());
     let (p, after) = check_copies(&w);
     assert_eq!(p.groups.len(), 1);
     let g = &p.groups[0];
-    assert_eq!(g.retired_bytes, Some(8 * B));
+    assert_eq!(g.retired_bytes, Some(13 * B));
     assert_eq!(g.written_bytes, 4 * B);
-    assert_eq!(g.logical_bytes(), 16 * B);
+    assert_eq!(g.logical_bytes(), 26 * B);
     assert_eq!(g.copies().len(), 1);
-    assert_eq!(g.copies()[0].scratch_offset, 5 * B);
-    assert_eq!(after.content[2], [4, 5, 6, 7]);
+    assert_eq!(g.copies()[0].scratch_offset, 10 * B);
+    assert_eq!(after.content[2], [9, 10, 11, 12]);
     assert!(
         g.actions[2..]
             .iter()
             .all(|a| a.src == Source::Scratch && a.src_alloc == AllocId(2))
     );
     // Same logical footprint, less space retired on disk.
-    w.model.allocations[0].disk_bytes = Some(7 * B);
+    w.model.allocations[0].disk_bytes = Some(12 * B);
     assert!(check_copies(&w).0.groups.is_empty());
 }
 
+/// The size has to be twice the blocks written, two blocks per piece added, and
+/// the metadata.
 #[test]
-fn costs_are_charged_to_the_net_gain() {
-    // Either reference alone fits the per-file bound.
-    assert_eq!(check_copies(&prefix(5, 3, 1)).0.groups.len(), 1);
-    assert!(check_copies(&prefix(5, 3, 2)).0.groups.is_empty());
-    let mut w = prefix(6, 4, 2);
-    assert_eq!(check_copies(&w).0.groups.len(), 1);
-    w.model.node_size = 4 * B;
+fn all_costs_are_one_sum() {
+    let copies = |w: &World| check_copies(w).0.groups.len() == 1;
+    assert!(copies(&prefix(6, 4, 1)));
+    assert!(!copies(&prefix(5, 3, 1)));
+    let mut w = prefix(8, 6, 2);
+    assert!(copies(&w));
+    assert!(!copies(&prefix(7, 5, 2)));
     w.model.files[2].inode = w.model.files[1].inode;
-    assert!(check_copies(&w).0.groups.is_empty());
-    // Y has three unused blocks. D's share for the three it takes
-    // amounts to three under gross accounting and less than two net.
-    let mut w = prefix(5, 3, 1);
-    w.model.allocations[1].disk_bytes = Some(6 * B);
-    assert!(check_copies(&w).0.groups.is_empty());
+    assert!(!copies(&w));
+    let mut w = prefix(9, 7, 2);
+    w.model.files[2].inode = w.model.files[1].inode;
+    assert!(copies(&w));
 }
 
 #[test]
@@ -73,8 +73,7 @@ fn overlapping_reads_and_separate_gaps() {
     let x = w.plain(&(0..14).collect::<Vec<_>>());
     let y = w.plain(&[4, 5, 6, 7, 8, 9, 10, 11, 12]);
     let s = w.file(9 * B, Role::SourceOnly, owner(0), &[data(0, 9, y, 0)]);
-    // The first gap can only be read through two references. (D may hold on to
-    // the block of the copy that it doesn't use: its share of the gain is more.)
+    // The first gap can only be read through two references.
     w.rw(3, &[data(0, 3, x, 0)]);
     let d = w.rw(13, &[data(0, 13, x, 1)]);
     w.equal(d, 3, s, 0, 9);

@@ -1,5 +1,14 @@
-//! One round at an ordinary fixed point. Discover gaps per reference, pay
-//! for their union per allocation, then cover again with the net budget.
+//! One round at an ordinary fixed point. Discover gaps per reference, then cover
+//! again with their union per allocation as one more source.
+//!
+//! What a retirement may cost is one sum. The allocation's size on disk has to
+//! be at least:
+//!
+//! - twice what is written, so that no more is written than is freed;
+//! - 128 KiB per piece added, over all files, as rule 3 has it for each file;
+//! - the metadata that rule 3 has it cost.
+//!
+//! Which sources a file may take is rule 3's as well.
 
 use super::*;
 use crate::plan::holding::{merged, without};
@@ -103,7 +112,7 @@ impl Candidate<'_> {
                 if y != x || o != a {
                     known.push((a, b));
                 }
-                if y != x && self.holding.allows(d, x, y, 0) {
+                if y != x && self.holding.allows(d, x, y) {
                     covered.push((a, b));
                     any_source = true;
                 }
@@ -147,14 +156,11 @@ impl Candidate<'_> {
             .map(|&(a, b)| b - a)
             .sum::<u64>()
             .checked_mul(bs)?;
+        // (More than half can only fail the sum below.)
         if written > disk / 2 || !self.may_copy(&copies, &ranges, &known) {
             return None;
         }
         if !one_tail(&tails, &copies, &ranges) {
-            return None;
-        }
-        let net = disk - written;
-        if !worth_metadata_for(st, refs, self.holding, net) {
             return None;
         }
 
@@ -175,23 +181,17 @@ impl Candidate<'_> {
                 x,
                 retired: self.retired,
                 holding: Some(self.holding),
-                written,
                 edges: Vec::new(),
                 memo: BTreeMap::new(),
             };
             pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &copies)?);
         }
         let feet = footprints(st, refs, &pieces);
-        let mut added = 0;
-        for (ps, f) in pieces.chunk_by(|a, b| a.dst == b.dst).zip(feet) {
-            added += f.after.saturating_sub(f.now);
-            if !fragmentation::acceptable(bs, f.blocks, f.now, f.after)
-                || !may_hold_copies(ps, f.blocks, &ranges, first, bs, net)
-            {
-                return None;
-            }
-        }
-        if added as u64 > net / fragmentation::COMPRESSED_EXTENT {
+        let added = (feet.iter().map(|f| f.after.saturating_sub(f.now) as u128)).sum::<u128>();
+        let cost = 2 * u128::from(written)
+            + added * u128::from(fragmentation::COMPRESSED_EXTENT)
+            + metadata_cost(st, refs, self.holding);
+        if u128::from(disk) < cost {
             return None;
         }
         pieces.sort_by_key(|p| p.src.is_none());
@@ -228,29 +228,4 @@ fn one_tail(tails: &[(u64, u64)], copies: &[Piece], ranges: &[Interval]) -> bool
     tails.iter().all(|&t| t == tail)
         && ranges.last().is_some_and(|r| r.1 == tail.0 + 1)
         && copies.iter().filter(at_tail).count() == tails.len()
-}
-
-/// Like Holding::allows, but the fresh source's exact uses by this file
-/// are known. Repeated references serve more blocks but use the bytes once.
-fn may_hold_copies(
-    pieces: &[Piece],
-    blocks: u64,
-    ranges: &[Interval],
-    first: usize,
-    bs: u64,
-    net: u64,
-) -> bool {
-    let mut uses = BTreeMap::<usize, Vec<Interval>>::new();
-    for p in pieces.iter().filter(|p| p.src.is_none()) {
-        uses.entry(p.src_alloc - first)
-            .or_default()
-            .push((p.src_alloc_off, p.src_alloc_off + p.len));
-    }
-    uses.into_iter().all(|(i, parts)| {
-        let count = |rs: &[Interval]| rs.iter().map(|&(a, b)| b - a).sum::<u64>();
-        let served = count(&parts);
-        let used = count(&merged(parts));
-        let unused = (ranges[i].1 - ranges[i].0 - used) * bs;
-        u128::from(unused) * u128::from(blocks) <= u128::from(net) * u128::from(served)
-    })
 }

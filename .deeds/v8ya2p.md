@@ -14,7 +14,7 @@ everything, so contents can't change.
 
 ## Evidence
 
-A simulation on top of the finished plan (report only, 128 KiB `--min-size`),
+An early simulation, more generous than the planner, on top of the finished plan (report only, 128 KiB `--min-size`),
 retiring where the net gain is at least half of the allocation, under the
 present rules for fragmentation, sources and metadata:
 
@@ -45,11 +45,11 @@ present rules for fragmentation, sources and metadata:
 - What is written and not yet seen to be freed is bounded, over the whole run. A failed
   group's share is not given back, so that failures can't add up.
 
-- **Fragments: one extent added per 128 KiB freed, net**, summed over all files of a
-  group, beside the present bound for each file. That is the present constant, what
-  compressed data has anyway, so there is no new one to tune.
-- **Metadata** is weighed against the net gain, too. That refuses nothing more on the data
-  below.
+- **All costs are one sum**, so that a refusal can be worked out by hand and the output can
+  show it: "would free 3 MiB, costs 4 MiB". What an extent takes on disk has to be at
+  least twice the bytes written, plus 128 KiB per piece added (over all files), plus the
+  metadata that snapshots stop sharing. The constant is the present one: the pieces that compressed
+  data has anyway. Which sources a file may take is decided as for ordinary retirements.
 - **Which blocks are copied:** at first only those without a known equal block at another
   physical place, and only if every reference to them moves to the copy. It is one
   predicate, to be relaxed if the property tests still hold: termination doesn't rest
@@ -58,14 +58,17 @@ present rules for fragmentation, sources and metadata:
   filesystem. Refused with simple quotas, which charge an extent to where it was
   written for as long as it lives.
 
-What the narrower choice of blocks costs, at 256 KiB per extent but for the last column
-(net GiB / GiB written / extents added):
+What the planner makes of it (net GiB / GiB written / pieces added):
 
-| data | any block without a permitted source | only without a known copy | the same, 128 KiB |
-|---|---|---|---|
-| workstation, store source-only | 40.4 / 4.4 / 30k | 38.2 / 3.8 / 27k | 41.9 / 4.6 / 49k |
-| the same, store writable | 194.7 / 40.9 / 281k | 98.9 / 7.2 / 63k | 104.9 / 8.5 / 97k |
-| backups of one machine | 4.7 / 0.3 / 4k | 4.6 / 0.3 / 4k | 5.2 / 0.4 / 8k |
+| data | net / written / pieces |
+|---|---|
+| workstation, store source-only | 40.6 / 3.4 / 40k |
+| the same, store writable | 103.3 / 6.8 / 83k |
+
+Separate limits for writes, pieces per group, pieces per file, metadata and the use made of the
+copy came to 39.9 and 101.3 net. A limit per file, beside the sum, changes two groups.
+Copying any block without a permitted source comes to 169 net for 23 written with
+the store writable, and to 2 to 3 GiB more on the others.
 
 ## What can blow up
 
