@@ -678,6 +678,7 @@ pub fn unretired<E>(
             files: u.files.iter().map(|&f| walk_file(scan, f)).collect(),
             blocker: None,
             copy_cost: None,
+            metadata_bytes: None,
         })?;
     }
     Ok(())
@@ -708,7 +709,7 @@ fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
         Obstacle::NoSource => (ReasonCode::NoSource, None, None),
         Obstacle::CopyCost(_) => (ReasonCode::CopyCost, None, None),
         Obstacle::UnfitSource => (ReasonCode::UnfitSource, None, None),
-        Obstacle::Metadata => (ReasonCode::Metadata, None, None),
+        Obstacle::Metadata { .. } => (ReasonCode::Metadata, None, None),
         Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
     };
     let allocation = match scan.allocations[u.alloc.0] {
@@ -749,6 +750,10 @@ fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
                 pieces: cost.layout.map(|l| l.pieces),
                 metadata_bytes: cost.layout.map(|l| l.metadata),
             }),
+            _ => None,
+        },
+        metadata_bytes: match u.obstacle {
+            Obstacle::Metadata { cost } => Some(cost),
             _ => None,
         },
     }

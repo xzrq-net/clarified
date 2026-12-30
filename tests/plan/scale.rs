@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clarified::plan::{AllocId, Plan, plan};
+use clarified::plan::{AllocId, Obstacle, Plan, plan};
 
 use crate::world::{B, Kind, World, data};
 
@@ -26,8 +26,7 @@ fn many_short_runs_into_one_file() {
     const N: u64 = 40_000;
     let mut w = World::default();
     let content: Vec<u32> = (0..2 * N as u32).collect();
-    // (Compressed, so that D isn't left with more of it than it frees.)
-    let xs = w.alloc(&content, Some(B), Kind::Complete);
+    let xs = w.plain(&content);
     let d_exts: Vec<_> = (0..N)
         .map(|i| data(i, 1, w.plain(&[2 * i as u32]), 0))
         .collect();
@@ -172,4 +171,84 @@ fn many_reflinks_with_a_fragmented_source() {
     w.class(&files);
     let p = timed(&w, Duration::from_secs(5));
     assert!(p.groups.iter().any(|g| g.retires == x));
+}
+
+#[test]
+fn many_extents_that_snapshots_make_too_costly() {
+    // Block i is in X_i-1 and X_i, all in files that have a snapshot: what is chosen of
+    // them is refused, and then what those would have kept, over and over.
+    const N: u64 = 20_000;
+    let mut w = World::default();
+    let mut members: Vec<Vec<_>> = vec![Vec::new(); N as usize + 1];
+    for i in 0..N {
+        let x = w.plain(&[i as u32, i as u32 + 1]);
+        for _ in 0..2 {
+            // (In two pieces, so that two sources are none more.)
+            let f = w.rw(3, &[data(0, 1, x, 0), data(2, 1, x, 1)]);
+            w.model.files[f.0].inode = 1_000_000 + i;
+            members[i as usize].push((f, 0));
+            members[i as usize + 1].push((f, 2));
+        }
+    }
+    for m in &members {
+        w.run(m, 1);
+    }
+    let p = timed(&w, Duration::from_secs(5));
+    assert!(p.groups.is_empty());
+    let costly = |o| matches!(o, Obstacle::Metadata { .. });
+    let refused = p.unretired.iter().filter(|u| costly(u.obstacle)).count();
+    assert_eq!(refused, N as usize - 2);
+}
+
+#[test]
+fn refusals_that_follow_from_each_other() {
+    // X_i and X_i+1 share a leaf in file i, which has a snapshot. X_0 can't pay for
+    // another file's as well, and without it X_1 can't pay for its two, and so on.
+    const N: u64 = 20_000;
+    let mut w = World::default();
+    w.model.node_size = B;
+    let content = |i: u64| (0..5).map(|k| (5 * i + k) as u32).collect::<Vec<_>>();
+    let mut members: Vec<Vec<_>> = Vec::new();
+    let mut xs = Vec::new();
+    for i in 0..=N {
+        let y = w.alloc(&content(i), Some(5 * B), Kind::Outside);
+        members.push(vec![(w.rw(5, &[data(0, 5, y, 0)]), 0)]);
+        xs.push(w.plain(&content(i)));
+    }
+    for _ in 0..3 {
+        let f = w.rw(5, &[data(0, 5, xs[0], 0)]);
+        w.model.files[f.0].inode = 1_000_000;
+        members[0].push((f, 0));
+    }
+    for i in 0..N as usize {
+        for _ in 0..2 {
+            let f = w.rw(10, &[data(0, 5, xs[i], 0), data(5, 5, xs[i + 1], 0)]);
+            w.model.files[f.0].inode = 1_000_001 + i as u64;
+            members[i].push((f, 0));
+            members[i + 1].push((f, 5));
+        }
+    }
+    for m in &members {
+        w.run(m, 5);
+    }
+    // A large one in many leaves with others of them. (Its copy is of unknown size, so
+    // that any file may take it.)
+    let large: Vec<u32> = (0..32768).map(|k| u32::MAX - k).collect();
+    let (y, z) = (w.alloc(&large, None, Kind::Outside), w.plain(&large));
+    let whole = [y, z].map(|a| w.rw(32768, &[data(0, 32768, a, 0)]));
+    w.class(&whole);
+    let mut pieces = vec![(whole[0], 0)];
+    for (i, m) in members.iter().enumerate().take(8000) {
+        let mut copies = vec![m[0]];
+        for _ in 0..2 {
+            let f = w.rw(6, &[data(0, 1, z, 0), data(1, 5, xs[i], 0)]);
+            w.model.files[f.0].inode = 2_000_000 + i as u64;
+            pieces.push((f, 0));
+            copies.push((f, 1));
+        }
+        w.run(&copies, 5);
+    }
+    w.run(&pieces, 1);
+    let p = timed(&w, Duration::from_secs(2));
+    assert!(p.groups.iter().any(|g| g.retires == z));
 }

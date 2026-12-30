@@ -18,10 +18,14 @@ Reference for what the [README](../README.md) only touches on.
 - *Written* bytes are those of new copies (`--copy-rest`), and *net* is what is
   retired less what is written.
 - Some duplicates are left alone because sharing them could cost more than it
-  frees: a small file would hold on to a large allocation, a file would end up
-  in too many pieces, a preallocated file would lose the space it reserved, or
-  many snapshots would each need metadata of their own. `-v` gives the
-  reason.
+  frees. `-v` gives the reason:
+  - a file would hold on to an allocation of which it has a use for less than half;
+  - a file would get more than one new piece for each 128 KiB of the data;
+  - snapshots would each need metadata of their own, which counts four times, and
+    that is no less than what is freed. (Each has to be redirected, and then no longer
+    shares the 16 KiB blocks that its references are in. Extents that are retired together
+    share the cost of a block that they are both in.);
+  - a preallocated file would lose the space it reserved.
 - After an `--apply`, "retirement unknown" with a balance as the reason means that one may
   have run meanwhile (or that sysfs doesn't tell). It moves extents, and one that was moved
   looks as if it had been freed. The files are fine.

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::edges::{self, Standing};
+use super::edges;
 use super::model::{
     AllocId, Allocation, Census, CensusRef, Diagnostic, ExtentKind, File, FileId, Model, Shortfall,
 };
@@ -55,26 +55,8 @@ pub(super) fn build(model: &Model) -> Result<(State, Vec<Diagnostic>), ModelErro
         edges: Vec::new(),
         sparse_runs: BTreeMap::new(),
     };
-    build_edges(model, &mut state, &mut diags);
+    edges::build(model, &mut state, &mut diags);
     Ok((state, diags))
-}
-
-/// (Re)builds the edges from the model's runs for `st`'s current layouts, which
-/// decide how the members of large runs are linked.
-pub(super) fn build_edges(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
-    let standing = |a: &AllocState| match (a.unfit, a.complete()) {
-        (true, _) => Standing::Unusable,
-        (_, false) => Standing::Held,
-        _ => Standing::Free,
-    };
-    let mut standing: Vec<Standing> = st.allocs.iter().map(standing).collect();
-    for file in &st.files {
-        for seg in file.segs.iter().filter(|seg| !file.redirectable(seg)) {
-            let standing = &mut standing[seg.alloc];
-            *standing = (*standing).max(Standing::Held);
-        }
-    }
-    edges::build(model, st, &standing, diags);
 }
 
 /// The file's extents as normalized segments, or the first problem (with the

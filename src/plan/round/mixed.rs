@@ -6,8 +6,8 @@
 //!
 //! - twice what is written, so that no more is written than is freed;
 //! - 128 KiB per piece added, over all files, as rule 3 has it for each file;
-//! - four times the leaves that snapshots stop sharing ([`METADATA`]), each in full:
-//!   that more in it will be redirected, as rule 3 assumes, isn't certain.
+//! - the leaves that snapshots stop sharing ([`metadata::cost_alone`]), each in full:
+//!   it isn't shared with what else is retired, as in rule 3.
 //!
 //! Which sources a file may take is rule 3's as well. Where nothing has to be
 //! written the sum is still the rule, though rule 3 may have refused: so what is
@@ -20,7 +20,7 @@ use crate::plan::state::AllocState;
 
 type Interval = (u64, u64);
 
-/// A sparse class's two hubs cannot prove absence of a copy. Count its ranges as
+/// A sparse class's hubs cannot prove absence of a copy. Count its ranges as
 /// having one, without expanding the class into all pairs.
 fn sparse_ranges(st: &State, model: &Model) -> BTreeMap<usize, Vec<Interval>> {
     let mut ranges = BTreeMap::<usize, Vec<Interval>>::new();
@@ -130,7 +130,7 @@ impl Candidate<'_> {
                 if y != x || o != a {
                     known.push((a, b));
                 }
-                if y != x && self.holding.allows(d, x, y) {
+                if y != x && self.holding.allows(d, y) {
                     covered.push((a, b));
                     any_source = true;
                 }
@@ -237,10 +237,10 @@ impl Candidate<'_> {
                 edges: Vec::new(),
                 memo: BTreeMap::new(),
             };
-            pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &parts).ok_or(None)?);
+            pieces.extend(cover(&mut starts, &[], &parts).ok_or(None)?);
         }
         let feet = footprints(st, refs, &pieces);
-        let metadata = METADATA * metadata_cost(st, refs, |refs| whole_leaves(st, refs));
+        let metadata = metadata::cost_alone(st, refs);
         cost.layout = Some(LayoutCost {
             pieces: (feet.iter().map(|f| f.after.saturating_sub(f.now) as u64)).sum(),
             metadata: u64::try_from(metadata).unwrap_or(u64::MAX),
@@ -262,11 +262,6 @@ impl Candidate<'_> {
         Ok((pieces, ranges))
     }
 }
-
-/// What a leaf that snapshots stop sharing counts for. The node above it may be
-/// copied as well, and btrfs by default stores metadata twice, but data once.
-/// (Nodes further up have so many leaves below them that they don't matter.)
-const METADATA: u128 = 4;
 
 /// The longest allocation to copy to: what one dedupe call takes. So a
 /// group that ends between two calls leaves no part of a copy in use and the rest

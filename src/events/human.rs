@@ -114,6 +114,7 @@ struct Alike {
     total: u64,
     dup: u64,
     costs: Costs,
+    metadata: u64,
 }
 
 /// Where the plan shows an unretired record: by what is known of equality.
@@ -665,6 +666,8 @@ impl<O: Write, E: Write> Human<O, E> {
                 if let Some(cost) = &record.copy_cost {
                     entry.costs.add(cost);
                 }
+                entry.metadata =
+                    (entry.metadata).saturating_add(record.metadata_bytes.unwrap_or(0));
             }
             for Alike {
                 files,
@@ -673,6 +676,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 total,
                 dup,
                 costs,
+                metadata,
             } in sets.into_values()
             {
                 write!(self.stdout, "    {files}")?;
@@ -700,6 +704,9 @@ impl<O: Write, E: Write> Human<O, E> {
                 }
                 if code == ReasonCode::CopyCost {
                     write!(self.stdout, ", copying costs {costs}")?;
+                }
+                if code == ReasonCode::Metadata {
+                    write!(self.stdout, ", metadata {}", bytes(metadata))?;
                 }
                 writeln!(self.stdout)?;
             }

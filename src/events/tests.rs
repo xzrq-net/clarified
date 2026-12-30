@@ -1800,6 +1800,7 @@ fn unretired_example() -> Unretired {
             location: path(b"/data/.snapshots/base/a"),
         }),
         copy_cost: None,
+        metadata_bytes: None,
     }
 }
 
@@ -1818,6 +1819,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         files: unretired_example().files,
         blocker: None,
         copy_cost: None,
+        metadata_bytes: None,
     };
     let mut finish = finished();
     finish.totals = Totals {
@@ -1928,6 +1930,16 @@ fn unretired_data_is_checked() {
     let mut detail = unretired_example();
     detail.reason = ReasonCode::NoSource;
     rejected(&with(detail));
+    // The cost in metadata: exactly with that reason, and no less than is freed.
+    let metadata = |reason, cost| {
+        let mut u = unretired_example();
+        (u.reason, u.metadata_bytes) = (reason, cost);
+        (u.detail, u.blocker) = (None, None);
+        with(u)
+    };
+    rejected(&metadata(ReasonCode::NoSource, Some(131_072)));
+    rejected(&metadata(ReasonCode::Metadata, None));
+    rejected(&metadata(ReasonCode::Metadata, Some(131_071)));
     let mut empty = unretired_example();
     empty.files.clear();
     rejected(&with(empty));
@@ -2200,6 +2212,30 @@ fn verbose_unretired_lists_each_file_set_once() {
         ),
         "{out}"
     );
+}
+
+#[test]
+fn verbose_unretired_tells_what_metadata_would_cost() {
+    let mut start = started();
+    start.intent = Intent::ReportOnly;
+    let mut events = vec![Event::RunStarted(start)];
+    for i in 0..2 {
+        let mut u = unretired_example();
+        u.allocation.as_mut().unwrap().disk_bytenr += i * 131_072;
+        (u.reason, u.metadata_bytes) = (ReasonCode::Metadata, Some(196_608));
+        (u.detail, u.blocker) = (None, None);
+        events.push(Event::Unretired(u));
+    }
+    let mut finish = finished();
+    finish.totals.candidate_bytes = 0;
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    events.push(Event::RunFinished(finish));
+    let (out, _) = human_output(&events, true);
+    let line = "256 KiB in 2 allocations, metadata 384 KiB\n";
+    assert!(out.contains(line), "{out}");
 }
 
 #[test]

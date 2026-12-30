@@ -545,3 +545,43 @@ Verification took an extent that a balance had moved for one that was
 freed, and so did the limit on what `--copy-rest` writes before it sees space come free: a
 balance between two groups let it be spent twice. Reading sysfs before and after would miss a
 short one, but btrfs notifies whoever has `exclusive_operation` open when an operation ends.
+
+## 2026-12-30 fewer, coarser rules for the ordinary dedupe
+
+The planner had grown estimates that nobody could check by hand: how much of a source a
+retirement may leave unused, shared out over its sources; the share of a leaf that a
+stretch of neighbours pays for; a score for which two layouts of a large class to compare. Each
+rule was switched off or replaced on models captured from two real machines and 22
+generated ones.
+
+- The **fragmentation bound** refuses next to nothing on real data. It stays, as the guard
+  against shredded copies.
+- **What a source leaves unused** was the only rule with weight: without any, 7 GiB more
+  of 202, but 64 GiB instead of 9 that could be left unused. Now a file has to have a use for half of a
+  source.
+- **Metadata**: whole leaves for each extent refused every compressed file with
+  snapshots, so leaves are still shared, but one by one, and only by what one round retires. Reviewers
+  broke every looser way: shared among all that could be retired, a 4 KiB extent costs a leaf in
+  every snapshot when its neighbours stay as sources; shared over a whole file, one large extent
+  pays for leaves it isn't in, and again in each of its reflinks.
+- **More than 32 layouts** occur nowhere, so any simple choice will do.
+- **One sum for everything**, as copying has, refused compressed copies at another
+  alignment, and took 14 rounds.
+- **Without deferral** 0.2 to 2 % more is freed, but contiguous copies are given up for
+  fragments.
+
+Freed, pieces added, and what could be left unused:
+
+| | before | after |
+|---|---|---|
+| workstation, `/nix/store` source-only | 29.5 GiB, -169, 1.8 GiB | 29.4 GiB, -404, 1.6 GiB |
+| the same, store writable | 202.5 GiB, 5973, 9.4 GiB | 206.5 GiB, 3728, 29.8 GiB |
+| backups, home directories | 148.3 GiB, 922, 1.7 GiB | 148.5 GiB, -169, 1.1 GiB |
+| backups, system | 32.6 GiB, -171, 2.1 GiB | 32.7 GiB, -344, 5.3 GiB |
+| all backups, 16M files | 426.4 GiB, 34460, 22.8 GiB | 437.1 GiB, -50077, 47.2 GiB |
+
+Planning takes as long as before: 31 s for all backups.
+
+Of the generated ones, disk images and rewritten copies lose 2 to 7 %: what is left of
+an old extent is often equal to less than half of another. Versions of files that were
+written in pieces of different sizes gain 6 to 12 %.

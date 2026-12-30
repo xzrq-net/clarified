@@ -169,7 +169,7 @@ pub struct Plan<S = FileId> {
     pub diagnostics: Vec<Diagnostic>,
     /// Runs (counted per [`Compat`]) whose copies, once the plan is done, still reference their data in
     /// more than 32 different ways. To keep the work linear, their members
-    /// take only two of those as sources, so more might be retired. If this is
+    /// take only 32 of those as sources, so more might be retired. If this is
     /// 0, every pairing was considered.
     pub sparse_runs: usize,
     /// Copying ended at the bound on its rounds: the next run may find more.
@@ -219,9 +219,9 @@ pub enum Obstacle {
     Prealloc { file: FileId },
     /// The census doesn't show that the model's references are all of them.
     Census(Shortfall),
-    /// The same file references it in several snapshots, and giving each a leaf
-    /// of metadata of its own would take as much as it frees.
-    Metadata,
+    /// The same file references it in several snapshots, and `cost`, the bytes of
+    /// metadata that they would no longer share, is no less than it frees.
+    Metadata { cost: u64 },
     /// Some block has no usable source: it has no equal copies, or they are
     /// holes, preallocated, in incompatible files, or map this same
     /// allocation.
@@ -230,7 +230,7 @@ pub enum Obstacle {
     /// those out would cost more than the allocation takes on disk.
     CopyCost(CopyCost),
     /// Every block has a source, but some only in allocations that are partly
-    /// preallocated, or that a file would hold on to for a small part of them.
+    /// preallocated, unidentified, or of which a file has a use for less than half.
     UnfitSource,
     /// Every block has a source, but no choice of them keeps a destination
     /// file within the fragmentation bound.

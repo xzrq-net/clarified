@@ -106,7 +106,7 @@ Fields in serialization order:
 | `subvolume` | `id`, `location` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
 | `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes`, `predicted_written_bytes` |
-| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker`, `copy_cost` |
+| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker`, `copy_cost`, `metadata_bytes` |
 | `operation` | `group_id`, `actions`, `written_bytes`, `retirement` |
 | `run_finished` | `completion`, `coverage`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
 
@@ -229,6 +229,11 @@ retire the allocation by copying the part that has no equal copy.
 `written_bytes`, 128 KiB for each of `pieces` (those that files would gain), and
 `metadata_bytes` (what snapshots would no longer share, as it is stored). The last two are null
 where the first is too much by itself: then they weren't worked out.
+
+`metadata_bytes` is set exactly when the reason is `metadata`: the allocation's share of the
+metadata that snapshots would no longer share. It is an estimate: tree blocks count four times
+(for those above them, and as metadata is stored twice), as if they were full and the
+snapshots shared all of them. It is no less than `bytes.bytes`.
 
 `equality` says how far the copies are known to be equal:
 
@@ -455,7 +460,7 @@ matching, the only one of their size and owner) are dropped without being opened
 
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
-| `class_size_limit` | notice | info | **limited** | `count` sets of equal data are stored in more than 32 different ways, too many to compare each with every other; each copy was compared with two of them. A later run may find more to retire. |
+| `class_size_limit` | notice | info | **limited** | `count` sets of equal data are stored in more than 32 different ways, too many to compare each with every other; each copy was compared with 32 of them. A later run may find more to retire. |
 | `copy_rounds` | notice | info | **limited** | With `--copy-rest`: planning takes at most 32 rounds that copy, and there might have been more. A later run may find more to retire. |
 | `error` | notice | warning | incomplete | The planner left out malformed input (a bug; `file` may be set). |
 
@@ -481,9 +486,9 @@ unprivileged):
 | `shared` | Unprivileged: FIEMAP shows the data shared with something unknown, so whether deduping frees anything can't be established. Also used for a set of files compared by size only, where every possible destination shows FIEMAP `SHARED`. |
 | `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). With `--copy-rest`: and some of these blocks do have an equal copy, only not a usable one, which rules out writing another (or they include more than one partial last block of a file). |
 | `copy_cost` | With `--copy-rest`: some blocks have no equal copy, and writing those anew would cost more than retiring the allocation frees. The record's `copy_cost` has the sum. |
-| `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
-| `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share is as large as the data. (Data next to it that also has copies elsewhere shares that cost.) |
-| `fragmentation` | Every block has a source, but no choice of sources keeps a destination within the fragmentation bound. |
+| `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which a file with this data would have a use for less than half: it would keep all of it on disk, were it the last to reference it. |
+| `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share takes as much as the data, or more. The record's `metadata_bytes` says how much. (What is retired together, and in the same tree blocks, shares the cost.) |
+| `fragmentation` | Every block has a source, but the data would end up in too many pieces: in some file, more than one more for each full 128 KiB of it. |
 | `error` | The planner treated the allocation's census as malformed (zero disk bytes, or inconsistent input). A bug, and an `error` diagnostic accompanies it. |
 
 Sets of files left out before planning:

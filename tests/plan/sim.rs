@@ -19,18 +19,10 @@ fn bounded(bs: u64, blocks: u64, was: u64, now: u64) -> bool {
     now <= was || (now - was) * 128 * 1024 <= blocks * bs
 }
 
-/// Whether file `d` may take allocation `y` as a source to retire `x`: it is
-/// identified, none of it is preallocated, and `d` holds it already or, if only
-/// `d` were left to hold it, no more would lie unused than `x` takes up, times
-/// the part of `d`'s blocks in `x` that `y` has. `sources` are `d`'s, by block.
-fn may_hold(
-    model: &Model,
-    maps: &[Vec<Block>],
-    sources: &Sources,
-    d: usize,
-    x: usize,
-    y: usize,
-) -> bool {
+/// Whether file `d` may take allocation `y` as a source: it is identified,
+/// none of it is preallocated, and `d` holds it already or could put at least half
+/// of it to use. `sources` are `d`'s, by block.
+fn may_hold(model: &Model, maps: &[Vec<Block>], sources: &Sources, d: usize, y: usize) -> bool {
     if model.allocations[y].census == Census::Unidentified {
         return false;
     }
@@ -38,97 +30,126 @@ fn may_hold(
     if maps.iter().flatten().any(unwritten) {
         return false;
     }
-    let size = |a: usize| model.allocations[a].disk_bytes;
-    let (Some(held), Some(freed)) = (size(y), size(x)) else {
+    let Some(held) = model.allocations[y].disk_bytes else {
         return true;
     };
     if maps[d].iter().any(|b| alloc_of(*b) == Some(y)) {
         return true;
     }
     // Each block of the file can be put to one use, and so can each of `y`.
-    let has = |i: usize| sources[i].iter().any(|s| s.0 == y);
-    let own = (0..sources.len()).filter(|&i| has(i)).count();
+    let own = sources
+        .iter()
+        .filter(|s| s.iter().any(|s| s.0 == y))
+        .count();
     let theirs: HashSet<u64> = (sources.iter().flatten())
         .filter(|s| s.0 == y)
         .map(|s| s.1)
         .collect();
     let used = own.min(theirs.len()) as u64 * model.block_size;
-    let of: Vec<usize> = (0..maps[d].len())
-        .filter(|&i| alloc_of(maps[d][i]) == Some(x))
-        .collect();
-    let served = of.iter().filter(|&&i| has(i)).count();
-    u128::from(held.saturating_sub(used)) * of.len() as u128 <= u128::from(freed) * served as u128
+    2 * used >= held
 }
 
-/// The bytes of tree blocks that snapshots stop sharing when `x` is retired: of the files with the same inode number that reference it, all
-/// but one, each at most one. A stretch of blocks that all have copies outside of
-/// what they reference costs one, and `x` as much of that as it has of the
-/// blocks; an extent of `x` that isn't all in one costs one by itself.
-/// `whole`: with each leaf in full, as copying has it.
-fn leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize, whole: bool) -> u64 {
-    let mut costs: HashMap<u64, Vec<u64>> = HashMap::new();
+/// Which of its file's leaves each block's reference is in. Each piece is an item; as many
+/// as fit are in one leaf.
+fn leaf_of_blocks(model: &Model, map: &[Block]) -> Vec<u64> {
+    let continues = |i: usize| match (map[i - 1], map[i]) {
+        (Block::Data(a, o), Block::Data(b, p)) => a == b && o + 1 == p,
+        (Block::Prealloc(a, o), Block::Prealloc(b, p)) => a == b && o + 1 == p,
+        _ => false,
+    };
+    let fit = ((model.node_size.max(101) - 101) / 78).max(1);
+    let mut items = 0;
+    let leaf = |(i, block): (usize, &Block)| {
+        items += u64::from((i == 0 || !continues(i)) && *block != Block::Hole);
+        items.saturating_sub(1) / fit
+    };
+    map.iter().enumerate().map(leaf).collect()
+}
+
+/// The leaves that references to `x` in a file are in.
+fn leaves(model: &Model, map: &[Block], x: usize) -> HashSet<u64> {
+    let of = leaf_of_blocks(model, map).into_iter().zip(map);
+    of.filter(|(_, b)| alloc_of(**b) == Some(x))
+        .map(|(leaf, _)| leaf)
+        .collect()
+}
+
+/// The files that reference `x`, by inode number, where several have the same.
+fn snapshots(model: &Model, maps: &[Vec<Block>], x: usize) -> Vec<Vec<usize>> {
+    let mut by_inode: HashMap<u64, Vec<usize>> = HashMap::new();
     for (d, map) in maps.iter().enumerate() {
-        let own = |i: usize| alloc_of(map[i]);
-        if !(0..map.len()).any(|i| own(i) == Some(x)) {
-            continue;
+        if map.iter().any(|b| alloc_of(*b) == Some(x)) {
+            by_inode.entry(model.files[d].inode).or_default().push(d);
         }
-        let sources = sources_of(model, maps, equal, d);
-        let elsewhere = |i: usize| sources[i].iter().any(|s| Some(s.0) != own(i));
-        let continues = |i: usize| match (map[i - 1], map[i]) {
-            (Block::Data(a, o), Block::Data(b, p)) => a == b && o + 1 == p,
-            (Block::Prealloc(a, o), Block::Prealloc(b, p)) => a == b && o + 1 == p,
-            _ => false,
-        };
-        // Blocks of `x` by the stretch they are in.
-        let mut parts: HashMap<(usize, usize), u64> = HashMap::new();
-        for i in (0..map.len()).filter(|&i| own(i) == Some(x)) {
-            let (mut from, mut to) = (i, i + 1);
-            while from > 0 && continues(from) {
-                from -= 1;
-            }
-            while to < map.len() && continues(to) {
-                to += 1;
-            }
-            if (from..to).all(elsewhere) {
-                while from > 0 && elsewhere(from - 1) {
-                    from -= 1;
-                }
-                while to < map.len() && elsewhere(to) {
-                    to += 1;
-                }
-            }
-            *parts.entry((from, to)).or_default() += 1;
-        }
-        let cost = |(&(from, to), &blocks): (&(usize, usize), &u64)| {
-            model.node_size * blocks / (to - from) as u64
-        };
-        let cost: u64 = parts.iter().map(cost).sum();
-        // Each piece is an item; as many as fit are in one leaf.
-        let fit = ((model.node_size.max(101) - 101) / 78).max(1);
-        let mut item = 0;
-        let mut leaves = HashSet::new();
-        for (i, block) in map.iter().enumerate() {
-            let starts = i == 0 || !continues(i);
-            item += u64::from(starts && *block != Block::Hole);
-            if own(i) == Some(x) {
-                leaves.insert((item - 1) / fit);
-            }
-        }
-        let of_inode = costs.entry(model.files[d].inode).or_default();
-        let full = model.node_size * leaves.len() as u64;
-        of_inode.push(if whole { full } else { cost.min(full) });
     }
-    let but_one = |costs: &Vec<u64>| costs.iter().sum::<u64>() - costs.iter().min().unwrap();
-    costs.values().map(but_one).sum()
+    by_inode.into_values().filter(|f| f.len() > 1).collect()
 }
 
-/// Whether an ordinary retirement of `x` frees more than those.
-fn worth_its_leaves(model: &Model, maps: &[Vec<Block>], equal: &Related, x: usize) -> bool {
-    let cost = leaves(model, maps, equal, x, false);
-    cost == 0
-        || model.allocations[x]
-            .disk_bytes
-            .is_none_or(|freed| freed > cost)
+fn all_but_one(costs: impl Iterator<Item = u64>) -> u64 {
+    let costs: Vec<u64> = costs.collect();
+    costs.iter().sum::<u64>() - costs.iter().min().unwrap()
+}
+
+/// The bytes of leaves that snapshots stop sharing when `x` is retired, each in full:
+/// of the files with the same inode number, those of all but one.
+fn whole_leaves(model: &Model, maps: &[Vec<Block>], x: usize) -> u64 {
+    let of = |files: &Vec<usize>| {
+        all_but_one(
+            files
+                .iter()
+                .map(|&d| model.node_size * leaves(model, &maps[d], x).len() as u64),
+        )
+    };
+    snapshots(model, maps, x).iter().map(of).sum()
+}
+
+/// Which of `retired` free more than the metadata they cost, if all of these are
+/// retired at once. Each leaf of a file that is one of several snapshots is shared, by
+/// size, by those with a reference in it that are in several. (In 1024ths of a byte.)
+fn worth_their_leaves(model: &Model, maps: &[Vec<Block>], retired: &[usize]) -> Vec<usize> {
+    let size = |a: usize| model.allocations[a].disk_bytes;
+    // Per allocation, the files of each inode with several, each with its leaves.
+    type Files = Vec<Vec<(usize, HashSet<u64>)>>;
+    let in_leaves = |x: usize| -> Files {
+        let of = |files: Vec<usize>| files.into_iter().map(|d| (d, leaves(model, &maps[d], x)));
+        snapshots(model, maps, x)
+            .into_iter()
+            .map(|files| of(files).collect())
+            .collect()
+    };
+    let mut worth: Vec<(usize, Files)> = retired.iter().map(|&x| (x, in_leaves(x))).collect();
+    loop {
+        let sharing = |d: usize, leaf: u64| -> u64 {
+            let there = |files: &Files| {
+                files
+                    .iter()
+                    .flatten()
+                    .any(|f| f.0 == d && f.1.contains(&leaf))
+            };
+            worth
+                .iter()
+                .filter(|(_, f)| there(f))
+                .filter_map(|(a, _)| size(*a))
+                .sum()
+        };
+        let pays = |(x, files): &(usize, Files)| {
+            let Some(freed) = size(*x) else { return true };
+            let share = |(d, leaves): &(usize, HashSet<u64>)| {
+                let of = leaves.iter().map(|&leaf| sharing(*d, leaf));
+                of.map(|all| 1024 * model.node_size * freed / all)
+                    .sum::<u64>()
+            };
+            let costs = files
+                .iter()
+                .map(|files| all_but_one(files.iter().map(share)));
+            4 * costs.sum::<u64>() < 1024 * freed
+        };
+        let left: Vec<_> = worth.iter().filter(|x| pays(x)).cloned().collect();
+        if left.len() == worth.len() {
+            return worth.into_iter().map(|(x, _)| x).collect();
+        }
+        worth = left;
+    }
 }
 
 /// Plans `world`, simulates the plan, checks it, and checks that planning the
@@ -142,6 +163,7 @@ pub fn check(world: &World) -> Plan {
         replan.groups.is_empty(),
         "not a fixed point: {replan:#?}\nafter {p:#?}"
     );
+    check_metadata(&after_world, &after.maps, &p);
     // The brute-force oracle considers every pair.
     if p.sparse_runs == 0
         && let Some(x) = retirable(&after_world, &after.maps).first()
@@ -161,6 +183,7 @@ pub fn check_copies(world: &World) -> (Plan<Source>, World) {
         replan.groups.is_empty(),
         "not a fixed point: {replan:#?} after {p:#?}"
     );
+    check_metadata(&after.after, &after.maps, &p);
     // Copies are the only ones of their data, so nothing is done about them.
     let scanned = world.content.len();
     assert!(p.groups.iter().all(|g| g.retires.0 < scanned), "{p:#?}");
@@ -210,7 +233,8 @@ fn covers(pairs: &Pairs, sf: usize, s: u64, df: usize, d: u64) -> bool {
 
 /// Allocations that could be retired on their own in `maps` (rule 1, rule 2
 /// with nothing retired yet, rule 3's bound with the fewest pieces), found by
-/// brute force. Empty at a fixed point.
+/// brute force, that would be worth their metadata even on their own. Empty at a
+/// fixed point.
 pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     let model = world.model();
     let equal = related(&equal_pairs(&model));
@@ -219,9 +243,24 @@ pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
         .collect();
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
-        .filter(|&x| worth_its_leaves(&model, maps, &equal, x))
+        .filter(|&x| {
+            let freed = model.allocations[x].disk_bytes;
+            freed.is_none_or(|freed| freed > 4 * whole_leaves(&model, maps, x))
+        })
         .filter(|&x| alone_retirable(&model, maps, &sources, x, None).is_some())
         .collect()
+}
+
+/// What is said to cost too much metadata does, and no more than it could.
+fn check_metadata<S>(world: &World, maps: &[Vec<Block>], p: &Plan<S>) {
+    let model = world.model();
+    for u in &p.unretired {
+        if let Obstacle::Metadata { cost } = u.obstacle {
+            let freed = model.allocations[u.alloc.0].disk_bytes.unwrap();
+            let own = 4 * whole_leaves(&model, maps, u.alloc.0);
+            assert!((freed..=own).contains(&cost), "{u:?} frees {freed}, {own}");
+        }
+    }
 }
 
 /// The pieces that files gain if `x` alone is retired, at the least; `None` if it
@@ -260,7 +299,7 @@ fn alone_retirable(
         }
         let mut allowed = sources[d].clone();
         for of_block in &mut allowed {
-            of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y));
+            of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, y));
         }
         if let Some(c) = copies {
             c.add_sources(d, &mut allowed);
@@ -383,6 +422,11 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
         let mut remapped = HashSet::new();
         // Per allocation: bytes written, leaves, and whether those alone are worth it.
         let mut costs = HashMap::new();
+        let worth = {
+            let mut retired: Vec<usize> = retired.iter().copied().collect();
+            retired.sort_unstable();
+            worth_their_leaves(model, &before, &retired)
+        };
         // Per destination file.
         let mut sources: HashMap<usize, Sources> = HashMap::new();
         for g in round {
@@ -404,9 +448,8 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
             if g.actions.is_empty() {
                 return Err(ctx("no actions".into()));
             }
-            let shared = leaves(model, &before, &equal_to, x, true);
-            let worth = worth_its_leaves(model, &before, &equal_to, x);
-            costs.insert(x, (g.written_bytes, shared, worth));
+            let shared = whole_leaves(model, &before, x);
+            costs.insert(x, (g.written_bytes, shared, worth.contains(&x)));
             let copies = if g.written_bytes != 0 {
                 let choices: Vec<_> = (0..before.len())
                     .map(|d| sources_of(model, &before, &equal_to, d))
@@ -431,7 +474,7 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
                     (sources.entry(d)).or_insert_with(|| sources_of(model, &before, &equal_to, d));
                 for &(_, y) in takes {
                     let copy = copies.as_ref().is_some_and(|c| c.made(y));
-                    if !copy && !may_hold(model, &before, sources, d, x, y) {
+                    if !copy && !may_hold(model, &before, sources, d, y) {
                         return Err(ctx(format!("file {d} takes hold of allocation {y}")));
                     }
                 }
@@ -498,10 +541,16 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug + 'static>(
             // By the ordinary rules, or by the sum for copying, which may also find
             // that nothing has to be written.
             let affordable = || {
-                (g.retired_bytes)
-                    .is_some_and(|freed| mixed::affordable(freed, written, added, leaves))
+                let choices: Vec<_> = (0..before.len())
+                    .map(|d| sources_of(model, &before, &equal_to, d))
+                    .collect();
+                mixed::Copies::derive(&world, &before, &choices, x).is_some_and(|c| c.is_ok())
+                    && (g.retired_bytes)
+                        .is_some_and(|freed| mixed::affordable(freed, written, added, leaves))
             };
-            if !(written == 0 && ordinary || copying && affordable()) {
+            // (A round that writes goes by the sum for all.)
+            let ordinary = ordinary && round.iter().all(|g| g.written_bytes == 0);
+            if !(ordinary || copying && affordable()) {
                 return Err(format!(
                     "round {}: retiring {x} fragments files or costs more than it frees",
                     g.round

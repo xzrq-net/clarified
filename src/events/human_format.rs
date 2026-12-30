@@ -88,9 +88,9 @@ pub(super) fn reason(code: ReasonCode) -> String {
         CopyStored => "btrfs stored the copy in more pieces than planned",
         CopyNoChecksums => "new files have no checksums, so copies can't be shared",
         UnfitSource => {
-            "a copy elsewhere is partly preallocated, or a small part of a larger allocation"
+            "a copy elsewhere is partly preallocated, was written during the scan, or is in an allocation of which a file would use less than half"
         }
-        Metadata => "sharing in every snapshot would take more metadata than it frees",
+        Metadata => "redirecting each snapshot would take as much metadata as it frees, or more",
         Fragmentation => "sharing would fragment a file too much",
         AlreadyShared => "already shared",
         Shared => {

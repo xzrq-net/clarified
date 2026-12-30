@@ -873,34 +873,34 @@ rule 7, and root-only deferral (rule 3).
      only on layout, never on walk order (but for ties in unprivileged mode,
      where layouts have no comparable addresses).
    - Each round starts by marking kept allocations (see Concepts).
-   - **Source preference.** At each block, the planner prefers a source in a
-     kept allocation, then the longest reach.
+   - **Source preference.** At each block, the planner takes the source that
+     reaches furthest, which gives the fewest pieces; then one in a kept
+     allocation; then the one at the lowest address.
    - A block can still be remapped in two rounds. Avoiding that in general
      needs lookahead, which is not worth the cost.
    - **Whole sources** (`src/plan/holding.rs`). A file's first reference to an
      allocation holds on to all of it, and counts in full towards a quota. So a
-     file takes a source that it doesn't reference yet only if, were it the last
-     to hold that, no more of it would lie unused than the retirement frees.
-     A source that has only a part of what is retired may leave only as large a
-     part of that unused, so several sources share what is freed. What the file
-     has equal data for counts as used: a copy in many small allocations can
-     still move onto one large one, piece by piece. An apply that stops or fails
-     in between leaves the rest of that unused until a later run goes on.
+     file takes a source that it doesn't reference yet only if it has equal data
+     for at least half of that, by its size on disk. What it has equal data for
+     counts even if it is never redirected, and blocks that are equal among themselves
+     can count for more than it could use at once.
    - **Reservations.** An allocation of which some is preallocated is no source,
      for anyone. Its owner can write to the rest in place only while nobody else
      references any of it (`btrfs_cross_ref_exist`, by way of
      `can_nocow_file_extent`, inode.c); a dedupe would silently cost it the
      space it reserved.
-   - **Metadata** (`round::worth_its_metadata`). Snapshots share the tree blocks
+   - **Metadata** (`src/plan/metadata.rs`). Snapshots share the leaves
      that hold their references, until one is redirected. So where the same
      inode references the allocation in n subvolumes, retiring it costs n - 1
-     tree blocks, and has to free more than its part of them. Neighbouring
-     references are in one tree block, so that part is the allocation's share of
-     the stretch around it that has copies elsewhere: all, if it is alone. Without
-     that, a compressed file, whose allocations are small however long it is, would
-     be refused from a few snapshots on. It is an estimate: a stretch may take
-     more than one tree block, not all of it may be retired, and metadata is often
-     stored twice.
+     times the leaves its references are in. Each counts four times: the node above it
+     may be copied as well, and btrfs by default stores metadata twice but data once.
+     What a round retires with references in the same leaf shares its cost, by size: else a
+     compressed file, whose allocations are small however long it is, would be refused
+     from a few snapshots on. Each has to free more than its share, so a round
+     frees more than all the leaves count for that snapshots shared. The shares are known only of a whole round: what
+     isn't worth its own stays, and the round is planned again without it. That is greedy,
+     too: another choice might have paid for it. A refusal gives the cost.
+     How full leaves are isn't known; full ones are assumed.
    - **Fragmentation bound** (`src/plan/fragmentation.rs`). For each
      destination file, the blocks that reference the allocation being retired
      may end up in one more piece per full 128 KiB of them. That is what an
@@ -911,10 +911,8 @@ rule 7, and root-only deferral (rule 3).
      - Pieces are counted *physically*: a run referencing consecutive bytes
        of one allocation is one piece, however many source files supply it.
      - The bound is evaluated before splitting into actions, so splitting
-       can't bypass it. When it refuses the preferred sources, the planner
-       retries with the fewest possible pieces, regardless of keeping. This
-       also stops an attacker from steering victims onto a deliberately
-       fragmented copy.
+       can't bypass it. It also stops an attacker from steering victims onto a
+       deliberately fragmented copy.
      - In root mode, a retirement that would add pieces to some file is
        deferred to the end of its round if the source allocations it would
        newly keep are, in disk size, at least as large as the allocation it
@@ -939,8 +937,8 @@ that. Then ordinary rounds go on.
   twice the bytes written, plus 128 KiB for each piece added over all files (what
   rule 3 has it for one file), plus four times the leaves that snapshots stop
   sharing: for each, the node above it may be copied as well, and btrfs by default
-  stores metadata twice but data once. Leaves count in full, not by rule 3's share,
-  which assumes that what else is in them will be redirected too. A refusal gives the sum. Which sources a file may take is as in
+  stores metadata twice but data once. Leaves count in full, not shared as in
+  rule 3: groups that copy are few and far between. A refusal gives the sum. Which sources a file may take is as in
   rule 3.
 - The same sum decides where nothing has to be written, though rule 3 refused: so
   what is left of a group that ended early can be finished.
@@ -964,11 +962,9 @@ grouped by layout (which allocation bytes each block references), so twins such
 as a file and its reflink are always treated alike and file ids never enter a
 choice. Every member takes every other group as a source, through one
 representative each: as good as linking all pairs, since a group's members
-reference the same bytes. Beyond 32 groups it takes only two *hub* groups:
-
-1. the best by a layout-only score: a copy the fragmentation bound accepts,
-   then the most blocks in held allocations, then the most written blocks;
-2. the group whose written blocks differ most from the first's.
+reference the same bytes. Beyond 32 groups only 32 are sources, the *hubs*: those with
+the most blocks that may be a source, then in the fewest pieces, then at the lowest
+addresses, piece by piece.
 
 Hubs are re-chosen every round, so a retirement in round 0 can't leave copies
 sourceless. If a class still has more than 32 groups once the plan is done, it
@@ -1307,6 +1303,12 @@ state across runs.
   filesystem of backups the tool did nothing without the option.
 - *Copying for the rest without being asked*: it writes data, needs free space and
   shares a new extent among files, none of which the tool otherwise does.
+- *Metadata shared by all of a file that could be retired*, rather than leaf by leaf by what a
+  round does retire: some of that stays as the source for others, or is in other leaves, and
+  then a small allocation is retired at the cost of a leaf in every snapshot.
+- *What a source leaves unused, weighed against what is freed*, summed over the sources of
+  a retirement: as much was freed on three of four real filesystems without it, and nobody could tell
+  from a refusal what would have done.
 - *A limit of its own for each cost of copying* (written, pieces per group and
   per file, metadata): one sum frees as much on two real filesystems, and can be shown.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the

@@ -7,7 +7,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use super::fragmentation;
 use super::model::{Compat, Diagnostic, ExtentKind, FilePos, Model};
 use super::state::{FileState, Seg, State};
 
@@ -99,30 +98,14 @@ impl EdgeIndex {
     }
 }
 
-/// What an allocation is worth as a source, whatever is retired.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Standing {
-    /// It may be retired itself.
-    Free,
-    /// No round can retire it: using it costs nothing.
-    Held,
-    /// Never a source ([`AllocState::unfit`](super::state::AllocState)).
-    Unusable,
-}
-
 /// Per (file, source file, source start - file start): block intervals of
 /// the file.
 type EdgeSets = BTreeMap<(usize, usize, i128), Vec<(u64, u64)>>;
 
 /// Replaces the edges, and which runs are too varied to give each member a
 /// source in every layout ([`LAYOUTS_MAX`]). Dropped files take part in nothing;
-/// malformed runs are reported in `diags`. `standing` is per allocation.
-pub(super) fn build(
-    model: &Model,
-    st: &mut State,
-    standing: &[Standing],
-    diags: &mut Vec<Diagnostic>,
-) {
+/// malformed runs are reported in `diags`.
+pub(super) fn build(model: &Model, st: &mut State, diags: &mut Vec<Diagnostic>) {
     let files = &st.files;
     let bs = model.block_size;
     let mut equal = EdgeSets::new();
@@ -146,7 +129,7 @@ pub(super) fn build(
         }
         let mut sparse = 0;
         for part in by_compat.values() {
-            let hubs = Hubs::choose(model.block_size, files, standing, part, n);
+            let hubs = Hubs::choose(st, part, n);
             sparse += usize::from(hubs.sparse);
             hubs.link(&mut equal, n);
         }
@@ -224,34 +207,24 @@ struct Hubs {
 }
 
 impl Hubs {
-    /// All layouts are hubs if there are at most [`LAYOUTS_MAX`]. Else two
-    /// are: the best by [`score`], and the one that differs from it in the
-    /// most written blocks (copies of the first hub's bytes need another
-    /// source), then the best.
-    fn choose(
-        bs: u64,
-        files: &[FileState],
-        standing: &[Standing],
-        members: &[(usize, u64)],
-        n: u64,
-    ) -> Hubs {
+    /// All layouts are hubs if there are at most [`LAYOUTS_MAX`]. Else that many
+    /// are: those with the most data that can be a source, then in the fewest
+    /// pieces, then with the lowest bytes.
+    fn choose(st: &State, members: &[(usize, u64)], n: u64) -> Hubs {
         let mut twins: BTreeMap<Layout, Vec<(usize, u64)>> = BTreeMap::new();
         for &m in members {
-            twins.entry(layout(files, m, n)).or_default().push(m);
+            twins.entry(layout(&st.files, m, n)).or_default().push(m);
         }
-        let sparse = twins.len() > LAYOUTS_MAX;
-        let layouts = if sparse {
-            let score = |l: &Layout| score(bs, standing, l, n);
-            let first = twins.keys().max_by_key(|l| score(l)).expect("members");
-            let second = (twins.keys())
-                .map(|l| (differing_blocks(l, first), l))
-                .filter(|&(differ, _)| differ > 0)
-                .max_by_key(|&(differ, l)| (differ, score(l)))
-                .map(|(_, l)| l);
-            std::iter::once(first).chain(second).cloned().collect()
-        } else {
-            twins.keys().cloned().collect()
-        };
+        let mut layouts: Vec<Layout> = twins.keys().cloned().collect();
+        let sparse = layouts.len() > LAYOUTS_MAX;
+        if sparse {
+            layouts.sort_by_cached_key(|l| {
+                let usable = l.iter().filter(|p| !st.allocs[p.2].unfit);
+                let at: Vec<_> = l.iter().map(|p| (p.2, p.3)).collect();
+                (Reverse(usable.map(|p| p.1).sum::<u64>()), l.len(), at)
+            });
+            layouts.truncate(LAYOUTS_MAX);
+        }
         Hubs {
             twins,
             layouts,
@@ -286,43 +259,6 @@ fn layout(files: &[FileState], (f, start): (usize, u64), n: u64) -> Layout {
             )
         })
         .collect()
-}
-
-/// How good a hub a layout of an `n`-block run is, larger is better: first
-/// some usable data in few enough pieces that the fragmentation bound accepts
-/// it as a source for a contiguous destination, then the most usable blocks in
-/// held allocations, then the most usable blocks (a hole or prealloc block
-/// can't be a source), then the lowest layout. Distinct layouts never tie.
-fn score(bs: u64, standing: &[Standing], l: &Layout, n: u64) -> (bool, u64, u64, Reverse<Layout>) {
-    let blocks = |wanted: &dyn Fn(Standing) -> bool| -> u64 {
-        let pieces = l.iter().filter(|p| wanted(standing[p.2]));
-        pieces.map(|p| p.1).sum()
-    };
-    let in_held = blocks(&|s| s == Standing::Held);
-    let data = blocks(&|s| s != Standing::Unusable);
-    let few = data > 0 && fragmentation::acceptable(bs, n, 1, l.len());
-    (few, in_held, data, Reverse(l.clone()))
-}
-
-/// Blocks written in both layouts that reference different bytes.
-fn differing_blocks(a: &Layout, b: &Layout) -> u64 {
-    let mut total = 0;
-    let mut j = 0;
-    for &(start, len, alloc, off) in b {
-        let end = start + len;
-        while j < a.len() && a[j].0 + a[j].1 <= start {
-            j += 1;
-        }
-        for &(a_start, a_len, a_alloc, a_off) in a[j..].iter().take_while(|p| p.0 < end) {
-            let overlap = end.min(a_start + a_len) - start.max(a_start);
-            // The same bytes iff the same allocation at the same alignment.
-            let shift = |s: u64, o: u64| i128::from(o) - i128::from(s);
-            if a_alloc != alloc || shift(a_start, a_off) != shift(start, off) {
-                total += overlap;
-            }
-        }
-    }
-    total
 }
 
 /// The written-data segments over blocks `start..start + n` of file `f`.

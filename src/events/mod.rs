@@ -334,6 +334,8 @@ pub struct Unretired {
     pub blocker: Option<File>,
     /// What copying would cost (`copy_cost`).
     pub copy_cost: Option<CopyCost>,
+    /// The estimated cost of what snapshots would no longer share (`metadata`).
+    pub metadata_bytes: Option<u64>,
 }
 
 /// What it would cost to retire an allocation by copying what has no equal

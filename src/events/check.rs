@@ -144,6 +144,14 @@ impl Checker {
                         && (self.copying || unretired.copy_cost.is_none()),
                     "exactly copy_cost has one, and only when copying",
                 )?;
+                require(
+                    unretired.metadata_bytes.is_some()
+                        == (unretired.reason == ReasonCode::Metadata)
+                        && unretired
+                            .metadata_bytes
+                            .is_none_or(|n| n >= unretired.bytes.bytes),
+                    "exactly metadata has a cost in it, and no less than is freed",
+                )?;
                 if let Some(cost) = &unretired.copy_cost {
                     let layout = (cost.pieces.unwrap_or(0).checked_mul(128 << 10))
                         .and_then(|b| b.checked_add(cost.metadata_bytes.unwrap_or(0)));

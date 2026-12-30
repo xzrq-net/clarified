@@ -16,17 +16,16 @@
 //! 2. No allocation is both retired and a source within a round.
 //!    (`round::plan_round`, `round::piece_at`)
 //! 3. Retired bytes are maximized greedily, trying the largest allocations
-//!    first (`round::retirement_order`). Each block prefers a source whose
-//!    allocation stays anyway, then the one that needs the fewest pieces; if
-//!    those sources exceed the bound on fragmentation (`fragmentation`), the
-//!    fewest-pieces choice is tried. A retirement that would fragment a
-//!    destination file is put off to the end of the round when the
-//!    allocations it would keep are at least as large, so those can be
-//!    retired instead (`round::worth_deferring`). No file takes a source that
-//!    is partly preallocated, or that it would leave more unused of than is
-//!    freed (`holding`), and nothing is retired that costs snapshots more
-//!    metadata than it frees (`round::worth_its_metadata`).
-//!    (`round::try_retire`, `round::cover`)
+//!    first (`round::retirement_order`). Sources are chosen for the fewest
+//!    pieces, then for allocations that stay anyway (`round::cover`).
+//!    A retirement that would fragment a destination file is put off to the
+//!    end of the round when the allocations it would keep are at least as
+//!    large, so those can be retired instead (`round::worth_deferring`).
+//!    What is refused:
+//!    - a source that is partly preallocated, or of which the file has a use
+//!      for less than half (`holding`);
+//!    - more than one new piece per 128 KiB of a file's data (`fragmentation`);
+//!    - what costs snapshots as much metadata as it frees (`metadata`).
 //! 4. Runs only relate whole blocks, or the partial last blocks of files
 //!    with the same length, so actions are block aligned except for a range
 //!    ending at both EOFs. (`edges::check_shape`)
@@ -75,6 +74,7 @@ mod build;
 mod edges;
 mod fragmentation;
 mod holding;
+mod metadata;
 mod model;
 mod round;
 mod state;
@@ -119,12 +119,15 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
     let mut copies_cut_short = false;
     // What copying cost too much for, as of the last round that tried.
     let mut too_costly = BTreeMap::new();
+    // The same for metadata, as of the last ordinary round.
+    let mut metadata = BTreeMap::new();
     // Every round strictly decreases the sum of referenced allocation
     // sizes. Unknown sizes count as one: they can only disappear. Each
     // retirement introducing fresh allocations writes at most half the
     // known size it retires. No remap revives an unreferenced allocation.
     for round in 0.. {
-        let mut retirements = round::plan_round(&state);
+        let mut retirements;
+        (retirements, metadata) = round::plan_round(&state);
         if retirements.is_empty() && scratch.is_some() {
             copies_cut_short = copy_rounds == COPY_ROUNDS;
             if !copies_cut_short {
@@ -144,14 +147,14 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
         // Runs are linked by what their members reference, which has changed:
         // link them again, as a fresh plan of the remapped model would (P5).
         // The diagnostics repeat the first build's.
-        build::build_edges(model, &mut state, &mut Vec::new());
+        edges::build(model, &mut state, &mut Vec::new());
     }
     // At the fixed point: what still holds duplicated data, and why.
     // (If copying was cut short, that is why, and no cost is.)
     if copies_cut_short {
         too_costly.clear();
     }
-    let unretired = round::unretired(&state, &too_costly);
+    let unretired = round::unretired(&state, &metadata, &too_costly);
     Ok(Plan {
         groups,
         unretired,

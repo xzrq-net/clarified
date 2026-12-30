@@ -64,7 +64,7 @@ impl Copies {
                 }
                 if alternatives
                     .iter()
-                    .any(|&(y, _)| y != x && may_hold(&model, maps, &sources[d], d, x, y))
+                    .any(|&(y, _)| y != x && may_hold(&model, maps, &sources[d], d, y))
                 {
                     has_source = true;
                 } else {
@@ -216,7 +216,7 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
         if let Some(added) = alone_retirable(&model, maps, &sources, x, Some(&copies)) {
             let written = copies.writes.len() as u64 * model.block_size;
             let freed = model.allocations[x].disk_bytes.unwrap();
-            let leaves = leaves(&model, maps, &equal, x, true);
+            let leaves = whole_leaves(&model, maps, x);
             assert!(
                 !affordable(freed, written, added, leaves),
                 "allocation {x} is still retirable by copying after {p:#?}"
@@ -235,10 +235,9 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
     }
     // The rest have no equal data anywhere else, or need nothing written: then it
     // is an ordinary rule that they fail, too.
-    let ordinary = [Obstacle::Fragmentation, Obstacle::Metadata];
-    let explained = |u: &Unretired| {
-        (costs.get(&u.alloc.0)).is_none_or(|c| c.1 == 0 && ordinary.contains(&u.obstacle))
-    };
+    let ordinary = |o| matches!(o, Obstacle::Fragmentation | Obstacle::Metadata { .. });
+    let explained =
+        |u: &Unretired| (costs.get(&u.alloc.0)).is_none_or(|c| c.1 == 0 && ordinary(u.obstacle));
     assert!(
         p.unretired.iter().all(explained),
         "not explained: {costs:?} by {p:#?}"

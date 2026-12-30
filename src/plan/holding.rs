@@ -1,5 +1,4 @@
-//! Which allocations a file may take as sources, and how much of a file has
-//! copies elsewhere (rule 3).
+//! Which allocations a file may take as sources (rule 3).
 //!
 //! btrfs keeps an allocation whole for as long as anything references any part
 //! of it. That is why the planner redirects every reference to one or none; it
@@ -8,11 +7,12 @@
 //! quota.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use super::model::ExtentKind;
-use super::state::{Seg, State};
+use super::state::State;
 
 /// Answers for one state of the plan.
 pub(super) struct Holding<'a> {
@@ -20,37 +20,15 @@ pub(super) struct Holding<'a> {
     asked: RefCell<Asked>,
 }
 
+/// The allocations that a file has a use for.
+type Useful = Rc<HashSet<usize>>;
+
 #[derive(Default)]
 struct Asked {
-    /// Per file asked about, the first that was like it: there can be many
-    /// reflinks and snapshots of a file, and what is known of one is as large
-    /// as its sources are fragmented.
-    like: HashMap<usize, usize>,
-    /// Those, by a hash of what makes them alike.
-    firsts: HashMap<u64, Vec<usize>>,
-    files: HashMap<usize, Known>,
-}
-
-/// What of a file the answers rest on, and those given.
-struct Known {
-    /// Per allocation it references, the blocks that do.
-    refs: HashMap<usize, Vec<(u64, u64)>>,
-    /// Per allocation it has equal data for.
-    uses: HashMap<usize, Use>,
-    /// Per allocation to retire and source.
-    allowed: HashMap<(usize, usize), bool>,
-    /// [`Known::elsewhere`], once asked for.
-    elsewhere: Option<Vec<(u64, u64)>>,
-}
-
-/// What use a file has for an allocation.
-struct Use {
-    /// How much of the allocation it could reference at once, in blocks: at
-    /// most as much as it has equal data for, nor more than `own`.
-    blocks: u64,
-    /// Its blocks that are equal to some of the allocation's: sorted, disjoint
-    /// ranges.
-    own: Vec<(u64, u64)>,
+    files: HashMap<usize, Useful>,
+    /// By a hash of what the answer rests on, the first file with that: there can be
+    /// many reflinks and snapshots of one, whose sources are in many pieces.
+    alike: HashMap<u64, Vec<(usize, Useful)>>,
 }
 
 impl<'a> Holding<'a> {
@@ -61,115 +39,41 @@ impl<'a> Holding<'a> {
         }
     }
 
-    /// Whether file `d` may reference allocation `source` so that allocation
-    /// `x` can be retired:
+    /// Whether file `d` may reference allocation `source`, whatever that is for:
     ///
     /// - `source` is identified, and none of it is preallocated, as a reference
     ///   from elsewhere makes later writes there copy-on-write: its owner would
     ///   lose the space it reserved;
-    /// - `d` references `source` already; or no more of it would lie unused, if
-    ///   only `d` were left to hold it, than its share of what retiring `x`
-    ///   frees: the part of `d`'s references to `x` that it has equal data for.
-    ///   What `d` can use is all that is equal, whatever is retired now.
-    ///
-    /// So sources that each serve another part of `d`'s references waste no more
-    /// together than is freed. This is an estimate: it takes each file by
-    /// itself, sources that could serve the same part may waste more, and with
-    /// blocks that are equal among themselves `d` may have less use for
-    /// `source` than is counted. To be exact, choices would have to depend on
-    /// each other.
-    ///
-    /// Sizes that aren't known don't count against a source. (Nor does all of
-    /// a compressed one that is used in part, since that is compared by its
-    /// size on disk.)
-    pub fn allows(&self, d: usize, x: usize, source: usize) -> bool {
-        let allocs = &self.st.allocs;
-        if allocs[source].unfit {
-            return false;
-        }
-        let (Some(size), Some(freed)) = (allocs[source].disk_bytes, allocs[x].disk_bytes) else {
-            return true;
-        };
-        let mut asked = self.asked.borrow_mut();
-        let file = asked.about(self.st, d);
-        *(file.allowed.entry((x, source))).or_insert_with(|| {
-            if file.refs.contains_key(&source) {
-                return true;
-            }
-            let (Some(used), Some(refs)) = (file.uses.get(&source), file.refs.get(&x)) else {
-                return false;
-            };
-            let waste = size.saturating_sub(used.blocks.saturating_mul(self.st.block_size));
-            if waste == 0 {
-                return true;
-            }
-            let (of, served) = (blocks(refs), common(refs, &used.own));
-            u128::from(waste) * u128::from(of) <= u128::from(freed) * u128::from(served)
-        })
-    }
-
-    /// The blocks of file `d` around `seg`, up to the first on either side
-    /// without equal data in an allocation that it doesn't reference: just those
-    /// of `seg` if some of them have none.
-    pub fn stretch(&self, d: usize, seg: &Seg) -> (u64, u64) {
-        let mut asked = self.asked.borrow_mut();
-        let elsewhere = asked.about(self.st, d).elsewhere();
-        let around = elsewhere.get(elsewhere.partition_point(|r| r.1 < seg.end()));
-        match around {
-            Some(&around) if around.0 <= seg.start => around,
-            _ => (seg.start, seg.end()),
-        }
+    /// - `d` references `source` already, or could make use of at least half of it.
+    pub fn allows(&self, d: usize, source: usize) -> bool {
+        !self.st.allocs[source].unfit && self.asked.borrow_mut().about(self.st, d).contains(&source)
     }
 }
 
 impl Asked {
-    fn about(&mut self, st: &State, d: usize) -> &mut Known {
-        let like = *(self.like.entry(d)).or_insert_with(|| {
+    fn about(&mut self, st: &State, d: usize) -> &Useful {
+        self.files.entry(d).or_insert_with(|| {
             let facts = |f: usize| (st.files[f].compat, &st.files[f].segs, st.edges[f].all());
             let mut hasher = DefaultHasher::new();
             facts(d).hash(&mut hasher);
-            let firsts = self.firsts.entry(hasher.finish()).or_default();
-            let like = firsts.iter().copied().find(|&f| facts(f) == facts(d));
-            like.unwrap_or_else(|| {
-                firsts.push(d);
-                d
-            })
-        });
-        (self.files.entry(like)).or_insert_with(|| Known::new(st, like))
-    }
-}
-
-impl Known {
-    fn new(st: &State, d: usize) -> Known {
-        let mut refs: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
-        for seg in &st.files[d].segs {
-            refs.entry(seg.alloc)
-                .or_default()
-                .push((seg.start, seg.end()));
-        }
-        Known {
-            refs,
-            uses: uses_of(st, d),
-            allowed: HashMap::new(),
-            elsewhere: None,
-        }
-    }
-
-    /// The file's blocks with equal data in an allocation that they don't
-    /// reference: sorted, disjoint ranges.
-    fn elsewhere(&mut self) -> &[(u64, u64)] {
-        self.elsewhere.get_or_insert_with(|| {
-            let ranges = self.uses.iter().flat_map(|(alloc, used)| {
-                let refs = self.refs.get(alloc).map_or(&[][..], Vec::as_slice);
-                without(&used.own, refs)
-            });
-            merged(ranges.collect())
+            let alike = self.alike.entry(hasher.finish()).or_default();
+            if let Some((_, useful)) = alike.iter().find(|(f, _)| facts(*f) == facts(d)) {
+                return useful.clone();
+            }
+            let useful = Rc::new(useful_to(st, d));
+            alike.push((d, useful.clone()));
+            useful
         })
     }
 }
 
-/// File `d`'s use for each allocation that it has equal data for.
-fn uses_of(st: &State, d: usize) -> HashMap<usize, Use> {
+/// The allocations that file `d` references, or has equal data for at least
+/// half of: as many of the allocation's blocks are equal to one of the file's, and as
+/// many of the file's to one of those. (Where blocks are equal among themselves, that can be
+/// more than it could reference at once.) The half is of
+/// the size on disk, so of a compressed allocation it takes less than half of
+/// the data; one of unknown size will do.
+fn useful_to(st: &State, d: usize) -> HashSet<usize> {
     // Per allocation, ranges of its blocks and the file's that are equal.
     let mut ranges: HashMap<usize, [Vec<(u64, u64)>; 2]> = HashMap::new();
     let compat = st.files[d].compat;
@@ -189,30 +93,18 @@ fn uses_of(st: &State, d: usize) -> HashMap<usize, Use> {
             }
         }
     }
-    (ranges.into_iter())
-        .map(|(alloc, equal)| {
-            let [theirs, own] = equal.map(merged);
-            let blocks = blocks(&theirs).min(blocks(&own));
-            (alloc, Use { blocks, own })
-        })
+    let useful = ranges.into_iter().filter_map(|(alloc, [theirs, own])| {
+        let blocks = |ranges| -> u64 {
+            let ranges = merged(ranges);
+            ranges.iter().map(|(start, end)| end - start).sum()
+        };
+        let used = blocks(theirs).min(blocks(own)) * st.block_size;
+        let half = |size| size <= used.saturating_mul(2);
+        (st.allocs[alloc].disk_bytes.is_none_or(half)).then_some(alloc)
+    });
+    useful
+        .chain(st.files[d].segs.iter().map(|s| s.alloc))
         .collect()
-}
-
-fn blocks(ranges: &[(u64, u64)]) -> u64 {
-    ranges.iter().map(|(start, end)| end - start).sum()
-}
-
-/// How many blocks `few` and `many`, both sorted and disjoint, have in common.
-/// Takes a search in `many` for each of `few`, as this is asked for all the
-/// allocations of a file.
-fn common(few: &[(u64, u64)], many: &[(u64, u64)]) -> u64 {
-    let mut blocks = 0;
-    for &(start, end) in few {
-        let first = many.partition_point(|r| r.1 <= start);
-        let within = many[first..].iter().take_while(|r| r.0 < end);
-        blocks += within.map(|r| r.1.min(end) - r.0.max(start)).sum::<u64>();
-    }
-    blocks
 }
 
 /// What of `ranges` isn't in `taken`, both sorted and disjoint.

@@ -204,8 +204,8 @@ fn long_copies_are_made_in_parts() {
     // 16 MiB are 256 blocks.
     let mut w = prefix(1000, 700, 2);
     // This one starts within a part.
-    let e = w.rw(500, &[data(0, 500, AllocId(0), 450)]);
-    w.equal(e, 0, clarified::plan::FileId(0), 450, 250);
+    let e = w.rw(500, &[data(0, 500, AllocId(0), 350)]);
+    w.equal(e, 0, clarified::plan::FileId(0), 350, 350);
     let (p, after) = check_copies(&w);
     let g = &p.groups[0];
     assert_eq!(g.written_bytes, 300 * B);

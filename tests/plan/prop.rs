@@ -11,7 +11,7 @@
 
 use clarified::plan::{
     AllocId, Census, CensusRef, EqualRun, Extent, ExtentKind, Model, Obstacle, Plan, Role, Source,
-    plan, plan_with_copies,
+    Unretired, plan, plan_with_copies,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -203,7 +203,7 @@ fn add_crowd(w: &mut World, crowd: u8, ch: &mut Choices) {
     let base = nonempty[usize::from(crowd / 3) % nonempty.len()];
     let compat = w.model.files[base].compat;
     let mut members = vec![clarified::plan::FileId(base)];
-    for _ in 0..8 + crowd % 48 {
+    for _ in 0..8 + crowd % 64 {
         // One in four: the last one again, in a snapshot.
         if ch.next().is_multiple_of(4) {
             let last = w.model.files[members[members.len() - 1].0].clone();
@@ -431,12 +431,19 @@ fn recut(model: &Model, ch: &mut Choices) -> Model {
     m
 }
 
+/// Whether the fixed point depends on the order of allocations, with which ties are
+/// broken: for the hubs of a sparse run, and for what a round retires together, on
+/// which it depends whether the metadata is worth it.
+fn by_order<S>(p: &Plan<S>) -> bool {
+    let metadata = |u: &Unretired| matches!(u.obstacle, Obstacle::Metadata { .. });
+    p.sparse_runs > 0 || p.unretired.iter().any(metadata)
+}
+
 /// `world` with allocations renumbered at random and unreferenced ones
 /// dropped, as a fresh scan after apply would list them.
 ///
-/// The order is random unless `keep_order`. A fixed point doesn't depend on
-/// allocation order at all, except through a sparse run's hubs (disk order is
-/// a tie-break): a fresh scan lists allocations by `disk_bytenr`.
+/// The order is random unless `keep_order`, for plans that go [`by_order`]. A
+/// fresh scan lists allocations by `disk_bytenr`.
 fn renumber(world: &World, keep_order: bool, ch: &mut Choices) -> World {
     let n = world.model.allocations.len();
     let used: Vec<bool> = (0..n)
@@ -554,7 +561,7 @@ proptest! {
         let p = check(&w);
         check_unretired(&w.model(), &p);
         let after = w.with_maps(&simulate(&w, &p).unwrap().maps);
-        let renumbered = renumber(&after, p.sparse_runs > 0, &mut Choices { v: &spec.choices, i: 7 });
+        let renumbered = renumber(&after, by_order(&p), &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan(&renumbered.model()).unwrap();
         prop_assert!(replan.groups.is_empty(), "{replan:#?}");
     }
@@ -564,7 +571,7 @@ proptest! {
         let w = build(&spec);
         let (p, after) = check_copies(&w);
         check_unretired(&w.model(), &p);
-        let renumbered = renumber(&after, p.sparse_runs > 0, &mut Choices { v: &spec.choices, i: 7 });
+        let renumbered = renumber(&after, by_order(&p), &mut Choices { v: &spec.choices, i: 7 });
         let replan = plan_with_copies(&renumbered.model()).unwrap();
         prop_assert!(replan.groups.is_empty(), "{replan:#?} after {p:#?}");
 
@@ -719,7 +726,7 @@ fn generator_exercises_the_planner() {
                 Obstacle::Census(_) => "unretired: census",
                 Obstacle::NoSource => "unretired: no source",
                 Obstacle::UnfitSource => "unretired: unfit source",
-                Obstacle::Metadata => "unretired: metadata",
+                Obstacle::Metadata { .. } => "unretired: metadata",
                 Obstacle::Fragmentation => "unretired: fragmentation",
                 Obstacle::CopyCost(_) => unreachable!("nothing is copied"),
             };
