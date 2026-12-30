@@ -22,6 +22,9 @@ Reference for what the [README](../README.md) only touches on.
   in too many pieces, a preallocated file would lose the space it reserved, or
   many snapshots would each need metadata of their own. `-v` gives the
   reason.
+- After an `--apply`, "retirement unknown" with a balance as the reason means that one may
+  have run meanwhile (or that sysfs doesn't tell). It moves extents, and one that was moved
+  looks as if it had been freed. The files are fine.
 - Files count as equal when their btrfs checksums are. Only the kernel compares
   the contents, just before it shares them, so a report-only run shows what
   should match, not what was compared.

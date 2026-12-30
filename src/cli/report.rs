@@ -984,6 +984,13 @@ fn retirement(observed: Observed, root: bool) -> Retirement {
             },
             0,
         ),
+        Observed::MayHaveMoved => (
+            ObservedBytes::Unknown {
+                known_bytes: 0,
+                reason: ReasonCode::MayHaveMoved,
+            },
+            0,
+        ),
         // Unobservable is unprivileged-only; treat it as unknown regardless.
         Observed::Unknown(_) | Observed::Unobservable => (
             ObservedBytes::Unknown {
@@ -1560,6 +1567,7 @@ mod tests {
         for (observed, summary) in [
             (vec![stopped], first),
             (vec![unknown], ReasonCode::VerificationIncomplete),
+            (vec![Observed::MayHaveMoved], ReasonCode::MayHaveMoved),
             (vec![stopped, unknown], first),
             (vec![unknown, stopped], first),
         ] {

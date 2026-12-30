@@ -319,6 +319,9 @@ pub fn violations(trace: &Path, scope: &Path, forbidden: &[&PathBuf]) -> Vec<Str
             || target == Path::new("/proc/self/cgroup")
             || (target.starts_with("/sys/fs/cgroup")
                 && target.file_name().is_some_and(|n| n == "memory.max"))
+            // Whether btrfs moves extents.
+            || (target.starts_with("/sys/fs/btrfs")
+                && target.file_name().is_some_and(|n| n == "exclusive_operation"))
             || target == Path::new("/var/cache/clarified")
             || target == scope.parent().unwrap();
         if special || (symlink && !runtime) || excluded || (!in_scope && !runtime) {

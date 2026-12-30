@@ -902,6 +902,63 @@ fn readonly_after_preflight_stops_the_run() {
     }
 }
 
+/// Someone reflinks a file after preflight, so its data stays. A balance moves it before
+/// verification looks, and is over by then: it can't be told from data that was freed.
+#[test]
+fn what_a_balance_moves_is_not_reported_as_retired() {
+    let data = random_bytes(33, 64 * BLOCK_USIZE);
+    let retired = Retirement::Retired { bytes: 64 * BLOCK };
+    let apply = |reflink: bool, balance_at: Option<Stage>| {
+        let fs = Btrfs::new();
+        for name in ["a", "b"] {
+            fs.write(name, &data);
+        }
+        fs.sync();
+        let p = Planned::new(&fs, &["."]);
+        let first = p.plan.groups[0].actions[0].dst;
+        let path = p.scan.inventory.path(p.scan.files[first.0]);
+        let name = String::from_utf8(path).unwrap();
+        let name = name.rsplit('/').next().unwrap().to_owned();
+        let hook = |stage| {
+            if reflink && stage == (Stage::Call { group: 0, call: 0 }) {
+                fs.reflink(&name, "held");
+            }
+            if Some(stage) == balance_at {
+                let root = fs.root().to_str().unwrap();
+                run("btrfs", &["balance", "start", "-d", root]);
+            }
+        };
+        let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+        assert_eq!(applied.groups[0].state, GroupState::Completed);
+        applied.groups[0].retirement
+    };
+    let calls = Stage::Call { group: 0, call: 0 };
+    assert_eq!(apply(false, None), retired);
+    assert_eq!(apply(true, None), Retirement::Remains);
+    for stage in [calls, Stage::Verify, Stage::Observe { group: 0 }] {
+        assert_eq!(apply(true, Some(stage)), Retirement::MayHaveMoved);
+    }
+    // Nor if it was freed: it looks the same.
+    assert_eq!(apply(false, Some(Stage::Verify)), Retirement::MayHaveMoved);
+
+    // What was seen to be gone before a balance was freed.
+    let fs = Btrfs::new();
+    for name in ["a", "b", "c"] {
+        fs.write(name, &data);
+    }
+    fs.sync();
+    let p = Planned::new(&fs, &["."]);
+    let hook = |stage| {
+        if stage == (Stage::Observe { group: 1 }) {
+            let root = fs.root().to_str().unwrap();
+            run("btrfs", &["balance", "start", "-d", root]);
+        }
+    };
+    let applied = p.apply_with(&AtomicBool::new(false), Some(&hook));
+    let seen: Vec<_> = applied.groups.iter().map(|g| g.retirement).collect();
+    assert_eq!(seen, [retired, Retirement::MayHaveMoved]);
+}
+
 /// A cancel during preflight leaves the group unstarted; one during
 /// verification leaves the rest unobserved. Groups done before still count.
 #[test]

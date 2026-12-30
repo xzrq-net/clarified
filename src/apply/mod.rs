@@ -36,6 +36,7 @@
 
 mod calls;
 mod layout;
+mod moves;
 mod preflight;
 mod room;
 mod scratch;
@@ -279,6 +280,9 @@ pub enum Retirement {
     Pending { bytes: u64 },
     /// Root: still present and referenced.
     Remains,
+    /// Root: gone from its address, or going, but btrfs may have moved extents since
+    /// the group's preflight (a balance, say). So it may be somewhere else, and in use.
+    MayHaveMoved,
     /// The observation failed.
     Unknown(Errno),
 }
@@ -340,6 +344,8 @@ pub fn apply<S: Copy + Into<Source>>(
         })
         .collect();
     let mut stopped = None;
+    // Per group: the look at `ctx.moves` before its preflight.
+    let mut since = Vec::new();
     for (g, group) in plan.groups.iter().enumerate() {
         if options.cancelled() {
             stopped = Some(Stop::Cancelled { group: g });
@@ -348,6 +354,7 @@ pub fn apply<S: Copy + Into<Source>>(
         (options.progress)(g as u64);
         options.hook(Stage::Preflight { group: g });
         let group = &group.sourced();
+        since.push(ctx.moves.look());
         let files = match preflight::check(&ctx, group, options) {
             Ok(Some(files)) => files,
             Ok(None) => {
@@ -368,7 +375,7 @@ pub fn apply<S: Copy + Into<Source>>(
         let mut scratch = None;
         if group.written_bytes != 0 {
             let copier = copier.as_mut().expect("checked above");
-            match copier.stage(&ctx, group, &files) {
+            match copier.stage(&ctx, group, &files, since[g]) {
                 Ok(copy) => scratch = Some(copy),
                 Err(why) => {
                     groups[g].state = GroupState::NotCopied(why);
@@ -387,7 +394,7 @@ pub fn apply<S: Copy + Into<Source>>(
     }
     options.hook(Stage::Verify);
     let retires = plan.groups.iter().map(|g| g.retires);
-    let commit_failed = verify::run(&ctx, retires, options, &mut groups);
+    let commit_failed = verify::run(&ctx, retires, &since, options, &mut groups);
     Applied {
         groups,
         stopped,
@@ -420,6 +427,7 @@ struct Context<'a> {
     scan: &'a Scan,
     root: bool,
     block: u64,
+    moves: moves::Moves,
 }
 
 impl<'a> Context<'a> {
@@ -428,6 +436,7 @@ impl<'a> Context<'a> {
             scan,
             root: scan.inventory.scope().mode().is_root(),
             block: u64::from(scan.inventory.scope().fs_info().sectorsize),
+            moves: moves::Moves::watch(scan.inventory.scope().fs_info()),
         }
     }
 

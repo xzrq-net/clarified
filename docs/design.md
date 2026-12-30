@@ -1052,12 +1052,12 @@ preflight and its calls:
      written in for as long as it exists;
    - no balance, device removal or the like is running or paused (sysfs,
      `exclusive_operation`). They move extents, and one that is gone from its
-     address would pass for freed. (Not seen: one that starts and ends between two
-     groups. It takes a new reference to the old extent as well to matter.)
+     address would pass for freed.
 2. See that what was written before did free something. Up to 128 MiB, the size
    of the largest extent, may be written without that; then a commit, and a look
    at the allocations those copies were for. A copy that freed nothing counts for
-   the rest of the run, so failures can't add up.
+   the rest of the run, so failures can't add up, and so does one whose allocation
+   may only have been moved (see Verify).
 3. Write the blocks, read from the group's destinations, to an unnamed file
    (`O_TMPFILE|O_EXCL`) in the directory given, and `fsync` it.
 4. Read its extent items: each stretch has to be one uncompressed extent, as
@@ -1092,6 +1092,17 @@ of which sysfs doesn't tell its state. A report-only run warns of it.
   anything may have been remapped, verify first commits with `syncfs`, which
   also writes back all dirty data on the filesystem. If that fails, retirement
   is unknown and the run ends as a fatal error (exit 1).
+- **Moved or freed?** A balance, a device removal, shrinking and automatic reclaim move
+  extents, and one that was moved is gone from its address, too. Normally
+  nothing refers to it any more, but someone may have made a reflink or a snapshot after
+  preflight. So if one of these ran at any time from a group's preflight until its
+  allocation was looked at, retirement is unknown (`may_have_moved`), also of
+  what is pending. `src/apply/moves.rs` keeps sysfs's `exclusive_operation` open: btrfs
+  notifies its readers when an operation ends (`btrfs_exclop_finish`, fs.c), so one
+  that starts and ends between two looks is seen as well. A paused balance counts, as it can
+  resume. Two things remain: btrfs notifies just after it has
+  ended the operation, so a look between the two misses it; and without sysfs, nothing
+  that is gone is known to be freed.
 - Failed and stopped groups that may have remapped something are observed too:
   their allocation may remain, be pending, or be gone. In the last case it is
   not counted as retired by this run, which didn't redirect every reference: the

@@ -12,9 +12,11 @@ use crate::sys::{self, Errno, LogicalIno};
 /// verification (not one that stopped the run, which verification must
 /// still follow) leaves the remaining groups unobserved. Returns the errno
 /// if the commit before them failed: then no retirement is observed.
+/// `since`: per group that the run got to, the look at `ctx.moves` before it.
 pub(super) fn run(
     ctx: &Context<'_>,
     retires: impl Iterator<Item = AllocId>,
+    since: &[u64],
     options: &Options<'_>,
     groups: &mut [GroupResult],
 ) -> Option<Errno> {
@@ -43,6 +45,8 @@ pub(super) fn run(
         } else {
             let completed = result.state == GroupState::Completed;
             match observe(ctx, alloc) {
+                Ok(Retirement::Remains) => Retirement::Remains,
+                Ok(_) if since[g] != ctx.moves.look() => Retirement::MayHaveMoved,
                 Ok(Retirement::Retired { bytes }) if !completed => Retirement::Gone { bytes },
                 Ok(observed) => observed,
                 Err(errno) => Retirement::Unknown(errno),
@@ -52,7 +56,9 @@ pub(super) fn run(
     committed.err()
 }
 
-/// Root mode: whether planned allocation `alloc` is gone.
+/// Root mode: whether planned allocation `alloc` is gone from its address. It was freed
+/// if [`Moves::look`](super::moves::Moves::look) says the same after this as before the
+/// group's preflight.
 pub(super) fn observe(ctx: &Context<'_>, alloc: AllocId) -> sys::Result<Retirement> {
     let (key, Some(generation)) = ctx.extent(alloc) else {
         // Preflight lets no such group through.

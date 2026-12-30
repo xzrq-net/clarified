@@ -197,6 +197,21 @@ fn unconfirmed_writes_are_bounded() {
     let refused = GroupState::NotCopied(NotCopied::Unconfirmed);
     assert_eq!(states(&applied), [GroupState::Completed, refused, refused]);
     assert_eq!(applied.groups[0].retirement, apply::Retirement::Remains);
+
+    // It is freed, but a balance ran meanwhile, so it could have been moved. (Of
+    // metadata only: the other groups' data stays where it was scanned.)
+    let fs = make();
+    let planned = plan(&fs);
+    let hook = |stage| {
+        if stage == (Stage::Preflight { group: 1 }) {
+            let root = fs.root().to_str().unwrap();
+            run("btrfs", &["balance", "start", "-m", root]);
+        }
+    };
+    let applied = planned.apply(&fs, 5 * BLOCK, Some(&hook));
+    assert_eq!(states(&applied), [GroupState::Completed, refused, refused]);
+    let moved = apply::Retirement::MayHaveMoved;
+    assert_eq!(applied.groups[0].retirement, moved);
 }
 
 /// A file written to after its rest was read: the kernel finds the copy

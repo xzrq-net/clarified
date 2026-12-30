@@ -47,6 +47,9 @@ pub(super) fn reason(code: ReasonCode) -> String {
         ReadonlyMount => "read-only mount",
         Unprivileged => "unprivileged mode",
         VerificationIncomplete => "verification incomplete",
+        MayHaveMoved => {
+            "a balance or the like may have moved extents, which would look as if they were freed"
+        }
         BucketCapped => "partial matching skipped very common content",
         MemoryLimit => "partial matching was short of memory",
         WorkLimit => "partial matching reached its work limit",

@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 9. Recipes:
+`run_started.schema_version`, currently 10. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -558,6 +558,7 @@ same reason and `errno`.
 | `unprivileged` | unknown | Unprivileged apply: retirement can't be observed. `known_bytes` is 0. |
 | `group_stopped` | unknown | Root: the allocation is gone, but the group didn't complete, so freeing it isn't attributed to this run. |
 | `verification_incomplete` | unknown | Root: verification couldn't observe the allocation. A `verification_incomplete` diagnostic gives the errno, unless a signal cut verification short. |
+| `may_have_moved` | unknown | Root: the allocation is gone from its address, or about to be, but a balance or another operation that moves extents ran after the group was checked. It was either freed or moved. The same if sysfs doesn't tell of such operations. |
 
 ### `candidate.allocations.reason`
 
@@ -604,7 +605,7 @@ when the scan was interrupted.
 |---|---|---|
 | `report_only` | not_applicable | A run without `--apply`. Only appears here. |
 | `unprivileged` | unknown | An unprivileged apply run. |
-| `group_stopped`, `verification_incomplete` | unknown | Root apply: `group_stopped` if any operation has it, else `verification_incomplete`. Each operation has its own. |
+| `group_stopped`, `verification_incomplete`, `may_have_moved` | unknown | Root apply: the first of these that any operation has. Each operation has its own. |
 
 #### `run_finished.cache.reason` (`status: failed`)
 

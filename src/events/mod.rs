@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 9;
+pub const SCHEMA_VERSION: u64 = 10;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -669,7 +669,7 @@ reason_codes! {
     QgroupsEnabled => "qgroups_enabled",
     Different => "different", SendInProgress => "send_in_progress",
     Quota => "quota", GroupStopped => "group_stopped", Interrupted => "interrupted",
-    VerificationIncomplete => "verification_incomplete",
+    VerificationIncomplete => "verification_incomplete", MayHaveMoved => "may_have_moved",
     Unprivileged => "unprivileged",
     ReportOnly => "report_only",
     IoError => "io_error",

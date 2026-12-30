@@ -538,3 +538,10 @@ archives, and its copy in a read-only snapshot. 10 groups, 835.5 MiB retired for
 60 MiB written. btrfs counted 775.5 MiB less data in use, just the net reported, and
 768 KiB less metadata. Checksums, sizes, modes and times of all files were as before,
 and the next run found nothing to do.
+
+## 2026-12-30 moved or freed
+
+Verification took an extent that a balance had moved for one that was
+freed, and so did the limit on what `--copy-rest` writes before it sees space come free: a
+balance between two groups let it be spent twice. Reading sysfs before and after would miss a
+short one, but btrfs notifies whoever has `exclusive_operation` open when an operation ends.
