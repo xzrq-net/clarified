@@ -33,10 +33,22 @@ present rules for fragmentation, sources and metadata:
 - Of 12,000 blocks to copy per run, compared with what the source has there, 1 to
   2 % were equal, so the matcher isn't what leaves them.
 
+## Decided
+
+- **A nearly full filesystem is refused**, not worked around. With the flag,
+  `--apply` checks for room before the scan and exits with an error that says how much
+  is missing, and that a run without the flag frees space without writing any data.
+  If room runs low during the run (others write, too), copying ends there and the
+  output says so; it doesn't go on to look for extents that still fit.
+- Existing sources are deduped before anything is redirected to a copy: those are
+  the comparisons that can fail.
+- What is written and not yet seen to be freed is bounded, over the whole run. A failed
+  group's share is not given back, so that failures can't add up.
+
 ## What can blow up
 
 - Space: the old allocation is freed only with its last reference, and only when
-  the transaction commits. Bound what is written and not yet freed; keep a reserve.
+  the transaction commits.
 - A group that fails midway leaves both the old allocation and the copy.
 - Metadata and fragments, above all with many snapshots.
 - Repeated runs: a copy must not become work for the next run.
