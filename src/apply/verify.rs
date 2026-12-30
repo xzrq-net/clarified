@@ -54,7 +54,7 @@ pub(super) fn run(
 
 /// Root mode: whether planned allocation `alloc` is gone.
 pub(super) fn observe(ctx: &Context<'_>, alloc: AllocId) -> sys::Result<Retirement> {
-    let Some((key, Some(generation))) = ctx.extent(alloc) else {
+    let (key, Some(generation)) = ctx.extent(alloc) else {
         // Preflight lets no such group through.
         unreachable!("a remapped group retires an identified allocation")
     };

@@ -5,6 +5,8 @@
 //! [`Model::allocations`]; a plan's ids refer to the model it was computed
 //! from.
 
+use super::fragmentation::COMPRESSED_EXTENT;
+
 /// Index into [`Model::files`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub usize);
@@ -224,12 +226,46 @@ pub enum Obstacle {
     /// holes, preallocated, in incompatible files, or map this same
     /// allocation.
     NoSource,
+    /// Only when copying: some block has no equal copy at all, and to write
+    /// those out would cost more than the allocation takes on disk.
+    CopyCost(CopyCost),
     /// Every block has a source, but some only in allocations that are partly
     /// preallocated, or that a file would hold on to for a small part of them.
     UnfitSource,
     /// Every block has a source, but no choice of them keeps a destination
     /// file within the fragmentation bound.
     Fragmentation,
+}
+
+/// What it would cost to retire an allocation by copying the blocks that have no
+/// equal copy. It isn't done if the [`CopyCost::total`] is more than the
+/// allocation takes on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyCost {
+    /// Bytes to write, in whole blocks.
+    pub written: u64,
+    /// The rest, or `None` if twice what is written is too much already: then it
+    /// isn't worked out.
+    pub layout: Option<LayoutCost>,
+}
+
+/// The part of a [`CopyCost`] that depends on where the sources are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutCost {
+    /// Pieces added, over all files.
+    pub pieces: u64,
+    /// Metadata that snapshots stop sharing, in bytes.
+    pub metadata: u64,
+}
+
+impl CopyCost {
+    /// Twice what is written, 128 KiB per piece added, and the metadata.
+    pub fn total(&self) -> u64 {
+        let layout = self.layout.map_or(0, |l| {
+            (l.pieces.saturating_mul(COMPRESSED_EXTENT)).saturating_add(l.metadata)
+        });
+        self.written.saturating_mul(2).saturating_add(layout)
+    }
 }
 
 /// Why an allocation's census is incomplete.
@@ -284,10 +320,23 @@ pub struct Group<S = FileId> {
     /// What [`Group::copies`] takes on disk at most: whole blocks, each once
     /// however many references it has. 0 if nothing is copied.
     pub written_bytes: u64,
-    /// Existing sources first, then scratch, each in destination (file,
+    /// Those from scratch first, then the others, each in destination (file,
     /// offset) order. Destination ranges are disjoint
     /// and together are exactly the allocation's references.
     pub actions: Vec<Action<S>>,
+}
+
+impl<S: Copy + Into<Source>> Plan<S> {
+    /// The same plan, with sources that may be scratch.
+    pub fn sourced(self) -> Plan<Source> {
+        Plan {
+            groups: self.groups.iter().map(Group::sourced).collect(),
+            unretired: self.unretired,
+            diagnostics: self.diagnostics,
+            sparse_runs: self.sparse_runs,
+            copies_cut_short: self.copies_cut_short,
+        }
+    }
 }
 
 impl<S> Group<S> {

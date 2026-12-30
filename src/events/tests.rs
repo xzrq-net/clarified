@@ -34,6 +34,7 @@ fn started() -> RunStarted {
             whole_files: true,
             min_size: 131_072,
             cross_owner: false,
+            copy_rest: None,
         },
         cache: Cache::Ready {
             location: path(b"/var/cache/clarified/11111111-2222-3333-4444-555555555555"),
@@ -66,7 +67,7 @@ fn candidate() -> Candidate {
         round: 0,
         actions: vec![Action {
             action_id: 0,
-            source: FileRange {
+            source: Some(FileRange {
                 file: File {
                     identity: Some(Identity {
                         subvolume: 257,
@@ -78,7 +79,7 @@ fn candidate() -> Candidate {
                 offset: 0,
                 length: 131_072,
                 size: 131_072,
-            },
+            }),
             destination: FileRange {
                 file: File {
                     identity: Some(Identity {
@@ -104,6 +105,7 @@ fn candidate() -> Candidate {
             bytes: 65_536,
             basis: ByteBasis::Allocation,
         },
+        predicted_written_bytes: 0,
     }
 }
 
@@ -118,6 +120,7 @@ fn operation() -> Operation {
             deduped_bytes: 131_072,
             unknown_bytes: 0,
         }],
+        written_bytes: 0,
         retirement: Retirement {
             retired_bytes: ObservedBytes::Known { bytes: 65_536 },
             pending_bytes: 0,
@@ -139,6 +142,8 @@ fn finished() -> RunFinished {
                 bytes: 65_536,
                 basis: ByteBasis::Allocation,
             },
+            written_bytes: 0,
+            predicted_written_bytes: 0,
             groups_failed: 0,
             groups_skipped: 0,
             groups_stopped: 0,
@@ -460,11 +465,11 @@ fn multiple_ranges_share_one_retirement_estimate() {
             Event::RunStarted(start) => partial(start),
             Event::RunFinished(finish) => finish.sampling = SamplingSummary::Stopped,
             Event::Candidate(group) => {
-                group.actions[0].source.length = 65_536;
+                group.actions[0].source.as_mut().unwrap().length = 65_536;
                 group.actions[0].destination.length = 65_536;
                 let mut action = group.actions[0].clone();
                 action.action_id = 1;
-                action.source.offset = 65_536;
+                action.source.as_mut().unwrap().offset = 65_536;
                 // Another destination: the group spans two pairs of files.
                 action.destination.offset = 65_536;
                 action.destination.file.location = path(b"/data/vm/other.img");
@@ -525,7 +530,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
             round: 0,
             actions: vec![Action {
                 action_id: 0,
-                source: range(src, src_offset, len, sizes.0),
+                source: Some(range(src, src_offset, len, sizes.0)),
                 destination: range(dst, dst_offset, len, sizes.1),
             }],
             allocations: Allocations::Known {
@@ -539,6 +544,7 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
                 bytes: len,
                 basis: ByteBasis::Allocation,
             },
+            predicted_written_bytes: 0,
         })
     };
     let vm = (192 * MIB, 256 * MIB);
@@ -1236,17 +1242,17 @@ fn retirement_is_not_applicable_only_when_nothing_was_remapped() {
 #[test]
 fn overflowing_or_inconsistent_arithmetic_is_rejected() {
     let mut bad = candidate();
-    bad.actions[0].source.offset = u64::MAX;
+    bad.actions[0].source.as_mut().unwrap().offset = u64::MAX;
     rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
     let mut bad = candidate();
-    bad.actions[0].source.length = 1;
+    bad.actions[0].source.as_mut().unwrap().length = 1;
     rejected(&[Event::RunStarted(started()), Event::Candidate(bad)]);
     let mut past_eof = candidate();
     past_eof.actions[0].destination.offset = 4096;
     rejected(&[Event::RunStarted(started()), Event::Candidate(past_eof)]);
     let mut huge = candidate();
     let action = &mut huge.actions[0];
-    for side in [&mut action.source, &mut action.destination] {
+    for side in [action.source.as_mut().unwrap(), &mut action.destination] {
         side.length = u64::MAX;
         side.size = u64::MAX;
     }
@@ -1554,6 +1560,199 @@ fn truncated_run_never_gets_an_implicit_finish() {
     assert!(!String::from_utf8(bytes).unwrap().contains("run_finished"));
 }
 
+/// An applied group that redirects 128 KiB to a source and 4 KiB, in two files, to
+/// a new copy; and one that copying would cost too much for.
+fn copying_example() -> Vec<Event> {
+    let mut start = started();
+    start.policies.copy_rest = Some(path(b"/data/spare"));
+    let mut group = candidate();
+    let Allocations::Known { allocations } = &mut group.allocations else {
+        unreachable!()
+    };
+    allocations[0].disk_num_bytes = 135_168;
+    group.predicted_retired_bytes.bytes = 135_168;
+    group.predicted_written_bytes = 4096;
+    for id in 1..3 {
+        let mut action = group.actions[0].clone();
+        action.action_id = id;
+        action.source = None;
+        action.destination.offset = 131_072 * id;
+        action.destination.length = 4096;
+        action.destination.size = 1 << 20;
+        group.actions.push(action);
+    }
+    let mut result = operation();
+    for action_id in 1..3 {
+        let deduped_bytes = 4096;
+        result.actions.push(ActionOutcome {
+            action_id,
+            deduped_bytes,
+            ..result.actions[0]
+        });
+    }
+    result.written_bytes = 4096;
+    result.retirement.retired_bytes = ObservedBytes::Known { bytes: 135_168 };
+    let refused = Unretired {
+        reason: ReasonCode::CopyCost,
+        detail: None,
+        blocker: None,
+        copy_cost: Some(CopyCost {
+            total_bytes: 2 * 8192 + 131_072 + 16_384,
+            written_bytes: 8192,
+            pieces: Some(1),
+            metadata_bytes: Some(16_384),
+        }),
+        ..unretired_example()
+    };
+    let mut finish = finished();
+    finish.totals.candidate_bytes += 8192;
+    finish.totals.deduped_bytes += 8192;
+    finish.totals.retired_bytes = ObservedBytes::Known { bytes: 135_168 };
+    finish.totals.predicted_retired_bytes.bytes = 135_168;
+    finish.totals.written_bytes = 4096;
+    finish.totals.predicted_written_bytes = 4096;
+    vec![
+        Event::RunStarted(start),
+        Event::Candidate(group),
+        Event::Unretired(refused),
+        Event::Operation(result),
+        Event::RunFinished(finish),
+    ]
+}
+
+#[test]
+fn copies_are_shown_with_what_they_cost() {
+    let events = copying_example();
+    let (out, _) = human_output(&events, true);
+    for line in [
+        "copying     what has no copy elsewhere, if that frees at least twice as much; through \
+         unnamed files in /data/spare\n",
+        "plan: 1 group to retire an estimated 132 KiB and write 4 KiB: 128 KiB \
+         net (136 KiB of file data)\n",
+        "  group 1: estimated retirement 132 KiB, writes 4 KiB (3 ranges together)\n",
+        " at 128 KiB ← a new copy   4 KiB\n",
+        "  128 KiB in 1 allocation: copying the part without a copy would cost more than it \
+         frees\n",
+        ", copying costs 160 KiB (2 × 8 KiB written, 1 × 128 KiB for more pieces, 16 KiB of \
+         metadata)\n",
+        "done: 1 group applied, 136 KiB deduped, 132 KiB retired, 4 KiB written: 128 KiB net\n",
+    ] {
+        assert!(out.contains(line), "{line}{out}");
+    }
+    let lines: Vec<Value> = (json_output(&events).lines())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["policies"]["copy_rest"],
+        json!({"path": "/data/spare"})
+    );
+    assert_eq!(lines[1]["actions"][1]["source"], Value::Null);
+    assert_eq!(lines[1]["predicted_written_bytes"], 4096);
+    assert_eq!(lines[2]["copy_cost"]["total_bytes"], 163_840);
+    assert_eq!(lines[3]["written_bytes"], 4096);
+    assert_eq!(lines[4]["totals"]["written_bytes"], 4096);
+
+    // Only what was worked out is claimed.
+    let mut events = copying_example();
+    let Event::Unretired(refused) = &mut events[2] else {
+        unreachable!()
+    };
+    refused.copy_cost = Some(CopyCost {
+        total_bytes: 2 * 69_632,
+        written_bytes: 69_632,
+        pieces: None,
+        metadata_bytes: None,
+    });
+    let (out, _) = human_output(&events, true);
+    let line = ", copying costs at least 136 KiB (2 × 68 KiB written)\n";
+    assert!(out.contains(line), "{out}");
+}
+
+/// The option isn't suggested to those who gave it.
+#[test]
+fn copying_is_not_suggested_when_it_is_done() {
+    let mut events = copying_example();
+    let Event::Unretired(refused) = &mut events[2] else {
+        unreachable!()
+    };
+    refused.reason = ReasonCode::NoSource;
+    refused.copy_cost = None;
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("no usable copy elsewhere\n"), "{out}");
+}
+
+#[test]
+fn what_is_said_of_copies_has_to_add_up() {
+    let accept = |events: &[Event]| {
+        let mut checker = Checker::default();
+        events.iter().try_for_each(|e| checker.accept(e))
+    };
+    accept(&copying_example()).unwrap();
+    type Change = fn(&mut [Event]);
+    let wrong: [Change; 9] = [
+        |e| {
+            let Event::RunStarted(start) = &mut e[0] else {
+                unreachable!()
+            };
+            start.policies.copy_rest = None;
+        },
+        |e| {
+            let Event::Candidate(group) = &mut e[1] else {
+                unreachable!()
+            };
+            group.predicted_written_bytes = 0;
+        },
+        |e| {
+            let Event::Candidate(group) = &mut e[1] else {
+                unreachable!()
+            };
+            group.predicted_written_bytes = 69_632;
+        },
+        |e| {
+            let Event::Unretired(refused) = &mut e[2] else {
+                unreachable!()
+            };
+            refused.copy_cost.as_mut().unwrap().total_bytes += 1;
+        },
+        |e| {
+            let Event::Unretired(refused) = &mut e[2] else {
+                unreachable!()
+            };
+            refused.copy_cost = None;
+        },
+        |e| {
+            let Event::Unretired(refused) = &mut e[2] else {
+                unreachable!()
+            };
+            let cost = refused.copy_cost.as_mut().unwrap();
+            (cost.pieces, cost.total_bytes) = (Some(0), cost.total_bytes - 131_072);
+        },
+        |e| {
+            let Event::Operation(result) = &mut e[3] else {
+                unreachable!()
+            };
+            result.written_bytes = 8192;
+        },
+        |e| {
+            let Event::RunFinished(finish) = &mut e[4] else {
+                unreachable!()
+            };
+            finish.totals.written_bytes = 0;
+        },
+        |e| {
+            let Event::RunFinished(finish) = &mut e[4] else {
+                unreachable!()
+            };
+            finish.totals.predicted_written_bytes = 0;
+        },
+    ];
+    for (i, change) in wrong.into_iter().enumerate() {
+        let mut events = copying_example();
+        change(&mut events);
+        assert!(accept(&events).is_err(), "{i}");
+    }
+}
+
 fn unretired_example() -> Unretired {
     Unretired {
         reason: ReasonCode::SourceOnly,
@@ -1583,6 +1782,7 @@ fn unretired_example() -> Unretired {
             identity: None,
             location: path(b"/data/.snapshots/base/a"),
         }),
+        copy_cost: None,
     }
 }
 
@@ -1600,6 +1800,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
         duplicated_bytes: Some(4096),
         files: unretired_example().files,
         blocker: None,
+        copy_cost: None,
     };
     let mut finish = finished();
     finish.totals = Totals {
@@ -1614,6 +1815,8 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
             bytes: 0,
             basis: ByteBasis::Allocation,
         },
+        written_bytes: 0,
+        predicted_written_bytes: 0,
         groups_failed: 0,
         groups_skipped: 0,
         groups_stopped: 0,
@@ -1796,7 +1999,7 @@ fn short_ranges_print_exact_endpoints() {
         round: 0,
         actions: vec![Action {
             action_id: 0,
-            source: range(b"/v/a", 3 << 20),
+            source: Some(range(b"/v/a", 3 << 20)),
             destination: range(b"/v/b", 1 << 20),
         }],
         allocations: Allocations::Known {
@@ -1810,6 +2013,7 @@ fn short_ranges_print_exact_endpoints() {
             bytes: 4096,
             basis: ByteBasis::Allocation,
         },
+        predicted_written_bytes: 0,
     };
     let mut finish = finished();
     finish.totals.candidate_bytes = 4096;
@@ -1914,7 +2118,7 @@ fn predicted_total_is_the_candidates_sum() {
     }
     assert!(checker.accept(last).is_err());
     assert!(json_output(&example()).contains(
-        r#""predicted_retired_bytes":{"bytes":65536,"basis":"allocation"},"groups_failed":0"#
+        r#""predicted_retired_bytes":{"bytes":65536,"basis":"allocation"},"written_bytes":0,"predicted_written_bytes":0,"groups_failed":0"#
     ));
 }
 
@@ -2059,7 +2263,7 @@ fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): part of each has no usable copy elsewhere\n"
+            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): part of each has no usable copy elsewhere (--copy-rest frees some of these)\n"
         ),
         "{out}"
     );
@@ -2151,6 +2355,7 @@ fn large_run(n: u64) -> Vec<Event> {
         operations.push(Event::Operation(Operation {
             group_id: i,
             actions: (0..group.actions.len() as u64).map(failed).collect(),
+            written_bytes: 0,
             retirement: Retirement {
                 retired_bytes: ObservedBytes::NotApplicable {
                     reason: ReasonCode::NotAttempted,

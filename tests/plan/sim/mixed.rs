@@ -31,7 +31,7 @@ impl Copies {
         }
         let model = world.model();
         let bs = model.block_size;
-        let disk = model.allocations[x].disk_bytes?;
+        model.allocations[x].disk_bytes?;
         let mut compat = None;
         let mut gaps = Vec::new();
         let mut known = HashSet::new();
@@ -95,9 +95,6 @@ impl Copies {
             }
             redirects.insert((d, i), writes[&(o + 1)]);
         }
-        if writes.len() as u64 * bs > disk / 2 {
-            return None;
-        }
         Some(Self {
             writes,
             redirects,
@@ -156,10 +153,6 @@ impl Copies {
         (self.first..self.first + self.content.len()).contains(&y)
     }
 
-    pub fn affordable(&self, bs: u64, freed: u64, added: u64, leaves: u64) -> bool {
-        affordable(freed, self.writes.len() as u64 * bs, added, leaves)
-    }
-
     /// Add exactly the new sources for a file.
     pub fn add_sources(&self, d: usize, sources: &mut Sources) {
         for (i, choices) in sources.iter_mut().enumerate() {
@@ -178,18 +171,40 @@ pub(super) fn affordable(freed: u64, written: u64, added: u64, leaves: u64) -> b
         .is_some_and(|net| net >= written && (net - written) / (128 * 1024) >= added)
 }
 
-/// Could a mixed group alone retire anything at the final fixed point?
-pub(super) fn remaining(world: &World, maps: &[Vec<Block>]) -> Option<usize> {
+/// At the final fixed point, no allocation could be retired by copying. The
+/// plan says so of exactly those that only the cost keeps, and what it is.
+pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source>) {
     let model = world.model();
     let equal = related(&equal_pairs(&model));
     let sources: Vec<_> = (0..maps.len())
         .map(|d| sources_of(&model, maps, &equal, d))
         .collect();
-    (0..world.content.len()).find(|&x| {
-        let Some(copies) = Copies::derive(world, maps, &sources, x) else {
-            return false;
+    let mut costs = HashMap::new();
+    for x in 0..world.content.len() {
+        if let Some(copies) = Copies::derive(world, maps, &sources, x)
+            && let Some(added) = alone_retirable(&model, maps, &sources, x, Some(&copies))
+        {
+            let written = copies.writes.len() as u64 * model.block_size;
+            let freed = model.allocations[x].disk_bytes.unwrap();
+            let leaves = leaves(&model, maps, &equal, x);
+            assert!(
+                !affordable(freed, written, added, leaves),
+                "allocation {x} is still retirable by copying after {p:#?}"
+            );
+            costs.insert(x, (freed, written, added, leaves));
+        }
+    }
+    for u in &p.unretired {
+        let Obstacle::CopyCost(cost) = u.obstacle else {
+            continue;
         };
-        let leaves = leaves(&model, maps, &equal, x);
-        alone_retirable(&model, maps, &sources, x, Some((&copies, leaves)))
-    })
+        let (freed, written, added, leaves) = costs.remove(&u.alloc.0).unwrap();
+        assert_eq!(cost.written, written, "{u:?}");
+        match cost.layout {
+            Some(l) => assert_eq!((l.pieces, l.metadata), (added, leaves), "{u:?}"),
+            None => assert!(2 * written > freed, "{u:?}"),
+        }
+        assert!(cost.total() > freed, "{u:?}");
+    }
+    assert!(costs.is_empty(), "not explained: {costs:?} by {p:#?}");
 }

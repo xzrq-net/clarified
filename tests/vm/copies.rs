@@ -9,7 +9,8 @@ use clarified::plan::{self, Plan, Source};
 use clarified::scan::{self, Scan};
 use clarified::walk::{Scope, default_fd_budget};
 
-use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, RunLock, random_bytes};
+use crate::cli::{Stream, clarified, command, output, u64_of, user_command};
+use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, Config, RunLock, USER, random_bytes, run};
 
 const MIB: usize = 1 << 20;
 
@@ -201,14 +202,8 @@ fn a_write_after_the_copy_wins() {
     near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
     let mut content = read(&fs, "f");
     let planned = plan(&fs);
-    let calls = planned.plan.groups[0].actions.len();
     let hook = |stage| {
-        if stage
-            == (Stage::Call {
-                group: 0,
-                call: calls - 1,
-            })
-        {
+        if stage == (Stage::Call { group: 0, call: 0 }) {
             let file = fs::OpenOptions::new().write(true).open(fs.path("f"));
             file.unwrap().write_all_at(b"new", 2 * MIB as u64).unwrap();
         }
@@ -232,4 +227,195 @@ fn nothing_is_copied_without_checksums() {
         states(&applied),
         [GroupState::NotCopied(NotCopied::NoChecksums)]
     );
+}
+
+/// The power goes at any step, with what was done so far on disk or not: every
+/// file reads as before, the filesystem is consistent, and another run gets it
+/// done.
+#[test]
+fn a_power_cut_loses_nothing() {
+    let cut = |at: usize, commit: bool| -> bool {
+        let mut fs = Btrfs::new();
+        fs.subvolume("v");
+        near_copy(&fs, "v/f", 1, &random_bytes(2, 3 * BLOCK_USIZE - 7));
+        fs.snapshot("v", "snap", true);
+        let content = read(&fs, "v/f");
+        let before = free(&fs);
+        let planned = plan(&fs);
+        assert_eq!(planned.copying(), 1);
+        let calls = planned.plan.groups[0].actions.len();
+        let stage = if at < calls {
+            Stage::Call { group: 0, call: at }
+        } else {
+            Stage::Verify
+        };
+        let hook = |now| {
+            if now == stage {
+                if commit {
+                    fs.sync();
+                }
+                fs.shutdown();
+            }
+        };
+        planned.apply(&fs, 1 << 20, Some(&hook));
+        drop(planned);
+        fs.restart();
+        let intact = |fs: &Btrfs| {
+            for name in ["v/f", "snap/f"] {
+                assert!(read(fs, name) == content, "{name}, {at} {commit}");
+            }
+        };
+        intact(&fs);
+        let again = plan(&fs);
+        // It is done only once the last call is on disk.
+        let done = at >= calls && commit;
+        assert_eq!(again.plan.groups.is_empty(), done, "{at} {commit}");
+        let applied = again.apply(&fs, 1 << 20, None);
+        for state in states(&applied) {
+            assert_eq!(state, GroupState::Completed, "{at} {commit}");
+        }
+        intact(&fs);
+        assert!(free(&fs) - before >= 1800 * 1024, "{at} {commit}");
+        assert_eq!(plan(&fs).plan.groups, []);
+        at < calls
+    };
+    let mut at = 0;
+    while cut(at, false) & cut(at, true) {
+        at += 1;
+    }
+    assert!(at >= 4, "{at}");
+}
+
+fn roomy() -> Btrfs {
+    Btrfs::with(Config {
+        image_bytes: 4 << 30,
+        ..Config::default()
+    })
+}
+
+/// The binary, from the option to what it reports.
+#[test]
+fn the_option_copies_and_accounts_for_it() {
+    let fs = roomy();
+    fs.mkdir("spare");
+    let rest = random_bytes(2, 3 * BLOCK_USIZE);
+    near_copy(&fs, "f", 1, &rest);
+    // Twice 3 MiB is more than 5; twice 1.9375 and a piece more than 3.9375.
+    near_copy(&fs, "much", 3, &random_bytes(4, 3 * MIB));
+    near_copy(&fs, "just", 5, &random_bytes(6, 31 * MIB / 16));
+    let content = ["f", "much", "just"].map(|name| read(&fs, name));
+    let root = fs.root().to_str().unwrap();
+    let spare = fs.path("spare");
+    let spare = spare.to_str().unwrap();
+
+    // Without the option, it is named.
+    let out = clarified(&["--no-cache", root]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    assert!(out.text().contains("--copy-rest"), "{}", out.text());
+
+    let before = free(&fs);
+    let size = (2 * MIB) as u64 + 3 * BLOCK;
+    for apply in [false, true] {
+        let mut args = vec!["--no-cache", "--json", "--copy-rest", spare, root];
+        args.extend(apply.then_some("--apply"));
+        let out = clarified(&args);
+        assert_eq!(out.code(), 0, "{}", out.stderr);
+        let stream = Stream::parse(&out);
+        assert_eq!(stream.started()["policies"]["copy_rest"]["path"], spare);
+        let [group] = stream.candidates()[..] else {
+            panic!("{:?}", stream.candidates());
+        };
+        assert_eq!(u64_of(&group["predicted_written_bytes"]), 3 * BLOCK);
+        let actions = group["actions"].as_array().unwrap();
+        assert!(actions[0]["source"].is_null(), "{group}");
+        let costs: Vec<_> = (stream.of_type("unretired").iter())
+            .filter(|u| u["reason"] == "copy_cost")
+            .map(|u| {
+                let cost = &u["copy_cost"];
+                let part = |name: &str| cost[name].as_u64();
+                (part("total_bytes"), part("written_bytes"), part("pieces"))
+            })
+            .collect();
+        let mib = |sixteenths: u64| Some(sixteenths << 16);
+        assert_eq!(costs.len(), 2, "{costs:?}");
+        assert!(costs.contains(&(mib(96), mib(48), None)), "{costs:?}");
+        assert!(costs.contains(&(mib(64), mib(31), Some(1))), "{costs:?}");
+        let totals = &stream.finished()["totals"];
+        let written = if apply { 3 * BLOCK } else { 0 };
+        assert_eq!(u64_of(&totals["written_bytes"]), written);
+        assert_eq!(u64_of(&totals["predicted_written_bytes"]), 3 * BLOCK);
+        if apply {
+            assert_eq!(u64_of(&totals["retired_bytes"]["bytes"]), size);
+        } else {
+            assert_eq!(free(&fs), before);
+        }
+    }
+    assert!((1800 * 1024..=2 * MIB as u64).contains(&(free(&fs) - before)));
+    for (name, content) in ["f", "much", "just"].iter().zip(&content) {
+        assert!(read(&fs, name) == *content, "{name}");
+    }
+    assert_eq!(fs::read_dir(fs.path("spare")).unwrap().count(), 0);
+    let out = clarified(&["--no-cache", "--apply", "--copy-rest", spare, root]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    assert!(out.text().contains("nothing to dedupe"), "{}", out.text());
+}
+
+/// What can't work is refused before anything is read or changed.
+#[test]
+fn copying_is_refused_up_front_where_it_cannot_work() {
+    let refused = |out: crate::cli::Output, code: i32, why: &str| {
+        assert_eq!(out.code(), code, "{}", out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.text());
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+    };
+    let fs = roomy();
+    near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    let root = fs.root().to_str().unwrap();
+    let with = |dir: &str, apply: bool| {
+        let mut args = vec!["--no-cache", "--copy-rest", dir, root];
+        args.extend(apply.then_some("--apply"));
+        clarified(&args)
+    };
+    for apply in [false, true] {
+        refused(with("/tmp", apply), 2, "not on the same filesystem");
+        refused(with("/nonexistent", apply), 2, "No such file");
+        let file = fs.path("f");
+        refused(with(file.to_str().unwrap(), apply), 2, "Not a directory");
+    }
+    fs.write("own", &random_bytes(7, BLOCK_USIZE));
+    fs.chown("own", USER, USER);
+    let own = fs.path("own");
+    let own = own.to_str().unwrap();
+    let out = output(user_command(&["--no-cache", "--copy-rest", root, own]));
+    refused(out, 2, "needs root");
+
+    // Files made there have no checksums.
+    fs.mkdir("nocow");
+    fs.chattr("nocow", "+C");
+    let nocow = fs.path("nocow");
+    refused(with(nocow.to_str().unwrap(), true), 1, "no checksums");
+    // Nothing can be made there.
+    fs.subvolume("v");
+    fs.snapshot("v", "snap", true);
+    let snap = fs.path("snap");
+    refused(with(snap.to_str().unwrap(), true), 1, "Read-only");
+
+    // The default filesystem has 1 GiB in all.
+    let small = Btrfs::new();
+    near_copy(&small, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    let root = small.root().to_str().unwrap();
+    let args = ["--no-cache", "--copy-rest", root, root];
+    let mut applying = command(&args);
+    applying.arg("--apply");
+    refused(output(applying), 1, "nearly full");
+    let out = clarified(&args);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    assert!(out.text().contains("nearly full"), "{}", out.text());
+    assert!(out.text().contains("writes 4 KiB"), "{}", out.text());
+
+    let quotas = roomy();
+    let root = quotas.root().to_str().unwrap();
+    run("btrfs", &["quota", "enable", "--simple", root]);
+    let args = ["--no-cache", "--copy-rest", root, root];
+    refused(clarified(&args), 1, "simple quotas");
 }

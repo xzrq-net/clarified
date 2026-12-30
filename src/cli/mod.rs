@@ -3,6 +3,7 @@
 
 pub mod args;
 mod cache;
+mod copying;
 mod report;
 mod sampling;
 mod signals;
@@ -118,12 +119,16 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     let paths = (scope.roots().iter())
         .map(|r| EventPath(r.path().to_vec()))
         .collect();
-    if let Some(message) = quota_warning(&fs) {
+    let quotas = quotas(&fs);
+    if let Some(quotas) = quotas {
         warnings.push(Notice {
             reason: ReasonCode::QgroupsEnabled,
-            message: message.into(),
+            message: quotas.warning().into(),
         });
     }
+    let copy_rest = (args.copy_rest.as_deref())
+        .map(|dir| copying::Directory::open(dir, &scope, quotas))
+        .transpose()?;
     let exclusions = scope.exclusions().map(|p| EventPath(p.to_vec())).collect();
 
     // Taken before scanning: a held lock fails at once instead of after a
@@ -133,6 +138,16 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
     } else {
         None
     };
+    if let Some(dir) = &copy_rest {
+        if args.apply {
+            dir.check()?;
+        } else if let Some(problem) = dir.no_room()? {
+            warnings.push(Notice {
+                reason: ReasonCode::CopyNoRoom,
+                message: format!("--apply would refuse --copy-rest: {problem}"),
+            });
+        }
+    }
     let mut cache = cache::open(args.no_cache, &fs);
     warnings.extend(cache.warning.take());
 
@@ -205,6 +220,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             whole_files: !partial,
             min_size,
             cross_owner: args.cross_owner,
+            copy_rest: copy_rest.as_ref().map(copying::Directory::location),
         },
         cache: cache.status.clone(),
         sampling: if partial {
@@ -273,7 +289,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         // Nothing is planned from a partial scan; what it found is reported.
         plan::Plan::default()
     } else {
-        plan::plan(&scan.model).map_err(|error| Fatal::new(format!("planning failed: {error}")))?
+        let planned = match &copy_rest {
+            Some(_) => plan::plan_with_copies(&scan.model),
+            None => plan::plan(&scan.model).map(plan::Plan::sourced),
+        };
+        planned.map_err(|error| Fatal::new(format!("planning failed: {error}")))?
     };
     // Routine skips are counted, one aggregate per reason, unless
     // verbose: per-file events only then.
@@ -304,6 +324,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         None => Completion::Completed,
         Some(lock) => {
             let mut options = apply::Options::new(&signals::CANCEL);
+            options.copying = copy_rest.as_ref().map(copying::Directory::copying);
             #[cfg(feature = "vm-tests")]
             let pause = test_hooks::Pause::from_env();
             #[cfg(feature = "vm-tests")]
@@ -526,25 +547,41 @@ fn raise_soft_limit(resource: libc::__rlimit_resource_t, name: &str) {
     }
 }
 
-/// What quotas mean for deduping, if they are on: then there is
-/// `/sys/fs/btrfs/<fsid>/qgroups`, which tells the kind (`qgroup_mode_show`,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quotas {
+    Qgroups,
+    Simple,
+}
+
+/// The kind of quotas, if they are on: then there is
+/// `/sys/fs/btrfs/<fsid>/qgroups`, which tells (`qgroup_mode_show`,
 /// fs/btrfs/sysfs.c). Unknown (no sysfs) counts as off.
-fn quota_warning(fs: &FsInfo) -> Option<&'static str> {
+fn quotas(fs: &FsInfo) -> Option<Quotas> {
     let qgroups = Path::new("/sys/fs/btrfs").join(fs.uuid()).join("qgroups");
     if !qgroups.is_dir() {
         return None;
     }
     let mode = std::fs::read_to_string(qgroups.join("mode")).unwrap_or_default();
     Some(match mode.trim() {
-        "squota" => {
-            "simple quotas enabled: data shared between subvolumes stays charged to the one \
-             it was written in, even once that is deleted, and a limit can refuse a dedupe"
-        }
-        _ => {
-            "qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can \
-             refuse it"
-        }
+        "squota" => Quotas::Simple,
+        _ => Quotas::Qgroups,
     })
+}
+
+impl Quotas {
+    /// What they mean for deduping.
+    fn warning(self) -> &'static str {
+        match self {
+            Quotas::Simple => {
+                "simple quotas enabled: data shared between subvolumes stays charged to the one \
+                 it was written in, even once that is deleted, and a limit can refuse a dedupe"
+            }
+            Quotas::Qgroups => {
+                "qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can \
+                 refuse it"
+            }
+        }
+    }
 }
 
 fn scope_error(error: ScopeError, args: &Args) -> Fatal {

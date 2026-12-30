@@ -12,6 +12,8 @@ type Result<T = ()> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 pub struct Checker {
     start: Option<(Intent, Mode)>,
+    /// `run_started` said that data may be copied.
+    copying: bool,
     /// `run_started` reported a usable cache.
     cache_ready: bool,
     /// `run_started` enabled partial matching (sampling).
@@ -25,6 +27,8 @@ pub struct Checker {
     subvolumes: BTreeSet<u64>,
     candidate_bytes: u64,
     predicted_bytes: u64,
+    predicted_written: u64,
+    written_bytes: u64,
     deduped_bytes: u64,
     unknown_bytes: u64,
     retired_bytes: u64,
@@ -38,6 +42,7 @@ pub struct Checker {
 struct PendingGroup {
     actions: BTreeMap<u64, u64>,
     allocation_bytes: Option<u64>,
+    written_bytes: u64,
 }
 
 fn require(condition: bool, message: &'static str) -> Result {
@@ -74,6 +79,10 @@ impl Checker {
                     start.policies.whole_files,
                     "unprivileged mode requires whole-file policy",
                 )?;
+                require(
+                    start.policies.copy_rest.is_none(),
+                    "unprivileged mode can't copy",
+                )?;
             }
             require(
                 start.filesystem.block_size.is_power_of_two(),
@@ -97,6 +106,7 @@ impl Checker {
                 "partial matching (sampling) disagrees with the whole-file policy",
             )?;
             self.sampling = sampling;
+            self.copying = start.policies.copy_rest.is_some();
             self.start = Some((start.intent, start.mode));
             self.cache_ready = matches!(start.cache, Cache::Ready { .. });
             return Ok(());
@@ -129,6 +139,25 @@ impl Checker {
                         == (unretired.reason == ReasonCode::AlreadyShared),
                     "exactly the already shared are equal by extents",
                 )?;
+                require(
+                    unretired.copy_cost.is_some() == (unretired.reason == ReasonCode::CopyCost)
+                        && (self.copying || unretired.copy_cost.is_none()),
+                    "exactly copy_cost has one, and only when copying",
+                )?;
+                if let Some(cost) = &unretired.copy_cost {
+                    let layout = (cost.pieces.unwrap_or(0).checked_mul(128 << 10))
+                        .and_then(|b| b.checked_add(cost.metadata_bytes.unwrap_or(0)));
+                    let total = (cost.written_bytes.checked_mul(2))
+                        .and_then(|b| b.checked_add(layout?))
+                        .ok_or("copy cost overflows u64")?;
+                    require(
+                        cost.pieces.is_some() == cost.metadata_bytes.is_some()
+                            && cost.written_bytes != 0
+                            && cost.total_bytes == total
+                            && total > unretired.bytes.bytes,
+                        "copy cost must be its parts' sum, and more than is freed",
+                    )?;
+                }
                 if unretired.equality == Equality::SizeOnly {
                     require(
                         matches!(
@@ -225,23 +254,32 @@ impl Checker {
                         return Err("known allocations disagree with mode");
                     }
                 };
+                let copies = candidate.actions.iter().any(|a| a.source.is_none());
+                let written = candidate.predicted_written_bytes;
+                require(
+                    copies == (written != 0) && (self.copying || !copies),
+                    "bytes are written for exactly the actions without a source, if allowed",
+                )?;
+                require(
+                    !copies || written <= candidate.predicted_retired_bytes.bytes / 2,
+                    "no more is written than half of what is freed",
+                )?;
+                add(&mut self.predicted_written, written)?;
                 let mut actions = BTreeMap::new();
                 for action in &candidate.actions {
                     let length = action.destination.length;
-                    require(
-                        length != 0 && action.source.length == length,
-                        "candidate range lengths must be equal and positive",
-                    )?;
-                    require(
-                        action.source.offset.checked_add(length).is_some()
-                            && action.destination.offset.checked_add(length).is_some(),
-                        "candidate range overflows u64",
-                    )?;
-                    require(
-                        action.source.offset + length <= action.source.size
-                            && action.destination.offset + length <= action.destination.size,
-                        "candidate range ends past its file's size",
-                    )?;
+                    for range in action.source.iter().chain([&action.destination]) {
+                        require(
+                            length != 0 && range.length == length,
+                            "candidate range lengths must be equal and positive",
+                        )?;
+                        let end = (range.offset.checked_add(length))
+                            .ok_or("candidate range overflows u64")?;
+                        require(
+                            end <= range.size,
+                            "candidate range ends past its file's size",
+                        )?;
+                    }
                     require(
                         actions.insert(action.action_id, length).is_none(),
                         "duplicate action_id",
@@ -257,6 +295,7 @@ impl Checker {
                     Some(PendingGroup {
                         actions,
                         allocation_bytes,
+                        written_bytes: written,
                     }),
                 );
             }
@@ -328,6 +367,12 @@ impl Checker {
                     "apply retirement must be observed or unknown",
                 )?;
                 require(
+                    operation.written_bytes <= expected.written_bytes
+                        && (remapped || operation.written_bytes == 0),
+                    "more written than planned, or for nothing",
+                )?;
+                add(&mut self.written_bytes, operation.written_bytes)?;
+                require(
                     !not_attempted || operation.retirement.pending_bytes == 0,
                     "unattempted retirement cannot be pending",
                 )?;
@@ -392,6 +437,11 @@ impl Checker {
                     totals.predicted_retired_bytes.bytes == self.predicted_bytes
                         && totals.predicted_retired_bytes.basis == basis,
                     "predicted total disagrees with candidates",
+                )?;
+                require(
+                    totals.predicted_written_bytes == self.predicted_written
+                        && totals.written_bytes == self.written_bytes,
+                    "written totals disagree with candidates or operations",
                 )?;
                 match &finish.coverage {
                     Completeness::Complete => {}

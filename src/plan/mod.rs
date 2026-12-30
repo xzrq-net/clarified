@@ -79,10 +79,12 @@ mod model;
 mod round;
 mod state;
 
+use std::collections::BTreeMap;
+
 pub use model::{
-    Action, AllocId, Allocation, Census, CensusRef, Compat, CopyRange, Diagnostic, EqualRun,
-    Extent, ExtentKind, File, FileId, FilePos, Group, Model, Obstacle, Plan, Role, Shortfall,
-    Source, Unretired,
+    Action, AllocId, Allocation, Census, CensusRef, Compat, CopyCost, CopyRange, Diagnostic,
+    EqualRun, Extent, ExtentKind, File, FileId, FilePos, Group, LayoutCost, Model, Obstacle, Plan,
+    Role, Shortfall, Source, Unretired,
 };
 pub use state::ModelError;
 
@@ -101,6 +103,10 @@ pub fn plan(model: &Model) -> Result<Plan, ModelError> {
 /// retirements again. Only listed, identified allocations of checksummed
 /// files may be copied. See [`Group::copies`] for the required writes.
 ///
+/// Only data that has no equal copy is copied, so no other group ever reads a
+/// copy, or retires one: outside of the group that makes it, its [`AllocId`]
+/// doesn't occur.
+///
 /// The distinct source type keeps these plans out of ordinary apply.
 pub fn plan_with_copies(model: &Model) -> Result<Plan<Source>, ModelError> {
     run(model, Some(Source::Scratch))
@@ -111,6 +117,8 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
     let mut groups = Vec::new();
     let mut copy_rounds = 0;
     let mut copies_cut_short = false;
+    // What copying cost too much for, as of the last round that tried.
+    let mut too_costly = BTreeMap::new();
     // Every round strictly decreases the sum of referenced allocation
     // sizes. Unknown sizes count as one: they can only disappear. Each
     // retirement introducing fresh allocations writes at most half the
@@ -120,7 +128,7 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
         if retirements.is_empty() && scratch.is_some() {
             copies_cut_short = copy_rounds == COPY_ROUNDS;
             if !copies_cut_short {
-                retirements = round::mixed(&mut state, model);
+                (retirements, too_costly) = round::mixed(&mut state, model);
                 copy_rounds += 1;
             }
         }
@@ -139,7 +147,11 @@ fn run<S: Copy + From<FileId>>(model: &Model, scratch: Option<S>) -> Result<Plan
         build::build_edges(model, &mut state, &mut Vec::new());
     }
     // At the fixed point: what still holds duplicated data, and why.
-    let unretired = round::unretired(&state);
+    // (If copying was cut short, that is why, and no cost is.)
+    if copies_cut_short {
+        too_costly.clear();
+    }
+    let unretired = round::unretired(&state, &too_costly);
     Ok(Plan {
         groups,
         unretired,

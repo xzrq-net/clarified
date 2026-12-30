@@ -9,13 +9,13 @@ use clarified::apply::{
 };
 use clarified::events::{
     self, Action, ActionOutcome, Allocation, Allocations, ByteBasis, CacheSave, Candidate,
-    Completeness, Completion, Diagnostic, DiagnosticKind, Equality, Estimate, Event, EventPath,
-    File, FileRange, GroupOutcome, Identity, Intent, Interruption, Mode, ObservedBytes, Operation,
-    Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary, Severity,
-    Subvolume, Totals, Unretired,
+    Completeness, Completion, CopyCost, Diagnostic, DiagnosticKind, Equality, Estimate, Event,
+    EventPath, File, FileRange, GroupOutcome, Identity, Intent, Interruption, Mode, ObservedBytes,
+    Operation, Outcome, Phase, Progress, ReasonCode, Retirement, RunFinished, SamplingSummary,
+    Severity, Subvolume, Totals, Unretired,
 };
 use clarified::extent;
-use clarified::plan::{self, Obstacle, Plan, Shortfall};
+use clarified::plan::{self, Obstacle, Plan, Shortfall, Source};
 use clarified::scan::{self, AllocIdentity, CensusGap, Scan};
 use clarified::sys::Errno;
 use clarified::walk::{self, Reason, Role};
@@ -36,7 +36,7 @@ pub fn other_owner(root: bool, owner: Option<u32>) -> bool {
 /// matching, declared, couldn't run at all (see [`partial_unavailable`]).
 pub fn diagnostics<E>(
     scan: &Scan,
-    plan: &Plan,
+    plan: &Plan<Source>,
     unavailable: Option<&str>,
     mut emit: impl FnMut(Diagnostic) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -78,6 +78,15 @@ pub fn diagnostics<E>(
                  with every other; a later run may find more to share among them",
                 plan.sparse_runs
             ),
+        ))?;
+    }
+    if plan.copies_cut_short {
+        emit(notice(
+            ReasonCode::CopyRounds,
+            Severity::Info,
+            1,
+            "copying stopped at its limit of rounds; a later run may find more to retire by it"
+                .into(),
         ))?;
     }
     Ok(())
@@ -632,7 +641,7 @@ pub fn progress(phase: Phase, stats: &scan::Stats) -> Progress {
 /// allocations, then the sets the scan left out of the model. One at a time, as they can be many.
 pub fn unretired<E>(
     scan: &Scan,
-    plan: &Plan,
+    plan: &Plan<Source>,
     mut emit: impl FnMut(Unretired) -> Result<(), E>,
 ) -> Result<(), E> {
     for u in &plan.unretired {
@@ -668,6 +677,7 @@ pub fn unretired<E>(
                 .then(|| u.size.saturating_mul(copies)),
             files: u.files.iter().map(|&f| walk_file(scan, f)).collect(),
             blocker: None,
+            copy_cost: None,
         })?;
     }
     Ok(())
@@ -696,6 +706,7 @@ fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
         }
         Obstacle::Census(Shortfall::Malformed) => (ReasonCode::Error, None, None),
         Obstacle::NoSource => (ReasonCode::NoSource, None, None),
+        Obstacle::CopyCost(_) => (ReasonCode::CopyCost, None, None),
         Obstacle::UnfitSource => (ReasonCode::UnfitSource, None, None),
         Obstacle::Metadata => (ReasonCode::Metadata, None, None),
         Obstacle::Fragmentation => (ReasonCode::Fragmentation, None, None),
@@ -731,6 +742,15 @@ fn planned_unretired(scan: &Scan, u: &plan::Unretired) -> Unretired {
         duplicated_bytes: Some(u.duplicated_bytes),
         files: u.files.iter().map(|&f| file(f)).collect(),
         blocker,
+        copy_cost: match u.obstacle {
+            Obstacle::CopyCost(cost) => Some(CopyCost {
+                total_bytes: cost.total(),
+                written_bytes: cost.written,
+                pieces: cost.layout.map(|l| l.pieces),
+                metadata_bytes: cost.layout.map(|l| l.metadata),
+            }),
+            _ => None,
+        },
     }
 }
 
@@ -741,24 +761,26 @@ pub fn group_id(g: usize) -> u64 {
 
 /// One per plan group, each made when it is asked for: with its paths, a plan
 /// is much larger as events.
-pub fn candidates<'a>(scan: &'a Scan, plan: &'a Plan) -> impl Iterator<Item = Candidate> + 'a {
+pub fn candidates<'a>(
+    scan: &'a Scan,
+    plan: &'a Plan<Source>,
+) -> impl Iterator<Item = Candidate> + 'a {
     let root = scan.inventory.scope().mode().is_root();
     (plan.groups.iter().enumerate()).map(move |(g, group)| {
+        let range = |file: plan::FileId, offset, length| FileRange {
+            file: model_file(scan, file),
+            offset,
+            length,
+            size: scan.model.files[file.0].size,
+        };
         let actions = (group.actions.iter().enumerate())
             .map(|(i, a)| Action {
                 action_id: i as u64,
-                source: FileRange {
-                    file: model_file(scan, a.src),
-                    offset: a.src_offset,
-                    length: a.len,
-                    size: scan.model.files[a.src.0].size,
+                source: match a.src {
+                    Source::File(src) => Some(range(src, a.src_offset, a.len)),
+                    Source::Scratch => None,
                 },
-                destination: FileRange {
-                    file: model_file(scan, a.dst),
-                    offset: a.dst_offset,
-                    length: a.len,
-                    size: scan.model.files[a.dst.0].size,
-                },
+                destination: range(a.dst, a.dst_offset, a.len),
             })
             .collect();
         let (allocations, predicted) = if root {
@@ -797,6 +819,7 @@ pub fn candidates<'a>(scan: &'a Scan, plan: &'a Plan) -> impl Iterator<Item = Ca
             actions,
             allocations,
             predicted_retired_bytes: predicted,
+            predicted_written_bytes: group.written_bytes,
         }
     })
 }
@@ -983,6 +1006,7 @@ pub fn operations(applied: &Applied, root: bool) -> impl Iterator<Item = Operati
         actions: (result.actions.iter().enumerate())
             .map(|(i, a)| action_outcome(i as u64, a, result.state, applied.stopped))
             .collect(),
+        written_bytes: result.written,
         retirement: retirement(result.retirement, root),
     })
 }
@@ -1054,6 +1078,8 @@ pub struct Tally {
     groups_skipped: u64,
     groups_stopped: u64,
     predicted_bytes: u64,
+    predicted_written_bytes: u64,
+    written_bytes: u64,
 }
 
 impl Tally {
@@ -1067,11 +1093,13 @@ impl Tally {
             }
             Event::Candidate(c) => {
                 self.predicted_bytes += c.predicted_retired_bytes.bytes;
+                self.predicted_written_bytes += c.predicted_written_bytes;
                 for a in &c.actions {
                     self.candidate_bytes += a.destination.length;
                 }
             }
             Event::Operation(op) => {
+                self.written_bytes += op.written_bytes;
                 for a in &op.actions {
                     if let Some(reason) = a.reason {
                         *self.reason_counts.entry(reason).or_default() += 1;
@@ -1167,6 +1195,8 @@ impl Tally {
                         ByteBasis::Logical
                     },
                 },
+                written_bytes: self.written_bytes,
+                predicted_written_bytes: self.predicted_written_bytes,
                 groups_failed: self.groups_failed,
                 groups_skipped: self.groups_skipped,
                 groups_stopped: self.groups_stopped,
@@ -1220,6 +1250,7 @@ mod tests {
                 whole_files: true,
                 min_size: 128 << 10,
                 cross_owner: false,
+                copy_rest: None,
             },
             cache: Cache::Disabled,
             sampling: Sampling::Disabled,
@@ -1267,11 +1298,12 @@ mod tests {
             round: 0,
             actions: vec![Action {
                 action_id: 0,
-                source: range(b"/x/a"),
+                source: Some(range(b"/x/a")),
                 destination: range(b"/x/b"),
             }],
             allocations,
             predicted_retired_bytes: predicted,
+            predicted_written_bytes: 0,
         }
     }
 
@@ -1293,6 +1325,7 @@ mod tests {
             groups: vec![GroupResult {
                 state,
                 actions: vec![result],
+                written: 0,
                 retirement,
             }],
             stopped: stop,
@@ -1535,6 +1568,7 @@ mod tests {
                 tally.record(&Event::Operation(Operation {
                     group_id: 1,
                     actions: Vec::new(),
+                    written_bytes: 0,
                     retirement: retirement(observed, true),
                 }));
             }

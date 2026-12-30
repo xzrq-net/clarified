@@ -22,6 +22,7 @@ Producers and validation
 * A renderer error (failed output) is fatal: do not retry the event or emit a
   finish through that renderer. Renderers flush every event and never
   synthesize a successful finish on drop.
+* An action without a source, and bytes written, need `policies.copy_rest`.
 * Root candidate estimates must equal the sum of their known allocation sizes;
   known retired plus pending bytes cannot exceed that sum. The same
   destination allocation (address and generation) cannot occur twice within a
@@ -55,8 +56,11 @@ Human output
   where contiguous (four unless verbose; none when the pair is a whole file).
   Each range is shown in one IEC unit, the largest that still tells its ends
   apart; exact bytes if verbose. The ten pairs with the largest prediction
-  come first; groups spanning several pairs follow as groups, one line each
-  unless verbose.
+  come first; groups spanning several pairs, or that copy, follow as groups, one
+  line each unless verbose.
+* What is written is shown wherever what is retired is, with the difference, so
+  that no figure claims more than is gained. A refusal for its cost gives the sum
+  if verbose, so that it can be worked out by hand.
 * Diagnostics that name a file: ten per reason, then a count of the rest. Skips
   at info level are only counted, by reason; others are what the run exits 3
   for, so they are named too.

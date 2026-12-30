@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 mod mixed;
 
-use clarified::plan::{Action, Census, Model, Plan, Role, Source, plan, plan_with_copies};
+use clarified::plan::{
+    Action, Census, Model, Obstacle, Plan, Role, Source, plan, plan_with_copies,
+};
 
 use crate::world::{Block, World, alloc_of, block_maps};
 
@@ -156,11 +158,16 @@ pub fn check_copies(world: &World) -> (Plan<Source>, World) {
         replan.groups.is_empty(),
         "not a fixed point: {replan:#?} after {p:#?}"
     );
+    // Copies are the only ones of their data, so nothing is done about them.
+    let scanned = world.content.len();
+    assert!(p.groups.iter().all(|g| g.retires.0 < scanned), "{p:#?}");
+    assert!(p.unretired.iter().all(|u| u.alloc.0 < scanned), "{p:#?}");
+    let taken = p.groups.iter().flat_map(|g| &g.actions);
+    let mut taken = taken.filter(|a| a.src != Source::Scratch);
+    assert!(taken.all(|a| a.src_alloc.0 < scanned), "{p:#?}");
     if p.sparse_runs == 0 {
         assert!(retirable(&after.after, &after.maps).is_empty());
-        if let Some(x) = mixed::remaining(&after.after, &after.maps) {
-            panic!("mixed allocation {x} still retirable after {p:#?}");
-        }
+        mixed::check_refusals(&after.after, &after.maps, &p);
     }
     (p, after.after)
 }
@@ -210,17 +217,19 @@ pub fn retirable(world: &World, maps: &[Vec<Block>]) -> Vec<usize> {
     (0..model.allocations.len())
         .filter(|&x| world.complete(x, maps))
         .filter(|&x| worth_its_leaves(&model, maps, &equal, x))
-        .filter(|&x| alone_retirable(&model, maps, &sources, x, None))
+        .filter(|&x| alone_retirable(&model, maps, &sources, x, None).is_some())
         .collect()
 }
 
+/// The pieces that files gain if `x` alone is retired, at the least; `None` if it
+/// can't be. Without copies, that includes the bound on them.
 fn alone_retirable(
     model: &Model,
     maps: &[Vec<Block>],
     sources: &[Sources],
     x: usize,
-    copies: Option<(&mixed::Copies, u64)>,
-) -> bool {
+    copies: Option<&mixed::Copies>,
+) -> Option<u64> {
     let bs = model.block_size;
     let mut added = 0;
     let mut any = false;
@@ -234,9 +243,9 @@ fn alone_retirable(
                 continue;
             }
             any = true;
-            let Block::Data(..) = b else { return false };
+            let Block::Data(..) = b else { return None };
             if file.role != Role::Both || i >= eof {
-                return false;
+                return None;
             }
             match runs.last_mut() {
                 Some(r) if *r.last().unwrap() + 1 == i => r.push(i),
@@ -250,26 +259,22 @@ fn alone_retirable(
         for of_block in &mut allowed {
             of_block.retain(|&(y, _)| y != x && may_hold(model, maps, &sources[d], d, x, y));
         }
-        if let Some((c, _)) = copies {
+        if let Some(c) = copies {
             c.add_sources(d, &mut allowed);
         }
         let (mut was, mut now) = (0, 0);
         for run in &runs {
             let blocks: Vec<u64> = run.iter().map(|&i| i as u64).collect();
             was += pieces(map, &blocks);
-            match min_pieces(&allowed[run[0]..run[0] + run.len()]) {
-                Some(after) => now += after as u64,
-                None => return false,
-            }
+            now += min_pieces(&allowed[run[0]..run[0] + run.len()])? as u64;
         }
         let footprint = runs.iter().map(Vec::len).sum::<usize>() as u64;
         added += now.saturating_sub(was);
         if copies.is_none() && !bounded(bs, footprint, was, now) {
-            return false;
+            return None;
         }
     }
-    let freed = model.allocations[x].disk_bytes;
-    any && copies.is_none_or(|(c, leaves)| c.affordable(bs, freed.unwrap(), added, leaves))
+    any.then_some(added)
 }
 
 /// Per block of a file, the bytes (allocation, offset) that some valid source
@@ -428,12 +433,12 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     }
                 }
             }
-            let mut scratch = false;
+            let mut existing = false;
             for a in &g.actions {
-                if a.src.into() == Source::Scratch {
-                    scratch = true;
-                } else if scratch {
-                    return Err(ctx("existing source after scratch".into()));
+                if a.src.into() != Source::Scratch {
+                    existing = true;
+                } else if existing {
+                    return Err(ctx("scratch after an existing source".into()));
                 }
                 let blocks = check_action(&world, &before, &equal, &retired, x, a, copies.as_ref())
                     .map_err(|e| ctx(format!("{a:?}: {e}")))?;

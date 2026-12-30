@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 8. Recipes:
+`run_started.schema_version`, currently 9. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -79,8 +79,10 @@ Space actually freed (root mode) is `totals.retired_bytes.bytes` when its
 `status` is `known`; when `unknown`, `known_bytes` is a lower bound.
 `totals.pending_retired_bytes` is freed on top once the btrfs cleaner
 finishes. In unprivileged mode freed space is unknown;
-`totals.deduped_bytes` is the data shared. A report-only run's estimate of
-what it would free is `totals.predicted_retired_bytes.bytes`.
+`totals.deduped_bytes` is the data shared. With `--copy-rest`, subtract
+`totals.written_bytes`: that much was written anew. A report-only run's estimate of
+what it would free is `totals.predicted_retired_bytes.bytes`, less
+`totals.predicted_written_bytes`.
 
 **Where a file's fate is reported.** A file left out by the walk or scan
 gets a `diagnostic` (kind `skip`): warning-level skips are never aggregated
@@ -103,9 +105,9 @@ Fields in serialization order:
 | `progress` | `phase`, `files_scanned`, `bytes_scanned`, `bytes_read`, `pass`, `allocations`, `cache_hits`, `groups_done` |
 | `subvolume` | `id`, `location` |
 | `diagnostic` | `reason`, `severity`, `kind`, `count`, `file`, `errno`, `message` |
-| `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes` |
-| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker` |
-| `operation` | `group_id`, `actions`, `retirement` |
+| `candidate` | `group_id`, `round`, `actions`, `allocations`, `predicted_retired_bytes`, `predicted_written_bytes` |
+| `unretired` | `reason`, `detail`, `equality`, `allocation`, `bytes`, `duplicated_bytes`, `files`, `blocker`, `copy_cost` |
+| `operation` | `group_id`, `actions`, `written_bytes`, `retirement` |
 | `run_finished` | `completion`, `coverage`, `totals`, `reason_counts`, `interruption`, `cache`, `sampling` |
 
 ### `run_started`
@@ -116,7 +118,9 @@ Fields in serialization order:
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
-* `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`. `whole_files` is false exactly when partial
+* `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`,
+  `copy_rest` (the directory of `--copy-rest`, a path object, or null: nothing
+  is copied). `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`, unless a
   `memory_limit` warning in `run_started.warnings` says the memory budget
   can't hold any index. Such a run still declared partial matching, so a
@@ -188,13 +192,16 @@ One planned group.
 
 * `actions`: `action_id`, `source` and `destination` ranges (equal, positive
   lengths), whose checksums are equal; only the kernel compares the contents,
-  when it dedupes. Action IDs are unique within a group; group IDs within a run.
+  when it dedupes. With `--copy-rest`, `source` can be null: the destination is
+  to share a new copy of its own data, which the group writes first. Action IDs are unique within a group; group IDs within a run.
 * `allocations`: the destination allocations: `status: known` and a list of
   allocations, or `status: unknown` with `reason` (unprivileged: allocation
   identity is unobservable). An allocation never occurs in two groups of a
   run.
 * `predicted_retired_bytes`: an estimate (root: the sum of the known
   allocation sizes). Never a measured free-space delta.
+* `predicted_written_bytes`: what those copies take on disk, once each however
+  many actions share them. 0 exactly if every action has a source.
 
 ### `unretired`
 
@@ -215,6 +222,13 @@ equal to other data in scope is listed.
 `files` are the candidate files referencing it once the plan is done (as
 simulated, not observed), or the set's files. `blocker` is the file the
 reason is about (`source_only`, `preallocated`), else null.
+
+`copy_cost` is set exactly when the reason is `copy_cost`: what it would cost to
+retire the allocation by copying the part that has no equal copy.
+`total_bytes`, which is more than `bytes.bytes`, is the sum of twice
+`written_bytes`, 128 KiB for each of `pieces` (those that files would gain), and
+`metadata_bytes` (what snapshots would no longer share). The last two are null
+where the first is too much by itself: then they weren't worked out.
 
 `equality` says how far the copies are known to be equal:
 
@@ -256,6 +270,8 @@ including skipped and unattempted ones.
 
   Non-ok outcomes always have a reason. Actions are attempted in order; after
   the first that fails or differs, the rest of the group is not.
+* `written_bytes`: what the group's copies take on disk, of those that a file
+  shares now or may share. (Others are gone.) At most `predicted_written_bytes`.
 * `retirement`: `retired_bytes` (an observation) and `pending_bytes`
   (allocation bytes held only by subvolumes pending deletion, freed once the
   btrfs cleaner drops them; not included in `retired_bytes`). Observations
@@ -283,12 +299,15 @@ predicted allocation bytes.
   | `unknown_bytes` | requested logical bytes whose remap is unresolved, e.g. a failed call that may have remapped part of its range; says nothing about physical retirement |
   | `pending_retired_bytes` | the sum of the operations' `pending_bytes` |
   | `predicted_retired_bytes` | an estimate: the candidates' predictions summed |
+  | `written_bytes` | the sum of the operations' |
+  | `predicted_written_bytes` | the sum of the candidates' |
   | `groups_stopped` | groups the run's stop left unfinished: every non-ok action has reason `interrupted` or `run_stopped` (some may have remapped part first); only an interrupted or fatal run has them |
   | `groups_skipped` | groups that no longer hold, which is not a failure. Either something they rest on changed after the scan: every action is `skipped`, without an `errno`, for a preflight reason other than `census_unknown`. Or the kernel found data different: every non-ok action has reason `different` or `group_stopped` (part may have been remapped) |
   | `groups_failed` | the other groups with any non-ok action |
 
   Rounds can count a logical range again. Never add or subtract candidate,
-  deduped and retired bytes to infer savings. A retirement shortfall after
+  deduped and retired bytes to infer savings (but do subtract what was written
+  from what was retired). A retirement shortfall after
   successful remaps doesn't count as a failure.
 * `reason_counts`: reason code → count, over each diagnostic (by its
   `count`, so aggregated and `-v` skips count alike), each `unretired`
@@ -338,7 +357,7 @@ it doesn't claim to find every possible duplicate. A `stretch` longer than
 `min_size` is not a coverage loss. The rule:
 
 * a *limit* reason makes it `limited` (exit 0). Limits are known and need
-  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`, `amplified`), and in
+  nothing fixed: caps (`bucket_capped`, `work_limit`, `class_size_limit`, `copy_rounds`, `amplified`), and in
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
@@ -437,6 +456,7 @@ matching, the only one of their size and owner) are dropped without being opened
 | code | kind | severity | coverage | meaning |
 |---|---|---|---|---|
 | `class_size_limit` | notice | info | **limited** | `count` sets of equal data are stored in more than 32 different ways, too many to compare each with every other; each copy was compared with two of them. A later run may find more to retire. |
+| `copy_rounds` | notice | info | **limited** | With `--copy-rest`: planning takes at most 32 rounds that copy, and there might have been more. A later run may find more to retire. |
 | `error` | notice | warning | incomplete | The planner left out malformed input (a bug; `file` may be set). |
 
 #### Apply
@@ -459,7 +479,8 @@ unprivileged):
 | `referenced_elsewhere` | Root: the census lists references outside the candidates (another file or snapshot), so retiring it wouldn't free it; widening the scope may help. Unprivileged: an earlier round's planned remap leaves the data shared. |
 | `census_unknown` | The references couldn't all be established (root: an unknown census; either mode: the census doesn't match the model). |
 | `shared` | Unprivileged: FIEMAP shows the data shared with something unknown, so whether deduping frees anything can't be established. Also used for a set of files compared by size only, where every possible destination shows FIEMAP `SHARED`. |
-| `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). |
+| `no_source` | Some block has no usable copy to share from (its equal copies are holes, preallocated, incompatible, or this same allocation). With `--copy-rest`: and copying such blocks wouldn't help, as they do have an equal copy, only not a usable one. |
+| `copy_cost` | With `--copy-rest`: some blocks have no equal copy, and writing those anew would cost more than retiring the allocation frees. The record's `copy_cost` has the sum. |
 | `unfit_source` | Every block has a usable copy, but some only in allocations that sharing would do harm to or with: partly preallocated ones, whose owner would lose the space reserved, ones allocated during the scan, or ones of which the file would keep more unused, were it the last to reference them, than retiring this data frees. |
 | `metadata` | The same file references this data in several snapshots, and the metadata they would no longer share is as large as the data. (Data next to it that also has copies elsewhere shares that cost.) |
 | `fragmentation` | Every block has a source, but no choice of sources keeps a destination within the fragmentation bound. |
@@ -516,9 +537,9 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `owner_changed` | skipped | Preflight: a file's owner changed. |
 | `remapped` | skipped | Preflight: a range no longer maps what the plan expected, or the destination has references the group doesn't redirect, or (unprivileged) unusable extents. Rerun. |
 | `shared` | skipped | Preflight, unprivileged: the destination's data now shows FIEMAP `SHARED`, so redirecting it may retire nothing. |
-| `copy_no_room` | skipped | Copying: the filesystem has too little free space left. Nothing more is copied in this run. |
+| `copy_no_room` | skipped | Copying: the filesystem has too little free space left, or a quota on DIR's subvolume is full. Nothing more is copied in this run. |
 | `copy_unconfirmed` | skipped | Copying: what was written before hasn't freed enough yet. Nothing more is copied in this run. |
-| `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed. It was given up. |
+| `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed (`compress-force` does that). It was given up, at no cost. |
 | `copy_no_checksums` | skipped | Copying: new files have no checksums (mounted with `nodatasum`). Nothing more is copied in this run. |
 | `allocation_changed` | skipped | Preflight, root: an allocation the group names was freed or reused. Rerun. |
 | `census_changed` | skipped | Preflight, root: the allocation to retire has new references (a new reflink or snapshot). Rerun. |
@@ -563,6 +584,7 @@ coverage.
 |---|---|
 | `readonly_mount` | A PATH is on a read-only mount, so files under it are source-only. |
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
+| `copy_no_room` | Report-only with `--copy-rest`: there is too little free space to copy, so `--apply` would refuse to run with it. |
 | `memory_limit` | The memory budget can't hold a partial-matching index at all, so partial matching is **disabled** for this run (`policies.whole_files: true`, `sampling.status: disabled`). A `memory_limit` diagnostic makes coverage incomplete. |
 | `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt`, `cache_version` | The cache file was unusable and is being started over (`cache.entries` is 0). `cache_version`: another version of clarified wrote it, or it is for another checksum algorithm or block size than the filesystem's now. |

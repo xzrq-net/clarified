@@ -41,7 +41,7 @@ fn snapshots_share_what_is_written() {
     assert_eq!(g.copies()[0].scratch_offset, 10 * B);
     assert_eq!(after.content[2], [9, 10, 11, 12]);
     assert!(
-        g.actions[2..]
+        g.actions[..2]
             .iter()
             .all(|a| a.src == Source::Scratch && a.src_alloc == AllocId(2))
     );

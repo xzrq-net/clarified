@@ -38,7 +38,7 @@
 roles) → `scan` (admission with the survey, one read of each content, classes,
 layouts, allocations, census, model), using `extent` (pure matcher), `layout`
 (readers of inode and extent items) and `csum` → `plan` (pure planner;
-`tests/plan` has an independent simulator) → `apply` (preflight, dedupe,
+`tests/plan` has an independent simulator) → `apply` (preflight, copy, dedupe,
 verify). `cache` and `lock` hold state across runs. `events` defines the output
 and its renderers.
 

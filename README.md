@@ -51,7 +51,7 @@ plan: 8 file pairs in 6 groups would retire an estimated 264 MiB (360 MiB of fil
   /data/home/alice/old2-copy.bin at 0 B ← /data/home/alice/old2.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
   /data/home/alice/old1-copy.bin at 0 B ← /data/home/alice/old1.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
 not retired, though equal data exists:
-  184 MiB duplicated, in 2 allocations (256 MiB on disk): part of each has no usable copy elsewhere
+  184 MiB duplicated, in 2 allocations (256 MiB on disk): part of each has no usable copy elsewhere (--copy-rest frees some of these)
 ```
 
 `A ← B` means that A will use B's copy of the data, and to *retire* is to free
@@ -60,7 +60,9 @@ freed whole, with any part of it that files no longer use, so more can be freed
 than is remapped. It takes redirecting every reference to it, so the `old`
 copies are redirected in the snapshot too ("1 more range"); that keeps its
 contents, and it stays read-only. The 184 MiB are in two extents of the images
-that also hold data found nowhere else, so they can't be freed.
+that also hold data found nowhere else, so they can't be freed as they are.
+[`--copy-rest`](docs/manual.md#copying-the-rest) can write that data anew where
+it is little, and free the rest.
 
 After `--apply`, clarified checks what was really freed:
 
@@ -87,6 +89,7 @@ the full list, and the side effects.
 | `--whole-files` | identical files only, no ranges |
 | `--min-size SIZE` | the shortest file or range to match (default `128K`; `K`, `M` and `G` are binary); smaller finds more, and takes more time and memory |
 | `--cross-owner` | share data between files of different owners, too, which shows each that the other has the same |
+| `--copy-rest DIR` | also free extents of which only a part has a copy, by writing the rest anew, in DIR ([details](docs/manual.md#copying-the-rest)) |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |
 

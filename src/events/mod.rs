@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Version of the field names, reason codes and quantity semantics below.
-pub const SCHEMA_VERSION: u64 = 8;
+pub const SCHEMA_VERSION: u64 = 9;
 
 #[doc = include_str!("schema.md")]
 pub mod schema {}
@@ -109,6 +109,8 @@ pub struct Policies {
     /// The shortest match, of files or ranges.
     pub min_size: u64,
     pub cross_owner: bool,
+    /// Where data may be written to, to retire more; `None` if none is.
+    pub copy_rest: Option<EventPath>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -279,13 +281,16 @@ pub struct Candidate {
     /// Destination allocations expected to disappear; not source allocations.
     pub allocations: Allocations,
     pub predicted_retired_bytes: Estimate,
+    /// What the copies that actions without a source share take on disk.
+    pub predicted_written_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Action {
     /// Unique within this group; preserved in the terminal operation record.
     pub action_id: u64,
-    pub source: FileRange,
+    /// `None`: a new copy of the destination's own data.
+    pub source: Option<FileRange>,
     pub destination: FileRange,
 }
 
@@ -327,6 +332,21 @@ pub struct Unretired {
     pub files: Vec<File>,
     /// The file the reason is about (`source_only`, `preallocated`).
     pub blocker: Option<File>,
+    /// What copying would cost (`copy_cost`).
+    pub copy_cost: Option<CopyCost>,
+}
+
+/// What it would cost to retire an allocation by copying what has no equal
+/// copy: more than the allocation takes on disk.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CopyCost {
+    /// The sum: twice `written_bytes`, 128 KiB for each of `pieces`, and
+    /// `metadata_bytes`.
+    pub total_bytes: u64,
+    pub written_bytes: u64,
+    /// The next two are null if what is written is too much by itself.
+    pub pieces: Option<u64>,
+    pub metadata_bytes: Option<u64>,
 }
 
 /// What establishes that the copies an [`Unretired`] record describes are
@@ -348,6 +368,8 @@ pub struct Operation {
     pub group_id: u64,
     /// One terminal result per candidate action, including unattempted actions.
     pub actions: Vec<ActionOutcome>,
+    /// What copies written for this group take on disk.
+    pub written_bytes: u64,
     /// Later verification, independent of the ioctl outcomes above.
     pub retirement: Retirement,
 }
@@ -529,6 +551,10 @@ pub struct Totals {
     pub pending_retired_bytes: u64,
     /// The candidates' predictions summed (an estimate, as each is).
     pub predicted_retired_bytes: Estimate,
+    /// The operations' `written_bytes` summed. What is freed is less by that.
+    pub written_bytes: u64,
+    /// The same for the candidates' predictions.
+    pub predicted_written_bytes: u64,
     /// Operation groups with a non-`ok` action, other than those of the next
     /// two.
     pub groups_failed: u64,
@@ -650,6 +676,7 @@ reason_codes! {
     Unreadable => "unreadable", Unclassified => "unclassified", Verity => "verity",
     NotWritable => "not_writable", Amplified => "amplified", Replaced => "replaced",
     OwnerChanged => "owner_changed", Remapped => "remapped",
+    CopyCost => "copy_cost", CopyRounds => "copy_rounds",
     CopyNoRoom => "copy_no_room", CopyUnconfirmed => "copy_unconfirmed",
     CopyStored => "copy_stored", CopyNoChecksums => "copy_no_checksums",
     AllocationChanged => "allocation_changed", CensusChanged => "census_changed",
@@ -672,13 +699,14 @@ impl ReasonCode {
     /// A stable consequence of the declared policy: coverage is `limited`,
     /// not `incomplete`, and the run exits 0. Partial matching's caps on
     /// very common content and on work, the class size up to which its plan
-    /// converges, and files whose data is too large for what it takes on disk.
+    /// converges, the rounds that copy, and files whose data is too large for what it takes on disk.
     pub fn is_limit(self) -> bool {
         matches!(
             self,
             ReasonCode::BucketCapped
                 | ReasonCode::WorkLimit
                 | ReasonCode::ClassSizeLimit
+                | ReasonCode::CopyRounds
                 | ReasonCode::Amplified
                 | ReasonCode::OtherOwnerDenied
         )

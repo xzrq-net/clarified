@@ -491,3 +491,30 @@ So reading checksums takes about 7 s for 236 GB of large files, 30 s per TiB. In
 the backups it is some 15 s of the 97; the rest is mostly listing directories and
 reading inodes and extents, which a cache would have to check anyway. It stays as
 it is: a cache would need 1 GiB per TiB, and a format that isn't loaded whole.
+
+## 2026-12-29 copying the rest
+
+`--copy-rest DIR`: one unique block keeps an extent of up to 128 MiB, so write
+such blocks anew and free the rest. Report only, `--min-size 128K`, on top of what
+ordinary dedupe frees:
+
+| | ordinary | net of copying | written | planned in |
+|---|---|---|---|---|
+| workstation, `/nix/store` source-only | 28 GiB | 40.6 GiB | 3.4 GiB | 5–26 s |
+| the same, store writable | 201 GiB | 103.3 GiB | 6.8 GiB | |
+| backups of four machines, 16M files | 426 GiB | 72.6 GiB | 8.6 GiB | 71 s |
+
+- **One sum for the cost.** Limits of their own for bytes written, pieces per
+  group, pieces per file and metadata came to 2 % less on the workstation, and no
+  single one of them said why an extent was left.
+- **Copying any block without a *permitted* source**, rather than without any,
+  comes to 169 GiB net for 23 written with the store writable. It was left out:
+  it writes data that exists already.
+- **Partial last blocks.** Refusing to copy them cost more than half of the gain,
+  as most files end within a block.
+- **The copy first, then existing sources.** The other order seemed safer, as
+  comparing with those can fail. But a power cut in the VM showed that a run which
+  ends in between leaves an allocation with only its unique blocks, which nothing
+  equals and no run looks at again. Of 5,030 cuts in generated plans, that lost the
+  gain in 1,931, and in 58 with the copy first (where an ordinary retirement may
+  add fewer pieces to a file than one that copies).

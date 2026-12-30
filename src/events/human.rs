@@ -40,6 +40,7 @@ pub struct Human<O, E> {
     intent: Intent,
     mode: Mode,
     whole_files: bool,
+    copying: bool,
     min_size: u64,
     plan_shown: bool,
     progress_active: bool,
@@ -47,6 +48,7 @@ pub struct Human<O, E> {
     group_count: u64,
     candidate_bytes: u64,
     predicted_bytes: u64,
+    predicted_written: u64,
     // Default output retains only the ten largest groups, not the whole plan.
     displayed_groups: Vec<Candidate>,
     /// With partial matching: the plan by (destination, source) file.
@@ -103,6 +105,17 @@ struct UnretiredSummary {
     records: Vec<Unretired>,
 }
 
+/// Unretired records of one reason with the same files and blocker, summed.
+#[derive(Default)]
+struct Alike {
+    files: String,
+    blocker: Option<String>,
+    records: u64,
+    total: u64,
+    dup: u64,
+    costs: Costs,
+}
+
 /// Where the plan shows an unretired record: by what is known of equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Section {
@@ -134,6 +147,7 @@ impl<O: Write, E: Write> Human<O, E> {
             intent: Intent::ReportOnly,
             mode: Mode::Root,
             whole_files: false,
+            copying: false,
             min_size: 0,
             plan_shown: false,
             progress_active: false,
@@ -141,6 +155,7 @@ impl<O: Write, E: Write> Human<O, E> {
             group_count: 0,
             candidate_bytes: 0,
             predicted_bytes: 0,
+            predicted_written: 0,
             displayed_groups: Vec::new(),
             pairs: BTreeMap::new(),
             paths: BTreeSet::new(),
@@ -181,6 +196,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 self.mode = start.mode;
                 self.whole_files = start.policies.whole_files;
                 self.min_size = start.policies.min_size;
+                self.copying = start.policies.copy_rest.is_some();
                 self.status(start)?;
             }
             Event::Progress(progress) => {
@@ -274,16 +290,24 @@ impl<O: Write, E: Write> Human<O, E> {
         let predicted = candidate.predicted_retired_bytes.bytes;
         self.group_count += 1;
         self.predicted_bytes = self.predicted_bytes.saturating_add(predicted);
+        self.predicted_written =
+            (self.predicted_written).saturating_add(candidate.predicted_written_bytes);
         let mut files = Vec::with_capacity(candidate.actions.len());
         for a in &candidate.actions {
             self.candidate_bytes = self.candidate_bytes.saturating_add(a.destination.length);
-            let pair = (self.path(&a.destination), self.path(&a.source));
-            self.file_pairs.insert(pair.clone());
-            files.push(pair);
+            let destination = self.path(&a.destination);
+            match &a.source {
+                Some(source) => {
+                    let pair = (destination, self.path(source));
+                    self.file_pairs.insert(pair.clone());
+                    files.push(pair);
+                }
+                None => files.push((destination, COPY.into())),
+            }
         }
-        // A group within one pair of files is listed under the pair; others
-        // stay groups.
-        if files.windows(2).all(|w| w[0] == w[1]) {
+        // A group within one pair of files is listed under the pair; others,
+        // such as those that copy, stay groups.
+        if candidate.predicted_written_bytes == 0 && files.windows(2).all(|w| w[0] == w[1]) {
             let pair = self.pairs.entry(files[0].clone()).or_default();
             pair.groups += 1;
             pair.estimate = pair.estimate.saturating_add(predicted);
@@ -477,12 +501,20 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.mode == Mode::Root {
                 writeln!(
                     self.stdout,
-                    "plan: {groups} {} an estimated {} ({data} of file data)",
+                    "plan: {groups} {} an estimated {}{} ({data} of file data)",
                     match self.intent {
                         Intent::ReportOnly => "would retire",
                         Intent::Apply => "to retire",
                     },
-                    bytes(self.predicted_bytes)
+                    bytes(self.predicted_bytes),
+                    match self.predicted_written {
+                        0 => String::new(),
+                        written => format!(
+                            " and write {}: {} net",
+                            bytes(written),
+                            bytes(self.predicted_bytes.saturating_sub(written))
+                        ),
+                    }
                 )?;
             } else {
                 writeln!(
@@ -556,6 +588,9 @@ impl<O: Write, E: Write> Human<O, E> {
                 (ReasonCode::SourceOnly, Some(detail)) => {
                     format!("also referenced by source-only files ({})", reason(detail))
                 }
+                (ReasonCode::NoSource, _) if root && !self.copying => {
+                    format!("{} (--copy-rest frees some of these)", reason(code))
+                }
                 _ => reason(code),
             };
             // Sets left out before planning, or the plan's allocations.
@@ -604,7 +639,7 @@ impl<O: Write, E: Write> Human<O, E> {
             // allocations (a compressed file has one per 128 KiB).
             // Keyed by every file, shown by the first four.
             type Set = (Vec<Vec<u8>>, Option<Vec<u8>>);
-            let mut sets: BTreeMap<Set, (String, Option<String>, u64, u64, u64)> = BTreeMap::new();
+            let mut sets: BTreeMap<Set, Alike> = BTreeMap::new();
             for record in &summary.records {
                 let key = (
                     record.files.iter().map(|f| f.location.0.clone()).collect(),
@@ -618,13 +653,28 @@ impl<O: Write, E: Write> Human<O, E> {
                         files.push(format!("… {} more", record.files.len() - 4));
                     }
                     let blocker = record.blocker.as_ref().map(|b| b.location.to_string());
-                    (files.join(", "), blocker, 0, 0, 0)
+                    Alike {
+                        files: files.join(", "),
+                        blocker,
+                        ..Alike::default()
+                    }
                 });
-                entry.2 += 1;
-                entry.3 = entry.3.saturating_add(record.bytes.bytes);
-                entry.4 = (entry.4).saturating_add(record.duplicated_bytes.unwrap_or(0));
+                entry.records += 1;
+                entry.total = entry.total.saturating_add(record.bytes.bytes);
+                entry.dup = (entry.dup).saturating_add(record.duplicated_bytes.unwrap_or(0));
+                if let Some(cost) = &record.copy_cost {
+                    entry.costs.add(cost);
+                }
             }
-            for (files, blocker, records, total, dup) in sets.into_values() {
+            for Alike {
+                files,
+                blocker,
+                records,
+                total,
+                dup,
+                costs,
+            } in sets.into_values()
+            {
                 write!(self.stdout, "    {files}")?;
                 if section != Section::NotCompared {
                     if records > 1 && !matches!(code, ReasonCode::NoDestination) {
@@ -647,6 +697,9 @@ impl<O: Write, E: Write> Human<O, E> {
                 }
                 if let Some(blocker) = blocker {
                     write!(self.stdout, ", held by {blocker}")?;
+                }
+                if code == ReasonCode::CopyCost {
+                    write!(self.stdout, ", copying costs {costs}")?;
                 }
                 writeln!(self.stdout)?;
             }
@@ -754,6 +807,19 @@ impl<O: Write, E: Write> Human<O, E> {
                     parts.push(format!("retirement unknown ({})", reason(*code)));
                 }
                 _ => {}
+            }
+            let written = finish.totals.written_bytes;
+            if written != 0 {
+                parts.push(match finish.totals.retired_bytes {
+                    ObservedBytes::Known { bytes: retired } if retired >= written => {
+                        format!(
+                            "{} written: {} net",
+                            bytes(written),
+                            bytes(retired - written)
+                        )
+                    }
+                    _ => format!("{} written", bytes(written)),
+                });
             }
             if parts.is_empty() {
                 parts.push(
@@ -985,6 +1051,13 @@ impl<O: Write, E: Write> Human<O, E> {
                 "exceptions  cross-owner (sharing may disclose equal content)"
             )?;
         }
+        if let Some(directory) = &start.policies.copy_rest {
+            writeln!(
+                self.stdout,
+                "copying     what has no copy elsewhere, if that frees at least twice as much; \
+                 through unnamed files in {directory}"
+            )?;
+        }
         match &start.cache {
             Cache::Disabled => writeln!(self.stdout, "cache       disabled (--no-cache)")?,
             Cache::Ready { location, entries } => writeln!(
@@ -1009,6 +1082,50 @@ impl<O: Write, E: Write> Human<O, E> {
     }
 }
 
+/// What stands for the source of an action that shares a new copy.
+const COPY: &str = "a new copy";
+
+/// What copying would have cost, summed over allocations.
+#[derive(Default)]
+struct Costs {
+    total: u64,
+    written: u64,
+    pieces: u64,
+    metadata: u64,
+    /// Of some, only what is written was worked out.
+    at_least: bool,
+}
+
+impl Costs {
+    fn add(&mut self, cost: &CopyCost) {
+        let add = |sum: &mut u64, n: u64| *sum = sum.saturating_add(n);
+        add(&mut self.total, cost.total_bytes);
+        add(&mut self.written, cost.written_bytes);
+        add(&mut self.pieces, cost.pieces.unwrap_or(0));
+        add(&mut self.metadata, cost.metadata_bytes.unwrap_or(0));
+        self.at_least |= cost.pieces.is_none();
+    }
+}
+
+/// "4 MiB (2 × 1 MiB written, 8 × 128 KiB for more pieces, 1 MiB of metadata)"
+impl std::fmt::Display for Costs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (at_least, total) = if self.at_least {
+            ("at least ", lower_bound_bytes(self.total))
+        } else {
+            ("", bytes(self.total))
+        };
+        write!(f, "{at_least}{total} (2 × {} written", bytes(self.written))?;
+        if self.pieces != 0 {
+            write!(f, ", {} × 128 KiB for more pieces", self.pieces)?;
+        }
+        if self.metadata != 0 {
+            write!(f, ", {} of metadata", bytes(self.metadata))?;
+        }
+        write!(f, ")")
+    }
+}
+
 /// With partial matching, what the plan does from one source file to one
 /// destination file: the groups entirely within the pair.
 #[derive(Default)]
@@ -1027,7 +1144,10 @@ struct Pair {
 
 impl Pair {
     fn add(&mut self, action: &Action) {
-        let (dst, src) = (&action.destination, &action.source);
+        let dst = &action.destination;
+        let Some(src) = &action.source else {
+            unreachable!("a group that copies is listed as a group");
+        };
         self.bytes = self.bytes.saturating_add(dst.length);
         self.sizes = (dst.size, src.size);
         let delta = i128::from(src.offset) - i128::from(dst.offset);
@@ -1146,8 +1266,8 @@ fn span(start: u64, end: u64, verbose: bool) -> String {
     }
 }
 
-/// The group in one line, naming the first of its ranges; every range on a
-/// line of its own if verbose.
+/// The group in one line, naming the first of its ranges that has a source; every
+/// range on a line of its own if verbose.
 fn render_group(
     out: &mut impl Write,
     group: &Candidate,
@@ -1156,8 +1276,12 @@ fn render_group(
 ) -> io::Result<()> {
     let retirement = match group.predicted_retired_bytes.basis {
         ByteBasis::Allocation => format!(
-            "estimated retirement {}",
-            bytes(group.predicted_retired_bytes.bytes)
+            "estimated retirement {}{}",
+            bytes(group.predicted_retired_bytes.bytes),
+            match group.predicted_written_bytes {
+                0 => String::new(),
+                written => format!(", writes {}", bytes(written)),
+            }
         ),
         ByteBasis::Logical => "retirement unknown".to_owned(),
     };
@@ -1166,13 +1290,13 @@ fn render_group(
         bytes(lengths.fold(0, u64::saturating_add))
     };
     let line = |a: &Action| {
-        let (source, destination) = (
-            range(&a.source, whole_files),
-            range(&a.destination, whole_files),
-        );
+        let source = (a.source.as_ref()).map_or(COPY.to_owned(), |s| range(s, whole_files));
+        let destination = range(&a.destination, whole_files);
         format!("{destination} ← {source}")
     };
-    let first = line(&group.actions[0]);
+    // A copy says less than where the rest is.
+    let named = group.actions.iter().find(|a| a.source.is_some());
+    let first = line(named.unwrap_or(&group.actions[0]));
     let more = match group.actions.len() as u64 - 1 {
         0 => String::new(),
         n => format!(" and {}", count(n, "more range", "more ranges")),

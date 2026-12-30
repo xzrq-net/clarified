@@ -159,6 +159,8 @@ fn lock_loop_devices() -> File {
 pub struct Btrfs {
     scratch: PathBuf,
     mnt: PathBuf,
+    /// The `mount -o` items.
+    options: String,
     root: Option<File>,
 }
 
@@ -202,23 +204,50 @@ impl Btrfs {
         // `loop` sets up an autoclear loop device, detached by umount.
         let options = ["loop"].iter().chain(&config.mount_options).copied();
         let options = options.collect::<Vec<_>>().join(",");
-        let mount_args = [
-            "-t",
-            "btrfs",
-            "-o",
-            &options,
-            image.to_str().unwrap(),
-            mnt.to_str().unwrap(),
-        ];
-        run("mount", &mount_args);
-        drop(loop_guard);
-
-        let root = File::open(&mnt).unwrap();
-        Btrfs {
+        let mut fs = Btrfs {
             scratch,
             mnt,
-            root: Some(root),
-        }
+            options,
+            root: None,
+        };
+        fs.mount();
+        drop(loop_guard);
+        fs
+    }
+
+    /// The caller holds the lock of the loop devices.
+    fn mount(&mut self) {
+        let image = self.scratch.join("image");
+        let (image, mnt) = (image.to_str().unwrap(), self.mnt.to_str().unwrap());
+        run("mount", &["-t", "btrfs", "-o", &self.options, image, mnt]);
+        self.root = Some(File::open(&self.mnt).unwrap());
+    }
+
+    /// What a power cut leaves: from now on, nothing more gets to the disk.
+    pub fn shutdown(&self) {
+        // include/uapi/linux/btrfs.h: _IOR('X', 125, __u32).
+        const BTRFS_IOC_SHUTDOWN: libc::Ioctl = libc::_IOR::<u32>(b'X' as u32, 125);
+        const NO_LOG_FLUSH: u32 = 2;
+        // SAFETY: the ioctl reads one u32.
+        let ret = unsafe {
+            use std::os::fd::AsRawFd;
+            libc::ioctl(
+                self.root_fd().as_raw_fd(),
+                BTRFS_IOC_SHUTDOWN,
+                &NO_LOG_FLUSH,
+            )
+        };
+        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// Unmounts, checks the filesystem's consistency, and mounts it again.
+    pub fn restart(&mut self) {
+        assert!(self.unmount(), "fd still open?");
+        let loop_guard = lock_loop_devices();
+        let image = self.scratch.join("image");
+        run("btrfs", &["check", "--readonly", image.to_str().unwrap()]);
+        self.mount();
+        drop(loop_guard);
     }
 
     /// The mount point.
@@ -399,8 +428,9 @@ impl Btrfs {
     }
 }
 
-impl Drop for Btrfs {
-    fn drop(&mut self) {
+impl Btrfs {
+    /// Whether it could be unmounted.
+    fn unmount(&mut self) -> bool {
         drop(self.root.take());
         // -R: also whatever a test mounted inside. --all-targets removes
         // aliases outside the fixture (e.g. /var/cache) too, so their last
@@ -409,7 +439,6 @@ impl Drop for Btrfs {
         // ours into the child until it execs (which closes them, all being
         // close-on-exec): a brief EBUSY. Retried for a second, so that only
         // an fd really left open fails.
-        let mut unmounted = false;
         for _ in 0..50 {
             let loop_guard = lock_loop_devices();
             let status = status(
@@ -418,13 +447,18 @@ impl Drop for Btrfs {
                     .arg(&self.mnt),
             );
             drop(loop_guard);
-            unmounted = status.is_ok_and(|s| s.success());
-            if unmounted {
-                break;
+            if status.is_ok_and(|s| s.success()) {
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        if !unmounted {
+        false
+    }
+}
+
+impl Drop for Btrfs {
+    fn drop(&mut self) {
+        if !self.unmount() {
             // Leave the scratch dir behind; the VM is disposable anyway.
             let msg = format!("umount {} failed (fd still open?)", self.mnt.display());
             if std::thread::panicking() {

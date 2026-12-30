@@ -720,6 +720,7 @@ fn generator_exercises_the_planner() {
                 Obstacle::UnfitSource => "unretired: unfit source",
                 Obstacle::Metadata => "unretired: metadata",
                 Obstacle::Fragmentation => "unretired: fragmentation",
+                Obstacle::CopyCost(_) => unreachable!("nothing is copied"),
             };
             hit(what, true);
         }

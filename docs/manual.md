@@ -15,6 +15,8 @@ Reference for what the [README](../README.md) only touches on.
   several groups, and one group can span several files.
 - Duplicates that a snapshot holds, too, can only be freed if the snapshot is
   within your PATHs. (Without root, not at all.)
+- *Written* bytes are those of new copies (`--copy-rest`), and *net* is what is
+  retired less what is written.
 - Some duplicates are left alone because sharing them could cost more than it
   frees: a small file would hold on to a large allocation, a file would end up
   in too many pieces, a preallocated file would lose the space it reserved, or
@@ -147,6 +149,50 @@ redirects, as compression would. `--whole-files` avoids most of that,
 but not all: a file takes on the layout of the copy it shares, which can be in
 more pieces. `--exclude` files whose layout must not change, such as databases or
 VM images rewritten in place.
+
+## Copying the rest
+
+btrfs frees an extent only once nothing uses any part of it. So an extent that
+is nearly all duplicated, with a few blocks found nowhere else, stays, and one
+can take up to 128 MiB. `--copy-rest DIR` writes such blocks anew, and has every
+file that uses them share the new copy; then the old extent can go. `-v` shows
+the copies as `← a new copy`.
+
+It is the only thing for which clarified writes file data, so it is off unless
+asked for. Contents are as safe as ever: the copy goes to an unnamed file, and
+files share it by the same kernel call, which compares the bytes first.
+
+An extent is copied from only if what it takes on disk is at least the sum of
+
+- twice the bytes written;
+- 128 KiB for every piece that files end up in more than before;
+- the metadata that snapshots would no longer share (an estimate).
+
+So at least as much is gained as is written. What fails this is listed as
+"copying the part without a copy would cost more than it frees", with the sum
+if `-v` is given.
+
+DIR can be any directory on the same filesystem in which files get checksums
+(not NOCOW, not mounted with `nodatasum`). Nothing is left in it, also after a
+crash. It takes:
+
+- **root**;
+- **1.1 GiB of free space**. The old extent goes only after the new copy is
+  there, and a full btrfs is hard to get out of, so on a nearly full filesystem
+  `--apply` refuses to start with this option. Run without it first: that frees
+  space without writing any data. If space runs low later, copying ends there,
+  the output says so, and the rest of the run goes on;
+- **no simple quotas** (`btrfs quota enable -s`), which would charge the copies to
+  DIR's subvolume for as long as anything uses them.
+
+If an extent isn't freed after all, say because someone made a snapshot
+meanwhile, its copy has been written for nothing. At most 128 MiB are written
+before clarified sees that such space did come free; if it doesn't, copying
+ends. A group that is interrupted midway is normally finished by the next run.
+
+With `compress-force`, btrfs compresses the copies that it can, which puts them
+in more pieces than was weighed. Those are given up before anything is changed,
+and the run exits 3.
 
 ## Failures and coverage
 

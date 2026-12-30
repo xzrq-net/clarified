@@ -9,7 +9,6 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{IFlags, Mode, OFlags};
 
-use super::layout::AllocKey;
 use super::{Context, Files, Retirement, verify};
 use crate::layout::FileItem;
 use crate::plan::{AllocId, CopyRange, FileId, Group, Source};
@@ -51,6 +50,12 @@ impl<'a> Copying<'a> {
         let free = fs.f_bavail.saturating_mul(fs.f_frsize);
         Ok((self.reserve + self.unconfirmed).saturating_sub(free))
     }
+
+    /// Whether files can be created in the directory, and could share data with
+    /// those that have checksums.
+    pub fn check(&self) -> Result<(), NotCopied> {
+        create(self).map(drop)
+    }
 }
 
 /// Why a group's copy wasn't used. No reference was redirected.
@@ -72,13 +77,6 @@ pub enum NotCopied {
     Write(Errno),
 }
 
-/// A copy that is on disk as planned.
-pub(super) struct Staged {
-    pub file: OwnedFd,
-    /// The allocations it made, with their generations.
-    pub made: Vec<(AllocId, AllocKey, u64)>,
-}
-
 /// Copies for one group after the other.
 pub(super) struct Copier<'a> {
     copying: Copying<'a>,
@@ -98,13 +96,14 @@ impl<'a> Copier<'a> {
         }
     }
 
-    /// Writes the copy that `group` needs, from its open files.
+    /// Writes the copy that `group` needs, from its open files: a file that is on
+    /// disk as planned.
     pub fn stage(
         &mut self,
         ctx: &Context<'_>,
         group: &Group<Source>,
         files: &Files,
-    ) -> Result<Staged, NotCopied> {
+    ) -> Result<OwnedFd, NotCopied> {
         if let Some(why) = self.ended {
             return Err(why);
         }
@@ -148,16 +147,15 @@ impl<'a> Copier<'a> {
     }
 }
 
-fn write(
-    ctx: &Context<'_>,
-    copying: &Copying<'_>,
-    group: &Group<Source>,
-    files: &Files,
-) -> Result<Staged, NotCopied> {
-    let failed = |errno| match errno {
+fn failed(errno: Errno) -> NotCopied {
+    match errno {
         Errno::NOSPC | Errno::DQUOT => NotCopied::NoRoom,
         errno => NotCopied::Write(errno),
-    };
+    }
+}
+
+/// An empty scratch file, with its inode number.
+fn create(copying: &Copying<'_>) -> Result<(OwnedFd, u64), NotCopied> {
     // O_EXCL: it can't be given a name later.
     let flags = OFlags::TMPFILE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC;
     let mode = Mode::RUSR | Mode::WUSR;
@@ -170,7 +168,20 @@ fn write(
     // all the same.)
     let plain = (inode - IFlags::COMPRESSED) | IFlags::from_bits_retain(FS_NOCOMP_FL);
     rustix::fs::ioctl_setflags(&file, plain).map_err(failed)?;
+    let ino = sys::statx(file.as_fd()).map_err(failed)?.ino;
+    if !checksummed(file.as_fd(), ino).map_err(failed)? {
+        return Err(NotCopied::NoChecksums);
+    }
+    Ok((file, ino))
+}
 
+fn write(
+    ctx: &Context<'_>,
+    copying: &Copying<'_>,
+    group: &Group<Source>,
+    files: &Files,
+) -> Result<OwnedFd, NotCopied> {
+    let (file, ino) = create(copying)?;
     let copies = group.copies();
     let mut buffer = vec![0; 1 << 20];
     for c in &copies {
@@ -196,18 +207,17 @@ fn write(
         }
     }
     rustix::fs::fsync(&file).map_err(failed)?;
-    let ino = sys::statx(file.as_fd()).map_err(failed)?.ino;
-    if !checksummed(file.as_fd(), ino).map_err(failed)? {
-        return Err(NotCopied::NoChecksums);
-    }
     let items = items(file.as_fd(), ino).map_err(failed)?;
-    let made = as_planned(&items, &copies, ctx.block).ok_or(NotCopied::Stored)?;
-    Ok(Staged { file, made })
+    if !as_planned(&items, &copies, ctx.block) {
+        return Err(NotCopied::Stored);
+    }
+    Ok(file)
 }
 
 /// `FS_NOCOMP_FL` (include/uapi/linux/fs.h).
 const FS_NOCOMP_FL: u32 = 0x400;
 
+/// Whether the inode has checksums, which is settled when it is created.
 fn checksummed(file: BorrowedFd<'_>, ino: u64) -> sys::Result<bool> {
     let key = Key {
         objectid: ino,
@@ -237,38 +247,26 @@ fn items(file: BorrowedFd<'_>, ino: u64) -> sys::Result<Vec<FileItem>> {
     Ok(items)
 }
 
-/// The allocations that `copies` (in scratch order) were to make, if `items` are
-/// exactly those: each whole, uncompressed and in one item.
-fn as_planned(
-    items: &[FileItem],
-    copies: &[CopyRange],
-    block: u64,
-) -> Option<Vec<(AllocId, AllocKey, u64)>> {
+/// Whether `items` are exactly the allocations that `copies` (in scratch order)
+/// were to make: each whole, uncompressed and in one item.
+fn as_planned(items: &[FileItem], copies: &[CopyRange], block: u64) -> bool {
     let mut stored =
         (items.iter()).filter(|i| !matches!(i.plain(), Some(FileExtentKind::Hole { .. })));
-    let mut made = Vec::new();
-    for parts in copies.chunk_by(|a, b| a.alloc == b.alloc) {
+    let mut planned = copies.chunk_by(|a, b| a.alloc == b.alloc).map(|parts| {
         let (first, last) = (parts[0], parts[parts.len() - 1]);
         let end = last.scratch_offset + last.len.next_multiple_of(block);
         let len = end - first.scratch_offset;
-        let item = stored.next()?;
-        let parsed = item.parsed?;
-        let FileExtentKind::Regular(ptr) = item.plain()? else {
-            return None;
+        (first.scratch_offset, len)
+    });
+    let whole = |item: &FileItem, (offset, len): (u64, u64)| {
+        let Some(FileExtentKind::Regular(ptr)) = item.plain() else {
+            return false;
         };
-        let whole = item.offset == first.scratch_offset
+        item.offset == offset
             && (ptr.offset, ptr.num_bytes, ptr.disk_num_bytes) == (0, len, len)
-            && parsed.compression == 0;
-        if !whole {
-            return None;
-        }
-        let key = AllocKey {
-            disk_bytenr: ptr.disk_bytenr,
-            disk_num_bytes: ptr.disk_num_bytes,
-        };
-        made.push((first.alloc, key, parsed.generation));
-    }
-    stored.next().is_none().then_some(made)
+            && item.parsed.is_some_and(|parsed| parsed.compression == 0)
+    };
+    planned.all(|p| stored.next().is_some_and(|item| whole(item, p))) && stored.next().is_none()
 }
 
 #[cfg(test)]
@@ -316,10 +314,7 @@ mod tests {
         // Two reads make the first allocation; the second ends within a block.
         let copies = [copy(5, B, B), copy(5, 2 * B, B), copy(6, 9 * B, B - 7)];
         let good = [item(B, 2 * B, 2 * B, 0), item(9 * B, B, B, 0)];
-        let made = as_planned(&good, &copies, B).unwrap();
-        assert_eq!(made.len(), 2);
-        assert_eq!((made[0].0, made[0].2), (AllocId(5), 7));
-        assert_eq!(made[1].1.disk_num_bytes, B);
+        assert!(as_planned(&good, &copies, B));
         let split = [item(B, B, B, 0), item(2 * B, B, B, 0), good[1]];
         let bad: [&[FileItem]; 5] = [
             &split,
@@ -329,7 +324,7 @@ mod tests {
             &[good[0], good[1], item(20 * B, B, B, 0)],
         ];
         for items in bad {
-            assert_eq!(as_planned(items, &copies, B), None, "{items:?}");
+            assert!(!as_planned(items, &copies, B), "{items:?}");
         }
     }
 }

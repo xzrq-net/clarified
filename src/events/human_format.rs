@@ -75,6 +75,12 @@ pub(super) fn reason(code: ReasonCode) -> String {
         Preallocated => "also referenced as preallocated space",
         ReferencedElsewhere => "also referenced outside the candidates",
         NoSource => "part of each has no usable copy elsewhere",
+        CopyCost => "copying the part without a copy would cost more than it frees",
+        CopyRounds => "copying stopped at its limit of rounds",
+        CopyNoRoom => "too little free space to go on copying",
+        CopyUnconfirmed => "earlier copies haven't freed enough space to go on copying",
+        CopyStored => "btrfs stored the copy in more pieces than planned",
+        CopyNoChecksums => "new files have no checksums, so copies can't be shared",
         UnfitSource => {
             "a copy elsewhere is partly preallocated, or a small part of a larger allocation"
         }

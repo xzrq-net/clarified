@@ -118,10 +118,6 @@ fn file_of(source: Source) -> Option<FileId> {
     }
 }
 
-fn extent_key(ctx: &Context<'_>, alloc: AllocId) -> Result<(AllocKey, Option<u64>), Mismatch> {
-    ctx.extent(alloc).ok_or(Mismatch::Allocation(alloc))
-}
-
 /// Per destination, in id order, the union of the ranges `group` redirects.
 fn redirected(ctx: &Context<'_>, group: &Group<Source>) -> BTreeMap<FileId, Vec<(u64, u64)>> {
     let mut ranges: BTreeMap<FileId, Vec<(u64, u64)>> = BTreeMap::new();
@@ -165,15 +161,10 @@ fn mappings_root(
         .collect();
     sources.sort();
     sources.dedup();
-    // An allocation made by an earlier copy is looked up like any other.
-    let made = |alloc: &AllocId| ctx.made.contains_key(alloc);
-    if !ctx.committed.get() && (made(&group.retires) || sources.iter().any(made)) {
-        ctx.commit().map_err(error(None))?;
-    }
-    let (target, target_generation) = extent_key(ctx, group.retires)?;
+    let (target, target_generation) = ctx.extent(group.retires);
     for a in &group.actions {
         if let Some(src) = file_of(a.src) {
-            let (src_alloc, _) = extent_key(ctx, a.src_alloc)?;
+            let (src_alloc, _) = ctx.extent(a.src_alloc);
             if !maps(src, a.src_offset, a.len, src_alloc, a.src_alloc_offset)? {
                 return Err(Mismatch::Mapping(src));
             }
@@ -186,7 +177,7 @@ fn mappings_root(
     // The allocations are the planned ones (not freed, not reallocated at
     // the same address).
     for alloc in sources {
-        let (key, generation) = extent_key(ctx, alloc)?;
+        let (key, generation) = ctx.extent(alloc);
         if generation.is_none() || layout::generation(fs, key).map_err(error(None))? != generation {
             return Err(Mismatch::Allocation(alloc));
         }

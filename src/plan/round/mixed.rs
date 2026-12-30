@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::plan::holding::{merged, without};
-use crate::plan::model::Model;
+use crate::plan::model::{CopyCost, LayoutCost, Model};
 use crate::plan::state::AllocState;
 
 type Interval = (u64, u64);
@@ -37,7 +37,12 @@ fn sparse_ranges(st: &State, model: &Model) -> BTreeMap<usize, Vec<Interval>> {
     ranges
 }
 
-pub(in crate::plan) fn mixed(st: &mut State, model: &Model) -> Vec<Retirement> {
+/// The round, and what it would have cost to retire those allocations for which
+/// that was too much.
+pub(in crate::plan) fn mixed(
+    st: &mut State,
+    model: &Model,
+) -> (Vec<Retirement>, BTreeMap<usize, CopyCost>) {
     let refs = st.references();
     let mut kept = vec![false; refs.len()];
     let mut retired = vec![false; refs.len()];
@@ -45,6 +50,7 @@ pub(in crate::plan) fn mixed(st: &mut State, model: &Model) -> Vec<Retirement> {
     let holding = Holding::new(st);
     let mut out = Vec::new();
     let mut fresh = Vec::new();
+    let mut too_costly = BTreeMap::new();
     for x in retirement_order(st, &refs) {
         if kept[x] || !redirectable(st, x, &refs) || st.allocs[x].asserted_unshared {
             continue;
@@ -57,24 +63,29 @@ pub(in crate::plan) fn mixed(st: &mut State, model: &Model) -> Vec<Retirement> {
             retired: &retired,
             sparse: &sparse,
         };
-        if let Some((pieces, ranges)) = candidate.retire(refs.len() + fresh.len()) {
-            retired[x] = true;
-            for p in &pieces {
-                if p.src.is_some() {
-                    kept[p.src_alloc] = true;
-                }
+        let (pieces, ranges) = match candidate.retire(refs.len() + fresh.len()) {
+            Ok(found) => found,
+            Err(cost) => {
+                too_costly.extend(cost.map(|cost| (x, cost)));
+                continue;
             }
-            out.push(Retirement { alloc: x, pieces });
-            fresh.extend(ranges.into_iter().map(|(a, b)| AllocState {
-                disk_bytes: Some((b - a) * st.block_size),
-                shortfall: None,
-                unfit: false,
-                asserted_unshared: false,
-            }));
+        };
+        retired[x] = true;
+        for p in &pieces {
+            if p.src.is_some() {
+                kept[p.src_alloc] = true;
+            }
         }
+        out.push(Retirement { alloc: x, pieces });
+        fresh.extend(ranges.into_iter().map(|(a, b)| AllocState {
+            disk_bytes: Some((b - a) * st.block_size),
+            shortfall: None,
+            unfit: false,
+            asserted_unshared: false,
+        }));
     }
     st.allocs.extend(fresh);
-    out
+    (out, too_costly)
 }
 
 struct Candidate<'a> {
@@ -87,13 +98,15 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    fn retire(&self, first: usize) -> Option<(Vec<Piece>, Vec<Interval>)> {
+    /// The pieces, and what of `x` they copy to allocations numbered from `first`.
+    /// Otherwise the cost, if that is all that is in the way.
+    fn retire(&self, first: usize) -> Result<(Vec<Piece>, Vec<Interval>), Option<CopyCost>> {
         let (st, x, refs) = (self.st, self.x, self.refs);
         let bs = st.block_size;
-        let disk = st.allocs[x].disk_bytes?;
+        let disk = st.allocs[x].disk_bytes.ok_or(None)?;
         let compat = st.files[refs[0].0].compat;
         if compat.nodatasum || refs.iter().any(|&(d, _)| st.files[d].compat != compat) {
-            return None;
+            return Err(None);
         }
 
         // Classify before choosing sources. A competing retirement or a
@@ -143,7 +156,7 @@ impl Candidate<'_> {
             }
         }
         if !any_source || copies.is_empty() {
-            return None;
+            return Err(None);
         }
         let ranges = merged(
             copies
@@ -155,13 +168,17 @@ impl Candidate<'_> {
             .iter()
             .map(|&(a, b)| b - a)
             .sum::<u64>()
-            .checked_mul(bs)?;
-        // (More than half can only fail the sum below.)
-        if written > disk / 2 || !self.may_copy(&copies, &ranges, &known) {
-            return None;
+            .checked_mul(bs)
+            .ok_or(None)?;
+        if !self.may_copy(&copies, &ranges, &known) || !one_tail(&tails, &copies, &ranges) {
+            return Err(None);
         }
-        if !one_tail(&tails, &copies, &ranges) {
-            return None;
+        let mut cost = CopyCost {
+            written,
+            layout: None,
+        };
+        if cost.total() > disk {
+            return Err(Some(cost));
         }
 
         // A normalized destination segment contributes at most one piece
@@ -184,18 +201,22 @@ impl Candidate<'_> {
                 edges: Vec::new(),
                 memo: BTreeMap::new(),
             };
-            pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &copies)?);
+            pieces.extend(cover(&mut starts, &[], Prefer::FewestPieces, &copies).ok_or(None)?);
         }
         let feet = footprints(st, refs, &pieces);
-        let added = (feet.iter().map(|f| f.after.saturating_sub(f.now) as u128)).sum::<u128>();
-        let cost = 2 * u128::from(written)
-            + added * u128::from(fragmentation::COMPRESSED_EXTENT)
-            + metadata_cost(st, refs, self.holding);
-        if u128::from(disk) < cost {
-            return None;
+        let metadata = metadata_cost(st, refs, self.holding);
+        cost.layout = Some(LayoutCost {
+            pieces: (feet.iter().map(|f| f.after.saturating_sub(f.now) as u64)).sum(),
+            metadata: u64::try_from(metadata).unwrap_or(u64::MAX),
+        });
+        if cost.total() > disk {
+            return Err(Some(cost));
         }
-        pieces.sort_by_key(|p| p.src.is_none());
-        Some((pieces, ranges))
+        // The copy first: should the rest not be done, that still has sources, so an
+        // ordinary retirement can finish it. The other way around, what is left
+        // would be data without any equal, for which nothing is ever retired.
+        pieces.sort_by_key(|p| p.src.is_some());
+        Ok((pieces, ranges))
     }
 
     /// A known alternative anywhere disqualifies the whole copied interval.

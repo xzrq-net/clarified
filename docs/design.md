@@ -9,7 +9,7 @@ only are in that module's header.
 **In short**
 
 1. *Why it is safe.* The kernel compares the bytes under lock before it shares
-   them, and clarified writes file data in no other way. Everything below is
+   them, and clarified changes files in no other way. Everything below is
    about being useful, honest and unsurprising, not about protecting content.
 2. *What it is for.* btrfs frees a data extent (an *allocation*) only when
    nothing references any part of it. So the unit of work is not a pair of
@@ -23,7 +23,9 @@ only are in that module's header.
    first, and plans each whose references can all move without costing more than
    that frees, in unused data held on to, in fragments or in metadata. It
    repeats on the predicted result until nothing is left to do, so that the next
-   run has nothing to do either.
+   run has nothing to do either. If asked to, it also plans to write anew the
+   few blocks of an allocation that have no copy, where that frees at least
+   twice as much.
 5. *How it acts.* Each group is checked against the filesystem again just before
    its calls. A group that no longer fits is skipped, one that fails midway is
    stopped (what it remapped so far stays, and is harmless), and both are
@@ -34,7 +36,7 @@ only are in that module's header.
 
 Sections: Objective · Platform invariants · Concepts · Properties (P1–P6) ·
 Kernel facts · Modes · Pipeline (Walk and scope, Admission, Fingerprint,
-Nominate, Allocation identity, Plan, Apply, Verify) · Coverage · Cache · Output
+Nominate, Allocation identity, Plan, Apply, Copying, Verify) · Coverage · Cache · Output
 · Code shape · Testing · Rejected alternatives.
 
 ## Objective
@@ -122,7 +124,8 @@ filesystems other than btrfs, converting zero-filled data to holes.
 In priority order. Each is a promise the tests check.
 
 - **P1 Content.** We never change file contents. Guaranteed by invariant 1: we
-  write file data in no other way.
+  change files in no other way. The only data we write goes to unnamed files of
+  our own (see Copying), from which it is deduped like any other.
 - **P2 Scope and side effects.**
   - Dedupe destinations are admitted files with the destination role. Admission
     authorizes the inode, so a later rename out of scope does not revoke it (see
@@ -165,6 +168,8 @@ In priority order. Each is a promise the tests check.
     preallocates between preflight and the ioctl reads as zeros, so if the
     source is zeros too, the kernel's compare passes and the hole or
     preallocation is replaced by a reference.
+  - What `--copy-rest` writes is at most half of what it is predicted to retire,
+    and at most 128 MiB is written before such space was seen to come free.
   - Races can still prevent retirement. When they do, we report it honestly; we
     do not promise it cannot happen.
 - **P4 Truthful reporting.** We keep three quantities distinct:
@@ -172,16 +177,19 @@ In priority order. Each is a promise the tests check.
   - *deduped* bytes (kernel compare succeeded and the remap was applied);
   - *retired* bytes (allocations observed to be gone afterwards; root only).
 
+  Bytes *written* are reported beside those retired, and never left for the reader to find.
+
   Estimates are labelled as such, and anything unknown is reported as unknown.
 - **P5 Convergence.** After an apply that completed every group, a run with the
   same options and index stretch (reported in `run_finished`) over the
   otherwise unchanged tree plans nothing. Planning iterates to a fixed point
   within a run (Plan, rule 6). A failed or skipped group is planned again, also
   one that the kernel finds different every time (see Equal checksums are taken
-  for equal data). Exceptions, each reported but the last two:
+  for equal data). Exceptions, each reported but the last three:
   - partial matching's losses: `memory_limit` (including partial matching
     not running at all) and `work_limit`;
   - sets of copies stored in too many different ways (`class_size_limit`);
+  - more than 32 rounds that copy (`copy_rounds`);
   - blocks more than 4096 copies share (`bucket_capped`): once the first 4096
     are deduped to one, a later run indexes others;
   - partial matching links an indexed block to two others with the same content,
@@ -189,7 +197,11 @@ In priority order. Each is a promise the tests check.
     third, a later run may find that, since deduping changes which copies are
     linked;
   - matches are pairs, and a copy may only be paired with copies that
-    are redirected themselves in the same run. The next one sees those as one.
+    are redirected themselves in the same run. The next one sees those as one;
+  - copying a partial last block gives it a checksum over zeros after the end of
+    the file. If the file was longer once, the old checksum covered what was
+    there, so the next run may find the block equal to another for the first
+    time, and retire the copy: one more small group, and none after that.
 - **P6 Privacy.** By default no dedupe action pairs a source and a destination
   with different owners, as observed at admission and again just before the
   group (the kernel has no such rule, so a chown in between is not covered).
@@ -916,6 +928,28 @@ rule 7, and root-only deferral (rule 3).
    sizes. Unprivileged mode reports logical bytes, labelled as such, because
    compressed allocation sizes aren't observable there.
 
+**Copying** (`src/plan/round/mixed.rs`, only with `--copy-rest`). One block
+without a source keeps an allocation of up to 128 MiB. So once a round finds
+nothing more to do, the planner tries the allocations that rule 1 refuses for
+that alone, in the same order. The blocks without a source are to be written to
+an unnamed file, *scratch*, and every reference redirected to sources and to
+that. Then ordinary rounds go on.
+
+- What it may cost is one sum. The allocation's size on disk has to be at least
+  twice the bytes written, plus 128 KiB for each piece added over all files (what
+  rule 3 has it for one file), plus the metadata of rule 3. A refusal
+  gives the sum. Which sources a file may take is as in rule 3.
+- Only blocks without any known equal copy are written, wherever it is and whether
+  or not it may be used. ("Known" goes by what was compared, so not in files of
+  other owners.) So no other group ever reads a copy or retires one, and copying
+  can't undo or repeat itself. Every round lowers the sum of the
+  sizes of referenced allocations, so it ends.
+- Every reference to a written block moves to the copy; it is written once.
+- A partial last block can be deduped only between the ends of two files, and
+  scratch has one end: so there is at most one per group, of one length.
+- Copying is done in at most 32 rounds, as a crafted filesystem could need one per
+  allocation (`copy_rounds`).
+
 **Linking classes** (`src/plan/edges.rs`). Linking every member of a class to
 every other would be quadratic. Instead the members that may be paired are
 grouped by layout (which allocation bytes each block references), so twins such
@@ -935,7 +969,9 @@ for it.
 
 Property tests (`tests/plan`) derive post-remap references independently, by
 simulating the remap, and check retirement, P5 (plan → simulate → plan is
-empty) and the rules.
+empty) and the rules. For copies, the simulator also derives what has to be
+written, its cost, and which refusals were for the cost alone; and a run cut off
+within a group has to be finished by the next, but for few exceptions.
 
 ### Apply
 
@@ -961,6 +997,7 @@ empty) and the rules.
      A group with more files than the fd budget fails with `EMFILE`.
   2. Issue `FIDEDUPERANGE` for one action after the other, in chunks of at most
      16 MiB.
+     With `--copy-rest`, first see Copying.
   3. On the first failure, stop the group. Earlier actions in the group stay
      `ok`, because their calls succeeded. Verify still observes the group's
      allocation (see Verify).
@@ -986,6 +1023,39 @@ empty) and the rules.
     by the scan between files and by apply before each call) and reset both
     signals to their default, so a second signal kills at once.
   - `SA_RESTART` keeps dedupe calls from failing with `EINTR`.
+
+### Copying
+
+`src/apply/scratch.rs`. For a group with blocks that have no source, between its
+preflight and its calls:
+
+1. See that there is room: 1 GiB (the largest data chunk of btrfs) and the
+   128 MiB of the next point have to be free. btrfs reports no free space once
+   metadata can't grow (`btrfs_statfs`), so that is covered as well.
+2. See that what was written before did free something. Up to 128 MiB, the size
+   of the largest extent, may be written without that; then a commit, and a look
+   at the allocations those copies were for. A copy that freed nothing counts for
+   the rest of the run, so failures can't add up.
+3. Write the blocks, read from the group's destinations, to an unnamed file
+   (`O_TMPFILE|O_EXCL`) in the directory given, and `fsync` it.
+4. Read its extent items: each stretch has to be one uncompressed extent, as
+   planned. btrfs may split it, for lack of contiguous space, and does with
+   `compress-force` whatever the inode's flags say. Then files would
+   get more pieces than were weighed.
+
+Up to here no file was touched, and closing scratch gives everything back.
+What is wrong with one group (3 and 4) skips that group; no room, nothing freed
+or no checksums ends copying for the run, and the other groups go on.
+
+The calls redirect to the copy first, and to existing sources after that. If
+the group ends in between, what is left has sources for every block, so the next
+run retires it like any other. In the other order, the allocation would be left
+with only the blocks that nothing equals, which no run would ever look at again.
+
+At the start of an `--apply`, the first point and a trial file decide whether it
+runs at all: a nearly full filesystem is refused rather than worked around.
+Simple quotas are refused always, as they charge an extent to the subvolume it
+was written in for as long as it exists.
 
 ### Verify
 
@@ -1200,6 +1270,10 @@ state across runs.
 - *Leaving read-only subvolumes alone*, with an option to change that: most of
   what snapshots hold on to can only be freed by redirecting them too, so on a
   filesystem of backups the tool did nothing without the option.
+- *Copying for the rest without being asked*: it writes data, needs free space and
+  shares a new extent among files, none of which the tool otherwise does.
+- *A limit of its own for each cost of copying* (written, pieces per group and
+  per file, metadata): one sum frees as much on two real filesystems, and can be shown.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the
   interface.
 - *`--cache PATH` / `--rebuild-cache`*: a cache path flag would be a misuse

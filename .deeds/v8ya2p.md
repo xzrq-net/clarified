@@ -41,10 +41,10 @@ present rules for fragmentation, sources and metadata:
   If room runs low during the run (others write, too), copying ends there and the
   output says so; it doesn't go on to look for extents that still fit.
 - **Order within a group:** preflight; write the copy to scratch, sync it and read its layout;
-  dedupe onto existing sources; then onto the copy; close scratch. Writing comes first because
+  dedupe onto the copy; then onto existing sources; close scratch. Writing comes first because
   what can go wrong with it (no space, more extents than planned) then leaves every file
-  as it was, and closing scratch gives the space back. Existing sources come before the copy
-  because those comparisons can fail.
+  as it was, and closing scratch gives the space back. The copy comes before existing sources
+  because a group that ends in between can then be finished by an ordinary run.
 - A copy that is stored otherwise than planned skips the group. Scratch is set not to
   compress, which `compress-force` overrides for data that compresses.
 - What is written and not yet seen to be freed is bounded, over the whole run. A failed
@@ -151,3 +151,17 @@ the store writable, and to 2 to 3 GiB more on the others.
   Left: the option and its refusals up front (a nearly full filesystem, simple quotas, not root), what
   is reported (written and net bytes, `SCHEMA_VERSION`), the documents, and tests of a power cut
   midway and of a later group that reads from a copy. Then a review of all of it.
+- 2026-12-29 clarified: `--copy-rest DIR` works from the command line: refused up front without root, on another
+  filesystem, with simple quotas, for NOCOW directories and on a nearly full filesystem (a warning
+  in report-only runs); written and net bytes, and the cost sum behind each refusal, in both
+  outputs (schema 9); documented. 255 VM tests pass.
+
+  - A power cut at every step, tested in the VM, showed that dedupe onto the copy has to come
+    before existing sources (see "Decided"): otherwise 38 % of generated cuts lose the gain for
+    good, now 1.2 %.
+  - Later groups never read or retire a copy, as only data without any equal is copied. The
+    bookkeeping in apply for that case is gone; the property tests check that it can't occur.
+  - All of `/files/backup` with the present rules: 72.6 GiB net for 8.6 written, on top of 426;
+    26,730 groups, 13 rounds, 71 s of planning, 4.4 GiB peak memory for the whole run (6,707 s).
+
+  Left: an independent review of everything since `cdc58287`, and a first `--apply` on a real filesystem.

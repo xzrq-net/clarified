@@ -56,6 +56,21 @@ pub struct Args {
     #[arg(long)]
     pub cross_owner: bool,
 
+    /// Also free extents of which only a part has a copy elsewhere, by writing
+    /// the rest anew. DIR is where to.
+    ///
+    /// btrfs frees an extent only once nothing uses any of it, so a few unique
+    /// blocks can hold on to 128 MiB. With this, clarified writes those
+    /// blocks to an unnamed file in DIR and has all files share them from there,
+    /// where that frees at least twice as much as it writes. Files share the copy
+    /// only after the kernel has compared it with their contents, as always.
+    ///
+    /// DIR can be any directory on the same filesystem; nothing is left in it.
+    /// Needs root, and over 1.1 GiB of free space: deduplicate without this
+    /// first if there is less. Not possible with simple quotas.
+    #[arg(long, value_name = "DIR")]
+    pub copy_rest: Option<PathBuf>,
+
     /// Neither read nor write the cache.
     ///
     /// It holds what earlier runs learned, so that unchanged files needn't be

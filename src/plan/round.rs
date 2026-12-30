@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use super::edges::Edge;
 use super::fragmentation;
 use super::holding::Holding;
-use super::model::{AllocId, ExtentKind, FileId, Obstacle, Role, Unretired};
+use super::model::{AllocId, CopyCost, ExtentKind, FileId, Obstacle, Role, Unretired};
 use super::state::{Seg, State};
 
 /// One allocation to retire and the remaps that do it.
@@ -506,7 +506,8 @@ fn piece_at(
 /// it from being retired: the first of rule 1's conditions it fails, else
 /// one of rule 3's bounds. (Retired allocations have no references left,
 /// and the one others were retired onto usually holds the only copy now.)
-pub(super) fn unretired(st: &State) -> Vec<Unretired> {
+/// `too_costly`: what copying was found to cost too much for, at this point.
+pub(super) fn unretired(st: &State, too_costly: &BTreeMap<usize, CopyCost>) -> Vec<Unretired> {
     let refs = st.references();
     let none_retired = vec![false; st.allocs.len()];
     let holding = Holding::new(st);
@@ -543,7 +544,8 @@ pub(super) fn unretired(st: &State) -> Vec<Unretired> {
                 };
                 match cover(Some(&holding)) {
                     None if cover(None).is_some() => Obstacle::UnfitSource,
-                    None => Obstacle::NoSource,
+                    None => (too_costly.get(&x))
+                        .map_or(Obstacle::NoSource, |&cost| Obstacle::CopyCost(cost)),
                     Some(pieces) if !within_bound(st, refs, &pieces) => Obstacle::Fragmentation,
                     Some(_) => {
                         // Otherwise the last round would have retired it.

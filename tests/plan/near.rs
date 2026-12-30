@@ -1,12 +1,14 @@
 //! Near-copies of one allocation, which is what copying is for: random worlds
 //! seldom have any.
 
-use clarified::plan::{AllocId, Role, Source, plan_with_copies};
+use std::collections::BTreeSet;
+
+use clarified::plan::{AllocId, Plan, Role, Source, plan_with_copies};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 
-use crate::sim::check_copies;
+use crate::sim::{check_copies, simulate};
 use crate::world::{Ext, World, data, owner};
 
 /// Where a copy differs: per mille of the length, and for how many blocks.
@@ -134,6 +136,55 @@ proptest! {
     }
 }
 
+/// The run is cut off within a group that copies. What it did isn't lost: the next
+/// one retires the same allocation, and writes only what no file had taken yet.
+/// (Seldom, it doesn't: an ordinary retirement may add fewer pieces to a file.)
+#[test]
+fn a_group_cut_short_is_finished_later() {
+    let mut runner = TestRunner::deterministic();
+    let (mut cuts, mut unfinished) = (0, 0);
+    for _ in 0..3000 {
+        let spec = near().new_tree(&mut runner).unwrap().current();
+        let w = build(&spec);
+        let p = plan_with_copies(&w.model()).unwrap();
+        for (i, g) in p.groups.iter().enumerate() {
+            // The rest of its round is independent of it.
+            if g.written_bytes == 0 || p.groups[..i].iter().any(|h| h.round == g.round) {
+                continue;
+            }
+            let until = |n: usize| {
+                let plan = Plan {
+                    groups: p.groups[..n].to_vec(),
+                    ..Plan::default()
+                };
+                simulate(&w, &plan).unwrap()
+            };
+            let (before, after) = (until(i), until(i + 1));
+            let mut maps = before.maps;
+            for (n, a) in g.actions[..g.actions.len() - 1].iter().enumerate() {
+                let blocks = a.dst_offset / w.bs()..(a.dst_offset + a.len).div_ceil(w.bs());
+                for b in blocks {
+                    maps[a.dst.0][b as usize] = after.maps[a.dst.0][b as usize];
+                }
+                cuts += 1;
+                let left = after.after.with_maps(&maps);
+                let next = plan_with_copies(&left.model()).unwrap();
+                match next.groups.iter().find(|h| h.retires == g.retires) {
+                    None => unfinished += 1,
+                    Some(h) => {
+                        let left = g.actions[n + 1..].iter();
+                        let left = left.filter(|a| a.src == Source::Scratch);
+                        let left: u64 = left.map(|a| a.len.next_multiple_of(w.bs())).sum();
+                        assert!(h.written_bytes <= left, "{g:#?} {h:#?}");
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{cuts} cuts: {unfinished} unfinished");
+    assert!(cuts > 1000 && unfinished < cuts / 50);
+}
+
 /// The generator reaches what it is for.
 #[test]
 fn near_copies_exercise_copying() {
@@ -149,8 +200,7 @@ fn near_copies_exercise_copying() {
         hit("copies", !copying.is_empty());
         for g in copying {
             let copies = g.copies();
-            let allocs: std::collections::BTreeSet<AllocId> =
-                copies.iter().map(|c| c.alloc).collect();
+            let allocs: BTreeSet<AllocId> = copies.iter().map(|c| c.alloc).collect();
             let scratch = g.actions.iter().filter(|a| a.src == Source::Scratch);
             let redirected: u64 = scratch.map(|a| a.len.next_multiple_of(w.bs())).sum();
             hit("several intervals", allocs.len() > 1);
