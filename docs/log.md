@@ -532,3 +532,9 @@ the VM and refused since:
 - **Data in several profiles**, also one with nothing in it yet; **RAID6** chunks on
   fewer devices; a **seed device**; a **balance** that made an extent look freed; and
   **metadata without room to grow** while btrfs reported gigabytes free.
+
+First run on a real filesystem: a directory of 3.9 GiB with near-identical game
+archives, and its copy in a read-only snapshot. 10 groups, 835.5 MiB retired for
+60 MiB written. btrfs counted 775.5 MiB less data in use, just the net reported, and
+768 KiB less metadata. Checksums, sizes, modes and times of all files were as before,
+and the next run found nothing to do.

@@ -180,3 +180,8 @@ the store writable, and to 2 to 3 GiB more on the others.
   Known and accepted: a relocation that starts and ends between two groups isn't seen.
 
   Left: a first `--apply` on a real filesystem, which needs the user's go-ahead.
+- 2026-12-29 clarified: Rechecked by the same reviewer, whose reproducers now all pass or are refused. First `--apply` on a real
+  filesystem, with the user's consent: 775.5 MiB net, as reported and as btrfs counts it, contents and metadata of
+  all files unchanged, nothing left for the next run (`docs/log.md`). What is left over is in its own issues: `83ddn6`
+  (rule 3's estimate) and `xsneky` (retirement reported during a balance).
+- 2026-12-29 clarified: Closed.
