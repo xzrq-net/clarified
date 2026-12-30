@@ -85,7 +85,8 @@ fn from_sysfs(read: impl Fn(&str) -> io::Result<String>) -> io::Result<Option<Un
     }
 }
 
-/// What metadata has left in its block groups, besides what btrfs keeps for itself.
+/// What metadata has unused in its block groups, besides what btrfs keeps for itself.
+/// (Some of that may be reserved, or given back only by the next commit.)
 fn free_metadata(spaces: &Spaces) -> u64 {
     (spaces.groups.iter())
         .filter(|s| s.flags & BTRFS_BLOCK_GROUP_METADATA != 0)

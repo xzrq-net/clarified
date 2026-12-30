@@ -624,7 +624,7 @@ fn what_opening_a_file_tells_leaves_it_out() {
     assert_eq!(s.classes(), strings(&[&["u/one", "u/two"]]));
 }
 
-/// Only files that something could equal are kept, in the walk's order.
+/// Only files that something could equal are kept, by inode.
 #[test]
 fn files_without_a_counterpart_are_dropped() {
     let fs = Btrfs::new();

@@ -366,7 +366,7 @@ pub fn apply<S: Copy + Into<Source>>(
         if let Some(copier) = &mut copier
             && groups[g].written != 0
         {
-            copier.used(group.retires);
+            copier.used(group.retires, ran.state == GroupState::Completed);
         }
         if let Some(stop) = ran.stop {
             stopped = Some(stop);

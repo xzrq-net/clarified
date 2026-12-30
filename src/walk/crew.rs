@@ -2,9 +2,9 @@
 //!
 //! Work isn't divided up front, as no one knows where a tree is large. Each
 //! thread goes depth-first through what it has ([`Crew::next`]), and gives some
-//! away once another has nothing left ([`Crew::wants`]). Fewer jobs than there are
-//! threads wait to be taken: of those that see one wanted, each gives one before it
-//! looks again.
+//! away once another has nothing left ([`Crew::wants`]). Fewer of the jobs given wait
+//! to be taken than there are threads: of those that see one wanted, each gives one
+//! before it looks again.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

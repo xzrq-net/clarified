@@ -585,3 +585,41 @@ Planning takes as long as before: 31 s for all backups.
 Of the generated ones, disk images and rewritten copies lose 2 to 7 %: what is left of
 an old extent is often equal to less than half of another. Versions of files that were
 written in pieces of different sizes gain 6 to 12 %.
+
+## 2026-12-30 the same for everything else
+
+Three independent reviews of the whole tool looked for logic that is tighter than what is
+known justifies; what was in doubt was tried on the workstation (6.5M symlinks, 656K
+files to match) or on the backup array. What went, and what that costs:
+
+- **A guess at the overflow uid**: a bug. Where it couldn't be read, 65534 was assumed, and
+  files of different unknown owners could pass for one owner's. Such a run is refused.
+- **An epoch for each group's extents, a second wait for deleted subvolumes, and a forecast of
+  whether btrfs could make another metadata chunk.** If a balance ran at any time since the
+  run began to apply, all of its retirements are unknown; what is still there after a commit remains;
+  copying takes 128 MiB of free metadata.
+- **Nine reasons for "it changed since the scan"** are one.
+- **Shared fds for the walk**, with threads waiting for them and one that could go beyond. An
+  eighth each is still 253 levels with a limit of 4096 open files.
+- **The cap on blocks per content** (4096) was never reached. **Comparing offsets with the most
+  equal blocks first** changed no result, and at a stretch of 16 KiB hit the work limit
+  963 times instead of 812.
+- **Files numbered in walk order** had to be sorted by inode again wherever it mattered, and
+  threads had to wait for a slow one to keep them in order.
+- **An index that shrinks** by a guess at what else the run will hold. Peak memory is the same,
+  2.5 GiB on the workstation.
+- **Reading in the order of checksums**: 100 and 102 s with cold caches on the array, by inode
+  98 and 103 s.
+- **Renewing cache entries**: they expire 30 days after they were learned.
+- **"These files share their data already", without root**: FIEMAP can't tell for sure.
+
+Together some 1100 lines. On the workstation the run predicts the same 31.6 GB, in the same
+time.
+
+Tried and kept:
+
+- **Eight threads for the walk**: one takes 11 s instead of 2, in a run of 26.
+- **Metadata refusals that follow from each other** in one go: left to the planner's outer
+  loop, a cascade takes over a minute.
+- **Joining actions that continue each other** before pieces are counted: without, plans depend
+  on the order of the walk.

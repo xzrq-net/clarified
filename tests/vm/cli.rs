@@ -394,8 +394,8 @@ fn report_only_changes_nothing_and_lists_the_groups() {
     let stream = Stream::parse(&json);
     assert_eq!(stream.started()["intent"], "report_only");
     assert_eq!(stream.started()["mode"], "root");
-    // The largest data wins the hub; equal sizes go to the first in walk
-    // order, which is not fixed here. Two of the three are destinations.
+    // The largest data wins the hub; equal sizes go by where they are stored,
+    // which is not fixed here. Two of the three are destinations.
     let pairs = stream.pairs();
     assert_eq!(pairs.len(), 2, "{pairs:?}");
     let all: BTreeSet<Vec<u8>> = ["d/a", "d/b", "c"]

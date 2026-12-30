@@ -21,9 +21,7 @@
 
 use std::io::{self, Write};
 
-use super::{
-    Data, Dated, FileFingerprint, FileHashes, Invalid, MAX_AGE, MAX_FILE_BYTES, SaveReport,
-};
+use super::{Data, Dated, FileFingerprint, FileHashes, Invalid, MAX_FILE_BYTES, SaveReport};
 use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
 use crate::sys::{CsumType, FsInfo, Timestamp};
 use crate::walk::Identity;
@@ -155,11 +153,7 @@ pub(super) fn prepare(data: &mut Data, now: u64, limit: usize) -> SaveReport {
 
 fn expire<T>(entries: &mut Vec<Dated<T>>, now: u64) -> usize {
     let before = entries.len();
-    entries.retain_mut(|e| {
-        // A clock set back must not make an entry immortal.
-        e.learned = e.learned.min(now);
-        now - e.learned < MAX_AGE
-    });
+    entries.retain(|e| e.is_live(now));
     before - entries.len()
 }
 

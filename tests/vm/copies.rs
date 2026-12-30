@@ -198,20 +198,47 @@ fn unconfirmed_writes_are_bounded() {
     assert_eq!(states(&applied), [GroupState::Completed, refused, refused]);
     assert_eq!(applied.groups[0].retirement, apply::Retirement::Remains);
 
-    // It is freed, but a balance ran meanwhile, so it could have been moved. (Of
-    // metadata only: the other groups' data stays where it was scanned.)
+    // The first group ends early, and what it was to free goes by another's hand.
     let fs = make();
     let planned = plan(&fs);
+    let first = planned.plan.groups[0].actions[0].dst;
+    let path = planned.scan.inventory.path(planned.scan.files[first.0]);
+    let name = String::from_utf8(path).unwrap();
+    let name = name.rsplit('/').next().unwrap().to_owned();
     let hook = |stage| {
-        if stage == (Stage::Preflight { group: 1 }) {
-            let root = fs.root().to_str().unwrap();
-            run("btrfs", &["balance", "start", "-m", root]);
+        if stage == (Stage::Call { group: 0, call: 1 }) {
+            fs.write_at(&name, 0, &random_bytes(9, 2 * MIB));
         }
     };
     let applied = planned.apply(&fs, 5 * BLOCK, Some(&hook));
-    assert_eq!(states(&applied), [GroupState::Completed, refused, refused]);
-    let moved = apply::Retirement::MayHaveMoved;
-    assert_eq!(applied.groups[0].retirement, moved);
+    let stopped = GroupState::Stopped(Cause::Different);
+    assert_eq!(states(&applied), [stopped, refused, refused]);
+    let gone = applied.groups[0].retirement;
+    assert!(matches!(gone, apply::Retirement::Gone { .. }), "{gone:?}");
+}
+
+/// Once a balance has run, nothing more is copied, however much could be written still.
+/// (One of metadata only: the other groups' data stays where it was scanned.)
+#[test]
+fn a_balance_ends_copying() {
+    for unconfirmed in [5 * BLOCK, 1 << 20] {
+        let fs = Btrfs::new();
+        for (name, seed) in [("f", 1), ("g", 3), ("h", 5)] {
+            near_copy(&fs, name, seed, &random_bytes(seed + 1, 4 * BLOCK_USIZE));
+        }
+        let planned = plan(&fs);
+        let hook = |stage| {
+            if stage == (Stage::Preflight { group: 1 }) {
+                let root = fs.root().to_str().unwrap();
+                run("btrfs", &["balance", "start", "-m", root]);
+            }
+        };
+        let applied = planned.apply(&fs, unconfirmed, Some(&hook));
+        let refused = GroupState::NotCopied(NotCopied::Unsettled);
+        assert_eq!(states(&applied), [GroupState::Completed, refused, refused]);
+        let moved = apply::Retirement::MayHaveMoved;
+        assert_eq!(applied.groups[0].retirement, moved);
+    }
 }
 
 /// A file written to after its rest was read: the kernel finds the copy

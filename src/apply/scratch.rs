@@ -75,9 +75,10 @@ pub enum NotCopied {
 pub(super) struct Copier<'a> {
     copying: Copying<'a>,
     /// Bytes written since the last time that all copies were seen to have freed
-    /// something, and what those in use since then are to free.
+    /// something, and what those in use since then are to free: `None` if a group ended
+    /// before it could.
     unconfirmed: u64,
-    awaited: Vec<AllocId>,
+    awaited: Option<Vec<AllocId>>,
     /// No more copies, and why.
     ended: Option<NotCopied>,
 }
@@ -87,7 +88,7 @@ impl<'a> Copier<'a> {
         Copier {
             copying,
             unconfirmed: 0,
-            awaited: Vec::new(),
+            awaited: Some(Vec::new()),
             ended: None,
         }
     }
@@ -112,10 +113,14 @@ impl<'a> Copier<'a> {
         staged
     }
 
-    /// Files reference the copy last made, which is to free `alloc`. (Otherwise closing it
-    /// gives everything back.)
-    pub fn used(&mut self, alloc: AllocId) {
-        self.awaited.push(alloc);
+    /// Files reference the copy last made, which is to free `alloc`, unless its group
+    /// wasn't `completed`: should `alloc` go then, that is someone else's doing. (If none
+    /// reference it, closing it gives everything back.)
+    pub fn used(&mut self, alloc: AllocId, completed: bool) {
+        match &mut self.awaited {
+            Some(awaited) if completed => awaited.push(alloc),
+            awaited => *awaited = None,
+        }
     }
 
     fn charge(&mut self, ctx: &Context<'_>, group: &Group<Source>) -> Result<(), NotCopied> {
@@ -125,17 +130,21 @@ impl<'a> Copier<'a> {
             Some(Unready::Space { .. } | Unready::Metadata) => return Err(NotCopied::NoRoom),
             Some(_) => return Err(NotCopied::Unsettled),
         }
+        if ctx.moves.any() {
+            return Err(NotCopied::Unsettled);
+        }
         if self.unconfirmed + group.written_bytes > self.copying.unconfirmed {
             // Space is given back when the transaction commits.
             ctx.commit().map_err(NotCopied::Write)?;
             let gone = |&alloc: &AllocId| {
                 matches!(verify::observe(ctx, alloc), Ok(Retirement::Retired { .. }))
             };
+            let freed = self.awaited.as_ref().is_some_and(|a| a.iter().all(gone));
             // What is gone may only have been moved.
-            if !self.awaited.iter().all(gone) || ctx.moves.any() {
+            if !freed || ctx.moves.any() {
                 return Err(NotCopied::Unconfirmed);
             }
-            self.awaited.clear();
+            self.awaited = Some(Vec::new());
             self.unconfirmed = 0;
         }
         self.unconfirmed += group.written_bytes;

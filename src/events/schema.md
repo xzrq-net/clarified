@@ -358,8 +358,8 @@ it doesn't claim to find every possible duplicate. A `stretch` longer than
   unprivileged mode another user's closed entries (`other_owner_denied`).
   Limits are info-level diagnostics, so a script that looks only at warnings
   misses them; read `coverage.reasons`;
-* any warning-level diagnostic emitted before apply (from the walk, scan,
-  plan, or partial matching being off for lack of memory) makes it `incomplete` (exit 3),
+* any warning-level diagnostic emitted before apply (from the walk, scan or
+  plan) makes it `incomplete` (exit 3),
   except `exclude_unreached`. Its reasons include at least one
   that is not a limit, and may list limits too. An interrupted scan makes it
   `incomplete`, adding `interrupted` to the reasons of the diagnostics
@@ -377,10 +377,9 @@ only `error` is generic (its place and message say what failed). In
 particular:
 
 * `memory_limit`: the memory budget cost partial-matching coverage.
-* `readonly_mount` (a read-only mount; EROFS): the same code whether the
-  cause kept a file from its role (a preflight skip)
-  or made a dedupe call fail. The record says which (a `skip` diagnostic, or
-  an action's `outcome`); `reason_counts` adds them all.
+* `readonly_mount` (a read-only mount; EROFS): the same code whether it kept a file
+  from being a destination or made a dedupe call fail. The record says which (a
+  diagnostic, or an action's `outcome`); `reason_counts` adds them all.
 * `already_shared` (the copies reference the same extents: nothing to do)
   is not `shared` (unprivileged: the data shows FIEMAP `SHARED` with
   something unknown, so deduping it may free nothing).

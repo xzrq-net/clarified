@@ -1,11 +1,11 @@
 //! A run's hints in, what it learned back (docs/design.md "Cache"). Pure: no
 //! I/O, so the bookkeeping rules are tested on the host.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::storage::now;
-use super::{Cache, Data, Dated, MAX_AGE};
-use crate::scan::{Cached, Learned};
+use super::{Cache, Data, Dated};
+use crate::scan::{Cached, ContentMarker, Learned};
 use crate::walk::Identity;
 
 impl Cache {
@@ -20,7 +20,7 @@ impl Data {
     pub fn hints(&self, now: u64) -> Cached<'_> {
         fn live<T>(entries: &[Dated<T>], now: u64) -> impl Iterator<Item = &T> {
             (entries.iter())
-                .filter(move |e| now.saturating_sub(e.learned) < MAX_AGE)
+                .filter(move |e| e.is_live(now))
                 .map(|e| &e.value)
         }
         Cached {
@@ -33,6 +33,9 @@ impl Data {
 
     /// Folds in what a run `learned`, at time `now`: it replaces its files'
     /// entries, of either kind. Returns whether anything is worth saving.
+    ///
+    /// Of a file whose block hashes were known in part, those are among the new ones, so
+    /// all keep the old date.
     pub fn record(&mut self, now: u64, learned: Learned) -> bool {
         let Learned {
             fingerprints,
@@ -41,13 +44,20 @@ impl Data {
         if fingerprints.is_empty() && hashes.is_empty() {
             return false;
         }
+        let known: HashMap<(Identity, ContentMarker), u64> = (self.hashes.iter())
+            .filter(|e| e.is_live(now))
+            .map(|e| ((e.value.identity, e.value.marker), e.learned))
+            .collect();
         let replaced: HashSet<Identity> = (fingerprints.iter().map(|f| f.identity))
             .chain(hashes.iter().map(|h| h.identity))
             .collect();
         (self.fingerprints).retain(|e| !replaced.contains(&e.value.identity));
         (self.hashes).retain(|e| !replaced.contains(&e.value.identity));
         (self.fingerprints).extend(fingerprints.into_iter().map(dated(now)));
-        self.hashes.extend(hashes.into_iter().map(dated(now)));
+        self.hashes.extend(hashes.into_iter().map(|h| {
+            let learned = known.get(&(h.identity, h.marker)).copied();
+            dated(learned.unwrap_or(now))(h)
+        }));
         true
     }
 }
@@ -62,9 +72,9 @@ fn dated<T>(now: u64) -> impl Fn(T) -> Dated<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{FileFingerprint, FileHashes};
+    use crate::cache::{FileFingerprint, FileHashes, MAX_AGE};
     use crate::csum::Checksum;
-    use crate::scan::{BlockHashes, ContentMarker, Digest, Fingerprint};
+    use crate::scan::{BlockHashes, Digest, Fingerprint};
     use crate::sys::Timestamp;
 
     fn identity(ino: u64) -> Identity {
@@ -166,5 +176,20 @@ mod tests {
         assert_eq!(entries(&data), [(1, 1, 0), (2, 1, 0)]);
         let count = |now| (data.hints(now).files.len(), data.hints(now).hashes.len());
         assert_eq!((count(MAX_AGE - 1), count(MAX_AGE)), ((1, 1), (0, 0)));
+    }
+
+    /// More block hashes of the same file don't renew those there were, unless they had
+    /// expired, so that all were read again.
+    #[test]
+    fn more_hashes_of_a_file_keep_its_date() {
+        let mut data = Data::default();
+        data.record(10, learned(&[(2, 1)]));
+        data.record(20, learned(&[(2, 1)]));
+        assert_eq!(entries(&data), [(2, 1, 10)]);
+        data.record(10 + MAX_AGE, learned(&[(2, 1)]));
+        assert_eq!(entries(&data), [(2, 1, 10 + MAX_AGE)]);
+        // A clock set back.
+        data.record(30, learned(&[(2, 1)]));
+        assert_eq!(entries(&data), [(2, 1, 30)]);
     }
 }

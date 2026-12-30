@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::MAX_AGE;
 use crate::csum::Checksum;
 
 const OWNER: Owner = Owner {
@@ -143,8 +144,6 @@ fn a_cache_for_something_else_is_not_used() {
 #[test]
 fn entries_expire_after_30_days() {
     let mut data = example(MAX_AGE);
-    // From a clock that was ahead.
-    data.fingerprints[0].learned = NOW + 5;
     let report = prepare(&mut data, NOW, MAX_FILE_BYTES);
     assert_eq!((report.expired, report.evicted), (2, 0));
     let mut kept = example(MAX_AGE);
@@ -153,6 +152,9 @@ fn entries_expire_after_30_days() {
     assert_eq!(data, kept);
     let mut data = example(MAX_AGE - 1);
     assert_eq!(prepare(&mut data, NOW, MAX_FILE_BYTES).expired, 0);
+    // From a clock that was ahead.
+    data.fingerprints[0].learned = NOW + 5;
+    assert_eq!(prepare(&mut data, NOW, MAX_FILE_BYTES).expired, 1);
 }
 
 /// Over the limit, fingerprints go first, and of each kind the oldest.

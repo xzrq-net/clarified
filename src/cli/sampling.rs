@@ -12,8 +12,8 @@ const BUDGET_DIVISOR: u64 = 4;
 const MAX_BUDGET: u64 = 16 << 30;
 
 /// Bytes the index may use: a quarter of the memory the process may use, up
-/// to [`MAX_BUDGET`]. There is no minimum: a small limit is real, and one too
-/// small for any index turns partial matching off.
+/// to [`MAX_BUDGET`]. There is no minimum: a small limit is real, and
+/// makes for a coarse index.
 pub fn budget() -> MemoryBudget {
     #[cfg(feature = "vm-tests")]
     if let Some(bytes) = std::env::var_os("CLARIFIED_TEST_INDEX_BYTES") {

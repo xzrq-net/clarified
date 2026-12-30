@@ -109,26 +109,26 @@ impl<'a> Scanner<'a> {
         // multiply them.
         let mut room = options.max_entries;
         let files = |i: usize| stands(i).flat_map(|content| contents.files(content));
-        let count = |i: usize| {
-            stands(i)
-                .map(|content| contents.files(content).len())
-                .sum::<usize>()
-        };
+        // Once for each file of the matcher: many matches can have the same.
+        let ends: Vec<(usize, bool)> = (0..sampled.len())
+            .map(|i| {
+                let destination = |file| self.files.role(file) == Role::Both;
+                (files(i).count(), files(i).any(destination))
+            })
+            .collect();
         let mut runs = Vec::new();
         for Match { a, b, len } in found {
-            let ends = [a, b];
-            let mut all = ends.iter().flat_map(|m| files(m.file.0));
-            if !all.any(|file| self.files.role(file) == Role::Both) {
+            let [(some, first), (others, second)] = [a, b].map(|m| ends[m.file.0]);
+            if !(first || second) {
                 continue;
             }
-            let members = ends.iter().map(|m| count(m.file.0)).sum();
-            let Some(left) = room.checked_sub(members) else {
+            let Some(left) = room.checked_sub(some + others) else {
                 report.matches_over_budget += 1;
                 continue;
             };
             room = left;
             runs.push(Run {
-                members: (ends.iter())
+                members: ([a, b].iter())
                     .flat_map(|m| files(m.file.0).map(move |file| (file, m.offset)))
                     .collect(),
                 len,

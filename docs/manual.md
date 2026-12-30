@@ -133,8 +133,7 @@ which frees less for the time it takes to apply.
 
 The index has to fit a memory budget of a quarter of RAM, or of the cgroup's
 `memory.max` if lower. (The rest of the program needs memory besides, about 100
-bytes per file, and up to 200 for a while after the walk; on trees of many
-millions of files that leaves less for the index.) If there is too much data for
+bytes per file, and up to 200 for a while after the walk.) If there is too much data for
 it, the index gets coarser, and the output ends with a line saying which matches
 can be missed: those shorter than it says, though not files that are equal as a
 whole. (At a `--min-size` of one block it always says two, as the index holds
@@ -148,7 +147,7 @@ It also misses:
 - some of the matches among more than two copies that differ in places: at each
   indexed block, a copy is compared with only two of the others. The next run may
   find more;
-- some repeats of data found in more than 8 places of a file or 4096 in all, and
+- some repeats of data found in more than 8 places of a file, and
   repeats within a file that are closer together than `--min-size`.
 
 A retirement may add one piece per full 128 KiB to the part of a file that it

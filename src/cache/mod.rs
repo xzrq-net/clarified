@@ -46,6 +46,14 @@ pub struct Dated<T> {
     pub value: T,
 }
 
+impl<T> Dated<T> {
+    /// Whether it still counts at time `now`. One from the future, by a clock that was
+    /// wrong, doesn't: it could for years.
+    fn is_live(&self, now: u64) -> bool {
+        (now.checked_sub(self.learned)).is_some_and(|age| age < MAX_AGE)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileFingerprint {
     pub identity: Identity,

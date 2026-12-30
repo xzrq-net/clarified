@@ -208,7 +208,8 @@ In priority order. Each is a promise the tests check.
   - On an ID-mapped mount, or in a user namespace that doesn't map every uid,
     all owners without a mapping read as the overflow uid. A file that reads so
     takes no part in dedupe, even with `--cross-owner` (`unknown_owner`). If the
-    overflow uid can't be read there, nothing is run.
+    overflow uid can't be read there, nothing is run. It is read once: an
+    administrator isn't expected to change that sysctl during a run.
     Elsewhere that uid, `nobody`, is an owner like any other.
   - statx reports owners as the mount maps them, so two owners can read as
     the same uid through differently ID-mapped mounts. PATHs on more than one
@@ -1024,8 +1025,10 @@ preflight and its calls:
 1. See that the filesystem is in a state for it (`src/apply/room.rs`):
    - 1 GiB (the most that a chunk takes of a device) and the 128 MiB of the next
      point are free;
-   - metadata has 128 MiB free in its block groups besides the global reserve, more
-     than a group can take by the cost sum. btrfs could make another, but whether it
+   - metadata has 128 MiB unused in its block groups besides the global reserve, more
+     than a group can take by the cost sum. (Some of it may be reserved already, or
+     freed only by the next commit. If there is too little after all, a write fails, and
+     copying ends.) btrfs could make another, but whether it
      will isn't known until it has tried;
    - the same data takes the same space wherever it is stored: one profile, which
      isn't RAID5 or RAID6 (their parity depends on how many devices a chunk is on),
@@ -1038,7 +1041,8 @@ preflight and its calls:
 2. See that what was written before did free something. Up to 128 MiB, the size
    of the largest extent, may be written without that; then a commit, and a look
    at the allocations that those copies were for, but for copies that no file uses.
-   If one is still there, or any may only have been moved (see Verify), copying ends.
+   If one is still there, or a group that used its copy didn't complete, or any extent
+   may have been moved since the run began to apply (see Verify), copying ends.
 3. Write the blocks, read from the group's destinations, to an unnamed file
    (`O_TMPFILE|O_EXCL`) in the directory given, and `fsync` it.
 4. Read its extent items: each stretch has to be one uncompressed extent, as
@@ -1200,8 +1204,9 @@ fields in [src/events/schema.md](../src/events/schema.md). Design rules:
   exact JSON numbers, not decimal strings: jq ≥1.7 and Python keep u64
   exactly, and strings would make every consumer convert.
 - Routine info-level skips (symlinks, NOCOW files, …) are counted per reason
-  in O(1) memory and emitted as one aggregate diagnostic per reason; with
-  `-v` each is an event of its own, which the walk notes until it is over.
+  and emitted as one aggregate diagnostic per reason; with `-v` each is an event of
+  its own. Skips by the listing alone (symlinks, say) take no memory each then. A file
+  left out at admission takes as much as one that takes part, until all are put in order.
 - A missing `run_finished` means the outcome is unknown. Apply
   mode emits one `operation` per `candidate`, whatever happens.
 
