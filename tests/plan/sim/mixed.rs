@@ -20,21 +20,24 @@ pub(super) struct Copies {
 }
 
 impl Copies {
+    /// What has to be written to retire `x`. `None` if it can't be; an error, with
+    /// its size and the bytes to write, if those alone cost too much.
     pub fn derive(
         world: &World,
         maps: &[Vec<Block>],
         sources: &[Sources],
         x: usize,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, (u64, u64)>> {
         if world.census[x] != Kind::Complete {
             return None;
         }
         let model = world.model();
         let bs = model.block_size;
-        model.allocations[x].disk_bytes?;
+        let disk = model.allocations[x].disk_bytes?;
         let mut compat = None;
         let mut gaps = Vec::new();
         let mut known = HashSet::new();
+        let mut all = HashSet::new();
         let mut has_source = false;
         // Per copied block, the lengths that its references need of it.
         let mut lengths = BTreeMap::<u64, HashSet<u64>>::new();
@@ -54,6 +57,7 @@ impl Copies {
                 {
                     return None;
                 }
+                all.insert(o);
                 let alternatives = &sources[d][i];
                 if alternatives.iter().any(|&p| p != (x, o)) {
                     known.insert(o);
@@ -68,6 +72,10 @@ impl Copies {
                     gaps.push((d, i, o));
                 }
             }
+        }
+        let written = all.difference(&known).count() as u64 * bs;
+        if 2 * written > disk {
+            return Some(Err((disk, written)));
         }
         if gaps.is_empty() || !has_source || gaps.iter().any(|g| known.contains(&g.2)) {
             return None;
@@ -95,13 +103,13 @@ impl Copies {
             }
             redirects.insert((d, i), writes[&(o + 1)]);
         }
-        Some(Self {
+        Some(Ok(Self {
             writes,
             redirects,
             content,
             first: model.allocations.len(),
             size,
-        })
+        }))
     }
 
     /// Actually read the plan's witnesses from the old maps. Build the
@@ -181,9 +189,15 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
         .collect();
     let mut costs = HashMap::new();
     for x in 0..world.content.len() {
-        if let Some(copies) = Copies::derive(world, maps, &sources, x)
-            && let Some(added) = alone_retirable(&model, maps, &sources, x, Some(&copies))
-        {
+        let copies = match Copies::derive(world, maps, &sources, x) {
+            None => continue,
+            Some(Err((freed, written))) => {
+                costs.insert(x, (freed, written, None));
+                continue;
+            }
+            Some(Ok(copies)) => copies,
+        };
+        if let Some(added) = alone_retirable(&model, maps, &sources, x, Some(&copies)) {
             let written = copies.writes.len() as u64 * model.block_size;
             let freed = model.allocations[x].disk_bytes.unwrap();
             let leaves = leaves(&model, maps, &equal, x);
@@ -191,20 +205,21 @@ pub(super) fn check_refusals(world: &World, maps: &[Vec<Block>], p: &Plan<Source
                 !affordable(freed, written, added, leaves),
                 "allocation {x} is still retirable by copying after {p:#?}"
             );
-            costs.insert(x, (freed, written, added, leaves));
+            costs.insert(x, (freed, written, Some((added, leaves))));
         }
     }
     for u in &p.unretired {
         let Obstacle::CopyCost(cost) = u.obstacle else {
             continue;
         };
-        let (freed, written, added, leaves) = costs.remove(&u.alloc.0).unwrap();
-        assert_eq!(cost.written, written, "{u:?}");
-        match cost.layout {
-            Some(l) => assert_eq!((l.pieces, l.metadata), (added, leaves), "{u:?}"),
-            None => assert!(2 * written > freed, "{u:?}"),
-        }
+        let (freed, written, layout) = costs.remove(&u.alloc.0).unwrap();
+        let layout_found = cost.layout.map(|l| (l.pieces, l.metadata));
+        assert_eq!((cost.written, layout_found), (written, layout), "{u:?}");
         assert!(cost.total() > freed, "{u:?}");
     }
-    assert!(costs.is_empty(), "not explained: {costs:?} by {p:#?}");
+    // The rest have no equal data anywhere else.
+    assert!(
+        p.unretired.iter().all(|u| !costs.contains_key(&u.alloc.0)),
+        "not explained: {costs:?} by {p:#?}"
+    );
 }

@@ -17,8 +17,8 @@ use crate::plan::state::AllocState;
 
 type Interval = (u64, u64);
 
-/// A sparse class's two hubs cannot prove absence of a copy. Keep its
-/// ranges out of scratch, without expanding the class into all pairs.
+/// A sparse class's two hubs cannot prove absence of a copy. Count its ranges as
+/// having one, without expanding the class into all pairs.
 fn sparse_ranges(st: &State, model: &Model) -> BTreeMap<usize, Vec<Interval>> {
     let mut ranges = BTreeMap::<usize, Vec<Interval>>::new();
     for &i in st.sparse_runs.keys() {
@@ -99,7 +99,7 @@ struct Candidate<'a> {
 
 impl Candidate<'_> {
     /// The pieces, and what of `x` they copy to allocations numbered from `first`.
-    /// Otherwise the cost, if that is all that is in the way.
+    /// Otherwise the cost, if that is too much.
     fn retire(&self, first: usize) -> Result<(Vec<Piece>, Vec<Interval>), Option<CopyCost>> {
         let (st, x, refs) = (self.st, self.x, self.refs);
         let bs = st.block_size;
@@ -116,6 +116,7 @@ impl Candidate<'_> {
         let mut known = Vec::new();
         let mut room = 8;
         let mut any_source = false;
+        let mut whole = Vec::new();
         // Partial last blocks to copy: which of `x`'s, and their bytes.
         let mut tails = Vec::new();
         for &(d, i) in refs {
@@ -130,13 +131,23 @@ impl Candidate<'_> {
                     any_source = true;
                 }
             });
+            let end = seg.start + seg.len;
+            let sparse = self.sparse.get(&d).map_or(&[][..], |rs| {
+                let first = rs.partition_point(|r| r.1 <= seg.start);
+                &rs[first..first + rs[first..].partition_point(|r| r.0 < end)]
+            });
+            known.extend(sparse.iter().map(|&(a, b)| {
+                let at = |block: u64| seg.alloc_off + (block.clamp(seg.start, end) - seg.start);
+                (at(a), at(b))
+            }));
             // Many references can see the same ranges: keep their union.
             if known.len() > room {
                 known = merged(known);
                 room = room.max(2 * known.len());
             }
-            let whole = (seg.alloc_off, seg.alloc_off + seg.len);
-            for (a, b) in without(&[whole], &merged(covered)) {
+            let all = (seg.alloc_off, seg.alloc_off + seg.len);
+            whole.push(all);
+            for (a, b) in without(&[all], &merged(covered)) {
                 let start = seg.start + (a - seg.alloc_off);
                 let len = b - a;
                 if start + len > st.files[d].size / bs {
@@ -155,30 +166,37 @@ impl Candidate<'_> {
                 });
             }
         }
-        if !any_source || copies.is_empty() {
+        if known.is_empty() {
             return Err(None);
         }
-        let ranges = merged(
-            copies
-                .iter()
-                .map(|p| (p.dst_alloc_off, p.dst_alloc_off + p.len))
-                .collect(),
-        );
-        let written = ranges
-            .iter()
-            .map(|&(a, b)| b - a)
-            .sum::<u64>()
+        // The blocks without any known equal copy have to be written, whatever
+        // sources the others have. (Known in pair-compatible files, that is:
+        // others are never compared.)
+        let unknown = without(&merged(whole), &merged(known));
+        let written = (unknown.iter().map(|&(a, b)| b - a).sum::<u64>())
             .checked_mul(bs)
             .ok_or(None)?;
-        if !self.may_copy(&copies, &ranges, &known) || !one_tail(&tails, &copies, &ranges) {
-            return Err(None);
-        }
         let mut cost = CopyCost {
             written,
             layout: None,
         };
         if cost.total() > disk {
             return Err(Some(cost));
+        }
+        // They alone may be: not a block that some reference has no permitted
+        // source for, though a copy of it is known.
+        let ranges = merged(
+            copies
+                .iter()
+                .map(|p| (p.dst_alloc_off, p.dst_alloc_off + p.len))
+                .collect(),
+        );
+        if !any_source
+            || copies.is_empty()
+            || ranges != unknown
+            || !one_tail(&tails, &copies, &ranges)
+        {
+            return Err(None);
         }
 
         // A normalized destination segment contributes at most one piece
@@ -217,23 +235,6 @@ impl Candidate<'_> {
         // would be data without any equal, for which nothing is ever retired.
         pieces.sort_by_key(|p| p.src.is_some());
         Ok((pieces, ranges))
-    }
-
-    /// A known alternative anywhere disqualifies the whole copied interval.
-    /// (Known in pair-compatible files, that is: others are never compared.)
-    /// This includes a different offset in x and any reference taking an
-    /// ordinary source, even one that has no edge from the other aliases.
-    fn may_copy(&self, copies: &[Piece], ranges: &[Interval], known: &[Interval]) -> bool {
-        let overlaps = |rs: &[Interval], a, b| {
-            rs.get(rs.partition_point(|r| r.1 <= a))
-                .is_some_and(|r| r.0 < b)
-        };
-        !known.iter().any(|&(a, b)| overlaps(ranges, a, b))
-            && !copies.iter().any(|p| {
-                self.sparse
-                    .get(&p.dst)
-                    .is_some_and(|rs| overlaps(rs, p.dst_start, p.dst_start + p.len))
-            })
     }
 }
 

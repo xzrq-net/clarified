@@ -405,6 +405,7 @@ pub fn simulate<S: Copy + Into<Source> + std::fmt::Debug>(
                     .map(|d| sources_of(model, &before, &equal_to, d))
                     .collect();
                 let copies = mixed::Copies::derive(&world, &before, &choices, x)
+                    .and_then(Result::ok)
                     .ok_or_else(|| ctx("not eligible for copying".into()))?;
                 copies.stage(&mut world, &before, g).map_err(ctx)?;
                 *model = world.model();
