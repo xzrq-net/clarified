@@ -216,7 +216,7 @@ impl<O: Write, E: Write> Human<O, E> {
                     } else {
                         match (progress.pass, progress.allocations) {
                             (_, Some(Tally { done, total })) => {
-                                write!(self.stderr, ": {done} of {total} allocations")?;
+                                write!(self.stderr, ": {done} of {total} extents")?;
                             }
                             (Some(p), None) => {
                                 let (files, total) = (p.files, p.files_total);

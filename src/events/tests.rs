@@ -393,7 +393,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             "\r\x1b[2Kscan: 2 files, 256 KiB (256 KiB read)",
             "\r\x1b[2Kscan: 1 of 3 files",
             "\r\x1b[2Kmatch: 1 of 2 files, 128 KiB of 256 KiB (512 KiB read)",
-            "\r\x1b[2Kcensus: 3 of 7 allocations (512 KiB read)",
+            "\r\x1b[2Kcensus: 3 of 7 extents (512 KiB read)",
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )
     );

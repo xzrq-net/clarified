@@ -101,7 +101,7 @@ Human output
   says how many of its files and bytes are done ("scan: 41509 of 80452 files,
   45.9 MiB of 411.4 MiB (16.8 MiB read)"): most data is covered by its checksums
   and never read. Bytes are omitted where they say nothing. Phases that go over
-  allocations count those ("census: 120 of 3400 allocations"). It defaults to
+  allocations count those ("census: 120 of 3400 extents"). It defaults to
   false: redirected stderr has no progress or terminal controls. Progress is
   cleared before diagnostics or plan/results output. Diagnostics go to stderr in
   both modes.
