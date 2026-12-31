@@ -20,7 +20,9 @@ use clarified::walk::{
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
-use crate::fixture::{Btrfs, Config, USER, as_user, next_tick, run, take_write_lease};
+use crate::fixture::{
+    Btrfs, Config, USER, as_user, next_tick, run, take_write_lease, without_spawning,
+};
 
 const BOTH: Option<Role> = Some(Role::SourceAndDestination);
 const SOURCE_ONLY: Option<Role> = Some(Role::SourceOnly);
@@ -488,12 +490,21 @@ pub fn enable_verity(fs: &Btrfs, rel: &str) {
         reserved2: [0; 11],
     };
     let file = fs.open(rel);
-    // SAFETY: arg is the struct this ioctl reads.
-    let ret = unsafe {
-        use std::os::fd::AsRawFd;
-        libc::ioctl(file.as_raw_fd(), FS_IOC_ENABLE_VERITY, &arg)
-    };
-    assert_eq!(ret, 0, "enable verity: {}", std::io::Error::last_os_error());
+    // A child forked while the file was written has it open for writing until its
+    // exec, and this would fail with ETXTBSY. None is before its exec in here.
+    let enabled = without_spawning(|| {
+        // SAFETY: arg is the struct this ioctl reads.
+        let ret = unsafe {
+            use std::os::fd::AsRawFd;
+            libc::ioctl(file.as_raw_fd(), FS_IOC_ENABLE_VERITY, &arg)
+        };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    });
+    enabled.unwrap_or_else(|e| panic!("enable verity: {e}"));
 }
 
 #[test]
