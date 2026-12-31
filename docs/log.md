@@ -681,3 +681,24 @@ A third reader, given the new output, saw at once that snapshots change, and tha
 
 Long paths aren't shortened: which files are concerned is the point of the list, and what is left
 out could be where they differ. One path to a line, they can be compared, and copied.
+
+## 2026-12-31 the order in which copying tries extents
+
+Of two near-copies, 96 and 80 MiB with 72 in common, `--copy-rest` retired the larger and wrote
+24 MiB, where retiring the smaller gains the same 72 MiB for 8. The largest go first, as in
+ordinary rounds. Other orders for the rounds that copy, on models captured from real filesystems and on
+generated ones, with random orders to show how much any order matters:
+
+| net gain / written, GiB | workstation | backups, system | backups, home directories | generated, 10 that copy |
+|---|---|---|---|---|
+| largest first (as is) | 2.81 / 0.85 | 19.70 / 1.88 | 21.52 / 1.51 | 1.30 / 0.30 |
+| smallest first | 2.81 / 0.85 | 19.01 / 1.74 | 21.49 / 1.51 | 1.30 / 0.27 |
+| most freed per byte written | 2.79 / 0.80 | 19.22 / 1.67 | 21.57 / 1.49 | 1.30 / 0.27 |
+| largest net gain | 2.79 / 0.80 | 19.72 / 1.82 | 21.57 / 1.50 | 1.30 / 0.29 |
+| three random ones | 2.76–2.81 / 0.83–0.86 | 19.02–19.23 / 1.75–1.82 | 21.55–21.58 / 1.54–1.63 | 1.29–1.30 / 0.28–0.30 |
+
+It stays. The pair is real, but the argument doesn't carry over to many small extents that each
+share a part of a large one: smallest first loses 0.7 GiB on the backups. Only the largest net
+gain is never clearly worse, and it isn't clearly better either: it would save at most 65 MiB of writes, once,
+for a second rule and another pass over all candidates. The workstation had been deduped before,
+and most of what it had left to copy was of one size, so it says little.

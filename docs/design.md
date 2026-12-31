@@ -1308,6 +1308,10 @@ state across runs.
 - *What a source leaves unused, weighed against what is freed*, summed over the sources of
   a retirement: as much was freed on three of four real filesystems without it, and nobody could tell
   from a refusal what would have done.
+- *An order of its own for copying*, by what is gained or by bytes written: of two extents that
+  share some data and are otherwise in full use, retiring either gains the same, and the smaller
+  writes less. But small ones retired first keep a large one, as in rule 3, and an order by
+  gain differs from the ordinary one by no more than a random one does (docs/log.md, 2026-12-31).
 - *A limit of its own for each cost of copying* (written, pieces per group and
   per file, metadata): one sum frees as much on two real filesystems, and can be shown.
 - *`--files-from FILE --null`*: cut for minimalism; directory walking is the
