@@ -21,7 +21,8 @@
 //!    them to an unnamed file, and check that btrfs stored it as planned. If
 //!    not, or if there is no room, nothing is issued for the group.
 //! 3. **Calls** (`calls`): `FIDEDUPERANGE` for one action after the other, in
-//!    chunks of at most 16 MiB (one btrfs remap piece each). The group stops at
+//!    chunks of at most 16 MiB (one btrfs remap piece each), with their data
+//!    prefetched, as the kernel's comparison does no readahead. The group stops at
 //!    the first call that isn't `Same`. The run goes on with the next group, unless the errno (or one from
 //!    preflight) is `EROFS` or `ENOSPC`: the filesystem takes no more dedupes.
 //! 4. **Cancellation**: [`Options::cancel`] is checked before each group

@@ -1,6 +1,6 @@
 //! Issuing a group's dedupe calls and recording their outcomes.
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use super::{
     ActionOutcome, ActionResult, Cause, Context, Failure, Files, GroupState, Options, Stage, Stop,
@@ -31,6 +31,33 @@ fn calls<S>(actions: &[Action<S>], chunk: u64) -> impl Iterator<Item = (usize, u
     })
 }
 
+/// Which of a group's calls to prefetch, and when: before each call, it and those
+/// after it that start less than [`CHUNK_LEN`] after its start, counting the bytes
+/// that calls cover. So of full chunks one is prefetched at a time, and of short
+/// calls many.
+struct Ahead<I> {
+    calls: I,
+    /// Bytes of the calls taken from `calls`.
+    asked: u64,
+}
+
+impl<I: Iterator<Item = (usize, u64, u64)>> Ahead<I> {
+    fn new(calls: I) -> Ahead<I> {
+        Ahead { calls, asked: 0 }
+    }
+
+    /// The next call to prefetch, if there is one to prefetch now that calls for
+    /// `done` bytes are over.
+    fn next(&mut self, done: u64) -> Option<(usize, u64, u64)> {
+        if self.asked >= done + CHUNK_LEN {
+            return None;
+        }
+        let call = self.calls.next()?;
+        self.asked += call.2;
+        Some(call)
+    }
+}
+
 /// Issues group `g`'s calls on `files` (from preflight), recording each
 /// action's result in `results`, until the first that isn't `Same`, or
 /// cancellation.
@@ -43,7 +70,24 @@ pub(super) fn run(
     options: &Options<'_>,
     results: &mut [ActionResult],
 ) -> Ran {
+    let ends = |action: &Action<Source>| -> (BorrowedFd<'_>, BorrowedFd<'_>) {
+        let src = match action.src {
+            Source::File(src) => &files[&src],
+            Source::Scratch => scratch.expect("a group that copies has scratch"),
+        };
+        (src.as_fd(), files[&action.dst].as_fd())
+    };
+    let mut ahead = Ahead::new(calls(&group.actions, CHUNK_LEN));
+    let mut done = 0;
     for (n, (i, at, len)) in calls(&group.actions, CHUNK_LEN).enumerate() {
+        // Before the check for cancellation, so that none waits for it.
+        while let Some((i, at, len)) = ahead.next(done) {
+            let action = &group.actions[i];
+            let (src, dst) = ends(action);
+            sys::prefetch(src, action.src_offset + at, len);
+            sys::prefetch(dst, action.dst_offset + at, len);
+        }
+        done += len;
         options.hook(Stage::Call { group: g, call: n });
         if options.cancelled() {
             return Ran {
@@ -52,17 +96,9 @@ pub(super) fn run(
             };
         }
         let (action, result) = (&group.actions[i], &mut results[i]);
-        let src = match action.src {
-            Source::File(src) => &files[&src],
-            Source::Scratch => scratch.expect("a group that copies has scratch"),
-        };
-        let status = sys::dedupe_range(
-            src.as_fd(),
-            action.src_offset + at,
-            len,
-            files[&action.dst].as_fd(),
-            action.dst_offset + at,
-        );
+        let (src, dst) = ends(action);
+        let (src_offset, dst_offset) = (action.src_offset + at, action.dst_offset + at);
+        let status = sys::dedupe_range(src, src_offset, len, dst, dst_offset);
         let cause = match status {
             Ok(DedupeStatus::Same) => {
                 // If not, the kernel may have left out a partial last block.
@@ -150,6 +186,28 @@ mod tests {
             calls(&actions, 8).collect::<Vec<_>>(),
             [(0, 0, 8), (0, 8, 8), (0, 16, 4), (1, 0, 8), (1, 8, 8)]
         );
+    }
+
+    #[test]
+    fn calls_are_prefetched_once_in_order_and_a_chunk_ahead() {
+        const MIB: u64 = 1 << 20;
+        let actions = [
+            action(0, 0, 1, 0, 40 * MIB),
+            action(0, 0, 2, 0, 3 * MIB),
+            action(0, 0, 3, 0, 5 * MIB),
+            action(0, 0, 4, 0, 30 * MIB),
+        ];
+        let mut ahead = Ahead::new(calls(&actions, CHUNK_LEN));
+        let (mut asked, mut done) = (Vec::new(), 0);
+        let mut asked_before_call = Vec::new();
+        for (_, _, len) in calls(&actions, CHUNK_LEN) {
+            asked.extend(std::iter::from_fn(|| ahead.next(done)));
+            asked_before_call.push(asked.len());
+            done += len;
+        }
+        // The calls are of 16, 16, 8, 3, 5, 16 and 14 MiB.
+        assert_eq!(asked_before_call, [1, 2, 5, 6, 6, 6, 7]);
+        assert_eq!(asked, calls(&actions, CHUNK_LEN).collect::<Vec<_>>());
     }
 
     #[test]

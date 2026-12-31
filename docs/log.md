@@ -629,3 +629,29 @@ Tried and kept:
   reading and 1.5% of the time (89 of 90 minutes, while large files still had a limit). But where
   most data is compressed, nothing else spares a run from reading all of it again, not even
   `--apply` right after a report. It holds only hints, so it can't make a run wrong.
+
+## 2026-12-30 apply waited for single reads
+
+An apply on a PCIe 5.0 SSD (btrfs on dm-crypt) read 115 MB/s, in 28,500 reads of 4 KiB a second.
+98% of its time was in `FIDEDUPERANGE`, and in nearly all samples of its stack the
+kernel's comparison was waiting for a page. It reads page by page, without readahead.
+Preflight cost next to nothing.
+
+Data not in the page cache, one call at a time, in MiB/s deduped:
+
+| prefetched | 16 MiB calls | 128 KiB extents |
+|---|---|---|
+| nothing | 65 | 52 |
+| the current call | 3,400 | 640 |
+| 8 MiB ahead | | 2,200 |
+| 32 MiB ahead | 3,200 | 2,900 |
+| 128 MiB ahead | 3,200 | 1,400 |
+
+So calls are prefetched as far as they start in the next 16 MiB. The whole program took 0.15 s
+instead of 12.3 for four pairs of 128 MiB files, and 0.36 s instead of 2.65 for 2000 pairs of
+64 KiB, each a group of its own.
+
+- One `WILLNEED` for 16 MiB did little (87 MiB/s): the kernel cuts it to its readahead
+  window, 4 MiB here, without saying so. Hence pieces of 1 MiB.
+- Left out: four threads (4,200 MiB/s), and prefetching across groups, which would only help
+  small ones. Neither is worth giving up that groups run strictly one after the other.

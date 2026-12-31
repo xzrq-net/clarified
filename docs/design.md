@@ -989,7 +989,12 @@ within a group has to be finished by the next, but for few exceptions.
      that an earlier round shared, so `SHARED` always cancels.
      A group with more files than the fd budget fails with `EMFILE`.
   2. Issue `FIDEDUPERANGE` for one action after the other, in chunks of at most
-     16 MiB.
+     16 MiB. The kernel compares page by page, and reads what isn't cached the same
+     way, one page at a time, so nearly all of an apply would go to waiting for
+     single reads. So both sides of the calls are first prefetched
+     (`posix_fadvise(WILLNEED)`), as far as they start in the next 16 MiB that the
+     group's calls cover. It is a hint, and changes neither the calls nor how
+     their results are taken.
      With `--copy-rest`, first see Copying.
   3. On the first failure, stop the group. Earlier actions in the group stay
      `ok`, because their calls succeeded. Verify still observes the group's

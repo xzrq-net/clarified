@@ -2,9 +2,11 @@ use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd};
 
 use clarified::sys::uapi::{FIDEDUPERANGE, FileDedupeRange, FileDedupeRangeInfo};
-use clarified::sys::{DedupeStatus, Errno, FiemapFlags, dedupe_range, fiemap};
+use clarified::sys::{DedupeStatus, Errno, FiemapFlags, dedupe_range, fiemap, prefetch};
 
-use crate::fixture::{BLOCK, BLOCK_USIZE, Btrfs, USER, as_user, random_bytes};
+use crate::fixture::{
+    BLOCK, BLOCK_USIZE, Btrfs, USER, as_user, random_bytes, without_dropped_caches,
+};
 
 /// (logical, length, physical, shared) per FIEMAP extent.
 fn extents(file: &File) -> Vec<(u64, u64, u64, bool)> {
@@ -174,4 +176,41 @@ fn read_only_snapshot_is_a_valid_destination() {
     let status = dedupe_range(src.as_fd(), 0, 4 * BLOCK, in_snapshot.as_fd(), 0).unwrap();
     assert_eq!(status, DedupeStatus::Same);
     assert_eq!(extents(&in_snapshot)[0].2, extents(&src)[0].2);
+}
+
+/// Pages of `[offset, offset + len)` in the page cache, read or being read.
+fn cached_pages(file: &File, offset: u64, len: u64) -> u64 {
+    const CACHESTAT: libc::c_long = 451; // libc doesn't have it for this target
+    let range = [offset, len]; // struct cachestat_range
+    let mut stat = [0u64; 5]; // struct cachestat, nr_cache first
+    // SAFETY: both arrays have the layout of the structs that cachestat reads and fills.
+    let ret = unsafe {
+        libc::syscall(
+            CACHESTAT,
+            file.as_raw_fd(),
+            range.as_ptr(),
+            stat.as_mut_ptr(),
+            0,
+        )
+    };
+    assert_eq!(ret, 0, "cachestat: {}", std::io::Error::last_os_error());
+    stat[0]
+}
+
+/// The kernel cuts a long request to its readahead window without a word.
+#[test]
+fn prefetch_covers_ranges_longer_than_the_readahead_window() {
+    let fs = Btrfs::new();
+    let len = 10 * (1 << 20) + 100;
+    fs.write("f", &random_bytes(1, BLOCK_USIZE + len));
+    fs.sync();
+    let file = fs.open("f");
+    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    let len = len as u64;
+    assert_eq!(cached_pages(&file, 0, BLOCK + len), 0);
+    let cached = without_dropped_caches(|| {
+        prefetch(file.as_fd(), BLOCK, len);
+        cached_pages(&file, BLOCK, len)
+    });
+    assert_eq!(cached, len.div_ceil(BLOCK));
 }

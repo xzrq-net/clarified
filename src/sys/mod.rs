@@ -45,7 +45,7 @@ use rustix::ioctl::Opcode;
 pub use csums::{
     CsumRange, CsumRangeKind, GetCsums, get_csums, get_csums_supported, get_csums_with_buffer,
 };
-pub use dedupe::{DedupeStatus, MAX_DEDUPE_LEN, dedupe_range};
+pub use dedupe::{DedupeStatus, MAX_DEDUPE_LEN, dedupe_range, prefetch};
 pub use fiemap::{FiemapExtent, FiemapFlags, fiemap, sync_extents};
 pub use file::{
     BtrfsFid, FileHandle, Mount, Pin, Stat, Timestamp, fd_path, inode_flags, name_to_handle,

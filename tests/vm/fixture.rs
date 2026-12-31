@@ -22,6 +22,20 @@ pub const USER: u32 = 1000;
 
 static SPAWN: Mutex<()> = Mutex::new(());
 
+/// Held to drop the guest's page cache, which is that of all tests.
+static PAGE_CACHE: Mutex<()> = Mutex::new(());
+
+/// Runs `f` while no other test drops the page cache.
+pub fn without_dropped_caches<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// Writes `what` to `/proc/sys/vm/drop_caches`.
+fn drop_caches(what: &str) {
+    without_dropped_caches(|| fs::write("/proc/sys/vm/drop_caches", what).unwrap());
+}
+
 /// Excludes fork/exec while lock descriptors are opened or closed. CLOEXEC
 /// alone leaves a window in which a child keeps another thread's flock alive.
 /// Also used around concurrent lock-acquisition tests, so their contenders
@@ -405,7 +419,7 @@ impl Btrfs {
             });
         let at = at.expect("the block is in the image");
         image.write_all_at(&[0xbd; 16], at).unwrap();
-        fs::write("/proc/sys/vm/drop_caches", "1").unwrap();
+        drop_caches("1");
     }
 
     /// Damages every copy on disk of the metadata that holds `bytes`, such as
@@ -429,7 +443,7 @@ impl Btrfs {
             at = end;
         }
         assert_ne!(found, 0, "the bytes are in the image");
-        fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
+        drop_caches("3");
     }
 
     /// Remounts with `options` added, e.g. `"compress-force=zstd"`. Applies

@@ -1,6 +1,9 @@
 //! `FIDEDUPERANGE`: kernel-verified remap of identical ranges.
 
+use std::num::NonZeroU64;
 use std::os::fd::{AsRawFd, BorrowedFd};
+
+use rustix::fs::Advice;
 
 use super::uapi::{self, FileDedupeRange, FileDedupeRangeInfo};
 use super::{Errno, Result, ioctl};
@@ -9,6 +12,11 @@ use super::{Errno, Result, ioctl};
 /// and still reports success for the whole destination (`fs/remap_range.c:530`),
 /// so a longer request is refused here instead.
 pub const MAX_DEDUPE_LEN: u64 = 1 << 30;
+
+/// Longest range [`prefetch`] asks for at once. The kernel silently cuts longer
+/// requests to the filesystem's readahead window (`force_page_cache_ra`,
+/// mm/readahead.c:371), which btrfs sets to at least 4 MiB (fs/btrfs/disk-io.c:3532).
+const PREFETCH_LEN: u64 = 1 << 20;
 
 /// The kernel's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,4 +95,24 @@ pub fn dedupe_range(
         status if status < 0 => DedupeStatus::Failed(Errno::from_raw_os_error(-status)),
         status => panic!("FIDEDUPERANGE: unknown status {status}"),
     })
+}
+
+/// Starts reading `[offset, offset + len)` of `file` into the page cache, for a
+/// [`dedupe_range`] to come. The kernel compares page by page, and reads each
+/// page that isn't cached by itself, without readahead
+/// (`vfs_dedupe_file_range_compare`, remap_range.c:192), so on its own a dedupe
+/// has one small read in flight, whatever the device could do.
+///
+/// Only a hint: errors are ignored, as the dedupe reads what is missing, and
+/// reports what can't be read.
+///
+/// # Panics
+///
+/// If the range overflows.
+pub fn prefetch(file: BorrowedFd<'_>, offset: u64, len: u64) {
+    let end = offset.checked_add(len).expect("the range fits in u64");
+    for at in (offset..end).step_by(PREFETCH_LEN as usize) {
+        let piece = NonZeroU64::new(PREFETCH_LEN.min(end - at));
+        let _ = rustix::fs::fadvise(file, at, piece, Advice::WillNeed);
+    }
 }
