@@ -611,6 +611,8 @@ files to match) or on the backup array. What went, and what that costs:
 - **Reading in the order of checksums**: 100 and 102 s with cold caches on the array, by inode
   98 and 103 s.
 - **Renewing cache entries**: they expire 30 days after they were learned.
+- **A limit on the block hashes kept of one file**, a quarter of the room that is left. It was
+  a guess at what is fair, and kept out the largest files, which cost the most to read again.
 - **"These files share their data already", without root**: FIEMAP can't tell for sure.
 
 Together some 1100 lines. On the workstation the run predicts the same 31.6 GB, in the same
@@ -623,3 +625,7 @@ Tried and kept:
   loop, a cascade takes over a minute.
 - **Joining actions that continue each other** before pieces are counted: without, plans depend
   on the order of the walk.
+- **The cache.** It did nothing on the workstation, and on the backups it saved 12% of the
+  reading and 1.5% of the time (89 of 90 minutes, while large files still had a limit). But where
+  most data is compressed, nothing else spares a run from reading all of it again, not even
+  `--apply` right after a report. It holds only hints, so it can't make a run wrong.

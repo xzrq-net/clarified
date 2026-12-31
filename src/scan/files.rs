@@ -33,7 +33,6 @@ pub(super) struct HashRoom(AtomicUsize);
 /// unless [kept](Share::keep).
 pub(super) struct Share<'a> {
     room: &'a HashRoom,
-    most: usize,
     taken: usize,
 }
 
@@ -41,7 +40,7 @@ impl Share<'_> {
     /// Takes `bytes` in all, if there is room for them.
     pub fn grow_to(&mut self, bytes: usize) -> bool {
         let more = bytes.saturating_sub(self.taken);
-        let grown = more == 0 || (bytes <= self.most && self.room.take(more));
+        let grown = more == 0 || self.room.take(more);
         if grown {
             self.taken += more;
         }
@@ -66,12 +65,10 @@ impl HashRoom {
         HashRoom(AtomicUsize::new(256 << 20))
     }
 
-    /// For the hashes of one file: a quarter of what is left at most, so that
-    /// none takes it all.
+    /// For the hashes of one file.
     pub fn share(&self) -> Share<'_> {
         Share {
             room: self,
-            most: self.0.load(Ordering::Relaxed) / 4,
             taken: 0,
         }
     }
@@ -218,19 +215,11 @@ mod tests {
         let room = HashRoom(AtomicUsize::new(1000));
         let left = || room.0.load(Ordering::Relaxed);
         let (mut a, mut b) = (room.share(), room.share());
-        assert!(a.grow_to(100) && a.grow_to(50) && a.grow_to(250) && b.grow_to(200));
-        assert!(!a.grow_to(251), "more than its share");
-        assert_eq!(left(), 550);
+        assert!(a.grow_to(100) && a.grow_to(50) && a.grow_to(700) && b.grow_to(200));
+        assert!(!b.grow_to(301), "more than is left");
+        assert_eq!(left(), 100);
         a.keep();
         drop(b);
-        assert_eq!(left(), 750);
-        // Shares can come to more than the room.
-        let mut shares: Vec<Share<'_>> = (0..5).map(|_| room.share()).collect();
-        let grown = shares
-            .iter_mut()
-            .filter_map(|s| s.grow_to(187).then_some(()));
-        assert_eq!(grown.count(), 4);
-        drop(shares);
-        assert_eq!(left(), 750);
+        assert_eq!(left(), 300);
     }
 }

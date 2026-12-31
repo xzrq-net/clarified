@@ -1166,10 +1166,9 @@ every run until the file changes or the entry expires.
     reading them (compressed, nodatasum, missing stored csum), of files that
     partial matching indexes. They replace reads only: each run still asks for
     the file's structure and brackets with the marker, so the matcher sees the
-    same sequence. A run keeps up to 256 MiB of them in memory, and of one file
-    at most a quarter of what other files have left. (When it runs short, which
-    files get it depends on timing. That changes how much is read, not what is
-    found.) Files past that are read again when needed, in every run.
+    same sequence. A run keeps up to 256 MiB of them in memory. (When it runs
+    short, which files get it depends on timing. That changes how much is read,
+    not what is found.) Files past that are read again when needed, in every run.
   - **Fingerprints**: the digest of a file's block hash sequence, of files that
     are only compared whole (`--whole-files`, unprivileged mode).
 - **Unusable files.** A BLAKE3 trailer catches corruption. A file that is
