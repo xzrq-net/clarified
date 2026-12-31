@@ -34,6 +34,11 @@ impl Root {
         &self.path
     }
 
+    /// The resolved inode, open (not `O_PATH`).
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     pub fn is_dir(&self) -> bool {
         self.stat.file_type == FileType::Directory
     }

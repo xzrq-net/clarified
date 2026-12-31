@@ -160,7 +160,7 @@ VM images rewritten in place.
 
 btrfs frees an extent only once nothing uses any part of it. So an extent that
 is nearly all duplicated, with a few blocks found nowhere else, stays, and one
-can take up to 128 MiB. `--copy-rest DIR` writes such blocks anew, and has every
+can take up to 128 MiB. `--copy-rest` writes such blocks anew, and has every
 file that uses them share the new copy; then the old extent can go. `-v` shows
 the copies as `← a new copy`.
 
@@ -179,9 +179,13 @@ So at least as much is gained as is written. What fails this is listed as
 "copying the part without a copy would cost more than it frees", with the sum
 if `-v` is given.
 
-DIR can be any directory on the same filesystem in which files get checksums
-(not NOCOW, not mounted with `nodatasum`). Nothing is left in it, also after a
-crash. It takes:
+The unnamed file is made in the first PATH that is a writable directory and not
+NOCOW; the start of the output names it. Nothing is left there, also after a
+crash. If no PATH will do, as when all are read-only snapshots, or if the one
+chosen is at its quota, `--copy-rest=DIR` names another directory on the same
+filesystem. That doesn't add DIR to what is scanned.
+
+Copying takes:
 
 - **root**;
 - **1.1 GiB of free space**. The old extent goes only after the new copy is
@@ -192,12 +196,15 @@ crash. It takes:
   ends there, the output says so, and the rest of the run goes on;
 - **no balance or conversion**, running, paused or left halfway (data in several
   profiles): what copying frees couldn't be told, or could be less than it takes;
+- **checksums**: not a filesystem mounted with `nodatasum`;
 - **no simple quotas** (`btrfs quota enable -s`), which would charge the copies to
-  DIR's subvolume for as long as anything uses them;
+  the subvolume they were written in for as long as anything uses them;
 - **no RAID5 or RAID6 for data, and no seed device**, with which a copy could take
   more than it frees.
 
-A report-only run warns if `--apply` would refuse.
+A report-only run warns if `--apply` would refuse, but it doesn't look at quotas,
+`nodatasum`, or whether an ID-mapped mount lets root create files. `--apply` finds
+those out by creating one, before it scans.
 
 If an extent isn't freed after all, say because someone made a snapshot
 meanwhile, its copy has been written for nothing. At most 128 MiB are written

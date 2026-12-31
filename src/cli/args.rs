@@ -57,19 +57,23 @@ pub struct Args {
     pub cross_owner: bool,
 
     /// Also free extents of which only a part has a copy elsewhere, by writing
-    /// the rest anew. DIR is where to.
+    /// the rest anew.
     ///
     /// btrfs frees an extent only once nothing uses any of it, so a few unique
     /// blocks can hold on to 128 MiB. With this, clarified writes those
-    /// blocks to an unnamed file in DIR and has all files share them from there,
+    /// blocks to an unnamed file and has all files share them from there,
     /// where that frees at least twice as much as it writes. Files share the copy
     /// only after the kernel has compared it with their contents, as always.
     ///
-    /// DIR can be any directory on the same filesystem; nothing is left in it.
+    /// The file is made in the first PATH that is a writable directory and not
+    /// NOCOW, or in DIR, any such directory on the same filesystem. Nothing is
+    /// left in it.
+    ///
     /// Needs root, and over 1.1 GiB of free space: deduplicate without this
     /// first if there is less. Not possible with simple quotas.
-    #[arg(long, value_name = "DIR")]
-    pub copy_rest: Option<PathBuf>,
+    // With an `=` only: it would take a PATH for DIR otherwise.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+    pub copy_rest: Option<Option<PathBuf>>,
 
     /// Neither read nor write the cache.
     ///
@@ -149,6 +153,22 @@ mod tests {
         ] {
             assert!(parse_size(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn copy_rest_takes_a_directory_only_with_an_equals_sign() {
+        let parse = |args: &[&str]| Args::try_parse_from([&["clarified"], args].concat());
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let args = parse(&["/x"]).unwrap();
+        assert_eq!(args.copy_rest, None);
+        let args = parse(&["--copy-rest", "/x", "/y"]).unwrap();
+        assert_eq!(args.copy_rest, Some(None));
+        assert_eq!(args.paths, paths(&["/x", "/y"]));
+        let args = parse(&["--copy-rest=/x", "/y"]).unwrap();
+        assert_eq!(args.copy_rest, Some(Some("/x".into())));
+        assert_eq!(args.paths, paths(&["/y"]));
+        // Say, from a variable that isn't set.
+        assert_eq!(parse(&["--copy-rest=", "/x"]).unwrap_err().exit_code(), 2);
     }
 
     #[test]

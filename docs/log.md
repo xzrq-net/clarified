@@ -655,3 +655,11 @@ instead of 12.3 for four pairs of 128 MiB files, and 0.36 s instead of 2.65 for 
   window, 4 MiB here, without saying so. Hence pieces of 1 MiB.
 - Left out: four threads (4,200 MiB/s), and prefetching across groups, which would only help
   small ones. Neither is worth giving up that groups run strictly one after the other.
+
+## 2026-12-31 `--copy-rest` finds its own directory
+
+It used to require a DIR, which nearly always was one of the PATHs again. Now it takes the first
+PATH that will do, and `--copy-rest=DIR` is for when none does. It isn't a plain flag because of
+read-only snapshots: their files can share a copy, but it has to be made elsewhere, and giving
+another PATH just for that would dedupe what is in it, too. The `=` is required, as the option would
+otherwise take a PATH for DIR.

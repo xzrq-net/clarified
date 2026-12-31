@@ -89,7 +89,7 @@ the full list, and the side effects.
 | `--whole-files` | identical files only, no ranges |
 | `--min-size SIZE` | the shortest file or range to match (default `128K`; `K`, `M` and `G` are binary); smaller finds more, and takes more time and memory |
 | `--cross-owner` | share data between files of different owners, too, which shows each that the other has the same |
-| `--copy-rest DIR` | also free extents of which only a part has a copy, by writing the rest anew, in DIR ([details](docs/manual.md#copying-the-rest)) |
+| `--copy-rest[=DIR]` | also free extents of which only a part has a copy, by writing the rest anew ([details](docs/manual.md#copying-the-rest)) |
 | `--no-cache` | neither read nor write the cache |
 | `-v`, `--json` | list everything; as JSONL events |
 

@@ -118,8 +118,8 @@ Fields in serialization order:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
 * `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`,
-  `copy_rest` (the directory of `--copy-rest`, a path object, or null: nothing
-  is copied). `whole_files` is false exactly when partial
+  `copy_rest` (the directory that `--copy-rest` makes unnamed files in, a path
+  object, or null: nothing is copied). `whole_files` is false exactly when partial
   (extent-level) matching runs: root mode without `--whole-files`. `min_size` is the
   shortest file or range of one that is matched (`--min-size`).
 * `cache`: one of
@@ -523,7 +523,7 @@ with `completion: fatal_error` and exit 1; the remaining groups get
 | `run_stopped` | skipped | An earlier fatal errno stopped the run before this group (a `run_stopped` diagnostic says which errno). |
 | `group_stopped` | skipped | Another action in this group failed or differed, so the rest of the group wasn't attempted. |
 | `changed` | skipped, ok | Preflight: something that the group rests on is no longer as it was scanned: a file (written to, renamed, deleted, or with another owner or attributes) or an extent (moved, freed, or with new references, from a snapshot, say). Rerun. With `ok`: a file changed during the call (or couldn't be checked after it), so whether its last, partial block was remapped is unknown (`unknown_bytes`). |
-| `copy_no_room` | skipped | Copying: the filesystem has too little free space left, for data or metadata, or a quota on DIR's subvolume is full. Nothing more is copied in this run. |
+| `copy_no_room` | skipped | Copying: the filesystem has too little free space left, for data or metadata, or a quota on the subvolume copied to is full. Nothing more is copied in this run. |
 | `copy_unsettled` | skipped | Copying: the filesystem's state rules it out: a balance or the like is running or paused, simple quotas are on, data is in several profiles or RAID5/6, there is a seed device, or sysfs doesn't tell. Nothing more is copied in this run. |
 | `copy_unconfirmed` | skipped | Copying: what was written before hasn't freed enough yet. Nothing more is copied in this run. |
 | `copy_stored` | skipped | Copying: btrfs stored the copy in more pieces than planned, or compressed (`compress-force` does that). It was given up, at no cost. |

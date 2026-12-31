@@ -355,6 +355,7 @@ fn the_option_copies_and_accounts_for_it() {
     let root = fs.root().to_str().unwrap();
     let spare = fs.path("spare");
     let spare = spare.to_str().unwrap();
+    let into_spare = format!("--copy-rest={spare}");
 
     // Without the option, it is named.
     let out = clarified(&["--no-cache", root]);
@@ -364,7 +365,7 @@ fn the_option_copies_and_accounts_for_it() {
     let before = free(&fs);
     let size = (2 * MIB) as u64 + 3 * BLOCK;
     for apply in [false, true] {
-        let mut args = vec!["--no-cache", "--json", "--copy-rest", spare, root];
+        let mut args = vec!["--no-cache", "--json", &into_spare, root];
         args.extend(apply.then_some("--apply"));
         let out = clarified(&args);
         assert_eq!(out.code(), 0, "{}", out.stderr);
@@ -403,9 +404,91 @@ fn the_option_copies_and_accounts_for_it() {
         assert!(read(&fs, name) == *content, "{name}");
     }
     assert_eq!(fs::read_dir(fs.path("spare")).unwrap().count(), 0);
-    let out = clarified(&["--no-cache", "--apply", "--copy-rest", spare, root]);
+    let out = clarified(&["--no-cache", "--apply", &into_spare, root]);
     assert_eq!(out.code(), 0, "{}", out.stderr);
     assert!(out.text().contains("nothing to dedupe"), "{}", out.text());
+}
+
+/// Without DIR, copies go to the first PATH where that is possible, and a report
+/// names the same one.
+#[test]
+fn copies_go_to_the_first_path_that_will_do() {
+    let fs = roomy();
+    fs.mkdir("nocow");
+    fs.chattr("nocow", "+C");
+    fs.mkdir("immutable");
+    fs.chattr("immutable", "+i");
+    fs.mkdir("mounted");
+    let mounted = fs.path("mounted");
+    let mounted = mounted.to_str().unwrap();
+    run("mount", &["--bind", mounted, mounted]);
+    run("mount", &["-o", "remount,bind,ro", mounted]);
+    fs.write("file", &random_bytes(7, BLOCK_USIZE));
+    fs.subvolume("v");
+    near_copy(&fs, "v/f", 1, &random_bytes(2, BLOCK_USIZE));
+    let snapshot = fs.path("v");
+    run(
+        "btrfs",
+        &["property", "set", snapshot.to_str().unwrap(), "ro", "true"],
+    );
+    fs.mkdir("first");
+    fs.mkdir("second");
+    let path = |name: &str| fs.path(name).to_str().unwrap().to_owned();
+    let unfit = ["nocow", "immutable", "mounted", "file", "v"].map(path);
+    let with = |option: &str, more: &[&str], apply: bool| {
+        let mut args = vec!["--no-cache".to_owned(), "--json".into(), option.into()];
+        args.extend(apply.then(|| "--apply".into()));
+        args.extend(unfit.iter().cloned());
+        args.extend(more.iter().map(|name| path(name)));
+        clarified(&args)
+    };
+    let chosen = |out: &crate::cli::Output| {
+        assert_eq!(out.code(), 0, "{}", out.stderr);
+        let stream = Stream::parse(out);
+        assert_eq!(stream.candidates().len(), 1);
+        let started = stream.started();
+        started["policies"]["copy_rest"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    for apply in [false, true] {
+        let out = with("--copy-rest", &[], apply);
+        assert_eq!(out.code(), 2, "{}", out.stderr);
+        assert!(out.stdout.is_empty(), "{}", out.text());
+        assert!(out.stderr.contains("--copy-rest=DIR"), "{}", out.stderr);
+    }
+    let out = with("--copy-rest", &["first", "second"], false);
+    assert_eq!(chosen(&out), path("first"));
+    // Files in a read-only snapshot can share a copy made elsewhere.
+    let named = format!("--copy-rest={}", path("second"));
+    assert_eq!(chosen(&with(&named, &[], false)), path("second"));
+    let content = read(&fs, "v/f");
+    let out = with("--copy-rest", &["first", "second"], true);
+    assert_eq!(chosen(&out), path("first"));
+    let stream = Stream::parse(&out);
+    let totals = &stream.finished()["totals"];
+    assert_eq!(u64_of(&totals["written_bytes"]), BLOCK);
+    let retired = u64_of(&totals["retired_bytes"]["bytes"]);
+    assert_eq!(retired, (2 * MIB) as u64 + BLOCK);
+    assert!(read(&fs, "v/f") == content);
+}
+
+/// Quotas are left to the trial file.
+#[test]
+fn a_used_up_quota_asks_for_another_directory() {
+    let fs = roomy();
+    run("btrfs", &["quota", "enable", fs.root().to_str().unwrap()]);
+    let q = fs.subvolume("q");
+    let q = q.to_str().unwrap();
+    near_copy(&fs, "q/f", 1, &random_bytes(2, BLOCK_USIZE));
+    run("btrfs", &["qgroup", "limit", "4096", q]);
+    let out = clarified(&["--no-cache", "--apply", "--copy-rest", q]);
+    assert_eq!(out.code(), 1, "{}", out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.text());
+    assert!(out.stderr.contains("quota"), "{}", out.stderr);
+    assert!(out.stderr.contains("--copy-rest=DIR"), "{}", out.stderr);
 }
 
 /// What can't work is refused before anything is read or changed.
@@ -418,9 +501,14 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
     };
     let fs = roomy();
     near_copy(&fs, "f", 1, &random_bytes(2, BLOCK_USIZE));
+    let nocow = fs.mkdir("nocow");
+    fs.chattr("nocow", "+C");
+    fs.subvolume("v");
+    let snap = fs.snapshot("v", "snap", true);
     let root = fs.root().to_str().unwrap();
     let with = |dir: &str, apply: bool| {
-        let mut args = vec!["--no-cache", "--copy-rest", dir, root];
+        let into = format!("--copy-rest={dir}");
+        let mut args = vec!["--no-cache", &into, root];
         args.extend(apply.then_some("--apply"));
         clarified(&args)
     };
@@ -429,30 +517,27 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
         refused(with("/nonexistent", apply), 2, "No such file");
         let file = fs.path("f");
         refused(with(file.to_str().unwrap(), apply), 2, "Not a directory");
+        // Files made there have no checksums.
+        refused(with(nocow.to_str().unwrap(), apply), 2, "no checksums");
+        // Nothing can be made there.
+        refused(with(snap.to_str().unwrap(), apply), 2, "Read-only");
     }
     fs.write("own", &random_bytes(7, BLOCK_USIZE));
     fs.chown("own", USER, USER);
     let own = fs.path("own");
     let own = own.to_str().unwrap();
-    let out = output(user_command(&["--no-cache", "--copy-rest", root, own]));
+    let out = output(user_command(&["--no-cache", "--copy-rest", own]));
     refused(out, 2, "needs root");
 
-    // Files made there have no checksums.
-    fs.mkdir("nocow");
-    fs.chattr("nocow", "+C");
-    let nocow = fs.path("nocow");
-    refused(with(nocow.to_str().unwrap(), true), 1, "no checksums");
-    // Nothing can be made there.
-    fs.subvolume("v");
-    fs.snapshot("v", "snap", true);
-    let snap = fs.path("snap");
-    refused(with(snap.to_str().unwrap(), true), 1, "Read-only");
+    // Left to the trial file.
+    fs.remount("nodatasum");
+    refused(with(root, true), 1, "no checksums");
 
     // The default filesystem has 1 GiB in all.
     let small = Btrfs::new();
     near_copy(&small, "f", 1, &random_bytes(2, BLOCK_USIZE));
     let root = small.root().to_str().unwrap();
-    let args = ["--no-cache", "--copy-rest", root, root];
+    let args = ["--no-cache", "--copy-rest", root];
     let mut applying = command(&args);
     applying.arg("--apply");
     refused(output(applying), 1, "nearly full");
@@ -464,7 +549,7 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
     let quotas = roomy();
     let root = quotas.root().to_str().unwrap();
     run("btrfs", &["quota", "enable", "--simple", root]);
-    let args = ["--no-cache", "--copy-rest", root, root];
+    let args = ["--no-cache", "--copy-rest", root];
     let mut applying = command(&args);
     applying.arg("--apply");
     refused(output(applying), 1, "simple quotas");
@@ -510,7 +595,7 @@ fn an_interruption_wastes_no_long_copy() {
 fn copying_is_refused_in_an_unsettled_filesystem() {
     let refused = |fs: &Btrfs, why: &str| {
         let root = fs.root().to_str().unwrap();
-        let args = ["--no-cache", "--copy-rest", root, root];
+        let args = ["--no-cache", "--copy-rest", root];
         let mut applying = command(&args);
         applying.arg("--apply");
         let out = output(applying);

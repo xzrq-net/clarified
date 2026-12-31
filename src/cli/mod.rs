@@ -126,8 +126,8 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             message: quotas.warning().into(),
         });
     }
-    let copy_rest = (args.copy_rest.as_deref())
-        .map(|dir| copying::Directory::open(dir, &scope))
+    let copy_rest = (args.copy_rest.as_ref())
+        .map(|dir| copying::Directory::choose(dir.as_deref(), &scope))
         .transpose()?;
     let exclusions = scope.exclusions().map(|p| EventPath(p.to_vec())).collect();
 

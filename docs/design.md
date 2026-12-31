@@ -1049,7 +1049,7 @@ preflight and its calls:
    If one is still there, or a group that used its copy didn't complete, or any extent
    may have been moved since the run began to apply (see Verify), copying ends.
 3. Write the blocks, read from the group's destinations, to an unnamed file
-   (`O_TMPFILE|O_EXCL`) in the directory given, and `fsync` it.
+   (`O_TMPFILE|O_EXCL`) in the directory chosen at the start, and `fsync` it.
 4. Read its extent items: each stretch has to be one uncompressed extent, as
    planned. btrfs may split it, for lack of contiguous space, and does with
    `compress-force` whatever the inode's flags say. Then files would
@@ -1066,6 +1066,11 @@ the group ends in between, what was copied has a source, so the next run with
 `--copy-rest` finishes it (but where files hold different parts of a copy, or may
 not take a source that the group had, it can remain). In the other order, the allocation would be left
 with only the blocks that nothing equals, which no run would ever look at again.
+
+The directory is the one named, or else the first PATH that is a directory, can be
+written to and isn't NOCOW. That is told without creating a file, so a report names
+the directory that `--apply` would use. If there is none, both refuse to run: a
+parent of a PATH might do, but is outside what the user gave.
 
 At the start of an `--apply`, the first point and a trial file decide whether it
 runs at all: such a filesystem is refused rather than worked around, and so is one

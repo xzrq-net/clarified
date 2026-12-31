@@ -1,0 +1,2 @@
+- 2026-12-31 clarified: src/walk/scope.rs, `Scope::resolve`: a PATH repeated through another mount (same subvolume and inode) counts once, and the first mount wins. If that is a read-only bind mount and a later PATH is the writable original, all files under it are source only. Perhaps the writable mount should win.
+- 2026-12-31 clarified: `--copy-rest`, report only: no warning if the filesystem is mounted with `nodatasum`, though the mount options show it and `--apply` refuses. A warning would need a reason code (src/cli/copying.rs, `unready`).

@@ -1,7 +1,7 @@
-//! `--copy-rest DIR`: where to copy to, and whether that can work, established
+//! `--copy-rest[=DIR]`: where to copy to, and whether that can work, established
 //! before the scan (docs/design.md "Copying").
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use clarified::apply::{Copying, Layout, NotCopied, RESERVE, UNCONFIRMED, Unready};
@@ -19,11 +19,27 @@ pub struct Directory {
 }
 
 impl Directory {
-    /// Opens `dir`, and refuses what no run could copy with.
-    pub fn open(dir: &Path, scope: &Scope) -> Result<Directory, Fatal> {
+    /// `named`, or else the first PATH that will do. Refuses what no run could
+    /// copy with.
+    ///
+    /// Creates nothing, so a report-only run comes to the same directory as one
+    /// that applies.
+    pub fn choose(named: Option<&Path>, scope: &Scope) -> Result<Directory, Fatal> {
+        if !scope.mode().is_root() {
+            return Err(Fatal::usage(
+                "--copy-rest needs root: otherwise it can't be told what copying would free",
+            ));
+        }
+        match named {
+            Some(dir) => Directory::open(dir, scope),
+            None => Directory::among_roots(scope),
+        }
+    }
+
+    fn open(dir: &Path, scope: &Scope) -> Result<Directory, Fatal> {
         use rustix::fs::{Mode, OFlags};
         let shown = events::escape(dir.as_os_str().as_encoded_bytes());
-        let failed = |errno: Errno| format!("--copy-rest {shown}: {}", strerror(errno));
+        let failed = |errno: Errno| format!("--copy-rest={shown}: {}", strerror(errno));
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let fd = rustix::fs::open(dir, flags, Mode::empty()).map_err(|errno| match errno {
             Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NAMETOOLONG => {
@@ -37,17 +53,41 @@ impl Directory {
             .map_err(|errno| Fatal::new(failed(errno)))?;
         if !same {
             return Err(Fatal::usage(format!(
-                "--copy-rest {shown}: not on the same filesystem as the first PATH, so files \
+                "--copy-rest={shown}: not on the same filesystem as the first PATH, so files \
                  couldn't share what is copied there"
             )));
         }
-        if !scope.mode().is_root() {
-            return Err(Fatal::usage(
-                "--copy-rest needs root: otherwise it can't be told what copying would free",
-            ));
+        match unsuitable(fd.as_fd()).map_err(|errno| Fatal::new(failed(errno)))? {
+            None => {}
+            Some(Unsuitable::Unwritable(errno)) => return Err(Fatal::usage(failed(errno))),
+            Some(Unsuitable::Nocow) => {
+                return Err(Fatal::usage(format!(
+                    "--copy-rest={shown}: new files there have no checksums (NOCOW), so files \
+                     that have them couldn't share the copies"
+                )));
+            }
         }
         let path = sys::fd_path(fd.as_fd()).map_err(|errno| Fatal::new(failed(errno)))?;
         Ok(Directory { fd, path })
+    }
+
+    fn among_roots(scope: &Scope) -> Result<Directory, Fatal> {
+        for root in scope.roots().iter().filter(|r| r.is_dir()) {
+            let failed = |errno| {
+                let shown = events::escape(root.path());
+                Fatal::new(format!("--copy-rest: {shown}: {}", strerror(errno)))
+            };
+            if unsuitable(root.fd()).map_err(failed)?.is_none() {
+                return Ok(Directory {
+                    fd: rustix::io::fcntl_dupfd_cloexec(root.fd(), 0).map_err(failed)?,
+                    path: root.path().to_vec(),
+                });
+            }
+        }
+        Err(Fatal::usage(
+            "--copy-rest: no PATH is a directory to copy to: one that is writable and not \
+             NOCOW. Name one on the same filesystem with --copy-rest=DIR",
+        ))
     }
 
     pub fn copying(&self) -> Copying<'_> {
@@ -61,21 +101,25 @@ impl Directory {
     /// Whether copying could start now. That creates an unnamed file, so it is
     /// for runs that apply.
     pub fn check(&self, fs: &FsInfo) -> Result<(), Fatal> {
-        let shown = events::escape(&self.path);
         if let Some((_, problem)) = self.unready(fs)? {
             return Err(Fatal::new(format!("--copy-rest: {problem}")));
         }
         (self.copying().check()).map_err(|why| {
-            Fatal::new(match why {
-                NotCopied::NoChecksums => format!(
-                    "--copy-rest {shown}: new files there have no checksums (NOCOW, or mounted \
+            let problem = match why {
+                NotCopied::NoChecksums => "new files there have no checksums (NOCOW, or mounted \
                      with nodatasum), so files that have them couldn't share the copies"
+                    .into(),
+                NotCopied::NoRoom => "no room to create a file, or a quota is used up. \
+                     --copy-rest=DIR names another directory"
+                    .into(),
+                NotCopied::Write(errno) => format!(
+                    "create a file: {}. --copy-rest=DIR names another directory",
+                    strerror(errno)
                 ),
-                NotCopied::Write(errno) => {
-                    format!("--copy-rest {shown}: create a file: {}", strerror(errno))
-                }
-                why => format!("--copy-rest {shown}: create a file: {why:?}"),
-            })
+                why => format!("create a file: {why:?}"),
+            };
+            let shown = events::escape(&self.path);
+            Fatal::new(format!("--copy-rest: {shown}: {problem}"))
         })
     }
 
@@ -124,8 +168,8 @@ impl Directory {
                  --copy-rest"
             ),
             Unready::SimpleQuotas => "this filesystem has simple quotas, which would charge \
-                 what is copied to DIR's subvolume for as long as any file uses it. Run \
-                 without --copy-rest"
+                 what is copied to the subvolume it was written in for as long as any file \
+                 uses it. Run without --copy-rest"
                 .into(),
             Unready::Unknown => "/sys/fs/btrfs doesn't tell about this filesystem's quotas \
                  or balances. Run without --copy-rest"
@@ -133,4 +177,26 @@ impl Directory {
         };
         Ok(Some((reason, problem)))
     }
+}
+
+/// Why files can't be copied to a directory of the scanned filesystem.
+enum Unsuitable {
+    /// No file can be created there: read-only, or immutable.
+    Unwritable(Errno),
+    /// Files created there have no checksums.
+    Nocow,
+}
+
+/// What a look at the directory tells. Left to [`Directory::check`]: quotas,
+/// `nodatasum` (which holds for the whole filesystem), and ID-mapped mounts that
+/// don't map root.
+fn unsuitable(dir: BorrowedFd<'_>) -> sys::Result<Option<Unsuitable>> {
+    match sys::write_access(dir) {
+        Err(errno @ (Errno::ROFS | Errno::PERM | Errno::ACCESS)) => {
+            return Ok(Some(Unsuitable::Unwritable(errno)));
+        }
+        other => other?,
+    }
+    let nocow = sys::inode_flags(dir)?.contains(rustix::fs::IFlags::NOCOW);
+    Ok(nocow.then_some(Unsuitable::Nocow))
 }
