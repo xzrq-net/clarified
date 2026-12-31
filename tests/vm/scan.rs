@@ -734,7 +734,9 @@ fn inline_files_take_no_role() {
     let data = random_bytes(16, 100);
     fs.write("x", &data);
     fs.write("y", &data);
-    fs.sync();
+    // Else a tick between the two writes can have the scan learn of x from its
+    // item and drop y as the only file left of its size.
+    crate::fixture::next_tick();
     let s = scan_with(&fs, &["."], Options::default());
     assert_eq!(
         s.file_diagnostics(),
