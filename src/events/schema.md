@@ -571,6 +571,7 @@ coverage.
 | `qgroups_enabled` | Quotas are on. Each dedupe has an accounting cost, and a qgroup limit can refuse it (`quota`). |
 | `copy_no_room` | Report-only with `--copy-rest`: there is too little free space to copy, so `--apply` would refuse to run with it. |
 | `copy_unsettled` | The same, for what else in the filesystem's state rules out copying (see the reason of that name for groups). |
+| `copy_no_checksums` | The same, for a filesystem mounted with `nodatasum`. |
 | `cache_locked`, `cache_location`, `io_error` | Mirrors `run_started.cache.reason` when the cache is unavailable. |
 | `cache_corrupt`, `cache_version` | The cache file was unusable and is being started over (`cache.entries` is 0). `cache_version`: another version of clarified wrote it, or it is for another checksum algorithm or block size than the filesystem's now. |
 

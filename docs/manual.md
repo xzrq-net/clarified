@@ -202,8 +202,8 @@ Copying takes:
 - **no RAID5 or RAID6 for data, and no seed device**, with which a copy could take
   more than it frees.
 
-A report-only run warns if `--apply` would refuse, but it doesn't look at quotas,
-`nodatasum`, or whether an ID-mapped mount lets root create files. `--apply` finds
+A report-only run warns if `--apply` would refuse, but it doesn't look at quota
+limits, or whether an ID-mapped mount lets root create files. `--apply` finds
 those out by creating one, before it scans.
 
 If an extent isn't freed after all, say because someone made a snapshot

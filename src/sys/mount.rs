@@ -86,27 +86,54 @@ pub fn mounted_on(mnt_id: u64) -> Result<Option<HashSet<Vec<u8>>>> {
 /// the caller can be told.
 fn mount_point(mnt_id: u64) -> Result<(u64, Option<Vec<u8>>)> {
     let wanted = uapi::STATMOUNT_MNT_BASIC | uapi::STATMOUNT_MNT_POINT;
-    let mut buf = vec![0u64; (uapi::STATMOUNT_SIZE + 512) / 8];
-    let head = loop {
-        match statmount(mnt_id, wanted, &mut buf) {
-            // Too small for the path, which can be longer than PATH_MAX.
-            Err(Errno::OVERFLOW) if buf.len() < 1 << 20 => buf = vec![0; buf.len() * 2],
-            head => break head?,
-        }
-    };
+    let (head, buf) = statmount_with_strings(mnt_id, wanted)?;
     if head.mask & uapi::STATMOUNT_MNT_BASIC == 0 {
         return Err(Errno::OPNOTSUPP);
     }
-    let path = (head.mask & uapi::STATMOUNT_MNT_POINT != 0).then(|| {
-        let start = uapi::STATMOUNT_SIZE + head.mnt_point as usize;
-        let bytes = buf.iter().flat_map(|word| word.to_ne_bytes());
-        // Raw bytes: the kernel escapes none (`statmount_mnt_point`).
-        let path: Vec<u8> = bytes.skip(start).take_while(|&b| b != 0).collect();
-        path
-    });
+    // Raw bytes: the kernel escapes none (`statmount_mnt_point`).
+    let path = (head.mask & uapi::STATMOUNT_MNT_POINT != 0).then(|| string(&buf, head.mnt_point));
     // "/" is the caller's root itself, whose name isn't told.
     let name = path.and_then(|path| Some(path.rsplit(|&b| b == b'/').next()?.to_vec()));
     Ok((head.mnt_parent_id, name.filter(|name| !name.is_empty())))
+}
+
+/// Whether the btrfs filesystem of mount `mnt_id` is mounted so that new files get no
+/// checksums (`nodatasum`, or `nodatacow`, which implies it). It holds for all mounts
+/// of the filesystem.
+pub fn without_datasum(mnt_id: u64) -> Result<bool> {
+    let (head, buf) = statmount_with_strings(mnt_id, uapi::STATMOUNT_MNT_OPTS)?;
+    // Not set either if there are no options to show; btrfs always shows some.
+    if head.mask & uapi::STATMOUNT_MNT_OPTS == 0 {
+        return Err(Errno::OPNOTSUPP);
+    }
+    Ok(shows_nodatasum(&string(&buf, head.mnt_opts)))
+}
+
+/// The options come as in /proc/self/mounts, `subvol=` last (`btrfs_show_options`,
+/// fs/btrfs/super.c). That is a path, in which commas aren't escaped.
+fn shows_nodatasum(options: &[u8]) -> bool {
+    (options.split(|&b| b == b','))
+        .take_while(|option| !option.starts_with(b"subvol="))
+        .any(|option| matches!(option, b"nodatasum" | b"nodatacow"))
+}
+
+/// The string at `offset` of those that follow the fixed part.
+fn string(buf: &[u64], offset: u32) -> Vec<u8> {
+    let bytes = buf.iter().flat_map(|word| word.to_ne_bytes());
+    let string = bytes.skip(uapi::STATMOUNT_SIZE + offset as usize);
+    string.take_while(|&b| b != 0).collect()
+}
+
+/// `statmount(mnt_id, wanted)`, with a buffer large enough for the strings wanted.
+fn statmount_with_strings(mnt_id: u64, wanted: u64) -> Result<(StatmountHead, Vec<u64>)> {
+    let mut buf = vec![0u64; (uapi::STATMOUNT_SIZE + 512) / 8];
+    loop {
+        match statmount(mnt_id, wanted, &mut buf) {
+            // A path can be longer than PATH_MAX.
+            Err(Errno::OVERFLOW) if buf.len() < 1 << 20 => buf = vec![0; buf.len() * 2],
+            head => return Ok((head?, buf)),
+        }
+    }
 }
 
 /// `statmount(mnt_id, wanted)` into `buf`, which must have room for the fixed
@@ -160,4 +187,19 @@ fn listmount(mnt_id: u64, last: u64, ids: &mut [u64]) -> Result<usize> {
         )
     };
     usize::try_from(ret).map_err(|_| last_errno())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows_nodatasum;
+
+    #[test]
+    fn nodatasum_is_an_option_and_not_part_of_a_path() {
+        for shown in [&b"nodatasum,ssd,subvolid=5,subvol=/"[..], b"ssd,nodatacow"] {
+            assert!(shows_nodatasum(shown), "{}", shown.escape_ascii());
+        }
+        for other in [&b""[..], b"ssd,subvolid=256,subvol=/a,nodatasum,b"] {
+            assert!(!shows_nodatasum(other), "{}", other.escape_ascii());
+        }
+    }
 }

@@ -132,7 +132,18 @@ impl Directory {
             ))
         })?;
         let Some(unready) = unready else {
-            return Ok(None);
+            let unsummed = sys::statx(self.fd.as_fd())
+                .and_then(|stat| sys::without_datasum(stat.mnt_id))
+                .map_err(|errno| {
+                    let why = strerror(errno);
+                    Fatal::new(format!("--copy-rest: read the mount options: {why}"))
+                })?;
+            return Ok(unsummed.then(|| {
+                let problem = "the filesystem is mounted with nodatasum (or nodatacow), so copies \
+                     would have no checksums, and files that have them couldn't share those. \
+                     Mount it without that option, or run without --copy-rest";
+                (ReasonCode::CopyNoChecksums, problem.into())
+            }));
         };
         let reason = match unready {
             Unready::Space { .. } | Unready::Metadata => ReasonCode::CopyNoRoom,
@@ -187,9 +198,9 @@ enum Unsuitable {
     Nocow,
 }
 
-/// What a look at the directory tells. Left to [`Directory::check`]: quotas,
-/// `nodatasum` (which holds for the whole filesystem), and ID-mapped mounts that
-/// don't map root.
+/// What a look at the directory tells. Left to [`Directory::unready`]: what holds for
+/// the whole filesystem. Left to [`Directory::check`]: quotas, and ID-mapped mounts
+/// that don't map root.
 fn unsuitable(dir: BorrowedFd<'_>) -> sys::Result<Option<Unsuitable>> {
     match sys::write_access(dir) {
         Err(errno @ (Errno::ROFS | Errno::PERM | Errno::ACCESS)) => {

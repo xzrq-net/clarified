@@ -401,6 +401,7 @@ pub const SYS_LISTMOUNT: libc::c_long = 458;
 pub const STATMOUNT_SB_BASIC: u64 = 0x1;
 pub const STATMOUNT_MNT_BASIC: u64 = 0x2;
 pub const STATMOUNT_MNT_POINT: u64 = 0x10;
+pub const STATMOUNT_MNT_OPTS: u64 = 0x80;
 pub const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
 /// `mount_attr` flag (include/uapi/linux/mount.h:127): an idmapped mount.
@@ -423,6 +424,7 @@ layout!(MntIdReq, size 24, size @ 0, mnt_fd @ 4, mnt_id @ 8, param @ 16);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatmountHead {
     pub size: u32,
+    /// Offset of the options string in `str[]`, like `mnt_point`.
     pub mnt_opts: u32,
     pub mask: u64,
     pub sb_dev_major: u32,

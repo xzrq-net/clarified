@@ -529,9 +529,13 @@ fn copying_is_refused_up_front_where_it_cannot_work() {
     let out = output(user_command(&["--no-cache", "--copy-rest", own]));
     refused(out, 2, "needs root");
 
-    // Left to the trial file.
     fs.remount("nodatasum");
-    refused(with(root, true), 1, "no checksums");
+    refused(with(root, true), 1, "nodatasum");
+    let out = clarified(&["--no-cache", "--json", "--copy-rest", root]);
+    assert_eq!(out.code(), 0, "{}", out.stderr);
+    let stream = Stream::parse(&out);
+    let warnings = &stream.started()["warnings"];
+    assert_eq!(warnings[0]["reason"], "copy_no_checksums", "{warnings}");
 
     // The default filesystem has 1 GiB in all.
     let small = Btrfs::new();
