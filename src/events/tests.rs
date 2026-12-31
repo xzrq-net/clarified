@@ -397,7 +397,7 @@ fn tty_progress_updates_one_line_and_clears_before_other_output() {
             "\r\x1b[2Kskipped: /data/latest: symlink not followed\n",
         )
     );
-    assert!(out.contains("scanned 2 files, 256 KiB (512 KiB read)"));
+    assert!(out.contains("scanned 2 files in 2 subvolumes, 256 KiB (512 KiB read)"));
     assert!(!out.contains('\r'));
     let (_, quiet) = human_with_options(&events, HumanOptions::default());
     assert!(quiet.is_empty());
@@ -440,15 +440,22 @@ fn plan_keeps_the_ten_largest_groups_and_verbose_lists_every_group() {
     };
     events.push(Event::RunFinished(finish));
     let (out, _) = human_output(&events, false);
-    let rows: Vec<_> = out.lines().filter(|line| line.contains('←')).collect();
+    let rows: Vec<_> = (out.lines())
+        .filter(|line| line.contains("/data/group-"))
+        .collect();
     assert_eq!(rows.len(), 10);
     for (row, id) in rows.iter().zip((3..=12).rev()) {
-        assert!(row.starts_with(&format!("  /data/group-{id} ←")), "{row}");
+        assert_eq!(
+            *row,
+            format!("{:>10}  /data/group-{id}", format!("{} KiB", 4 * id))
+        );
     }
-    assert!(out.contains("… and 2 more pairs of files (-v for all)"));
+    assert!(out.contains("            … and 2 more (-v for all)\n"));
     let (verbose, err) = human_output(&events, true);
     assert_eq!(
-        verbose.lines().filter(|line| line.contains('←')).count(),
+        (verbose.lines())
+            .filter(|line| line.contains("/data/group-"))
+            .count(),
         12
     );
     assert!(!verbose.contains("more (-v"));
@@ -477,12 +484,19 @@ fn multiple_ranges_share_one_retirement_estimate() {
         }
     }
     let (out, _) = human_output(&events, false);
-    assert!(out.contains(".img at 0 B and 1 more range   128 KiB, estimated retirement 64 KiB\n"));
+    let files = "    64 KiB  /data/vm/other.img\n            $'/data/vm/disk-\\xff.img'\n\
+                 \x20         ← /data/.snapshots/base/disk.img\n";
+    let summed_up = files.replace("disk.img\n", "disk.img (parts; -v lists them)\n");
+    assert!(out.contains(&summed_up), "{out}");
     let (out, _) = human_output(&events, true);
-    assert!(out.contains("group 1: estimated retirement 64 KiB (2 ranges together)"));
-    assert!(out.contains(".img at 0 B"));
-    assert!(out.contains(".img at 64 KiB"));
-    assert_eq!(out.matches("estimated retirement 64 KiB").count(), 1);
+    let listed = format!(
+        "{}              $'/data/vm/disk-\\xff.img' 0–65536 ← \
+         /data/.snapshots/base/disk.img 0–65536\n\
+         \x20             /data/vm/other.img 65536–131072 ← \
+         /data/.snapshots/base/disk.img 65536–131072\n",
+        files.replace("disk.img\n", "disk.img (parts)\n")
+    );
+    assert!(out.contains(&listed), "{out}");
 }
 
 /// Partial matching on, as a root run would start it.
@@ -500,7 +514,7 @@ fn partial(start: &mut RunStarted) {
 }
 
 #[test]
-fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
+fn groups_with_the_same_files_are_one_entry_with_merged_ranges() {
     let mut start = started();
     start.intent = Intent::ReportOnly;
     partial(&mut start);
@@ -576,22 +590,22 @@ fn partial_plans_are_listed_by_pair_of_files_with_merged_ranges() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "matching    files and ranges of 128 KiB or more, at any block-aligned offset\n\
+            "matching    whole files, and parts of files, of 128 KiB or more\n\
              scope"
         ),
         "{out}"
     );
     assert!(
-        out.contains("plan: 2 file pairs in 4 groups would retire an estimated 193 MiB"),
+        out.contains("plan: would free an estimated 193 MiB, redirecting 193 MiB of data in 2 files (4 groups)\n"),
         "{out}"
     );
-    let pair = "  /v/vm2.img ← /v/vm1.img   192 MiB, estimated retirement 192 MiB\n      64–256 MiB ← 0–192 MiB\n";
+    let pair =
+        "   192 MiB  /v/vm2.img\n          ← /v/vm1.img\n              64–256 MiB ← 0–192 MiB\n";
     assert!(out.contains(pair), "{out}");
     assert!(
-        out.contains("  /v/b ← /v/a   1 MiB, estimated retirement 1 MiB (whole file)\n"),
+        out.contains("     1 MiB  /v/b\n          ← /v/a (whole file)\n"),
         "{out}"
     );
-    assert!(!out.contains("group "), "{out}");
 }
 
 #[test]
@@ -610,9 +624,9 @@ fn retirement_shortfall_is_reported_without_changing_success() {
         }
     }
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("done: 1 group applied, 128 KiB deduped\n"));
+    assert!(out.contains("done: 128 KiB of data redirected, 1 group applied\n"));
     assert!(out.contains(
-        "retired 64 KiB less than estimated (something still references \
+        "freed 64 KiB less than estimated for the groups applied (something still uses \
              the rest, if only a deleted subvolume that btrfs hasn't cleaned up yet)"
     ));
     assert!(!out.contains("failed:"));
@@ -648,14 +662,25 @@ fn unknown_remaps_are_not_counted_as_applied_groups() {
     }
     let (out, _) = human_output(&events, false);
     assert!(!out.contains("group applied"));
-    assert!(out.contains("uncertain: 128 KiB of file data (files changed during the run)"));
+    assert!(out.contains(
+        "uncertain: up to 128 KiB of data may have been redirected (files changed during the run); file \
+         contents are not affected\n"
+    ));
     assert!(!out.contains("failed:"));
 }
 
 #[test]
-fn displayed_lower_bounds_never_round_up() {
+fn displayed_bounds_round_the_safe_way() {
     for (value, expected) in [(1076, "1 KiB"), (u64::MAX, "15.9 EiB")] {
         assert_eq!(human_format::lower_bound_bytes(value), expected);
+    }
+    for (value, expected) in [
+        (1024, "1 KiB"),
+        (1025, "1.1 KiB"),
+        (1_052_672, "1.1 MiB"),
+        ((1 << 20) - 1, "1 MiB"),
+    ] {
+        assert_eq!(human_format::upper_bound_bytes(value), expected);
     }
     let mut events = example();
     let unknown = ObservedBytes::Unknown {
@@ -672,7 +697,7 @@ fn displayed_lower_bounds_never_round_up() {
         }
     }
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("at least 1 KiB retired, retirement unknown (verification incomplete)"));
+    assert!(out.contains("at least 1 KiB freed, space freed unknown (verification incomplete)"));
     assert!(!out.contains("at least 1.1 KiB"));
 }
 
@@ -693,7 +718,7 @@ fn report_only_does_not_claim_retirement_or_require_operations() {
     ];
     let (out, _) = human_output(&events, false);
     assert!(out.starts_with("clarified 0.1.0 — REPORT ONLY:"));
-    assert!(!out.contains("retired"));
+    assert!(!out.contains("freed"));
     let json = json_output(&events);
     assert!(!json.contains("\"type\":\"operation\""));
     assert!(
@@ -734,9 +759,12 @@ fn unprivileged_completed_run_has_unknown_retirement_and_logical_estimate() {
         Event::RunFinished(finish),
     ];
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("128 KiB of file data; retirement unknown (unprivileged mode)"));
     assert!(out.contains(
-        "done: 1 group applied, 128 KiB deduped, retirement unknown (unprivileged mode)"
+        "plan: redirect 128 KiB of data in 1 file (1 group); what that frees can't be told without \
+         root\n  to share  files to change ← "
+    ));
+    assert!(out.contains(
+        "done: space freed unknown (unprivileged mode); 128 KiB of data redirected, 1 group applied"
     ));
     assert!(json_output(&events).contains(
         "\"retired_bytes\":{\"status\":\"unknown\",\"known_bytes\":0,\"reason\":\"unprivileged\"}"
@@ -801,7 +829,7 @@ fn partial_ioctl_and_later_observation_stay_separate() {
     assert!(
         human_output(&events, false)
             .0
-            .contains("uncertain: 4 KiB of file data (io error)")
+            .contains("uncertain: up to 4 KiB of data may have been redirected (I/O error)")
     );
 }
 
@@ -1142,11 +1170,7 @@ fn apply_progress_shows_the_plan_first_and_ends_the_candidates() {
         human.emit(event).unwrap();
     }
     let (out, _) = human.into_inner();
-    assert!(
-        String::from_utf8(out)
-            .unwrap()
-            .contains("plan: 1 group to retire")
-    );
+    assert!(String::from_utf8(out).unwrap().contains("plan: free"));
 
     rejected(&[
         Event::RunStarted(started()),
@@ -1610,17 +1634,20 @@ fn copies_are_shown_with_what_they_cost() {
     let events = copying_example();
     let (out, _) = human_output(&events, true);
     for line in [
-        "copying     what has no copy elsewhere, if that frees at least twice as much; through \
-         unnamed files in /data/spare\n",
-        "plan: 1 group to retire an estimated 132 KiB and write 4 KiB: 128 KiB \
-         net (136 KiB of file data)\n",
-        "  group 1: estimated retirement 132 KiB, writes 4 KiB (3 ranges together)\n",
-        " at 128 KiB ← a new copy   4 KiB\n",
-        "  128 KiB in 1 allocation: copying the part without a copy would cost more than it \
-         frees\n",
+        "copying     the part of an extent that has no copy, if that frees at least twice what it \
+         writes\n            (through temporary files in /data/spare)\n",
+        "plan: free an estimated 132 KiB and write 4 KiB: 128 KiB net, redirecting 136 KiB of \
+         data in 1 file (1 group)\n",
+        "  net gain  files to change ← ",
+        "   128 KiB  $'/data/vm/disk-\\xff.img'\n",
+        "          ← a new copy: writes 4 KiB\n",
+        "              $'/data/vm/disk-\\xff.img' 131072–135168 ← a new copy\n",
+        "  1 extent, 128 KiB (counting every copy, originals included):\n    writing the part without a copy anew would \
+         cost more than it frees\n",
         ", copying costs 160 KiB (2 × 8 KiB written, 1 × 128 KiB for more pieces, 16 KiB of \
          metadata)\n",
-        "done: 1 group applied, 136 KiB deduped, 132 KiB retired, 4 KiB written: 128 KiB net\n",
+        "done: 132 KiB freed, 4 KiB written: 128 KiB net; 136 KiB of data redirected, 1 group \
+         applied\n",
     ] {
         assert!(out.contains(line), "{line}{out}");
     }
@@ -1666,7 +1693,7 @@ fn a_loss_is_shown_as_one() {
     };
     result.retirement.retired_bytes = ObservedBytes::Known { bytes: 0 };
     let (out, _) = human_output(&events, false);
-    let line = "4 KiB written: 4 KiB more than was retired\n";
+    let line = "4 KiB written: 4 KiB more than was freed; ";
     assert!(out.contains(line), "{out}");
 }
 
@@ -1680,7 +1707,10 @@ fn copying_is_not_suggested_when_it_is_done() {
     refused.reason = ReasonCode::NoSource;
     refused.copy_cost = None;
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("no usable copy elsewhere\n"), "{out}");
+    assert!(
+        out.contains("no usable copy elsewhere, and an extent is only freed whole\n"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -1833,6 +1863,7 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     start.intent = Intent::ReportOnly;
     let mut uncompared = shared.clone();
     uncompared.reason = ReasonCode::NoDestination;
+    uncompared.detail = Some(ReasonCode::Immutable);
     uncompared.equality = Equality::SizeOnly;
     uncompared.duplicated_bytes = None;
     let events = [
@@ -1846,10 +1877,11 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     assert!(
         out.ends_with(concat!(
             "plan: nothing to dedupe\n",
-            "not retired, though equal data exists:\n",
-            "  128 KiB in 1 allocation: also referenced by source-only files (immutable)\n",
+            "duplicated, but left alone:\n",
+            "  1 extent, 128 KiB (counting every copy, originals included):\n",
+            "    also used by files that can't be changed (immutable)\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
-            "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
+            "not compared: 1 set of same-size files (2 files): none can be changed (immutable)\n",
             "cache: 14 entries saved; dropped 1 older than 30 days, 2 oldest, to fit 1 GiB\n",
         )),
         "{out}"
@@ -1857,11 +1889,14 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     let (out, _) = human_output(&events, true);
     assert!(
         out.contains(concat!(
-            "    /data/vm/a, /data/.snapshots/base/a  128 KiB, held by /data/.snapshots/base/a\n",
+            "    2 files, 1 extent, 128 KiB, held by /data/.snapshots/base/a\n",
+            "      /data/vm/a\n      /data/.snapshots/base/a\n",
             "already shared: 1 set of equal files (4 KiB of copies that take no extra space)\n",
-            "    /data/vm/a, /data/.snapshots/base/a  4 KiB\n",
-            "not compared: 1 set of same-size files (2 files): none may be a destination (source-only, preallocated or shared)\n",
-            "    /data/vm/a, /data/.snapshots/base/a\n",
+            "    2 files, 4 KiB\n",
+            "      /data/vm/a\n      /data/.snapshots/base/a\n",
+            "not compared: 1 set of same-size files (2 files): none can be changed (immutable)\n",
+            "    2 files of 4 KiB\n",
+            "      /data/vm/a\n      /data/.snapshots/base/a\n",
         )),
         "{out}"
     );
@@ -1869,7 +1904,9 @@ fn unretired_data_is_summarized_by_reason_and_listed_if_verbose() {
     assert!(json.contains(
         r#""type":"unretired","reason":"source_only","detail":"immutable","equality":"csum""#
     ));
-    assert!(json.contains(r#""reason":"no_destination","detail":null,"equality":"size_only""#));
+    assert!(
+        json.contains(r#""reason":"no_destination","detail":"immutable","equality":"size_only""#)
+    );
 }
 
 #[test]
@@ -2045,12 +2082,12 @@ fn short_ranges_print_exact_endpoints() {
     // bytes if verbose.
     let (out, _) = human_output(&events, false);
     assert!(
-        out.contains("      1024–1028 KiB ← 3072–3076 KiB\n"),
+        out.contains("              1024–1028 KiB ← 3072–3076 KiB\n"),
         "{out}"
     );
     let (out, _) = human_output(&events, true);
     assert!(
-        out.contains("      1048576–1052672 ← 3145728–3149824\n"),
+        out.contains("              1048576–1052672 ← 3145728–3149824\n"),
         "{out}"
     );
 }
@@ -2083,7 +2120,10 @@ fn groups_the_run_stopped_are_not_failures() {
         Event::RunFinished(finish.clone()),
     ];
     let (out, _) = human_output(&events, false);
-    assert!(out.contains("stopped: 64 KiB deduped\n"), "{out}");
+    assert!(
+        out.contains("stopped: 64 KiB of data redirected\n"),
+        "{out}"
+    );
     assert!(
         out.contains("unfinished: 1 group, the run stopped first (1 partly applied)\n"),
         "{out}"
@@ -2136,7 +2176,7 @@ fn predicted_total_is_the_candidates_sum() {
 }
 
 #[test]
-fn many_subvolumes_collapse_unless_verbose() {
+fn many_subvolumes_are_only_counted_unless_verbose() {
     let mut events = vec![Event::RunStarted(started())];
     events.push(Event::Subvolume(Subvolume {
         id: 256,
@@ -2158,15 +2198,67 @@ fn many_subvolumes_collapse_unless_verbose() {
         unreachable!()
     };
     start.intent = Intent::ReportOnly;
+    let progress = |e: &Event| matches!(e, Event::Progress(_));
+    events.push(example().into_iter().find(progress).unwrap());
     events.push(Event::RunFinished(finish));
     let (out, _) = human_output(&events, false);
     assert!(
-        out.contains("subvolumes  101: /data/vm … /data/.snapshots/100 (-v lists them)\n"),
+        out.contains("scanned 2 files in 101 subvolumes, 256 KiB"),
         "{out}"
     );
     assert_eq!(out.matches("subvolume").count(), 1, "{out}");
     let (out, _) = human_output(&events, true);
     assert_eq!(out.matches("subvolume ").count(), 101, "{out}");
+    // Also if there is nothing in them.
+    for event in &mut events {
+        if let Event::Progress(progress) = event {
+            (progress.files_scanned, progress.bytes_scanned) = (0, 0);
+            progress.bytes_read = 0;
+        }
+    }
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains("scanned 0 files in 101 subvolumes"), "{out}");
+}
+
+/// One was mounted over the other, say.
+#[test]
+fn files_with_the_same_path_are_told_apart() {
+    let events = report_example();
+    let at = (events.iter())
+        .position(|e| matches!(e, Event::Candidate(_)))
+        .unwrap();
+    let Event::Candidate(group) = &events[at] else {
+        unreachable!()
+    };
+    let half = |id: u64| {
+        let mut group = group.clone();
+        group.group_id = id;
+        let action = &mut group.actions[0];
+        for range in [&mut action.destination, action.source.as_mut().unwrap()] {
+            range.length = range.size / 2;
+            range.offset = (id - 1) * range.length;
+        }
+        action.destination.file.identity = Some(Identity {
+            subvolume: 5,
+            inode: 256 + id,
+            generation: 7,
+        });
+        if let Allocations::Known { allocations } = &mut group.allocations {
+            allocations[0].disk_bytenr += id << 20;
+        }
+        Event::Candidate(group)
+    };
+    let mut finish = finished();
+    finish.totals.deduped_bytes = 0;
+    finish.totals.retired_bytes = ObservedBytes::NotApplicable {
+        reason: ReasonCode::ReportOnly,
+    };
+    let start = events[0].clone();
+    let events = [start, half(1), half(2), Event::RunFinished(finish)];
+    let (out, _) = human_output(&events, false);
+    assert!(out.contains(" in 2 files (2 groups)"), "{out}");
+    assert!(!out.contains("whole file)"), "{out}");
+    assert_eq!(out.matches("disk-\\xff.img").count(), 2, "{out}");
 }
 
 #[test]
@@ -2190,9 +2282,11 @@ fn verbose_unretired_lists_each_file_set_once() {
     let (out, _) = human_output(&events, true);
     assert!(
         out.contains(
-            "  8 MiB in 64 allocations: also referenced by source-only files (immutable)\n\
-             \x20   /data/vm/a, /data/.snapshots/base/a  8 MiB in 64 allocations, held by \
-             /data/.snapshots/base/a\n"
+            "  64 extents, 8 MiB (counting every copy, originals included):\n\
+             \x20   also used by files that can't be changed (immutable)\n\
+             \x20   2 files, 64 extents, 8 MiB, held by /data/.snapshots/base/a\n\
+             \x20     /data/vm/a\n\
+             \x20     /data/.snapshots/base/a\n"
         ),
         "{out}"
     );
@@ -2218,7 +2312,7 @@ fn verbose_unretired_tells_what_metadata_would_cost() {
     };
     events.push(Event::RunFinished(finish));
     let (out, _) = human_output(&events, true);
-    let line = "256 KiB in 2 allocations, metadata 384 KiB\n";
+    let line = "2 extents, 256 KiB, metadata 384 KiB\n";
     assert!(out.contains(line), "{out}");
 }
 
@@ -2248,7 +2342,7 @@ fn verbose_unretired_sets_differing_past_the_shown_files_stay_apart() {
     events.push(Event::RunFinished(finish));
     let (out, _) = human_output(&events, true);
     assert_eq!(
-        out.matches("    /a, /b, /c, /d, … 1 more  128 KiB, held by")
+        out.matches("      /a\n      /b\n      /c\n      /d\n      … and 1 more\n")
             .count(),
         2,
         "{out}"
@@ -2300,7 +2394,9 @@ fn partly_duplicated_allocations_lead_with_the_duplicated_bytes() {
     let (out, _) = human_output(&events, false);
     assert!(
         out.contains(
-            "  3 MiB duplicated, in 3 allocations (384 MiB on disk): part of each has no usable copy elsewhere (--copy-rest frees some of these)\n"
+            "  3 extents, 384 MiB on disk, with 3 MiB of duplicated data (counting every copy, originals included):\n    \
+             part of each has no usable copy elsewhere, and an extent is only freed whole \
+             (--copy-rest can free some)\n"
         ),
         "{out}"
     );
@@ -2435,21 +2531,22 @@ fn the_default_output_does_not_grow_with_the_filesystem() {
     let (small, _) = lines(20, false);
     let (large, [out, err]) = lines(200, false);
     assert_eq!(small, large, "{out}{err}");
-    assert!(large < 80, "{large} lines:\n{out}{err}");
+    assert!(large < 100, "{large} lines:\n{out}{err}");
     for line in [
-        "subvolumes  200: /data/sub0 … /data/sub199 (-v lists them)",
-        "  … and 190 more pairs of files (-v for all)",
-        "  /data/dst1-0 at 0 B ← /data/.snapshots/base/disk.img at 0 B and 199 more ranges   \
-         25 MiB, estimated retirement 64 KiB",
-        "failed: 400 groups (io error)",
-        "  /data/dst0-0 ← /data/.snapshots/base/disk.img: io error",
-        "  /data/dst1-0 ← /data/.snapshots/base/disk.img and 199 more ranges: io error",
+        "            … and 390 more (-v for all)",
+        "    64 KiB  /data/dst1-0",
+        "            /data/dst1-1",
+        "            … and 198 more files",
+        "failed: 400 groups (I/O error)",
+        "  /data/dst0-0",
+        "    ← /data/.snapshots/base/disk.img: I/O error",
+        "  /data/dst1-0 and 199 more files",
         "  … and 390 more (-v for all)",
     ] {
         assert!(out.lines().any(|l| l == line), "{line}\n{out}");
     }
     assert!(
-        err.contains("190 more files: io error (-v lists them)"),
+        err.contains("190 more files: I/O error (-v lists them)"),
         "{err}"
     );
     assert!(lines(200, true).0 > 200 * 200);

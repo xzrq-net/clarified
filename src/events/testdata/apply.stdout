@@ -1,7 +1,7 @@
 clarified 0.1.0 — APPLYING
-filesystem  11111111-2222-3333-4444-555555555555 (crc32c)
-mode        root: whole-file matching
-matching    files of 128 KiB or more
+filesystem  11111111-2222-3333-4444-555555555555 (crc32c checksums)
+mode        root
+matching    whole files of 128 KiB or more
 scope       /data
             excluded /data/tmp
 cache       /var/cache/clarified/11111111-2222-3333-4444-555555555555 (12 entries)
@@ -9,8 +9,10 @@ warning     qgroups enabled; each dedupe has an accounting cost
 subvolume   256    /data/vm
 subvolume   257    /data/.snapshots/base
 
-scanned 2 files, 256 KiB (256 KiB read)
-plan: 1 group to retire an estimated 64 KiB (128 KiB of file data)
-  $'/data/vm/disk-\xff.img' ← /data/.snapshots/base/disk.img   128 KiB, estimated retirement 64 KiB (whole file)
+scanned 2 files in 2 subvolumes, 256 KiB (256 KiB read)
+plan: free an estimated 64 KiB, redirecting 128 KiB of data in 1 file (1 group)
+     frees  files to change ← the file whose data on disk they will share (contents stay the same)
+    64 KiB  $'/data/vm/disk-\xff.img'
+          ← /data/.snapshots/base/disk.img (whole file)
 skipped: 1 symlink (-v for details)
-done: 1 group applied, 128 KiB deduped, 64 KiB retired
+done: 64 KiB freed; 128 KiB of data redirected, 1 group applied

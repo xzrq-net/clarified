@@ -80,7 +80,7 @@ pub fn diagnostics<E>(
             ReasonCode::CopyRounds,
             Severity::Info,
             1,
-            "copying stopped at its limit of rounds; a later run may find more to retire by it"
+            "copying stopped at its limit of rounds; a later run may find more to free by it"
                 .into(),
         ))?;
     }
@@ -304,10 +304,10 @@ fn census_gap(alloc: AllocIdentity, gap: CensusGap) -> Diagnostic {
             disk_num_bytes,
             ..
         } => format!(
-            "allocation at {disk_bytenr} ({})",
+            "extent at {disk_bytenr} ({})",
             events::iec_bytes(disk_num_bytes)
         ),
-        AllocIdentity::FileData { .. } => "allocation".to_owned(),
+        AllocIdentity::FileData { .. } => "extent".to_owned(),
     };
     let (reason, severity) = if gap.is_concurrent() {
         (ReasonCode::AllocationChanged, Severity::Info)
@@ -635,11 +635,17 @@ pub fn unretired<E>(
                 ReasonCode::NoDestination
             }
         };
+        let detail = match reason {
+            ReasonCode::NoDestination => {
+                common_reason(u.files.iter().map(|&f| scan.inventory.file(f).reasons))
+            }
+            _ => None,
+        };
         // The duplicate bytes (if equal): all but one copy.
         let copies = u.files.len() as u64 - 1;
         emit(Unretired {
             reason,
-            detail: None,
+            detail,
             equality,
             allocation: None,
             bytes: Estimate {
@@ -655,6 +661,16 @@ pub fn unretired<E>(
         })?;
     }
     Ok(())
+}
+
+/// Why none of several files may be a destination, given the reasons of each: the first
+/// that limits them all.
+fn common_reason(mut files: impl Iterator<Item = walk::Reasons>) -> Option<ReasonCode> {
+    let first = files.next()?;
+    let common = files.fold(first, |common, reasons| {
+        common.iter().filter(|&r| reasons.contains(r)).collect()
+    });
+    limiting(common).map(reason_code)
 }
 
 /// A planner's unretired allocation.
@@ -1007,7 +1023,7 @@ pub fn unverified(applied: &Applied) -> Vec<Diagnostic> {
     (groups.into_iter())
         .map(|(errno, count)| {
             let errno = Errno::from_raw_os_error(errno);
-            let text = format!("observing whether allocations were freed failed ({count} of them)");
+            let text = format!("observing whether extents were freed failed ({count} of them)");
             notice(Severity::Warning, count, errno, &text)
         })
         .collect()
@@ -1704,5 +1720,26 @@ mod tests {
                 .accept(event)
                 .unwrap_or_else(|e| panic!("{e}: {event:?}"));
         }
+    }
+
+    #[test]
+    fn a_set_of_files_has_the_reason_that_all_have() {
+        use Reason::{Immutable, Nocow, ReadonlyMount};
+        let common = |files: &[&[Reason]]| {
+            common_reason(
+                files
+                    .iter()
+                    .map(|reasons| reasons.iter().copied().collect()),
+            )
+        };
+        let both: &[Reason] = &[Immutable, ReadonlyMount];
+        assert_eq!(
+            common(&[both, &[ReadonlyMount], both]),
+            Some(ReasonCode::ReadonlyMount)
+        );
+        assert_eq!(common(&[both, both]), Some(ReasonCode::Immutable));
+        assert_eq!(common(&[&[Immutable], &[ReadonlyMount]]), None);
+        assert_eq!(common(&[&[Immutable], &[]]), None);
+        assert_eq!(common(&[&[Nocow]]), Some(ReasonCode::Nocow));
     }
 }

@@ -143,17 +143,14 @@ fn shifted_vm_images_share_their_common_range() {
     let report = run_on(&fs, &[]);
     assert_eq!(report.code(), 0, "{}", report.stderr);
     let text = report.text();
-    assert!(text.contains("whole-file and partial matching"), "{text}");
     assert!(
-        text.contains(
-            "matching    files and ranges of 128 KiB or more, at any block-aligned offset"
-        ),
+        text.contains("matching    whole files, and parts of files, of 128 KiB or more"),
         "{text}"
     );
     let vm1_path = fs.path("vm1.img");
     let vm2_path = fs.path("vm2.img");
     let pair = format!(
-        "  {} ← {}   20 MiB, estimated retirement 20 MiB\n      1–21 MiB ← 0–20 MiB\n",
+        "    20 MiB  {}\n          ← {}\n              1–21 MiB ← 0–20 MiB\n",
         vm2_path.display(),
         vm1_path.display()
     );
@@ -531,7 +528,9 @@ fn unprivileged_runs_match_whole_files_only() {
     assert!(Stream::parse(&out).candidates().is_empty());
     let human = output(user_command(&[fs.root().as_os_str()]));
     assert!(
-        human.text().contains("partial matching needs root"),
+        human
+            .text()
+            .contains("as root it also matches parts of files"),
         "{}",
         human.text()
     );

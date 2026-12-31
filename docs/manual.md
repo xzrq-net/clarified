@@ -4,29 +4,41 @@ Reference for what the [README](../README.md) only touches on.
 
 ## Reading the output
 
-- `A ← B`: A, the *destination*, will share the data of B, the *source*.
-  Indented lines are byte ranges.
-- An *allocation* is a data extent on disk. To *retire* one is to free it, by
-  redirecting every reference to it. *Retired* bytes are space on disk that is
-  freed, *deduped* bytes are file data that is remapped. clarified acts only
-  where it expects to redirect every reference: redirecting some would fragment
-  files and free nothing. (That can still happen if a group fails midway.)
-- A *group* is the work that retires one allocation. One pair of files can take
-  several groups, and one group can span several files.
+- `A ← B`: A, the *destination*, will share the data of B, the *source*, on
+  disk. The contents of neither change. Several files on one side are listed one
+  below the other; where only parts of the files are shared, their byte ranges
+  follow.
+- An *extent* is a piece of data as btrfs stores it, up to 128 MiB long. It is
+  freed only as a whole, once nothing refers to any part of it. clarified acts
+  only where it expects to *redirect* every reference to an extent: redirecting
+  some would fragment files and free nothing. (That can still happen if a group
+  fails midway.)
+- *Freed* bytes are space on disk; before `--apply` they are an estimate, and
+  after it, what was seen to be gone. *Redirected* bytes are file data, counted
+  for every file and snapshot that it is in, so they can be more than what is
+  freed, or less.
+- A *group* is the work that frees one extent (without root: that shares one
+  file). Some can fail while others succeed. One pair of files can take several
+  groups, and one group can span several files.
 - Duplicates that a snapshot holds, too, can only be freed if the snapshot is
   within your PATHs. (Without root, not at all.)
-- *Written* bytes are those of new copies (`--copy-rest`), and *net* is what is
-  retired less what is written.
+- *Written* bytes are those of new copies (`--copy-rest`), and the *net gain* is
+  what is freed less what is written. Files are then listed with that.
+- What is "duplicated, but left alone" counts every copy of an extent, also the
+  one to keep: of two copies that are both listed, one could be freed at most.
+- "Uncertain" is said of data for which the kernel reported an error midway, or
+  whose file changed before the result could be checked. It may or may not be
+  shared now; that makes no difference to its contents.
 - Some duplicates are left alone because sharing them could cost more than it
   frees. `-v` gives the reason:
-  - a file would hold on to an allocation of which it has a use for less than half;
+  - a file would hold on to an extent of which it has a use for less than half;
   - a file would get more than one new piece for each 128 KiB of the data;
   - snapshots would each need metadata of their own, which counts four times, and
     that is no less than what is freed. (Each has to be redirected, and then no longer
-    shares the 16 KiB blocks that its references are in. Extents that are retired together
+    shares the 16 KiB blocks that its references are in. Extents that are freed together
     share the cost of a block that they are both in.);
   - a preallocated file would lose the space it reserved.
-- After an `--apply`, "retirement unknown" with a balance as the reason means that one may
+- After an `--apply`, "space freed unknown" with a balance as the reason means that one may
   have run meanwhile (or that sysfs doesn't tell). It moves extents, and one that was moved
   looks as if it had been freed. The files are fine.
 - Files count as equal when their btrfs checksums are. Only the kernel compares
@@ -49,7 +61,7 @@ data elsewhere. A *source* is only read.
 | file | role | override |
 |---|---|---|
 | reached by walking your PATHs, in read-only snapshots too | source and destination | |
-| immutable, append-only or fs-verity | source only | |
+| immutable, append-only or fs-verity | source only: can be shared from, but not changed | |
 | without root: neither owned nor writable by you | source only | |
 | files of different owners | never paired: sharing would show each owner that the other holds the same data | `--cross-owner` |
 | NOCOW (`chattr +C`), which includes every swapfile | skipped: sharing makes later in-place writes copy-on-write, which is what the flag prevents | |
@@ -150,7 +162,7 @@ It also misses:
 - some repeats of data found in more than 8 places of a file, and
   repeats within a file that are closer together than `--min-size`.
 
-A retirement may add one piece per full 128 KiB to the part of a file that it
+Freeing an extent may add one piece per full 128 KiB to the part of a file that it
 redirects, as compression would. `--whole-files` avoids most of that,
 but not all: a file takes on the layout of the copy it shares, which can be in
 more pieces. `--exclude` files whose layout must not change, such as databases or
@@ -176,7 +188,7 @@ An extent is copied from only if what it takes on disk is at least the sum of
   than too low).
 
 So at least as much is gained as is written. What fails this is listed as
-"copying the part without a copy would cost more than it frees", with the sum
+"writing the part without a copy anew would cost more than it frees", with the sum
 if `-v` is given.
 
 The unnamed file is made in the first PATH that is a writable directory and not

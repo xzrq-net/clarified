@@ -663,3 +663,21 @@ PATH that will do, and `--copy-rest=DIR` is for when none does. It isn't a plain
 read-only snapshots: their files can share a copy, but it has to be made elsewhere, and giving
 another PATH just for that would dedupe what is in it, too. The `=` is required, as the option would
 otherwise take a PATH for DIR.
+
+## 2026-12-31 output for those who haven't read the manual
+
+Two readers who knew btrfs, but not clarified, got the output of seven runs and nothing else.
+Independently they stumbled over the same things, worst first:
+
+- "and 1 more range" stood for a file in a snapshot. Both would have approved a plan without
+  knowing that it changes files there. Now every file is named or counted.
+- "no remaps confirmed", "uncertain: 4 MiB of file data": one feared for the contents.
+- "227.9 MiB duplicated" was taken for what could be gained, but it counts every copy.
+- "Retire", "allocation" and "source-only" are words of the code. They stay in JSON.
+- "None may be a destination (source-only, preallocated or shared)" gave three reasons for one.
+  The `unretired` record now has it in `detail` (schema 12).
+
+A third reader, given the new output, saw at once that snapshots change, and that contents don't.
+
+Long paths aren't shortened: which files are concerned is the point of the list, and what is left
+out could be where they differ. One path to a line, they can be compared, and copied.

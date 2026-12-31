@@ -3,7 +3,7 @@ JSONL output contract
 
 `clarified --json` writes one JSON object per line to stdout, and nothing else
 goes there. This is the contract for consuming it. The schema version is in
-`run_started.schema_version`, currently 11. Recipes:
+`run_started.schema_version`, currently 12. Recipes:
 [docs/scripting.md](../../docs/scripting.md).
 
 Conventions
@@ -487,9 +487,10 @@ Sets of files left out before planning:
 
 #### `unretired.detail`
 
-`detail` is non-null exactly when the reason is `source_only`. It is the walk
+`detail` is non-null when the reason is `source_only`. It is the walk
 reason that makes `blocker` source-only (the first in the table below when several
-apply).
+apply). With `no_destination` it is the first reason in that table that applies
+to every one of the files, or null if none does.
 
 | code | meaning |
 |---|---|

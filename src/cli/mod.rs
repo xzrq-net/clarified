@@ -111,7 +111,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         warnings.push(Notice {
             reason: ReasonCode::ReadonlyMount,
             message: format!(
-                "{} is on a read-only mount: files under it are source only",
+                "{} is on a read-only mount: files under it can be shared from, but not changed",
                 events::escape(root.path())
             ),
         });
@@ -542,8 +542,8 @@ impl Quotas {
                  it was written in, even once that is deleted, and a limit can refuse a dedupe"
             }
             Quotas::Qgroups => {
-                "qgroups enabled: each dedupe has an accounting cost, and a qgroup limit can \
-                 refuse it"
+                "qgroups enabled: btrfs has to account for each dedupe, which takes time, and a \
+                 qgroup limit can refuse it"
             }
         }
     }

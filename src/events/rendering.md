@@ -42,22 +42,27 @@ Human output
   one of per subvolume, file, range or group is capped, and what was left out
   is counted in a line that names `-v`, which lists it
   (`the_default_output_does_not_grow_with_the_filesystem`).
+* It says things in the words of someone who knows btrfs, but not clarified:
+  space is *freed* (in JSON and the code, *retired*), of *extents*
+  (*allocations*), by *redirecting* data (*remapping*), in files that can be
+  *changed* (*destinations*).
 * Status first, then, once the scan is done, the subvolumes (one line each if
-  verbose or if there are at most five, else one summary line), then a scan summary and plan before the first apply-phase progress, operation or finish, then results.
-  Report-only has no apply results. Complete/zero/default status lines are
-  omitted.
-* The plan line counts file pairs as well as groups where the two differ
-  ("21 file pairs in 173 groups"). The default plan lists the ten groups with
-  the largest prediction, descending, with group ID breaking ties; verbose
-  lists all groups, and every skip.
-* Groups whose actions all redirect one destination file to one source file
-  are listed by that pair instead: its data and
-  predicted retirement, then its destination ranges and their sources, merged
-  where contiguous (four unless verbose; none when the pair is a whole file).
-  Each range is shown in one IEC unit, the largest that still tells its ends
-  apart; exact bytes if verbose. The ten pairs with the largest prediction
-  come first; groups spanning several pairs, or that copy, follow as groups, one
-  line each unless verbose.
+  verbose or if there are at most five; the scan summary counts them), then a
+  scan summary and plan before the first apply-phase progress, operation or
+  finish, then results. Report-only has no apply results. Complete/zero/default
+  status lines are omitted.
+* The plan lists what it does by the files involved: groups with the same
+  destinations and sources are one entry. The ten that gain the most come first;
+  verbose lists all, and every skip. An entry has the space it frees, less what
+  it writes (unprivileged: the data it redirects), then the files, each in full
+  on a line of its own, so that paths can be compared and pasted. Three on a
+  side are shown, or two and a count of the rest, the shortest path first: that
+  is mostly the file itself rather than its namesakes in snapshots. No file that
+  changes goes unmentioned: it is named or counted.
+* If all destinations of an entry share the same ranges of one source, those
+  follow, merged where contiguous (four unless verbose; none for whole files).
+  Each is shown in one IEC unit, the largest that still tells its ends apart;
+  exact bytes if verbose. Otherwise verbose lists each action.
 * What is written is shown wherever what is retired is, with the difference, so
   that no figure claims more than is gained. A refusal for its cost gives the sum
   if verbose, so that it can be worked out by hand.
@@ -68,15 +73,16 @@ Human output
   doesn't add `count`.
 * Predictions use allocation bytes in root mode and logical bytes in
   unprivileged mode; unprivileged physical savings are shown as unknown.
-* Unretired data is summarized by reason, largest first, leading with the
-  duplicated bytes where they differ from the size ("1 MiB duplicated, in 3
-  allocations (172 MiB on disk)"); if verbose, each set of files and its
-  blocker follows on one line, however many allocations it holds, naming the
-  first four files of the set.
+* Unretired data is summarized by reason, largest first, with the duplicated
+  bytes where they differ from the size ("3 extents, 172 MiB on disk, with 1 MiB
+  of duplicated data"), and a note that every copy is counted; if verbose, each
+  set of files and its blocker follows once, however many allocations it holds,
+  naming the first four files of the set.
 * Results keep failed groups ("failed: N groups (reasons)") apart from those
   the run stopped ("unfinished: N groups, the run stopped first"), and name the
-  first ten of them by the first range that failed, with the number of others
-  that failed for the same reason. A
+  first ten of them by the first range that failed, with the number of other files
+  that failed for the same reason. What may or may not have been redirected is said not to
+  affect contents. A
   retirement shortfall after successful requests is reported separately
   from action failures and does not cause exit 3. It says that something
   still references the rest, and that this may be a deleted subvolume; what it is

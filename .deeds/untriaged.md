@@ -1,0 +1,1 @@
+- 2026-12-31 clarified: `--copy-rest`: of two near-copies, the planner may retire the one that takes more writing for the same net gain. A 96 MiB extent with 24 MiB of its own data and an 80 MiB one with 8 MiB share 72 MiB; it wrote 24 MiB where 8 would do. Fewer bytes written could break such ties (src/plan/round/mixed.rs).

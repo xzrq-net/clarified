@@ -121,8 +121,12 @@ impl Checker {
                 require(!self.applying, "unretired data after operations began")?;
                 require(!unretired.files.is_empty(), "unretired data names no file")?;
                 require(
-                    unretired.detail.is_none() || unretired.reason == ReasonCode::SourceOnly,
-                    "only source_only has a detail",
+                    unretired.detail.is_none()
+                        || matches!(
+                            unretired.reason,
+                            ReasonCode::SourceOnly | ReasonCode::NoDestination
+                        ),
+                    "only source_only and no_destination have a detail",
                 )?;
                 require(
                     (unretired.equality == Equality::Extents)

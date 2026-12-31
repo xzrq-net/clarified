@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::{
-    human_format::{bytes, count, lower_bound_bytes, reason, reasons, skipped},
+    human_format::{bytes, count, lower_bound_bytes, reason, reasons, skipped, upper_bound_bytes},
     jsonl::poisoning,
     path::escape_text,
     *,
@@ -20,12 +20,14 @@ pub struct HumanOptions {
 }
 
 /// How many of each kind of thing that grows with the filesystem are shown
-/// unless verbose: pairs of files, groups, diagnostics of one
-/// reason, and failed groups.
+/// unless verbose: entries of the plan, diagnostics of one reason, and failed groups.
 const SHOWN: usize = 10;
-/// The same for ranges within one pair.
+/// The same for ranges within one entry of the plan.
 const SHOWN_RANGES: usize = 4;
-/// The same for subvolumes: more are summed up in a line.
+/// The same for files on one side of an entry. (One more takes the line that would
+/// count it.)
+const SHOWN_FILES: usize = 2;
+/// The same for subvolumes: more are only counted.
 const SHOWN_SUBVOLUMES: usize = 5;
 
 /// Status, scan summary, plan and results on stdout; diagnostics and optional
@@ -39,7 +41,6 @@ pub struct Human<O, E> {
     poisoned: bool,
     intent: Intent,
     mode: Mode,
-    whole_files: bool,
     copying: bool,
     min_size: u64,
     plan_shown: bool,
@@ -49,12 +50,12 @@ pub struct Human<O, E> {
     candidate_bytes: u64,
     predicted_bytes: u64,
     predicted_written: u64,
-    // Default output retains only the ten largest groups, not the whole plan.
-    displayed_groups: Vec<Candidate>,
-    /// With partial matching: the plan by (destination, source) file.
-    pairs: BTreeMap<FilePair, Pair>,
-    /// The paths of the plan, each kept once.
-    paths: BTreeSet<Rc<str>>,
+    /// The plan by the files it involves.
+    entries: BTreeMap<Files, Entry>,
+    /// The files that the plan changes.
+    destinations: BTreeSet<Rc<Named>>,
+    /// The files of the plan, each kept once.
+    files: BTreeSet<Rc<Named>>,
     /// When applying: what to say of each group without a result yet.
     pending: BTreeMap<u64, PendingGroup>,
     /// Failed groups: which files and why.
@@ -71,11 +72,10 @@ pub struct Human<O, E> {
     /// not.
     about_files: BTreeMap<ReasonCode, (usize, u64)>,
     unretired: BTreeMap<(Section, ReasonCode, Option<ReasonCode>), UnretiredSummary>,
-    /// Every (destination, source) pair of files the plan touches.
-    file_pairs: BTreeSet<FilePair>,
     /// Subvolumes not yet shown (unless verbose, that waits for the scan's end):
     /// (id, location).
     subvolumes: Vec<(u64, String)>,
+    subvolume_count: u64,
     /// Groups the run stopped before finishing, and how many of those had
     /// remapped part of their data.
     stopped_groups: u64,
@@ -84,8 +84,8 @@ pub struct Human<O, E> {
     unplanned: bool,
 }
 
-/// (Destination, source).
-type FilePair = (Rc<str>, Rc<str>);
+/// (Destination, source or a new copy).
+type FilePair = (Rc<Named>, Option<Rc<Named>>);
 
 struct PendingGroup {
     predicted: u64,
@@ -108,7 +108,9 @@ struct UnretiredSummary {
 /// Unretired records of one reason with the same files and blocker, summed.
 #[derive(Default)]
 struct Alike {
-    files: String,
+    /// The first few, and how many more there are.
+    files: Vec<String>,
+    file_count: u64,
     blocker: Option<String>,
     records: u64,
     total: u64,
@@ -147,7 +149,6 @@ impl<O: Write, E: Write> Human<O, E> {
             poisoned: false,
             intent: Intent::ReportOnly,
             mode: Mode::Root,
-            whole_files: false,
             copying: false,
             min_size: 0,
             plan_shown: false,
@@ -157,9 +158,9 @@ impl<O: Write, E: Write> Human<O, E> {
             candidate_bytes: 0,
             predicted_bytes: 0,
             predicted_written: 0,
-            displayed_groups: Vec::new(),
-            pairs: BTreeMap::new(),
-            paths: BTreeSet::new(),
+            entries: BTreeMap::new(),
+            destinations: BTreeSet::new(),
+            files: BTreeSet::new(),
             pending: BTreeMap::new(),
             failures: Vec::new(),
             failed_groups: 0,
@@ -171,8 +172,8 @@ impl<O: Write, E: Write> Human<O, E> {
             skips: BTreeMap::new(),
             about_files: BTreeMap::new(),
             unretired: BTreeMap::new(),
-            file_pairs: BTreeSet::new(),
             subvolumes: Vec::new(),
+            subvolume_count: 0,
             stopped_groups: 0,
             partly_applied: 0,
             unplanned: false,
@@ -195,7 +196,6 @@ impl<O: Write, E: Write> Human<O, E> {
             Event::RunStarted(start) => {
                 self.intent = start.intent;
                 self.mode = start.mode;
-                self.whole_files = start.policies.whole_files;
                 self.min_size = start.policies.min_size;
                 self.copying = start.policies.copy_rest.is_some();
                 self.status(start)?;
@@ -244,6 +244,7 @@ impl<O: Write, E: Write> Human<O, E> {
             Event::Subvolume(subvolume) => {
                 let location = subvolume.location.to_string();
                 self.subvolumes.push((subvolume.id, location));
+                self.subvolume_count += 1;
                 if self.options.verbose {
                     self.clear_progress()?;
                     self.flush_subvolumes()?;
@@ -294,48 +295,38 @@ impl<O: Write, E: Write> Human<O, E> {
         self.predicted_written =
             (self.predicted_written).saturating_add(candidate.predicted_written_bytes);
         let mut files = Vec::with_capacity(candidate.actions.len());
+        let mut parts = Vec::with_capacity(candidate.actions.len());
         for a in &candidate.actions {
             self.candidate_bytes = self.candidate_bytes.saturating_add(a.destination.length);
-            let destination = self.path(&a.destination);
-            match &a.source {
-                Some(source) => {
-                    let pair = (destination, self.path(source));
-                    self.file_pairs.insert(pair.clone());
-                    files.push(pair);
-                }
-                None => files.push((destination, COPY.into())),
-            }
+            let destination = self.named(&a.destination);
+            self.destinations.insert(destination.clone());
+            let source = (a.source.as_ref()).map(|s| (self.named(s), s.offset, s.size));
+            files.push((destination.clone(), source.as_ref().map(|s| s.0.clone())));
+            parts.push(Part {
+                destination,
+                offset: a.destination.offset,
+                length: a.destination.length,
+                size: a.destination.size,
+                source,
+            });
         }
-        // A group within one pair of files is listed under the pair; others,
-        // such as those that copy, stay groups.
-        if candidate.predicted_written_bytes == 0 && files.windows(2).all(|w| w[0] == w[1]) {
-            let pair = self.pairs.entry(files[0].clone()).or_default();
-            pair.groups += 1;
-            pair.estimate = pair.estimate.saturating_add(predicted);
-            for action in &candidate.actions {
-                pair.add(action);
-            }
-        } else {
-            self.displayed_groups.push(candidate.clone());
-            if !self.options.verbose {
-                self.sort_groups();
-                self.displayed_groups.truncate(SHOWN);
-            }
-        }
+        let entry = self.entries.entry(Files::of(&parts)).or_default();
+        entry.estimate = entry.estimate.saturating_add(predicted);
+        entry.written = (entry.written).saturating_add(candidate.predicted_written_bytes);
+        entry.add(parts, self.options.verbose);
         if self.intent == Intent::Apply {
             let group = PendingGroup { predicted, files };
             self.pending.insert(candidate.group_id, group);
         }
     }
 
-    fn path(&mut self, range: &FileRange) -> Rc<str> {
-        let path = range.file.location.to_string();
-        if let Some(known) = self.paths.get(path.as_str()) {
+    fn named(&mut self, range: &FileRange) -> Rc<Named> {
+        let file = Rc::new(Named::new(&range.file));
+        if let Some(known) = self.files.get(&file) {
             return known.clone();
         }
-        let path: Rc<str> = path.into();
-        self.paths.insert(path.clone());
-        path
+        self.files.insert(file.clone());
+        file
     }
 
     fn clear_progress(&mut self) -> io::Result<()> {
@@ -427,31 +418,15 @@ impl<O: Write, E: Write> Human<O, E> {
         Ok(())
     }
 
-    fn sort_groups(&mut self) {
-        self.displayed_groups.sort_by_key(|group| {
-            (
-                std::cmp::Reverse(group.predicted_retired_bytes.bytes),
-                group.group_id,
-            )
-        });
-    }
-
-    /// Shows the subvolumes held back.
+    /// Shows the subvolumes held back, if they are few; the scan summary counts them.
     fn flush_subvolumes(&mut self) -> io::Result<()> {
         let held = std::mem::take(&mut self.subvolumes);
         if self.options.verbose || held.len() <= SHOWN_SUBVOLUMES {
             for (id, location) in &held {
                 writeln!(self.stdout, "subvolume   {id:<6} {location}")?;
             }
-            return Ok(());
         }
-        writeln!(
-            self.stdout,
-            "subvolumes  {}: {} … {} (-v lists them)",
-            held.len(),
-            held[0].1,
-            held[held.len() - 1].1
-        )
+        Ok(())
     }
 
     fn plan(&mut self) -> io::Result<()> {
@@ -463,14 +438,19 @@ impl<O: Write, E: Write> Human<O, E> {
         self.hidden_diagnostics()?;
         writeln!(self.stdout)?;
         if let Some(progress) = &self.last_progress
-            && (progress.files_scanned != 0
+            && (self.subvolume_count > SHOWN_SUBVOLUMES as u64
+                || progress.files_scanned != 0
                 || progress.bytes_scanned != 0
                 || progress.bytes_read != 0)
         {
             write!(
                 self.stdout,
-                "scanned {}, {}",
+                "scanned {}{}, {}",
                 count(progress.files_scanned, "file", "files"),
+                match self.subvolume_count {
+                    0 | 1 => String::new(),
+                    n => format!(" in {n} subvolumes"),
+                },
                 bytes(progress.bytes_scanned)
             )?;
             let mut extra = Vec::new();
@@ -493,82 +473,73 @@ impl<O: Write, E: Write> Human<O, E> {
         } else if self.group_count == 0 {
             writeln!(self.stdout, "plan: nothing to dedupe")?;
         } else {
-            let mut groups = count(self.group_count, "group", "groups");
-            let pairs = self.file_pairs.len() as u64;
-            if pairs != self.group_count {
-                groups = format!("{} in {groups}", count(pairs, "file pair", "file pairs"));
-            }
-            let data = bytes(self.candidate_bytes);
-            if self.mode == Mode::Root {
-                writeln!(
-                    self.stdout,
-                    "plan: {groups} {} an estimated {}{} ({data} of file data)",
-                    match self.intent {
-                        Intent::ReportOnly => "would retire",
-                        Intent::Apply => "to retire",
-                    },
-                    bytes(self.predicted_bytes),
-                    match self.predicted_written {
-                        0 => String::new(),
-                        written => format!(
-                            " and write {}: {} net",
-                            bytes(written),
-                            bytes(self.predicted_bytes.saturating_sub(written))
-                        ),
-                    }
-                )?;
-            } else {
-                writeln!(
-                    self.stdout,
-                    "plan: {groups}, {data} of file data; retirement unknown (unprivileged mode)"
-                )?;
-            }
-            let mut pairs: Vec<_> = self.pairs.iter().collect();
-            pairs.sort_by_key(|(key, pair)| (std::cmp::Reverse((pair.estimate, pair.bytes)), *key));
-            let shown = if self.options.verbose {
-                pairs.len()
-            } else {
-                SHOWN
-            };
-            for ((destination, source), pair) in pairs.iter().take(shown) {
-                let retirement = match self.mode {
-                    Mode::Root => format!("estimated retirement {}", bytes(pair.estimate)),
-                    Mode::Unprivileged => "retirement unknown".to_owned(),
-                };
-                write!(self.stdout, "  {destination} ← {source}   ")?;
-                pair.render(&mut self.stdout, &retirement, self.options.verbose)?;
-            }
-            if pairs.len() > shown {
-                let hidden = pairs.len() - shown;
-                writeln!(
-                    self.stdout,
-                    "  … and {} (-v for all)",
-                    count(hidden as u64, "more pair of files", "more pairs of files")
-                )?;
-            }
-            self.sort_groups();
-            for group in &self.displayed_groups {
-                render_group(
-                    &mut self.stdout,
-                    group,
-                    self.whole_files,
-                    self.options.verbose,
-                )?;
-            }
-            let in_pairs: u64 = self.pairs.values().map(|p| p.groups).sum();
-            let hidden = self.group_count - in_pairs - self.displayed_groups.len() as u64;
-            if hidden != 0 {
-                writeln!(self.stdout, "  … and {hidden} more (-v for all)")?;
-            }
+            self.planned()?;
         }
         self.unretired_summary()?;
         // Only `pending` is needed from here on, which can take long.
-        self.displayed_groups = Vec::new();
-        self.pairs = BTreeMap::new();
-        self.file_pairs = BTreeSet::new();
-        self.paths = BTreeSet::new();
+        self.entries = BTreeMap::new();
+        self.destinations = BTreeSet::new();
+        self.files = BTreeSet::new();
         self.unretired = BTreeMap::new();
         self.plan_shown = true;
+        Ok(())
+    }
+
+    /// The plan: its sums, then what it does to which files, the largest first.
+    fn planned(&mut self) -> io::Result<()> {
+        let root = self.mode == Mode::Root;
+        let would = match self.intent {
+            Intent::ReportOnly => "would ",
+            Intent::Apply => "",
+        };
+        let what = format!(
+            "{} of data in {} ({})",
+            bytes(self.candidate_bytes),
+            count(self.destinations.len() as u64, "file", "files"),
+            count(self.group_count, "group", "groups")
+        );
+        if root {
+            let freed = bytes(self.predicted_bytes);
+            write!(self.stdout, "plan: {would}free an estimated {freed}")?;
+            if self.predicted_written != 0 {
+                let net = self.predicted_bytes.saturating_sub(self.predicted_written);
+                let written = bytes(self.predicted_written);
+                write!(self.stdout, " and write {written}: {} net", bytes(net))?;
+            }
+            writeln!(self.stdout, ", redirecting {what}")?;
+        } else {
+            writeln!(
+                self.stdout,
+                "plan: {would}redirect {what}; what that frees can't be told without root"
+            )?;
+        }
+        writeln!(
+            self.stdout,
+            "{:>COLUMN$}  files to change ← the file whose data on disk they will share \
+             (contents stay the same)",
+            match (root, self.predicted_written) {
+                (true, 0) => "frees",
+                (true, _) => "net gain",
+                (false, _) => "to share",
+            }
+        )?;
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        let gain = |e: &Entry| e.estimate.saturating_sub(e.written);
+        entries.sort_by_key(|(files, e)| (std::cmp::Reverse((gain(e), e.bytes)), *files));
+        let verbose = self.options.verbose;
+        let shown = if verbose { entries.len() } else { SHOWN };
+        for (files, entry) in entries.iter().take(shown) {
+            let size = if root { gain(entry) } else { entry.bytes };
+            entry.render(&mut self.stdout, files, size, verbose)?;
+        }
+        if entries.len() > shown {
+            let hidden = entries.len() - shown;
+            writeln!(
+                self.stdout,
+                "{:COLUMN$}  … and {hidden} more (-v for all)",
+                ""
+            )?;
+        }
         Ok(())
     }
 
@@ -586,22 +557,34 @@ impl<O: Write, E: Write> Human<O, E> {
         for (&(section, code, detail), summary) in reasons {
             let n = summary.count;
             let why = match (code, detail) {
-                (ReasonCode::SourceOnly, Some(detail)) => {
-                    format!("also referenced by source-only files ({})", reason(detail))
+                (ReasonCode::SourceOnly | ReasonCode::NoDestination, Some(detail)) => {
+                    let what = match code {
+                        ReasonCode::SourceOnly => reason(code),
+                        _ => "none can be changed".to_owned(),
+                    };
+                    format!("{what} ({})", reason(detail))
                 }
-                (ReasonCode::NoSource, _) if root && !self.copying => {
-                    format!("{} (--copy-rest frees some of these)", reason(code))
+                (ReasonCode::ReferencedElsewhere, _) if root => {
+                    format!("{}, in a snapshot outside your PATHs, say", reason(code))
                 }
+                (ReasonCode::NoSource, _) if root => format!(
+                    "{}, and an extent is only freed whole{}",
+                    reason(code),
+                    match self.copying {
+                        true => "",
+                        false => " (--copy-rest can free some)",
+                    }
+                ),
                 _ => reason(code),
             };
             // Sets left out before planning, or the plan's allocations.
             let what = match code {
                 ReasonCode::NoDestination => count(n, "set of equal files", "sets of equal files"),
-                _ if self.mode == Mode::Root => count(n, "allocation", "allocations"),
+                _ if self.mode == Mode::Root => count(n, "extent", "extents"),
                 _ => count(n, "file's data", "files' data"),
             };
             let title = match section {
-                Section::Equal => Some("not retired, though equal data exists:"),
+                Section::Equal => Some("duplicated, but left alone:"),
                 Section::Shared | Section::NotCompared => None,
             };
             if let Some(title) = title
@@ -613,8 +596,12 @@ impl<O: Write, E: Write> Human<O, E> {
             match section {
                 Section::Equal => writeln!(
                     self.stdout,
-                    "  {}: {why}",
-                    duplicated(summary.duplicated, summary.bytes, &what, root)
+                    "  {}{}:\n    {why}",
+                    duplicated(summary.duplicated, summary.bytes, &what, root),
+                    match code {
+                        ReasonCode::NoDestination => " (counting all but one copy)",
+                        _ => " (counting every copy, originals included)",
+                    }
                 )?,
                 Section::Shared => writeln!(
                     self.stdout,
@@ -629,33 +616,36 @@ impl<O: Write, E: Write> Human<O, E> {
                     count(summary.files, "file", "files"),
                     match code {
                         ReasonCode::Shared => {
-                            "every one that may be a destination shares data with other \
-                             files, so unprivileged mode can't tell what deduping would free"
+                            "those that could be changed share data already, so it can't be \
+                             told without root what deduping them would free"
                         }
-                        _ => "none may be a destination (source-only, preallocated or shared)",
+                        _ => &why,
                     }
                 )?,
             }
-            // One line per set of files and blocker, however many
+            // Once per set of files and blocker, however many
             // allocations (a compressed file has one per 128 KiB).
             // Keyed by every file, shown by the first four.
-            type Set = (Vec<Vec<u8>>, Option<Vec<u8>>);
+            type Key = (Vec<u8>, Option<Identity>);
+            type Set = (Vec<Key>, Option<Key>);
+            let key = |f: &File| (f.location.0.clone(), f.identity);
             let mut sets: BTreeMap<Set, Alike> = BTreeMap::new();
             for record in &summary.records {
                 let key = (
-                    record.files.iter().map(|f| f.location.0.clone()).collect(),
-                    record.blocker.as_ref().map(|b| b.location.0.clone()),
+                    record.files.iter().map(key).collect(),
+                    record.blocker.as_ref().map(key),
                 );
                 let entry = sets.entry(key).or_insert_with(|| {
                     let mut files: Vec<String> = (record.files.iter().take(4))
                         .map(|f| f.location.to_string())
                         .collect();
                     if record.files.len() > 4 {
-                        files.push(format!("… {} more", record.files.len() - 4));
+                        files.push(format!("… and {} more", record.files.len() - 4));
                     }
                     let blocker = record.blocker.as_ref().map(|b| b.location.to_string());
                     Alike {
-                        files: files.join(", "),
+                        files,
+                        file_count: record.files.len() as u64,
                         blocker,
                         ..Alike::default()
                     }
@@ -671,6 +661,7 @@ impl<O: Write, E: Write> Human<O, E> {
             }
             for Alike {
                 files,
+                file_count,
                 blocker,
                 records,
                 total,
@@ -679,25 +670,20 @@ impl<O: Write, E: Write> Human<O, E> {
                 metadata,
             } in sets.into_values()
             {
-                write!(self.stdout, "    {files}")?;
-                if section != Section::NotCompared {
-                    if records > 1 && !matches!(code, ReasonCode::NoDestination) {
-                        let what = if self.mode == Mode::Root {
-                            count(records, "allocation", "allocations")
-                        } else {
-                            count(records, "file's data", "files' data")
-                        };
-                        write!(self.stdout, "  {}", duplicated(dup, total, &what, root))?;
-                    } else if dup != total && section == Section::Equal {
-                        let one = if root {
-                            "an allocation"
-                        } else {
-                            "a file's data"
-                        };
-                        write!(self.stdout, "  {}", duplicated(dup, total, one, root))?;
+                write!(self.stdout, "    {}", count(file_count, "file", "files"))?;
+                if section == Section::NotCompared {
+                    // All but one of them are counted.
+                    let size = total / records / (file_count - 1).max(1);
+                    write!(self.stdout, " of {}", bytes(size))?;
+                } else if section == Section::Equal && code != ReasonCode::NoDestination {
+                    let what = if root {
+                        count(records, "extent", "extents")
                     } else {
-                        write!(self.stdout, "  {}", bytes(total))?;
-                    }
+                        count(records, "file's data", "files' data")
+                    };
+                    write!(self.stdout, ", {}", duplicated(dup, total, &what, root))?;
+                } else {
+                    write!(self.stdout, ", {}", bytes(total))?;
                 }
                 if let Some(blocker) = blocker {
                     write!(self.stdout, ", held by {blocker}")?;
@@ -709,6 +695,9 @@ impl<O: Write, E: Write> Human<O, E> {
                     write!(self.stdout, ", metadata {}", bytes(metadata))?;
                 }
                 writeln!(self.stdout)?;
+                for file in files {
+                    writeln!(self.stdout, "      {file}")?;
+                }
             }
         }
         Ok(())
@@ -740,18 +729,23 @@ impl<O: Write, E: Write> Human<O, E> {
                     .or(failed.clone().next());
                 // A check of the whole group fails every range in it, so the
                 // first is not necessarily the one at fault.
-                let alike = failed
-                    .clone()
-                    .filter(|(c, _)| Some(*c) == cause.map(|c| c.0));
-                let more = match alike.count() as u64 {
+                let alike: BTreeSet<_> = (failed.clone())
+                    .filter(|(c, _)| Some(*c) == cause.map(|c| c.0))
+                    .map(|(_, (destination, _))| destination)
+                    .collect();
+                let more = match alike.len() as u64 {
                     0 | 1 => String::new(),
-                    n => format!(" and {}", count(n - 1, "more range", "more ranges")),
+                    n => format!(" and {}", count(n - 1, "more file", "more files")),
                 };
                 self.failed_reasons.extend(failed.map(|(code, _)| code));
                 if let Some((code, (destination, source))) = cause
                     && (self.options.verbose || self.failures.len() < SHOWN)
                 {
-                    let failure = format!("{destination} ← {source}{more}: {}", reason(code));
+                    let failure = format!(
+                        "{destination}{more}\n    ← {}: {}",
+                        source.as_ref().map_or(COPY, |s| &s.path),
+                        reason(code)
+                    );
                     self.failures.push(failure);
                 }
             }
@@ -787,18 +781,9 @@ impl<O: Write, E: Write> Human<O, E> {
     fn results(&mut self, finish: &RunFinished) -> io::Result<()> {
         if self.intent == Intent::Apply {
             let mut parts = Vec::new();
-            if self.applied_groups != 0 {
-                parts.push(format!(
-                    "{} applied",
-                    count(self.applied_groups, "group", "groups")
-                ));
-            }
-            if finish.totals.deduped_bytes != 0 {
-                parts.push(format!("{} deduped", bytes(finish.totals.deduped_bytes)));
-            }
             match &finish.totals.retired_bytes {
                 ObservedBytes::Known { bytes: value } if *value != 0 => {
-                    parts.push(format!("{} retired", bytes(*value)))
+                    parts.push(format!("{} freed", bytes(*value)))
                 }
                 ObservedBytes::Unknown {
                     known_bytes,
@@ -806,11 +791,11 @@ impl<O: Write, E: Write> Human<O, E> {
                 } => {
                     if *known_bytes != 0 {
                         parts.push(format!(
-                            "at least {} retired",
+                            "at least {} freed",
                             lower_bound_bytes(*known_bytes)
                         ));
                     }
-                    parts.push(format!("retirement unknown ({})", reason(*code)));
+                    parts.push(format!("space freed unknown ({})", reason(*code)));
                 }
                 _ => {}
             }
@@ -825,21 +810,36 @@ impl<O: Write, E: Write> Human<O, E> {
                         )
                     }
                     ObservedBytes::Known { bytes: retired } => format!(
-                        "{} written: {} more than was retired",
+                        "{} written: {} more than was freed",
                         bytes(written),
                         bytes(written - retired)
                     ),
                     _ => format!("{} written", bytes(written)),
                 });
             }
+            let space = parts.join(", ");
+            let mut parts = Vec::new();
+            if finish.totals.deduped_bytes != 0 {
+                let redirected = bytes(finish.totals.deduped_bytes);
+                parts.push(format!("{redirected} of data redirected"));
+            }
+            if self.applied_groups != 0 {
+                let groups = count(self.applied_groups, "group", "groups");
+                parts.push(format!("{groups} applied"));
+            }
+            let work = parts.join(", ");
+            let mut parts = [space, work].to_vec();
+            parts.retain(|part| !part.is_empty());
             if parts.is_empty() {
                 parts.push(
                     if self.unplanned {
                         "nothing applied: the scan was interrupted before planning"
                     } else if self.group_count == 0 {
                         "nothing to dedupe"
+                    } else if finish.totals.unknown_bytes != 0 {
+                        "nothing confirmed as deduped"
                     } else {
-                        "no remaps confirmed"
+                        "nothing deduped"
                     }
                     .into(),
                 );
@@ -852,7 +852,7 @@ impl<O: Write, E: Write> Human<O, E> {
                 } else {
                     "stopped"
                 },
-                parts.join(", ")
+                parts.join("; ")
             )?;
             if finish.totals.groups_failed != 0 {
                 writeln!(
@@ -899,7 +899,7 @@ impl<O: Write, E: Write> Human<O, E> {
             if self.retirement_shortfall != 0 {
                 writeln!(
                     self.stdout,
-                    "retired {} less than estimated (something still references the rest, if only a \
+                    "freed {} less than estimated for the groups applied (something still uses the rest, if only a \
                      deleted subvolume that btrfs hasn't cleaned up yet)",
                     bytes(self.retirement_shortfall)
                 )?;
@@ -908,8 +908,8 @@ impl<O: Write, E: Write> Human<O, E> {
         if finish.totals.unknown_bytes != 0 {
             writeln!(
                 self.stdout,
-                "uncertain: {} of file data ({})",
-                bytes(finish.totals.unknown_bytes),
+                "uncertain: up to {} of data may have been redirected ({}); file contents are not affected",
+                upper_bound_bytes(finish.totals.unknown_bytes),
                 reasons(&self.uncertain_reasons)
             )?;
         }
@@ -984,22 +984,18 @@ impl<O: Write, E: Write> Human<O, E> {
         )?;
         writeln!(
             self.stdout,
-            "filesystem  {} ({})",
+            "filesystem  {} ({} checksums)",
             escape_text(&start.filesystem.uuid),
             escape_text(&start.filesystem.checksum)
         )?;
-        write!(
+        writeln!(
             self.stdout,
             "mode        {}",
             match start.mode {
-                Mode::Root => "root: whole-file",
-                Mode::Unprivileged => "unprivileged: whole-file",
+                Mode::Root => "root",
+                Mode::Unprivileged => "unprivileged",
             }
         )?;
-        if !start.policies.whole_files {
-            write!(self.stdout, " and partial")?;
-        }
-        writeln!(self.stdout, " matching")?;
         if self.options.verbose && start.mode == Mode::Root {
             writeln!(
                 self.stdout,
@@ -1009,25 +1005,21 @@ impl<O: Write, E: Write> Human<O, E> {
         if start.mode == Mode::Unprivileged {
             writeln!(
                 self.stdout,
-                "            destinations must be owned or writable, with no shared or preallocated data"
+                "            changes only files you own or can write, without shared or preallocated data"
             )?;
             writeln!(
                 self.stdout,
-                "            (partial matching needs root: allocations can't be observed)"
+                "            (as root it also matches parts of files, and can tell what is freed)"
             )?;
         }
         writeln!(
             self.stdout,
-            "matching    {} of {} or more{}",
+            "matching    {} of {} or more",
             match start.policies.whole_files {
-                true => "files",
-                false => "files and ranges",
+                true => "whole files",
+                false => "whole files, and parts of files,",
             },
-            bytes(start.policies.min_size),
-            match start.policies.whole_files {
-                true => "",
-                false => ", at any block-aligned offset",
-            }
+            bytes(start.policies.min_size)
         )?;
         if let Sampling::Enabled { memory_budget, .. } = &start.sampling
             && self.options.verbose
@@ -1059,8 +1051,8 @@ impl<O: Write, E: Write> Human<O, E> {
         if let Some(directory) = &start.policies.copy_rest {
             writeln!(
                 self.stdout,
-                "copying     what has no copy elsewhere, if that frees at least twice as much; \
-                 through unnamed files in {directory}"
+                "copying     the part of an extent that has no copy, if that frees at least twice \
+                 what it writes\n            (through temporary files in {directory})"
             )?;
         }
         match &start.cache {
@@ -1068,7 +1060,10 @@ impl<O: Write, E: Write> Human<O, E> {
             Cache::Ready { location, entries } => writeln!(
                 self.stdout,
                 "cache       {location} ({})",
-                count(*entries, "entry", "entries")
+                match entries {
+                    0 => "empty".to_owned(),
+                    n => count(*n, "entry", "entries"),
+                }
             )?,
             Cache::Unavailable { reason: code } => {
                 // A bare "io error" says nothing; the warning below names the
@@ -1131,32 +1126,127 @@ impl std::fmt::Display for Costs {
     }
 }
 
-/// With partial matching, what the plan does from one source file to one
-/// destination file: the groups entirely within the pair.
+/// How wide the plan's first column is, that of sizes.
+const COLUMN: usize = 10;
+
+/// A file as it is shown. Two files can have the same path, if one was mounted over
+/// the other. They sort by the length of the path first, so that a file
+/// comes before its namesakes in snapshots.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Named {
+    length: usize,
+    path: Box<str>,
+    identity: Option<Identity>,
+}
+
+impl Named {
+    fn new(file: &File) -> Named {
+        let path = file.location.to_string().into_boxed_str();
+        Named {
+            length: path.len(),
+            path,
+            identity: file.identity,
+        }
+    }
+}
+
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.path)
+    }
+}
+
+/// The files that an entry of the plan involves, sorted.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Files {
+    destinations: Vec<Rc<Named>>,
+    sources: Vec<Rc<Named>>,
+}
+
+impl Files {
+    fn of(parts: &[Part]) -> Files {
+        let sorted = |mut files: Vec<Rc<Named>>| {
+            files.sort_unstable();
+            files.dedup();
+            files
+        };
+        let sources = parts.iter().filter_map(|p| p.source.as_ref());
+        Files {
+            destinations: sorted(parts.iter().map(|p| p.destination.clone()).collect()),
+            sources: sorted(sources.map(|s| s.0.clone()).collect()),
+        }
+    }
+}
+
+/// An action, for the plan.
+struct Part {
+    destination: Rc<Named>,
+    offset: u64,
+    length: u64,
+    /// Of the destination.
+    size: u64,
+    /// File, offset and file size; `None` for a new copy.
+    source: Option<(Rc<Named>, u64, u64)>,
+}
+
+/// What the plan does with one set of files.
 #[derive(Default)]
-struct Pair {
-    groups: u64,
+struct Entry {
     /// File data the actions redirect.
     bytes: u64,
     /// The groups' predicted retirement.
     estimate: u64,
-    /// The sizes of the two files, as scanned.
+    written: u64,
+    /// The sizes of a destination and the source, as scanned.
     sizes: (u64, u64),
     /// Destination ranges, merged where contiguous at one alignment:
-    /// (source offset − destination offset, destination start) → end.
+    /// (source offset − destination offset, destination start) → end. They are of the
+    /// groups that do the same to every destination, from the one source.
     ranges: BTreeMap<(i128, u64), u64>,
+    /// There are other groups.
+    mixed: bool,
+    /// Their actions, if verbose.
+    parts: Vec<Part>,
 }
 
-impl Pair {
-    fn add(&mut self, action: &Action) {
-        let dst = &action.destination;
-        let Some(src) = &action.source else {
-            unreachable!("a group that copies is listed as a group");
-        };
-        self.bytes = self.bytes.saturating_add(dst.length);
-        self.sizes = (dst.size, src.size);
-        let delta = i128::from(src.offset) - i128::from(dst.offset);
-        let (mut start, mut end) = (dst.offset, dst.offset + dst.length);
+impl Entry {
+    /// Adds the actions of a group.
+    fn add(&mut self, parts: Vec<Part>, verbose: bool) {
+        let mut each: BTreeMap<&Named, Vec<_>> = BTreeMap::new();
+        for p in &parts {
+            self.bytes = self.bytes.saturating_add(p.length);
+            let source = p.source.as_ref();
+            let source = source.map(|(file, offset, size)| (file, *offset, *size));
+            let range = (p.offset, p.length, p.size, source);
+            each.entry(&p.destination).or_default().push(range);
+        }
+        for ranges in each.values_mut() {
+            ranges.sort_unstable();
+        }
+        let mut each = each.into_values();
+        let first = each.next().unwrap_or_default();
+        let one_source = (first.iter()).all(|r| match (r.3, first[0].3) {
+            (Some(a), Some(b)) => a.0 == b.0,
+            _ => false,
+        });
+        if one_source && each.all(|ranges| ranges == first) {
+            for (offset, length, size, source) in first {
+                let (_, from, source_size) = source.expect("checked above");
+                self.sizes = (size, source_size);
+                self.add_range(offset, length, from);
+            }
+            return;
+        }
+        drop((each, first));
+        self.mixed = true;
+        if verbose {
+            self.parts.extend(parts);
+        }
+    }
+
+    fn add_range(&mut self, offset: u64, length: u64, from: u64) {
+        let delta = i128::from(from) - i128::from(offset);
+        let (mut start, mut end) = (offset, offset + length);
         if let Some((&(d, s), &e)) = self.ranges.range(..=(delta, start)).next_back()
             && d == delta
             && e >= start
@@ -1175,36 +1265,76 @@ impl Pair {
         self.ranges.insert((delta, start), end);
     }
 
-    /// The rest of the pair's line, then (unless it is one whole file) its
-    /// ranges in destination order, at most four unless `verbose`.
-    fn render(&self, out: &mut impl Write, retirement: &str, verbose: bool) -> io::Result<()> {
+    /// The destinations, the sources, then (unless whole files are shared) the ranges
+    /// in destination order, a few unless `verbose`.
+    fn render(
+        &self,
+        out: &mut impl Write,
+        files: &Files,
+        size: u64,
+        verbose: bool,
+    ) -> io::Result<()> {
+        let few = |paths: &[Rc<Named>]| {
+            // The line that counts the rest might as well name one.
+            let all = verbose || paths.len() <= SHOWN_FILES + 1;
+            let shown = if all { paths.len() } else { SHOWN_FILES };
+            let mut lines: Vec<String> = paths[..shown].iter().map(|p| p.to_string()).collect();
+            if shown < paths.len() {
+                lines.push(format!("… and {} more files", paths.len() - shown));
+            }
+            lines
+        };
+        let mut size = bytes(size);
+        for destination in few(&files.destinations) {
+            writeln!(out, "{:>COLUMN$}  {destination}", std::mem::take(&mut size))?;
+        }
         let mut ranges: Vec<(u64, u64, i128)> = (self.ranges.iter())
             .map(|(&(d, s), &e)| (s, e, d))
             .collect();
         ranges.sort_unstable();
-        // The destination's data, once even if two rounds remapped a range.
-        let mut data = 0;
-        let mut reach = 0;
-        for &(start, end, _) in &ranges {
-            data += end.saturating_sub(start.max(reach));
-            reach = reach.max(end);
-        }
-        write!(out, "{}, {retirement}", bytes(data))?;
-        let whole = ranges.len() == 1
-            && ranges[0].0 == 0
-            && ranges[0].2 == 0
-            && ranges[0].1 == self.sizes.0
+        let whole = !self.mixed
+            && ranges.len() == 1
+            && ranges[0] == (0, self.sizes.0, 0)
             && self.sizes.0 == self.sizes.1;
-        if whole {
-            return writeln!(out, " (whole file)");
+        for source in few(&files.sources) {
+            let how = match (whole, self.mixed, verbose) {
+                (true, ..) => " (whole file)",
+                (_, true, false) => " (parts; -v lists them)",
+                (_, true, true) => " (parts)",
+                _ => "",
+            };
+            writeln!(out, "{:COLUMN$}← {source}{how}", "")?;
         }
-        writeln!(out)?;
+        if self.written != 0 {
+            writeln!(
+                out,
+                "{:COLUMN$}← {COPY}: writes {}",
+                "",
+                bytes(self.written)
+            )?;
+        }
+        if whole {
+            return Ok(());
+        }
+        if self.mixed && !verbose {
+            return Ok(());
+        }
+        for p in &self.parts {
+            let exact = |offset| span(offset, offset + p.length, true);
+            let source = match &p.source {
+                Some((file, offset, _)) => format!("{file} {}", exact(*offset)),
+                None => COPY.to_owned(),
+            };
+            let (destination, at) = (&p.destination, exact(p.offset));
+            writeln!(out, "{:COLUMN$}    {destination} {at} ← {source}", "")?;
+        }
         let shown = if verbose { ranges.len() } else { SHOWN_RANGES };
         for &(start, end, delta) in ranges.iter().take(shown) {
             let from = |offset: u64| u64::try_from(i128::from(offset) + delta).unwrap_or(0);
             writeln!(
                 out,
-                "      {} ← {}",
+                "{:COLUMN$}    {} ← {}",
+                "",
                 span(start, end, verbose),
                 span(from(start), from(end), verbose)
             )?;
@@ -1212,7 +1342,8 @@ impl Pair {
         if ranges.len() > shown {
             writeln!(
                 out,
-                "      … and {} (-v for all)",
+                "{:COLUMN$}    … and {} (-v for all)",
+                "",
                 count((ranges.len() - shown) as u64, "more range", "more ranges")
             )?;
         }
@@ -1220,21 +1351,17 @@ impl Pair {
     }
 }
 
-/// "3 MiB in 3 allocations"; or where the duplicated data differs from
-/// their size (only part matched, or compressed), "1 MiB duplicated, in 3
-/// allocations (172 MiB on disk)": the duplicated data first, the size as
-/// context. `root`: sizes are allocations' disk bytes, else file data.
+/// "3 extents, 3 MiB"; or where the duplicated data differs from their size (only
+/// part matched, or compressed), "3 extents, 172 MiB on disk, with 1 MiB of duplicated
+/// data". `root`: sizes are allocations' disk bytes, else file data.
 fn duplicated(duplicated: u64, size: u64, what: &str, root: bool) -> String {
+    let size_text = bytes(size);
     if duplicated == size {
-        format!("{} in {what}", bytes(size))
-    } else {
-        let unit = if root { "on disk" } else { "of file data" };
-        format!(
-            "{} duplicated, in {what} ({} {unit})",
-            bytes(duplicated),
-            bytes(size)
-        )
+        return format!("{what}, {size_text}");
     }
+    let on_disk = if root { " on disk" } else { "" };
+    let duplicated = bytes(duplicated);
+    format!("{what}, {size_text}{on_disk}, with {duplicated} of duplicated data")
 }
 
 /// `start–end` in one IEC unit: the largest in which the two ends still
@@ -1268,66 +1395,6 @@ fn span(start: u64, end: u64, verbose: bool) -> String {
             return format!("{}–{} {}", show(a), show(b), UNITS[index]);
         }
         index -= 1;
-    }
-}
-
-/// The group in one line, naming the first of its ranges that has a source; every
-/// range on a line of its own if verbose.
-fn render_group(
-    out: &mut impl Write,
-    group: &Candidate,
-    whole_files: bool,
-    verbose: bool,
-) -> io::Result<()> {
-    let retirement = match group.predicted_retired_bytes.basis {
-        ByteBasis::Allocation => format!(
-            "estimated retirement {}{}",
-            bytes(group.predicted_retired_bytes.bytes),
-            match group.predicted_written_bytes {
-                0 => String::new(),
-                written => format!(", writes {}", bytes(written)),
-            }
-        ),
-        ByteBasis::Logical => "retirement unknown".to_owned(),
-    };
-    let data = |actions: &[Action]| {
-        let lengths = actions.iter().map(|a| a.destination.length);
-        bytes(lengths.fold(0, u64::saturating_add))
-    };
-    let line = |a: &Action| {
-        let source = (a.source.as_ref()).map_or(COPY.to_owned(), |s| range(s, whole_files));
-        let destination = range(&a.destination, whole_files);
-        format!("{destination} ← {source}")
-    };
-    // A copy says less than where the rest is.
-    let named = group.actions.iter().find(|a| a.source.is_some());
-    let first = line(named.unwrap_or(&group.actions[0]));
-    let more = match group.actions.len() as u64 - 1 {
-        0 => String::new(),
-        n => format!(" and {}", count(n, "more range", "more ranges")),
-    };
-    if more.is_empty() || !verbose {
-        let data = data(&group.actions);
-        return writeln!(out, "  {first}{more}   {data}, {retirement}");
-    }
-    let n = count(group.actions.len() as u64, "range", "ranges");
-    writeln!(
-        out,
-        "  group {}: {retirement} ({n} together)",
-        group.group_id
-    )?;
-    for action in &group.actions {
-        let data = data(std::slice::from_ref(action));
-        writeln!(out, "    {}   {data}", line(action))?;
-    }
-    Ok(())
-}
-
-fn range(range: &FileRange, whole_files: bool) -> String {
-    if whole_files && range.offset == 0 {
-        range.file.location.to_string()
-    } else {
-        format!("{} at {}", range.file.location, bytes(range.offset))
     }
 }
 

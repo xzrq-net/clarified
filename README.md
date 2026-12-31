@@ -32,42 +32,54 @@ one of which is mostly the other shifted by 32 MiB.
 ```
 # clarified /data
 clarified 0.1.0 — REPORT ONLY: nothing is changed (pass --apply to dedupe)
-filesystem  4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6 (crc32c)
-mode        root: whole-file and partial matching
-matching    files and ranges of 128 KiB or more, at any block-aligned offset
+filesystem  4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6 (crc32c checksums)
+mode        root
+matching    whole files, and parts of files, of 128 KiB or more
 scope       /data
-cache       /var/cache/clarified/4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6.cache (0 entries)
+cache       /var/cache/clarified/4b5be6e3-9074-43cb-a4ac-de52e6ed7fe6.cache (empty)
 subvolume   5      /data
 subvolume   256    /data/home
 subvolume   257    /data/images
 subvolume   258    /data/snap-before
 
-scanned 16 files, 944 MiB
-plan: 8 file pairs in 6 groups would retire an estimated 264 MiB (360 MiB of file data)
-  /data/images/vm2.img ← /data/images/vm1.img   160 MiB, estimated retirement 160 MiB
-      128–288 MiB ← 96–256 MiB
-  /data/home/alice/notes-backup.bin ← /data/home/alice/notes.bin   8 MiB, estimated retirement 8 MiB (whole file)
-  /data/home/alice/old3-copy.bin at 0 B ← /data/home/alice/old3.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
-  /data/home/alice/old2-copy.bin at 0 B ← /data/home/alice/old2.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
-  /data/home/alice/old1-copy.bin at 0 B ← /data/home/alice/old1.bin at 0 B and 1 more range   64 MiB, estimated retirement 32 MiB
-not retired, though equal data exists:
-  184 MiB duplicated, in 2 allocations (256 MiB on disk): part of each has no usable copy elsewhere (--copy-rest frees some of these)
+scanned 16 files in 4 subvolumes, 944 MiB
+plan: would free an estimated 264 MiB, redirecting 360 MiB of data in 8 files (6 groups)
+     frees  files to change ← the file whose data on disk they will share (contents stay the same)
+   160 MiB  /data/images/vm2.img
+          ← /data/images/vm1.img
+              128–288 MiB ← 96–256 MiB
+    32 MiB  /data/home/alice/old1-copy.bin
+            /data/snap-before/alice/old1-copy.bin
+          ← /data/home/alice/old1.bin (whole file)
+    32 MiB  /data/home/alice/old2-copy.bin
+            /data/snap-before/alice/old2-copy.bin
+          ← /data/home/alice/old2.bin (whole file)
+    32 MiB  /data/home/alice/old3-copy.bin
+            /data/snap-before/alice/old3-copy.bin
+          ← /data/home/alice/old3.bin (whole file)
+     8 MiB  /data/home/alice/notes-backup.bin
+          ← /data/home/alice/notes.bin (whole file)
+duplicated, but left alone:
+  2 extents, 256 MiB on disk, with 184 MiB of duplicated data (counting every copy, originals included):
+    part of each has no usable copy elsewhere, and an extent is only freed whole (--copy-rest can free some)
 ```
 
-`A ← B` means that A will use B's copy of the data, and to *retire* is to free
-an extent on disk. A *group* is the work that retires one extent. An extent is
-freed whole, with any part of it that files no longer use, so more can be freed
-than is remapped. It takes redirecting every reference to it, so the `old`
-copies are redirected in the snapshot too ("1 more range"); that keeps its
-contents, and it stays read-only. The 184 MiB are in two extents of the images
-that also hold data found nowhere else, so they can't be freed as they are.
-[`--copy-rest`](docs/manual.md#copying-the-rest) can write that data anew where
-it is little, and free the rest.
+`A ← B` means that A will use B's copy of the data instead of its own. The first
+figure is what that frees. btrfs frees an *extent*, the unit in which it stores
+data, only as a whole and once nothing uses any part of it. So each `old` copy
+is redirected in the snapshot, too; that keeps its contents, and it stays
+read-only. A *group* is the work that frees one extent. More can be freed than
+is redirected, as parts of an extent that files no longer use go with it.
+
+The 184 MiB are in two extents of the images that also hold data found nowhere
+else, so they can't be freed as they are. (Both copies are counted: at most half
+of it could be gained.) [`--copy-rest`](docs/manual.md#copying-the-rest) can
+write that other data anew where it is little, and free the rest.
 
 After `--apply`, clarified checks what was really freed:
 
 ```
-done: 6 groups applied, 360 MiB deduped, 264 MiB retired
+done: 264 MiB freed; 360 MiB of data redirected, 6 groups applied
 ```
 
 The output stays a page or two however large the filesystem; `-v` lists

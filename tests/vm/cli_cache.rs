@@ -534,9 +534,9 @@ fn unprivileged_copies_held_by_a_snapshot_are_reported_as_not_compared() {
     assert!(
         out.text().contains(
             "plan: nothing to dedupe\n\
-             not compared: 1 set of same-size files (2 files): every one that may be a \
-             destination shares data with other files, so unprivileged mode can't tell \
-             what deduping would free\n"
+             not compared: 1 set of same-size files (2 files): those that could be \
+             changed share data already, so it can't be told without root what deduping them \
+             would free\n"
         ),
         "{}",
         out.text()

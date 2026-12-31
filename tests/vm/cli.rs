@@ -386,7 +386,7 @@ fn report_only_changes_nothing_and_lists_the_groups() {
     let text = human.text();
     assert!(text.contains("REPORT ONLY"), "{text}");
     assert!(
-        text.contains("plan: 2 groups would retire an estimated 512 KiB"),
+        text.contains("plan: would free an estimated 512 KiB"),
         "{text}"
     );
     let json = clarified(&[OsStr::new("--json"), fs.root().as_os_str()]);
@@ -412,9 +412,8 @@ fn report_only_changes_nothing_and_lists_the_groups() {
             .collect::<BTreeSet<_>>(),
         all
     );
-    for line in text.lines().filter(|l| l.contains(" ← ")) {
-        assert!(line.contains("256 KiB"), "{line}");
-    }
+    let freed = text.lines().filter(|l| l.starts_with("   256 KiB  /"));
+    assert_eq!(freed.count(), 2, "{text}");
     let finished = stream.finished();
     assert_eq!(finished["completion"], "completed");
     assert_eq!(finished["totals"]["retired_bytes"]["reason"], "report_only");
@@ -573,8 +572,9 @@ fn odd_filenames_round_trip_and_are_escaped() {
     assert!(text.contains(r"bad-\xff\xfe-utf8"), "{text}");
     assert!(text.contains(r"esc-\x1b[31m-red\x0anext'"), "{text}");
     assert!(text.contains(r"bidi-\xe2\x80\xaetxt.exe'"), "{text}");
-    // One line per group: no name broke a line.
-    assert_eq!(text.lines().filter(|l| l.contains(" ← ")).count(), 3);
+    // One line per source: no name broke a line.
+    let sources = text.lines().filter(|l| l.starts_with("          ← "));
+    assert_eq!(sources.count(), 3, "{text}");
 }
 
 /// An unprivileged user dedupes only files they own: other owners' copies
@@ -782,7 +782,7 @@ fn nocow_files_are_skipped() {
         human.stderr
     );
     assert!(
-        human.text().contains("skipped: 2 entries (NOCOW)"),
+        human.text().contains("skipped: 2 NOCOW files"),
         "{}",
         human.text()
     );
@@ -976,7 +976,10 @@ fn failed_groups_exit_3() {
     assert_eq!(human.code(), 3);
     let text = human.text();
     assert!(text.contains("warning     qgroups enabled"), "{text}");
-    assert!(text.contains("failed: 2 groups (quota)"), "{text}");
+    assert!(
+        text.contains("failed: 2 groups (quota limit reached)"),
+        "{text}"
+    );
 }
 
 /// The commit after apply fails: the errno is reported, what was freed is
@@ -1260,8 +1263,9 @@ fn copies_held_by_immutable_files_explain_why_nothing_is_planned() {
     assert!(
         text.contains(concat!(
             "plan: nothing to dedupe\n",
-            "not retired, though equal data exists:\n",
-            "  768 KiB in 3 allocations: also referenced by source-only files (immutable)\n",
+            "duplicated, but left alone:\n",
+            "  3 extents, 768 KiB (counting every copy, originals included):\n",
+            "    also used by files that can't be changed (immutable)\n",
         )),
         "{text}"
     );
