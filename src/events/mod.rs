@@ -92,6 +92,8 @@ pub struct Scope {
     /// The PATH arguments, resolved.
     pub paths: Vec<EventPath>,
     pub exclusions: Vec<EventPath>,
+    /// Where the filesystem is mounted again below a PATH, and the walk stops.
+    pub skipped_mounts: Vec<EventPath>,
 }
 
 /// A subvolume the walk entered, reported as it is entered.

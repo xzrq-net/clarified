@@ -29,6 +29,8 @@ const SHOWN_RANGES: usize = 4;
 const SHOWN_FILES: usize = 2;
 /// The same for subvolumes: more are only counted.
 const SHOWN_SUBVOLUMES: usize = 5;
+/// Mounts skipped below the PATHs, or one less and a count, unless verbose.
+const SHOWN_MOUNTS: usize = 5;
 
 /// Status, scan summary, plan and results on stdout; diagnostics and optional
 /// updating progress on stderr. Any error poisons the renderer, as with Jsonl.
@@ -1041,6 +1043,22 @@ impl<O: Write, E: Write> Human<O, E> {
         }
         for exclusion in &start.scope.exclusions {
             writeln!(self.stdout, "            excluded {exclusion}")?;
+        }
+        let mounts = &start.scope.skipped_mounts;
+        let all = self.options.verbose || mounts.len() <= SHOWN_MOUNTS;
+        let shown = if all { mounts.len() } else { SHOWN_MOUNTS - 1 };
+        for mount in &mounts[..shown] {
+            writeln!(
+                self.stdout,
+                "            skipped {mount} (separate mount, needs its own PATH)"
+            )?;
+        }
+        if !all {
+            let more = mounts.len() - shown;
+            writeln!(
+                self.stdout,
+                "            skipped {more} more mounts (-v lists them)"
+            )?;
         }
         if start.policies.cross_owner {
             writeln!(

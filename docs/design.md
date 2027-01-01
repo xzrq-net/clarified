@@ -424,7 +424,8 @@ applying run on the main thread.
   duplicate views. Each PATH is resolved once, normally (symlinks in user-typed
   paths are the user's choice), and printed. All must be on one mounted btrfs
   filesystem. Unmounted subvolumes are reached by mounting the top level
-  (`subvolid=5`).
+  (`subvolid=5`). Mounts of the same filesystem below a PATH are named at the
+  start, from `listmount`; this is a reminder only, and has no part in what is walked.
 - **`--exclude PATH`** (repeatable) removes a subtree from both roles. A
   nonexistent exclude is a usage error (exit 2): an exclude is protective, so a
   typo must not silently dedupe the tree it was meant to protect. A PATH at or

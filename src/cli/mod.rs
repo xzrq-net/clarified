@@ -130,6 +130,7 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
         .map(|dir| copying::Directory::choose(dir.as_deref(), &scope))
         .transpose()?;
     let exclusions = scope.exclusions().map(|p| EventPath(p.to_vec())).collect();
+    let skipped_mounts = scope.skipped_mounts().into_iter().map(EventPath).collect();
 
     // Taken before scanning: a held lock fails at once instead of after a
     // long scan, and no other apply changes the filesystem under the scan.
@@ -199,7 +200,11 @@ fn run_checked(args: &Args, tty: bool) -> Result<u8, Fatal> {
             logical_ino: probed.logical_ino,
             open_by_handle: probed.open_by_handle,
         },
-        scope: events::Scope { paths, exclusions },
+        scope: events::Scope {
+            paths,
+            exclusions,
+            skipped_mounts,
+        },
         policies: Policies {
             whole_files: !partial,
             min_size,

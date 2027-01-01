@@ -1210,6 +1210,7 @@ mod tests {
             scope: clarified::events::Scope {
                 paths: vec![EventPath(b"/x".to_vec())],
                 exclusions: Vec::new(),
+                skipped_mounts: Vec::new(),
             },
             policies: Policies {
                 whole_files: true,

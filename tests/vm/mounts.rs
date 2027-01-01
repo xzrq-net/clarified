@@ -113,6 +113,16 @@ fn subvolumes(stream: &Stream) -> BTreeMap<u64, String> {
         .collect()
 }
 
+/// The paths in `scope.skipped_mounts`.
+fn skipped_mounts(stream: &Stream) -> Vec<String> {
+    (stream.started()["scope"]["skipped_mounts"]
+        .as_array()
+        .unwrap()
+        .iter())
+    .map(|m| m["path"].as_str().unwrap().to_owned())
+    .collect()
+}
+
 /// A subvolume outside a PATH's mount isn't looked for; mounting the top level
 /// brings it into scope.
 #[test]
@@ -155,6 +165,7 @@ fn mounts_below_a_path_are_not_crossed() {
 
     let stream = json(&[OsStr::new("-v"), outer.0.as_os_str()]);
     assert!(stream.candidates().is_empty());
+    assert_eq!(skipped_mounts(&stream), [to_str(&inner.0)]);
     let skipped = tmpfs.0.as_os_str().as_encoded_bytes().to_vec();
     assert_eq!(
         stream.reasons(),
@@ -163,7 +174,53 @@ fn mounts_below_a_path_are_not_crossed() {
 
     let stream = json(&[outer.0.as_os_str(), inner.0.as_os_str()]);
     assert_eq!(stream.candidates().len(), 1);
+    assert!(skipped_mounts(&stream).is_empty());
     drop((inner, tmpfs));
+}
+
+/// The start of a run names the mounts of the same filesystem that the walk will
+/// skip: only those below a PATH that can be seen, and that no argument is about.
+#[test]
+fn skipped_mounts_are_named() {
+    let fs = Btrfs::new();
+    fs.subvolume("@");
+    fs.subvolume("@backup");
+    for dir in [
+        "@/in",
+        "@/in/backup",
+        "@/in/hidden",
+        "@/in-not",
+        "@backup/deep",
+    ] {
+        fs.mkdir(dir);
+    }
+    let outer = Mount::subvol(&fs, "@");
+    let backup = to_str(&fs.path("@backup")).to_owned();
+    let bind = |at: &str| Mount::at(&outer.path(at), &["--bind", &backup]);
+    let inside = bind("in/backup");
+    let _beside = bind("in-not");
+    let _hidden = bind("in/hidden");
+    let _hiding = Mount::at(&outer.path("in/hidden"), &["-t", "tmpfs", "tmpfs"]);
+
+    let path = outer.path("in");
+    let mount = inside.0.as_os_str();
+    let run = |args: &[&OsStr]| {
+        let mut all = vec![path.as_os_str()];
+        all.extend(args);
+        skipped_mounts(&json(&all))
+    };
+    assert_eq!(run(&[]), [to_str(&inside.0)]);
+    assert!(run(&[mount]).is_empty());
+    assert!(run(&[inside.path("deep").as_os_str()]).is_empty());
+    assert!(run(&[OsStr::new("--exclude"), mount]).is_empty());
+
+    let human = clarified(&[&path]);
+    let line = format!(
+        "            skipped {} (separate mount, needs its own PATH)",
+        to_str(&inside.0)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.lines().any(|l| l == line), "{stdout}");
 }
 
 /// A read-only PATH mount makes every file source only, with a warning.

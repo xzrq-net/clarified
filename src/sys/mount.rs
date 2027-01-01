@@ -58,31 +58,67 @@ pub fn mount_info(mnt_id: u64) -> Result<MountInfo> {
 /// mounted over.
 pub fn mounted_on(mnt_id: u64) -> Result<Option<HashSet<Vec<u8>>>> {
     let mut names = HashSet::new();
-    let mut last = 0;
+    for id in mounts_below(mnt_id)? {
+        match mount_point(id) {
+            Ok((parent, _)) if parent != mnt_id => {}
+            // "/" is the caller's root itself, whose name isn't told.
+            Ok((_, path)) => match path.as_deref().and_then(last_name) {
+                Some(name) => {
+                    names.insert(name.to_vec());
+                }
+                None => return Ok(None),
+            },
+            // Unmounted since.
+            Err(Errno::NOENT) => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(Some(names))
+}
+
+/// The mounts of the same filesystem as mount `mnt_id` that are below it, at any
+/// depth and also below other filesystems: their ids, and their mount points as
+/// paths from the caller's root. Without those outside of that root.
+pub fn same_filesystem_below(mnt_id: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+    let superblock = mount_info(mnt_id)?.superblock;
+    let mut found = Vec::new();
+    for id in mounts_below(mnt_id)? {
+        let path = match mount_info(id) {
+            Ok(info) if info.superblock != superblock => continue,
+            Ok(_) => mount_point(id).map(|(_, path)| path),
+            Err(errno) => Err(errno),
+        };
+        match path {
+            Ok(Some(path)) => found.push((id, path)),
+            // Unmounted since.
+            Ok(None) | Err(Errno::NOENT) => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(found)
+}
+
+/// The ids of the mounts below mount `mnt_id`, at any depth.
+fn mounts_below(mnt_id: u64) -> Result<Vec<u64>> {
+    let mut all = Vec::new();
     loop {
         let mut below = [0; 512];
-        let found = listmount(mnt_id, last, &mut below)?;
-        for &id in &below[..found] {
-            match mount_point(id) {
-                // The mounts listed are all those below, at any depth.
-                Ok((parent, _)) if parent != mnt_id => {}
-                Ok((_, Some(name))) => {
-                    names.insert(name);
-                }
-                Ok((_, None)) => return Ok(None),
-                // Unmounted since.
-                Err(Errno::NOENT) => {}
-                Err(errno) => return Err(errno),
-            }
-        }
+        let found = listmount(mnt_id, all.last().copied().unwrap_or(0), &mut below)?;
+        all.extend(&below[..found]);
         if found < below.len() {
-            return Ok(Some(names));
+            return Ok(all);
         }
-        last = below[found - 1];
     }
 }
 
-/// The mount that `mnt_id` is mounted on, and the name of its mount point, if
+/// The last component of a path, if it has one.
+fn last_name(path: &[u8]) -> Option<&[u8]> {
+    path.rsplit(|&b| b == b'/')
+        .next()
+        .filter(|name| !name.is_empty())
+}
+
+/// The mount that `mnt_id` is mounted on, and the path of its mount point, if
 /// the caller can be told.
 fn mount_point(mnt_id: u64) -> Result<(u64, Option<Vec<u8>>)> {
     let wanted = uapi::STATMOUNT_MNT_BASIC | uapi::STATMOUNT_MNT_POINT;
@@ -92,9 +128,7 @@ fn mount_point(mnt_id: u64) -> Result<(u64, Option<Vec<u8>>)> {
     }
     // Raw bytes: the kernel escapes none (`statmount_mnt_point`).
     let path = (head.mask & uapi::STATMOUNT_MNT_POINT != 0).then(|| string(&buf, head.mnt_point));
-    // "/" is the caller's root itself, whose name isn't told.
-    let name = path.and_then(|path| Some(path.rsplit(|&b| b == b'/').next()?.to_vec()));
-    Ok((head.mnt_parent_id, name.filter(|name| !name.is_empty())))
+    Ok((head.mnt_parent_id, path))
 }
 
 /// Whether the btrfs filesystem of mount `mnt_id` is mounted so that new files get no

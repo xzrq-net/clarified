@@ -1,9 +1,11 @@
 //! The PATH and `--exclude` arguments, resolved once (docs/design.md "Walk
 //! and scope").
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use rustix::fs::{CWD, FileType, OFlags, ResolveFlags, StatVfsMountFlags};
 
@@ -195,6 +197,28 @@ impl Scope {
         self.excludes.iter().map(|e| e.path.as_slice())
     }
 
+    /// The mount points below a PATH where the same filesystem is mounted again, as
+    /// absolute paths: the walk skips them, which is easily missed. Without those
+    /// under an exclude, and mounts that a PATH is on. Only for display: what can't
+    /// be told is left out.
+    pub fn skipped_mounts(&self) -> Vec<Vec<u8>> {
+        let under = |point: &[u8], dir: &[u8]| {
+            Path::new(OsStr::from_bytes(point)).starts_with(OsStr::from_bytes(dir))
+        };
+        let mut found = BTreeSet::new();
+        for root in &self.roots {
+            let below = sys::same_filesystem_below(root.mnt_id()).unwrap_or_default();
+            found.extend(below.into_iter().filter_map(|(mnt_id, point)| {
+                let skipped = under(&point, &root.path)
+                    && !self.excludes.iter().any(|e| under(&point, &e.path))
+                    && !self.roots.iter().any(|r| r.mnt_id() == mnt_id)
+                    && leads_to_mount(&point, mnt_id);
+                skipped.then_some(point)
+            }));
+        }
+        found.into_iter().collect()
+    }
+
     pub fn fs_info(&self) -> &FsInfo {
         &self.fs
     }
@@ -219,6 +243,13 @@ impl Scope {
             exclude.reached = true;
         }
     }
+}
+
+/// Whether `path` leads to mount `mnt_id`, rather than to another that hides it.
+fn leads_to_mount(path: &[u8], mnt_id: u64) -> bool {
+    sys::openat2(CWD, path, PIN, ResolveFlags::NO_SYMLINKS)
+        .and_then(|pin| sys::statx(pin.as_fd()))
+        .is_ok_and(|stat| stat.mnt_id == mnt_id)
 }
 
 /// `(subvol, ino)` of a file statx found on btrfs.

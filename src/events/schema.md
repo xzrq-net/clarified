@@ -117,6 +117,9 @@ Fields in serialization order:
 * `capabilities`: `tree_search`, `logical_ino`, `open_by_handle`:
   booleans describing probe results, not inferred from uid.
 * `scope`: `paths` and `exclusions`, absolute, as resolved at startup.
+  `skipped_mounts`: where this filesystem is mounted again below a PATH. The walk
+  doesn't cross mounts, so each takes a PATH of its own to be included. Without those
+  that a PATH is already on, and those under an exclusion.
 * `policies`: effective `whole_files`, `min_size` in bytes, `cross_owner`,
   `copy_rest` (the directory that `--copy-rest` makes unnamed files in, a path
   object, or null: nothing is copied). `whole_files` is false exactly when partial

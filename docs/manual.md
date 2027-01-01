@@ -77,7 +77,8 @@ data elsewhere. A *source* is only read.
 - The walk crosses subvolumes but not mounts, and doesn't follow symlinks below
   your PATHs. What is mounted below a PATH, even a single file, takes a PATH of
   its own; all must be on one btrfs filesystem. `clarified / /home` covers both,
-  for example.
+  for example. The start of the output names the mounts of the same filesystem that are
+  skipped.
 - A subvolume that isn't mounted anywhere, `@snapshots` say, is out of reach until
   you mount it, or the top level that holds them all:
   `mount -o subvolid=5 DEVICE /mnt && clarified /mnt`. Even unmounted, what it

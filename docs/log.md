@@ -702,3 +702,11 @@ share a part of a large one: smallest first loses 0.7 GiB on the backups. Only t
 gain is never clearly worse, and it isn't clearly better either: it would save at most 65 MiB of writes, once,
 for a second rule and another pass over all candidates. The workstation had been deduped before,
 and most of what it had left to copy was of one size, so it says little.
+
+## 2026-12-31 mounts of the same filesystem are named
+
+A hint naming them was dropped as excessive when `--filesystem` was removed. Then a backup server
+with `@` on `/files` and `@backup` on `/files/backup` was deduped with `clarified /files`, and it
+took a look at the mount table to see that 44 snapshots had been left out: "1 mount point" in the
+summary doesn't say so, and comes after the scan. Now they are listed with the scope, before it.
+Crossing them stays ruled out, as one PATH would mix read-only, ID-mapped and duplicate views.

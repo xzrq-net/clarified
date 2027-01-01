@@ -51,6 +51,9 @@ Human output
   scan summary and plan before the first apply-phase progress, operation or
   finish, then results. Report-only has no apply results. Complete/zero/default
   status lines are omitted.
+* Mounts of the same filesystem that the walk will skip are named under the scope,
+  before the scan: that is when it is cheapest to start over with another PATH.
+  Five at most, or four and a count of the rest, unless verbose.
 * The plan lists what it does by the files involved: groups with the same
   destinations and sources are one entry. The ten that gain the most come first;
   verbose lists all, and every skip. An entry has the space it frees, less what

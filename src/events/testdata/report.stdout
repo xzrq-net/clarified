@@ -4,6 +4,7 @@ mode        root
 matching    whole files of 128 KiB or more
 scope       /data
             excluded /data/tmp
+            skipped /data/backup (separate mount, needs its own PATH)
 cache       /var/cache/clarified/11111111-2222-3333-4444-555555555555 (12 entries)
 warning     qgroups enabled; each dedupe has an accounting cost
 subvolume   256    /data/vm

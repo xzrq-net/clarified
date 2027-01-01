@@ -29,6 +29,7 @@ fn started() -> RunStarted {
         scope: Scope {
             paths: vec![path(b"/data")],
             exclusions: vec![path(b"/data/tmp")],
+            skipped_mounts: vec![path(b"/data/backup")],
         },
         policies: Policies {
             whole_files: true,
@@ -2446,6 +2447,9 @@ fn a_skip_to_look_at_names_its_file() {
 fn large_run(n: u64) -> Vec<Event> {
     let mut start = started();
     partial(&mut start);
+    start.scope.skipped_mounts = (0..n)
+        .map(|i| path(format!("/data/mount{i}").as_bytes()))
+        .collect();
     let mut events = vec![Event::RunStarted(start)];
     for i in 0..n {
         events.push(Event::Subvolume(Subvolume {
@@ -2533,6 +2537,7 @@ fn the_default_output_does_not_grow_with_the_filesystem() {
     assert_eq!(small, large, "{out}{err}");
     assert!(large < 100, "{large} lines:\n{out}{err}");
     for line in [
+        "            skipped 196 more mounts (-v lists them)",
         "            … and 390 more (-v for all)",
         "    64 KiB  /data/dst1-0",
         "            /data/dst1-1",
